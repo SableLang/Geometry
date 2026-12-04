@@ -2,12 +2,14 @@
 
 Geometry is the geometry of the Vixen port to Sable: meshes and mesh
 operations, UV unwrapping and packing, remeshing and attribute transfer, and
-the baking kernels — mesh maps, AO and lightmap transfer, the distance-field
-bake and the navmesh bake — each taking meshes in and giving arrays out.
+the baking kernels — mesh maps, AO, the cluster-LOD build, the
+distance-field bake and the navmesh bake — each taking meshes in and giving
+arrays out.
 It is ported from Vixen (`~/Projects/Vixen`: `Core/Vixen.Geometry`,
 `Core/Vixen.Geometry.Uv`, `Core/Vixen.Geometry.Remeshing`, the bake of
-`Core/Vixen.Rendering.DistanceFields` and of `Core/Vixen.Navigation`, and
-the engine-free part of `Editor/Vixen.Editor.Assets/MeshMaps`), and depends
+`Core/Vixen.Rendering.DistanceFields` and of `Core/Vixen.Navigation`, the
+cluster DAG of `Core/Vixen.Rendering.VirtualGeometry`, and the engine-free
+part of `Editor/Vixen.Editor.Assets/MeshMaps`), and depends
 on nothing but the Sable toolchain. [README.md](README.md) has the modules
 and their tiers; [CONTRIBUTING.md](CONTRIBUTING.md) has the layout and the
 commands; this file is what to hold to while changing things.
@@ -26,7 +28,10 @@ commands; this file is what to hold to while changing things.
   they test is called done, and where a result is numerical the Sable answer
   is compared with what the C# gave on the same input (`tools/oracle`), to a
   tolerance the issue states. A difference is a bug here or in Vixen, and
-  which it is is found out and written down, never averaged away.
+  which it is is found out and written down, never averaged away. Vixen is
+  retired once the port is done and is never changed: a bug found in it is
+  fixed here (or ported as it is, by decision), and the difference from the
+  frozen C# is written down beside the comparison.
 - **Geometry primitives are Sable's.** Vectors, matrices, bounds, rays,
   `BoundingVolumeHierarchy`, `TriangleTree`, `ExactPredicates` and Delaunay
   are `Sable.Math.Geometry`'s; they are used, not copied. What they lack is
@@ -116,9 +121,11 @@ sable fmt --check
 - Vixen's serialisation and reflection attributes are not ported as
   attributes: a settings type is a plain `Sendable` struct, and what the
   engine needs to serialise it is the engine's.
-- Port bottom-up: `Geometry` first, then `Geometry.Uv`, then
-  `Geometry.Remeshing`, then `Geometry.Baking`; `Geometry.DistanceFields`
-  and `Geometry.Navigation` depend only on `Geometry` and can go beside them.
+- Port bottom-up: `Geometry` first; then `Geometry.Uv` (its flattening once
+  Sable ships `Sable.Math.Sparse`, #8) and `Geometry.Baking`; then
+  `Geometry.Remeshing`, which imports both. `Geometry.Clusters`,
+  `Geometry.DistanceFields` and `Geometry.Navigation` depend only on
+  `Geometry` and can go beside them.
 
 ## Language habits
 

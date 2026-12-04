@@ -9,8 +9,9 @@ arrays out. It depends on nothing but the Sable toolchain.
 It is being ported from the C# of [Vixen](https://github.com/Rikarin/Vixen):
 `Vixen.Geometry`, `Vixen.Geometry.Uv` and `Vixen.Geometry.Remeshing` (about
 42,000 lines, with 677 tests in 30,700 more), the bake of
-`Vixen.Rendering.DistanceFields` and of `Vixen.Navigation`, and the
-engine-free part of the editor's mesh maps. Nothing here names an engine, a
+`Vixen.Rendering.DistanceFields` and of `Vixen.Navigation`, the cluster DAG
+of `Vixen.Rendering.VirtualGeometry`, and the engine-free part of the
+editor's mesh maps. Nothing here names an engine, a
 GPU, an asset or an editor: those are vixen-engine's and vixen-editor's, and
 they depend on this repository, never the other way. Tracked upstream as
 Sable [#357](https://github.com/Rikarin/Sable/issues/357), the first
@@ -32,16 +33,16 @@ imports one (the compiler reports S3239 if one does).
 | Module | Tier | What it is | Ported from |
 |---|---|---|---|
 | `Geometry` | core | `EditMesh`, topology and selection, parametric shapes, modelling verbs, booleans and plane cuts, surface attributes and collision shells, MikkTSpace, the simplifier | `Vixen.Geometry` (9.2k lines) |
-| `Geometry.Solving` | core | sparse matrices, preconditioners, conjugate gradient and CGLS | `Vixen.Geometry.Uv`'s `Solving/` (1.4k) |
-| `Geometry.Uv` | core | charting, flattening (LSCM, ARAP), packing, texel density, stacking, UDIM tiles | `Vixen.Geometry.Uv` (8.0k) |
+| `Geometry.Uv` | core | charting, flattening (LSCM, ARAP), packing, texel density, stacking, UDIM tiles | `Vixen.Geometry.Uv` (8.0k; its sparse solvers go to Sable as `Sable.Math.Sparse`) |
 | `Geometry.Baking` | core | the ray tree, the texel bake and its maps (normals, displacement, AO, bent normals, thickness, curvature, ids, edges, ...), attribute transfer | `Vixen.Geometry.Remeshing`'s `Transfer/` (8.0k), `MeshMapBake.Encode` |
 | `Geometry.Remeshing` | core | conditioning, features, the cross field, the patch layout, quantisation, quad extraction, the remesher, symmetry and the layout atlas | `Vixen.Geometry.Remeshing` (15.6k) |
+| `Geometry.Clusters` | core | the cluster-LOD build: partitioning, the cluster DAG, its validator and the CPU cut | `Vixen.Rendering.VirtualGeometry`, without its GPU page format (2.3k) |
 | `Geometry.DistanceFields` | core | the mesh distance-field bake | `Vixen.Rendering.DistanceFields`' bake (0.5k) |
 | `Geometry.Navigation` | core | the navmesh bake, after Recast, and the tile format the engine loads | `Vixen.Navigation/Baking` (5.2k) |
 | `Geometry.Testing` | extension | test meshes, invariants, generators, comparisons with Vixen's output | new in this port |
 
-Imports point one way: `Geometry`, then `Geometry.Solving`, `Geometry.Uv`,
-`Geometry.Baking` and `Geometry.Remeshing`; `Geometry.DistanceFields` and
+Imports point one way: `Geometry`, then `Geometry.Uv`, `Geometry.Baking` and
+`Geometry.Remeshing`; `Geometry.Clusters`, `Geometry.DistanceFields` and
 `Geometry.Navigation` need only `Geometry`. Vectors, bounds, rays, the
 bounding-volume hierarchy, the triangle tree, the exact predicates and
 Delaunay triangulation are `Sable.Math.Geometry`'s.
@@ -84,7 +85,8 @@ modes, which CI does: the default, `SABLE_GENERICS=unspecialised`, and
 ## What is waiting on Sable
 
 Some of the port cannot be finished until the standard library catches up:
-a deterministic parallel loop over disjoint writes, sparse linear algebra, a
+a deterministic parallel loop over disjoint writes, sparse linear algebra
+(`Sable.Math.Sparse`, which the unwrapper's flattening waits on), a
 public closest point on a triangle, atomics on array elements, and a property
 budget for the nightly tier. Each is an issue here, noting the workaround and
 where it is used, so it can be taken out when the gap closes. See the
