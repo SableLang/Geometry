@@ -1,0 +1,268 @@
+module GraphPartitionerTests
+
+// GraphPartitioner (#55): Vixen's six GraphPartitionerTests.cs, each named
+// after its C# original; then what the port adds: the half-to-even target,
+// the seeds of a subset with no edges, fewer nodes than parts; and the
+// comparison with what the C# built and partitioned (tests/data/clusters,
+// tools/oracle/Clusters.cs).
+
+import Geometry
+import Geometry.Clusters
+import Geometry.Testing
+import Sable.Collections
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+// How much weight has its ends in different parts ('GraphPartitionerTests.cs:94').
+fn cut(_ graph: Graph, _ parts: Int[:]) -> Int {
+    var total = 0
+    for node in 0..<graph.nodeCount {
+        for edge in graph.offsets[node]..<graph.offsets[node + 1] {
+            if parts[graph.neighbours[edge]] != parts[node] {
+                total += graph.weights[edge]
+            }
+        }
+    }
+
+    return total / 2
+}
+
+// A square lattice, side × side nodes ('GraphPartitionerTests.cs:111').
+fn grid(_ side: Int) -> Graph {
+    var pairs: [I64: Int] = [:]
+    for y in 0..<side {
+        for x in 0..<side {
+            let node = y * side + x
+            if x + 1 < side {
+                pairs[MeshSimplifier.edgeKey(node, node + 1)] = 1
+            }
+
+            if y + 1 < side {
+                pairs[MeshSimplifier.edgeKey(node, node + side)] = 1
+            }
+        }
+    }
+
+    return Topology.fromPairs(nodeCount: side * side, pairs)
+}
+
+fn sizes(_ parts: Int[:], _ partCount: Int) -> Int[>..] {
+    var sizes = Int[>..](repeating: 0, count: partCount)
+    for part in parts {
+        sizes[part] += 1
+    }
+
+    return sizes
+}
+
+// ---- Vixen's ----------------------------------------------------------------
+
+@test
+fn everyNodeLandsInExactlyOnePart() {
+    let graph = grid(16)
+    let parts = GraphPartitioner.partition(graph, partCount: 8)
+    expect(parts.count == graph.nodeCount)
+    for part in parts {
+        expect(part >= 0 && part <= 7)
+    }
+}
+
+// Exactly, not approximately: a part one node over is a cluster one
+// triangle over its budget.
+@test
+fn thePartsAreTheSameSize() {
+    let graph = grid(16)
+    let parts = GraphPartitioner.partition(graph, partCount: 8)
+    expect(sizes(parts, 8).toArray() == [32, 32, 32, 32, 32, 32, 32, 32])
+}
+
+// A third better than sixteen strips by index, as Vixen recorded it: the
+// fronts cut a lattice diagonally, and the gap to an optimal cut is what
+// multilevel coarsening, deliberately not done, would close.
+@test
+fn thePartitionCutsFarLessThanASplitByIndexWould() {
+    let graph = grid(24)
+    let partitioned = cut(graph, GraphPartitioner.partition(graph, partCount: 16))
+    var byIndex = Int[>..](repeating: 0, count: graph.nodeCount)
+    for node in 0..<graph.nodeCount {
+        byIndex[node] = node * 16 / graph.nodeCount
+    }
+
+    let strips = cut(graph, byIndex)
+    expect(F64(partitioned) < F64(strips) * 0.8, "the partition cut \(partitioned) edges against an index split's \(strips)")
+}
+
+// Two squares that share nothing: a bisection that gave the remainder to
+// the other side when a front ran dry would answer four and nothing.
+@test
+fn aDisconnectedGraphStillFillsBothSides() {
+    var pairs: [I64: Int] = [:]
+    for (a, b) in [(0, 1), (1, 2), (2, 3), (3, 0), (4, 5), (5, 6), (6, 7), (7, 4)] {
+        pairs[MeshSimplifier.edgeKey(a, b)] = 1
+    }
+
+    let parts = GraphPartitioner.partition(Topology.fromPairs(nodeCount: 8, pairs), partCount: 2)
+    expect(sizes(parts, 2).toArray() == [4, 4])
+}
+
+@test
+fn aPartitionOfOneIsEverything() {
+    for part in GraphPartitioner.partition(grid(4), partCount: 1) {
+        expect(part == 0)
+    }
+}
+
+@test
+fn twoPartitionsOfOneGraphAgree() {
+    let graph = grid(20)
+    expect(GraphPartitioner.partition(graph, partCount: 13) == GraphPartitioner.partition(graph, partCount: 13))
+}
+
+// ---- New in the port ----------------------------------------------------------
+
+// Five nodes into two parts is 2.5 to the left, which C#'s Math.Round takes
+// to 2 (half to even), not 3. The path's far end, 4, seeds the left side.
+@test
+fn aMidpointTargetRoundsHalfToEven() {
+    var pairs: [I64: Int] = [:]
+    for node in 0..<4 {
+        pairs[MeshSimplifier.edgeKey(node, node + 1)] = 1
+    }
+
+    let parts = GraphPartitioner.partition(Topology.fromPairs(nodeCount: 5, pairs), partCount: 2)
+    expect(sizes(parts, 2).toArray() == [2, 3])
+    expect(parts.toArray() == [1, 1, 1, 0, 0])
+}
+
+// Nodes with no edges: every walk ends where it starts, so the second seed
+// is the first, and the other is taken (lowest index first); every other
+// node is a front gone dry.
+@test
+fn nodesWithNoEdgesStillSplitByTheirTargets() {
+    let graph = Topology.fromPairs(nodeCount: 6, [:])
+    let parts = GraphPartitioner.partition(graph, partCount: 2)
+    expect(parts.toArray() == [0, 1, 0, 1, 0, 1])
+    expect(GraphPartitioner.partition(graph, partCount: 3).toArray() == [0, 1, 2, 0, 1, 2])
+}
+
+// More parts than nodes: each node a part of its own, the rest empty.
+@test
+fn morePartsThanNodesLeavesSomeEmpty() {
+    let parts = GraphPartitioner.partition(grid(2), partCount: 7)
+    expect(sizes(parts, 7).toArray().filter { $0 == 1 }.count == 4)
+    expect(GraphPartitioner.partition(Topology.fromPairs(nodeCount: 0, [:]), partCount: 4).isEmpty)
+}
+
+// A graph with misplaced nodes after the fronts meet: refinement swaps them
+// in pairs and the sides stay the size asked.
+@test
+fn refinementKeepsTheBalanceExact() {
+    for side in [5, 7, 9, 11] {
+        let graph = grid(side)
+        for partCount in [2, 3, 5] {
+            let parts = GraphPartitioner.partition(graph, partCount: partCount)
+            let counts = sizes(parts, partCount)
+            var smallest = graph.nodeCount
+            var largest = 0
+            for size in counts {
+                smallest = size < smallest ? size : smallest
+                largest = size > largest ? size : largest
+            }
+
+            expect(largest - smallest <= 1, "\(side)×\(side) into \(partCount): sizes \(counts)")
+        }
+    }
+}
+
+// ---- The oracle ----------------------------------------------------------------
+
+// One case of tests/data/clusters: a mesh (positions, corners and Vixen's
+// weld) or none, the graph Vixen built, and its partitions (the format is
+// tools/oracle/Clusters.cs').
+struct OracleCase {
+    var positions: Vector3[>..] = []
+    var corners: Int[>..] = []
+    var welded: Int[>..] = []
+    var offsets: Int[>..] = []
+    var neighbours: Int[>..] = []
+    var weights: Int[>..] = []
+    var partitions: (partCount: Int, parts: Int[>..])[>..] = []
+
+    init() { }
+
+    static fn read(_ name: String) throws -> OracleCase {
+        var data = OracleCase()
+        for line in try File.read("tests/data/clusters/\(name).txt").lines() {
+            if line.isEmpty || line.hasPrefix("#") {
+                continue
+            }
+
+            let fields = line.split(separator: ' ')
+            let keyword = fields[0]
+            if keyword == "position" {
+                data.positions.append(Vector3(try F32.parse(fields[1]), try F32.parse(fields[2]), try F32.parse(fields[3])))
+            } else if keyword == "corners" {
+                data.corners = try ints(fields, from: 1)
+            } else if keyword == "welded" {
+                data.welded = try ints(fields, from: 1)
+            } else if keyword == "offsets" {
+                data.offsets = try ints(fields, from: 1)
+            } else if keyword == "neighbours" {
+                data.neighbours = try ints(fields, from: 1)
+            } else if keyword == "weights" {
+                data.weights = try ints(fields, from: 1)
+            } else if keyword == "partition" {
+                data.partitions.append((partCount: try Int.parse(fields[1]), parts: try ints(fields, from: 2)))
+            } else {
+                fail("\(name): an unknown record \(keyword)")
+            }
+        }
+
+        return data
+    }
+
+    private static fn ints(_ fields: String[:], from: Int) throws -> Int[>..] {
+        var values: Int[>..] = []
+        for field in fields[from..<fields.count] {
+            values.append(try Int.parse(field))
+        }
+
+        return values
+    }
+}
+
+// Vixen's meshes give Vixen's graphs and Vixen's partitions, exactly: the
+// weld and the triangle graph of a mesh case, the graph fromPairs makes of
+// the pairs a graph case's rows hold, and every partition of either.
+@test(arguments: ["grid-8", "grid-16", "sphere-2", "sphere-3", "sphere-2-soup", "fold", "lattice-16", "lattice-20", "lattice-24", "two-squares", "path-5", "no-edges-6", "sphere-3-clusters"])
+fn matchesVixen(_ name: String) throws {
+    let data = try OracleCase.read(name)
+    var graph = Graph(offsets: [0], neighbours: [], weights: [])
+    if data.corners.isEmpty {
+        var pairs: [I64: Int] = [:]
+        for node in 0..<(data.offsets.count - 1) {
+            for edge in data.offsets[node]..<data.offsets[node + 1] {
+                if data.neighbours[edge] > node {
+                    pairs[MeshSimplifier.edgeKey(node, data.neighbours[edge])] = data.weights[edge]
+                }
+            }
+        }
+
+        graph = Topology.fromPairs(nodeCount: data.offsets.count - 1, pairs)
+    } else {
+        let welded = Topology.weld(data.positions)
+        expect(welded == data.welded, "\(name): the weld differs from Vixen's")
+        graph = Topology.buildTriangleGraph(data.corners, welded: welded)
+    }
+
+    expect(graph.offsets == data.offsets, "\(name): the offsets differ from Vixen's")
+    expect(graph.neighbours == data.neighbours, "\(name): the neighbours differ from Vixen's")
+    expect(graph.weights == data.weights, "\(name): the weights differ from Vixen's")
+    expect(!data.partitions.isEmpty)
+    for (partCount, parts) in data.partitions {
+        if let difference = Comparisons.firstDifference(GraphPartitioner.partition(graph, partCount: partCount), parts) {
+            fail("\(name): the partition into \(partCount) differs from Vixen's: \(difference)")
+        }
+    }
+}

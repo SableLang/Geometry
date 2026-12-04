@@ -51,6 +51,7 @@ static class Program {
         TestMeshes(commit, files);
         Simplifier.Export(commit, files);
         TopologyWalks.Export(commit, files);
+        Clusters.Export(commit, files);
 
         Write(output, files);
         Write(large, sweep);

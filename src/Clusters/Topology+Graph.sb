@@ -1,0 +1,162 @@
+module Geometry.Clusters
+
+import Geometry
+import Sable.Collections
+
+/// The graph builders of the cluster build: the triangle adjacency graph a
+/// mesh is cut into clusters by, and the graph of weighted pairs its
+/// clusters are cut into groups by. `Topology`'s weld, seams and boundary
+/// are `Geometry`'s (#22); these extend it, so one name covers all of it.
+///
+/// Ported from Vixen's `Topology.BuildTriangleGraph`, `FromSortedPairs`,
+/// `FromPairs` and `FromSorted` (`Topology.cs:138–278`). Its `Edge` is
+/// `MeshSimplifier.edgeKey`.
+///
+/// ```sable
+/// // A quad as two triangles whose shared edge an exporter split: vertices
+/// // 3 and 4 weld to 1 and 2.
+/// let graph = Topology.buildTriangleGraph([0, 1, 2, 3, 5, 4], welded: [0, 1, 2, 1, 2, 5])
+/// assert(graph.nodeCount == 2 && graph.neighbours.toArray() == [1, 0])
+///
+/// // Rows come out ascending whatever order the pairs arrive in.
+/// let pairs: [I64: Int] = [MeshSimplifier.edgeKey(0, 3): 1, MeshSimplifier.edgeKey(1, 0): 2]
+/// let rows = Topology.fromPairs(nodeCount: 4, pairs)
+/// assert(rows.neighbours[0..<2].toArray() == [1, 3] && rows.weights[0..<2].toArray() == [2, 1])
+/// ```
+extension Topology {
+    /// The graph whose nodes are triangles and whose edges are shared mesh
+    /// edges, weighted by how many edges each pair shares.
+    ///
+    /// `corners` holds three vertex indices per triangle, `welded` what
+    /// `Topology.weld` made of the positions. Two triangles are neighbours
+    /// when they share a welded edge; an edge whose ends weld together is no
+    /// edge. Two triangles sharing two edges (a folded quad, a degenerate an
+    /// exporter left) weigh 2, so the partitioner keeps them together. An
+    /// edge used by k triangles (a fin) joins each of the k(k − 1)/2 pairs.
+    ///
+    /// Ported from Vixen's `Topology.BuildTriangleGraph` (`Topology.cs:147`).
+    package static fn buildTriangleGraph(_ corners: Int[:], welded: Int[:]) -> Graph {
+        let triangles = corners.count / 3
+
+        // The entries of each edge chained through two flat arrays, a
+        // dictionary only to the chain heads: a list per edge is hundreds of
+        // thousands of small objects on a mesh of any size, and was once the
+        // largest cost of a build.
+        var head: [I64: Int] = [:]
+        var next = Int[>..](repeating: 0, count: corners.count)
+        var owner = Int[>..](repeating: 0, count: corners.count)
+        var entries = 0
+        for triangle in 0..<triangles {
+            for corner in 0..<3 {
+                let a = welded[corners[triangle * 3 + corner]]
+                let b = welded[corners[triangle * 3 + (corner + 1) % 3]]
+                if a == b {
+                    continue
+                }
+
+                let key = MeshSimplifier.edgeKey(a, b)
+                owner[entries] = triangle
+                next[entries] = head[key] ?? -1
+                head[key] = entries
+                entries += 1
+            }
+        }
+
+        // Chain order does not reach the result: the pairs are sorted next.
+        var pairs: I64[>..] = []
+        pairs.reserveCapacity(entries)
+        for (_, start) in head {
+            var left = start
+            while left >= 0 {
+                var right = next[left]
+                while right >= 0 {
+                    if owner[left] != owner[right] {
+                        pairs.append(MeshSimplifier.edgeKey(owner[left], owner[right]))
+                    }
+
+                    right = next[right]
+                }
+
+                left = next[left]
+            }
+        }
+
+        return Topology.fromSortedPairs(triangles, &pairs)
+    }
+
+    /// Weighted undirected pairs as rows: `pairs` keyed by
+    /// `MeshSimplifier.edgeKey`, valued by weight. The rows come out
+    /// ascending whatever order the dictionary holds them in.
+    ///
+    /// Ported from Vixen's `Topology.FromPairs` (`Topology.cs:226`).
+    package static fn fromPairs(nodeCount: Int, _ pairs: [I64: Int]) -> Graph {
+        var keys: I64[>..] = []
+        keys.reserveCapacity(pairs.count)
+        for (key, _) in pairs {
+            keys.append(key)
+        }
+
+        keys.sort()
+        var weights = Int[>..](repeating: 0, count: keys.count)
+        for index in 0..<keys.count {
+            weights[index] = pairs[keys[index]] ?? 0
+        }
+
+        return Topology.fromSorted(nodeCount, keys, weights)
+    }
+
+    // A bag of pairs, in any order and with repeats, as rows: sorted and
+    // compacted in place, each repeat a unit of weight ('Topology.cs:195').
+    private static fn fromSortedPairs(_ nodeCount: Int, _ pairs: inout I64[>..]) -> Graph {
+        pairs.sort()
+        var weights = Int[>..](repeating: 0, count: pairs.count)
+        var count = 0
+        for index in 0..<pairs.count {
+            let key = pairs[index]
+            if count > 0 && pairs[count - 1] == key {
+                weights[count - 1] += 1
+            } else {
+                pairs[count] = key
+                weights[count] = 1
+                count += 1
+            }
+        }
+
+        return Topology.fromSorted(nodeCount, pairs[0..<count], weights[0..<count])
+    }
+
+    // Sorted, distinct, weighted pairs as rows ('Topology.cs:244').
+    private static fn fromSorted(_ nodeCount: Int, _ keys: I64[:], _ pairWeights: Int[:]) -> Graph {
+        var offsets = Int[>..](repeating: 0, count: nodeCount + 1)
+        for key in keys {
+            offsets[Int(key >> 32) + 1] += 1
+            offsets[Int(key & 0xFFFF_FFFF) + 1] += 1
+        }
+
+        for node in 0..<nodeCount {
+            offsets[node + 1] += offsets[node]
+        }
+
+        var neighbours = Int[>..](repeating: 0, count: offsets[nodeCount])
+        var weights = Int[>..](repeating: 0, count: offsets[nodeCount])
+        var cursor = offsets
+        for index in 0..<keys.count {
+            let left = Int(keys[index] >> 32)
+            let right = Int(keys[index] & 0xFFFF_FFFF)
+            neighbours[cursor[left]] = right
+            weights[cursor[left]] = pairWeights[index]
+            cursor[left] += 1
+            neighbours[cursor[right]] = left
+            weights[cursor[right]] = pairWeights[index]
+            cursor[right] += 1
+        }
+
+        // Every row is already ascending, so Vixen's sort of each row
+        // ('Topology.cs:273', whose comment says otherwise) is not ported.
+        // The keys ascend by their lower end, then their higher: a row's
+        // lower neighbours arrive first, in order (from the keys whose higher
+        // end it is), and then its higher neighbours, in order (from its own
+        // keys). The oracle's graphs match Vixen's rows exactly.
+        return Graph(offsets: offsets, neighbours: neighbours, weights: weights)
+    }
+}

@@ -1,0 +1,310 @@
+module Geometry.Clusters
+
+import Sable.Collections
+
+/// Cuts a graph into balanced parts with as few edges between them as
+/// possible.
+///
+/// Used twice by the cluster build, for one reason: to cut a mesh's
+/// triangles into clusters and those clusters into groups. What is
+/// minimised is the **edge cut**, the weight of edges with their ends in
+/// different parts, because that is exactly the set of edges a group must
+/// lock, and every locked edge is detail no level of detail can remove.
+///
+/// **Recursive bisection, not multilevel k-way.** Each bisection grows two
+/// fronts from a pseudo-peripheral pair of seeds, each taking the candidate
+/// most attached to it, then swaps misplaced nodes in pairs across the cut.
+/// METIS's coarsening is what makes it fast on millions of nodes; on the
+/// sizes a build hands this, most under ten thousand, it is not needed.
+///
+/// **Every tie is broken by node index**, so a mesh gives the same
+/// partition on every machine and in every run. Not thread-safe across one
+/// call; separate calls share nothing.
+///
+/// Ported from Vixen's `GraphPartitioner` (`GraphPartitioner.cs:30`),
+/// internal there and package here.
+///
+/// ```sable
+/// // Two squares that share nothing, cut in two: four nodes a side. The
+/// // seeds are both in the first square, so each side takes half of it and
+/// // a front gone dry takes the second.
+/// let graph = Graph(
+///     offsets: [0, 2, 4, 6, 8, 10, 12, 14, 16],
+///     neighbours: [1, 3, 0, 2, 1, 3, 0, 2, 5, 7, 4, 6, 5, 7, 4, 6],
+///     weights: Int[>..](repeating: 1, count: 16),
+/// )
+///
+/// let parts = GraphPartitioner.partition(graph, partCount: 2)
+/// assert(parts.toArray() == [1, 0, 0, 1, 0, 1, 1, 0])
+/// ```
+package enum GraphPartitioner {
+    /// How many refinement sweeps a bisection makes before it settles.
+    package static let refinementPasses = 4
+
+    /// One part index per node, in `0..<partCount`.
+    ///
+    /// Every part is exactly the size the recursion asked of it, connected
+    /// or not: each bisection splits the parts in half (the left the
+    /// smaller) and the nodes in proportion, rounded half to even. A part
+    /// may be empty when there are fewer nodes than parts. A `partCount` of
+    /// 1 or less, or a graph of no nodes, gives all zeros.
+    package static fn partition(_ graph: Graph, partCount: Int) -> Int[>..] {
+        var parts = Int[>..](repeating: 0, count: graph.nodeCount)
+        if partCount <= 1 || graph.nodeCount == 0 {
+            return parts
+        }
+
+        var nodes = Int[>..](repeating: 0, count: graph.nodeCount)
+        for node in 0..<nodes.count {
+            nodes[node] = node
+        }
+
+        let bisector = Bisector(graph)
+        bisector.recurse(nodes, firstPart: 0, partCount: partCount, parts: &parts)
+        return parts
+    }
+}
+
+// The scratch of one recursive bisection, allocated once for the whole of it
+// ('GraphPartitioner.cs:63'). A subset is the nodes whose stamp is the
+// current generation, so entering one costs a write per node of it, not an
+// allocation the size of the graph.
+private class Bisector {
+    let graph: Graph
+    var stamp: Int[>..]
+    var side: Int[>..]
+    var distance: Int[>..]
+    var visited: Int[>..]
+    var generation = 0
+    var walk = 0
+
+    init(_ graph: Graph) {
+        self.graph = graph
+        stamp = Int[>..](repeating: 0, count: graph.nodeCount)
+        side = Int[>..](repeating: 0, count: graph.nodeCount)
+        distance = Int[>..](repeating: 0, count: graph.nodeCount)
+        visited = Int[>..](repeating: 0, count: graph.nodeCount)
+    }
+
+    // Splits an ascending subset in two until it has one part left to fill,
+    // then fills it ('GraphPartitioner.cs:76').
+    fn recurse(_ nodes: Int[:], firstPart: Int, partCount: Int, parts: inout Int[>..]) {
+        if partCount <= 1 || nodes.count <= 1 {
+            for node in nodes {
+                parts[node] = firstPart
+            }
+
+            return
+        }
+
+        // The parts split as evenly as the count allows, the nodes in
+        // proportion. C#'s Math.Round rounds half to even: five nodes into
+        // two parts is a left side of two.
+        let leftParts = partCount / 2
+        let share = (F64(nodes.count) * F64(leftParts) / F64(partCount)).roundedToNearestOrEven()
+        let leftTarget = Int(share).clamped(to: 1...(nodes.count - 1))
+        let (left, right) = bisect(nodes, leftTarget: leftTarget)
+        recurse(left, firstPart: firstPart, partCount: leftParts, parts: &parts)
+        recurse(right, firstPart: firstPart + leftParts, partCount: partCount - leftParts, parts: &parts)
+    }
+
+    // Cuts one ascending subset in two ascending sides
+    // ('GraphPartitioner.cs:105').
+    fn bisect(_ nodes: Int[:], leftTarget: Int) -> (Int[>..], Int[>..]) {
+        generation += 1
+        for node in nodes {
+            stamp[node] = generation
+            side[node] = -1
+        }
+
+        // A pseudo-peripheral pair: the farthest node from the first, and
+        // the farthest from that. Seeds at opposite ends make the fronts meet
+        // in the middle; seeds side by side make one engulf the other.
+        let first = farthest(nodes[0])
+        var second = farthest(first)
+        if second == first {
+            second = nodes[0] == first ? nodes[1] : nodes[0]
+        }
+
+        let rightTarget = nodes.count - leftTarget
+        var counts: Int[>..] = [0, 0]
+        let fronts = [PriorityQueue<I64>(), PriorityQueue<I64>()]
+        assign(first, 0, &counts, fronts)
+        assign(second, 1, &counts, fronts)
+
+        var scan = 0
+        while counts[0] + counts[1] < nodes.count {
+            // Whichever side is further behind its share, so the fronts
+            // arrive at the middle together.
+            let growing = counts[0] >= leftTarget ? 1
+                : counts[1] >= rightTarget ? 0
+                : I64(counts[0]) * I64(rightTarget) <= I64(counts[1]) * I64(leftTarget) ? 0
+                : 1
+
+            var chosen = -1
+            while let entry = fronts[growing].pop() {
+                let candidate = Int(entry & 0xFFFF_FFFF)
+                if side[candidate] < 0 {
+                    chosen = candidate
+                    break
+                }
+            }
+
+            if chosen < 0 {
+                // The front ran dry, so the subset is disconnected: the
+                // lowest unassigned node seeds a new one, rather than the
+                // whole remainder falling to the other side.
+                while scan < nodes.count && side[nodes[scan]] >= 0 {
+                    scan += 1
+                }
+
+                if scan >= nodes.count {
+                    break
+                }
+
+                chosen = nodes[scan]
+            }
+
+            assign(chosen, growing, &counts, fronts)
+        }
+
+        refine(nodes)
+
+        var left: Int[>..] = []
+        var right: Int[>..] = []
+        left.reserveCapacity(counts[0])
+        right.reserveCapacity(counts[1])
+        for node in nodes {
+            if side[node] == 0 {
+                left.append(node)
+            } else {
+                right.append(node)
+            }
+        }
+
+        return (left, right)
+    }
+
+    // Puts a node on a side and offers its unassigned neighbours in the
+    // subset to that side's front, with their attachment now
+    // ('GraphPartitioner.cs:198'). A front entry is the C# priority
+    // (−attachment, node) packed into one I64, which orders the same: the
+    // attachment in the high half, the node in the low. A stale entry is
+    // left in and skipped when it surfaces; equal entries are the same node
+    // at the same cost, so their order cannot reach the result.
+    fn assign(_ node: Int, _ which: Int, _ counts: inout Int[>..], _ fronts: PriorityQueue<I64>[:]) {
+        side[node] = which
+        counts[which] += 1
+        for edge in graph.offsets[node]..<graph.offsets[node + 1] {
+            let neighbour = graph.neighbours[edge]
+            if stamp[neighbour] != generation || side[neighbour] >= 0 {
+                continue
+            }
+
+            fronts[which].push((I64(-attachment(neighbour, which)) << 32) | I64(neighbour))
+        }
+    }
+
+    // The total weight of a node's edges to nodes of the subset on a side
+    // ('GraphPartitioner.cs:217').
+    fn attachment(_ node: Int, _ which: Int) -> Int {
+        var total = 0
+        for edge in graph.offsets[node]..<graph.offsets[node + 1] {
+            let neighbour = graph.neighbours[edge]
+            if stamp[neighbour] == generation && side[neighbour] == which {
+                total += graph.weights[edge]
+            }
+        }
+
+        return total
+    }
+
+    // Kernighan–Lin without the lookahead: a node more attached to the far
+    // side than its own wants to move, and moves only in a pair with one
+    // from the other side, so the balance the fronts made stays exact
+    // ('GraphPartitioner.cs:250'). A part one node over is a cluster one
+    // triangle over its budget somewhere below.
+    fn refine(_ nodes: Int[:]) {
+        for _ in 0..<GraphPartitioner.refinementPasses {
+            var wanting: Int[>..][>..] = [[], []]
+            for node in nodes {
+                if attachment(node, 1 - side[node]) > attachment(node, side[node]) {
+                    wanting[side[node]].append(node)
+                }
+            }
+
+            var cursors: Int[>..] = [0, 0]
+            var moved = 0
+            while true {
+                let left = nextWanting(wanting[0], &cursors[0], 0)
+                if left < 0 {
+                    break
+                }
+
+                side[left] = 1
+                let right = nextWanting(wanting[1], &cursors[1], 1)
+                if right < 0 {
+                    // Nothing to trade with: the move goes back.
+                    side[left] = 0
+                    break
+                }
+
+                side[right] = 0
+                moved += 2
+            }
+
+            if moved == 0 {
+                return
+            }
+        }
+    }
+
+    // The next of a side's candidates that still wants to leave, the want
+    // asked again rather than trusted from the pass's start
+    // ('GraphPartitioner.cs:303'); −1 when none is left.
+    fn nextWanting(_ candidates: Int[:], _ cursor: inout Int, _ from: Int) -> Int {
+        while cursor < candidates.count {
+            let node = candidates[cursor]
+            cursor += 1
+            if side[node] == from && attachment(node, 1 - from) > attachment(node, from) {
+                return node
+            }
+        }
+
+        return -1
+    }
+
+    // The node of the subset farthest from a given one, the lowest index
+    // among equals: a breadth-first walk inside the subset
+    // ('GraphPartitioner.cs:323'). On a disconnected subset, something of
+    // the start's component, which is right for a seed.
+    fn farthest(_ from: Int) -> Int {
+        let queue = Queue<Int>()
+        walk += 1
+        let mark = walk
+        queue.enqueue(from)
+        distance[from] = 0
+        visited[from] = mark
+        var best = from
+        var bestDistance = 0
+        while let node = queue.dequeue() {
+            if distance[node] > bestDistance || (distance[node] == bestDistance && node < best) {
+                best = node
+                bestDistance = distance[node]
+            }
+
+            for edge in graph.offsets[node]..<graph.offsets[node + 1] {
+                let neighbour = graph.neighbours[edge]
+                if stamp[neighbour] != generation || visited[neighbour] == mark {
+                    continue
+                }
+
+                visited[neighbour] = mark
+                distance[neighbour] = distance[node] + 1
+                queue.enqueue(neighbour)
+            }
+        }
+
+        return best
+    }
+}
