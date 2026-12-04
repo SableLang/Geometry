@@ -47,6 +47,7 @@ static class Program {
         Shapes(commit, files, sweep);
         Welds(commit, files);
         Mikk(commit, vixen, files);
+        MikkTangents.Export(commit, files);
         TestMeshes(commit, files);
         Simplifier.Export(commit, files);
         TopologyWalks.Export(commit, files);
