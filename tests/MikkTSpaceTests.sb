@@ -1,0 +1,401 @@
+module MikkTSpaceTests
+
+// MikkTSpace (#21): the port against the original's printed values, against
+// what Vixen's C# port gives (tools/oracle), and against what a tangent has
+// to be on a shape with an answer. Ported from Vixen's MikkTSpaceTests.cs,
+// with the traps of the Sable port (the pivot sequence, a weld axis of no
+// width, a pole too wide for a recursive walk) as tests of their own.
+
+import Geometry
+import Geometry.Testing
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// Vixen's tolerance on xyz; w is exact.
+let close: F32 = 1e-5
+
+fn solve(_ soup: MikkSoup) throws -> Vector4[>..] {
+    return try MikkTSpace.generate(soup.positions, soup.normals, soup.texCoords)
+}
+
+// The tangents of that name in a file of the known values' layout: `NAME
+// COUNT`, then `x y z w` per corner; a line starting with '#' is skipped.
+fn tangents(_ path: String, named name: String) throws -> Vector4[>..] {
+    let lines = (try File.read(path)).lines().filter { !$0.hasPrefix("#") }
+    var at = 0
+    while at < lines.count {
+        let header = lines[at].split(separator: ' ')
+        let count = try Int.parse(header[1])
+        if header[0] == name {
+            var values: Vector4[>..] = []
+            for line in lines[(at + 1)..<(at + 1 + count)] {
+                let numbers = line.split(separator: ' ')
+                values.append(Vector4(try F32.parse(numbers[0]), try F32.parse(numbers[1]), try F32.parse(numbers[2]), try F32.parse(numbers[3])))
+            }
+
+            return values
+        }
+
+        at += 1 + count
+    }
+
+    expect(false, "\(path) has no \(name)")
+    return []
+}
+
+// The first corner whose xyz is further than the tolerance from the
+// expected, or whose w differs, with both values; none if all agree.
+fn firstDifference(_ expected: Vector4[:], _ actual: Vector4[:], within tolerance: F32) -> String? {
+    if expected.count != actual.count {
+        return "\(expected.count) corners expected, \(actual.count) given"
+    }
+
+    for at in 0..<expected.count {
+        let e = expected[at]
+        let a = actual[at]
+        if !((e.x - a.x).abs() < tolerance || e.x == a.x) || !((e.y - a.y).abs() < tolerance || e.y == a.y) || !((e.z - a.z).abs() < tolerance || e.z == a.z) || e.w != a.w {
+            return "corner \(at): expected \(e), got \(a)"
+        }
+    }
+
+    return none
+}
+
+fn mikkSoup(_ name: String) throws -> MikkSoup {
+    if name.hasPrefix("awkward-") || name == "plane" || name == "cylinder" || name == "mirrored" || name == "hard-box" {
+        let all = try MikkSoup.all()
+        return require(all.first { $0.name == name })
+    }
+
+    return try MikkSoup.recorded("tests/data/mikk-tangents/\(name).txt", named: name)
+}
+
+// MikkTSpaceTests.The_port_gives_what_the_original_gives: mikktspace.c's
+// printed values, xyz within 1e-5 (a libm may round the arc cosine
+// differently), w exact.
+@test(arguments: ["plane", "cylinder", "mirrored", "hard-box", "awkward-7", "awkward-64", "awkward-274"])
+fn thePortGivesWhatTheOriginalGives(_ name: String) throws {
+    let expected = try tangents("tests/data/mikk/known-values.txt", named: name)
+    let actual = try solve(try mikkSoup(name))
+    let difference = firstDifference(expected, actual, within: close)
+    expect(difference == none, difference ?? "")
+}
+
+// The oracle: what Vixen's C# port gave, written bit for bit. The two
+// agree to the bit on every corner on macOS (Apple's libm on both sides);
+// the comparison keeps Vixen's 1e-5 for a libm elsewhere, and w exact.
+@test(arguments: ["plane", "cylinder", "mirrored", "hard-box", "awkward-7", "awkward-64", "awkward-274", "plane-degenerate", "identical", "pole-256"])
+fn thePortGivesWhatVixenGives(_ name: String) throws {
+    let expected = try tangents("tests/data/mikk-tangents/tangents.txt", named: name)
+    let actual = try solve(try mikkSoup(name))
+    let difference = firstDifference(expected, actual, within: close)
+    expect(difference == none, difference ?? "")
+}
+
+@test
+fn aPlaneHasUAlongXAndTheTopOfTheImageAlongY() throws {
+    for tangent in try solve(MikkSoup.plane()) {
+        expect(tangent == Vector4(1, 0, 0, 1))
+        expect(Vector3.unitZ.cross(Vector3.unitX) * tangent.w == Vector3.unitY)
+    }
+}
+
+@test
+fn aCylinderHasTheTangentOfItsCircleAtEveryCorner() throws {
+    let soup = MikkSoup.cylinder(around: 32, up: 4)
+    let tangents = try solve(soup)
+    for at in 0..<tangents.count {
+        let normal = soup.normals[at]
+        // Going round in u is d/dθ of (cos θ, 0, sin θ), and the image's top is +y. The chart is the
+        // outside of the tube seen with u to the left, so the frame is left-handed.
+        let expected = Vector3(-normal.z, 0, normal.x)
+        expect((tangents[at].xyz - expected).length < close, "corner \(at): \(tangents[at]), expected \(expected)")
+        expect(tangents[at].w == -1)
+    }
+}
+
+@test
+fn aMirroredChartChangesTheSignAndNotTheSurface() throws {
+    let soup = MikkSoup.mirrored()
+    let tangents = try solve(soup)
+    for triangle in 0..<(tangents.count / 3) {
+        let middle = soup.positions[triangle * 3] + soup.positions[triangle * 3 + 1] + soup.positions[triangle * 3 + 2]
+        // The far half of the tube is the one whose atlas runs back the other way.
+        expect(tangents[triangle * 3].w == (middle.z < 0 ? 1 : -1), "triangle \(triangle)")
+    }
+}
+
+@test
+fn aHardEdgeKeepsAFrameOnEachSide() throws {
+    let soup = MikkSoup.hardBox()
+    let tangents = try solve(soup)
+    for at in 0..<tangents.count {
+        expect(tangents[at].xyz.dot(soup.normals[at]).abs() < 5e-6, "corner \(at)")
+    }
+
+    // One point, three faces. Each keeps its own face's tangent, which an average across the edge would not.
+    let corner = Vector3(1, 1, 1)
+    var seen: [Vector3: Vector4] = [:]
+    for at in 0..<tangents.count {
+        if soup.positions[at] == corner {
+            if let before = seen[soup.normals[at]] {
+                expect(before == tangents[at])
+            }
+
+            seen[soup.normals[at]] = tangents[at]
+        }
+    }
+
+    expect(seen.count == 3)
+    expect(seen[Vector3.unitZ] == Vector4(1, 0, 0, 1))
+    expect(seen[Vector3.unitX] == Vector4(0, 0, -1, 1))
+    expect(seen[Vector3.unitY] == Vector4(1, 0, 0, 1))
+}
+
+// A linear congruential generator (Knuth's MMIX constants), for a shuffle
+// that is the same on every run.
+struct Shuffler {
+    var state: U64
+
+    init(seed: Int) {
+        state = U64(seed)
+    }
+
+    // A number in 0..<bound.
+    mutating fn next(_ bound: Int) -> Int {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        return Int(state >> 33) % bound
+    }
+}
+
+// The cylinder of 16 × 4 with its triangles in another order and each
+// started from another corner, by a seeded shuffle.
+fn shuffled(_ soup: MikkSoup, seed: Int) -> (soup: MikkSoup, from: Int[>..]) {
+    let count = soup.positions.count / 3
+    var order: Int[>..] = []
+    for at in 0..<count {
+        order.append(at)
+    }
+
+    var random = Shuffler(seed: seed)
+    for at in stride(from: count - 1, to: 0, by: -1) {
+        order.swapAt(at, random.next(at + 1))
+    }
+
+    var from: Int[>..] = []
+    for slot in 0..<count {
+        let turn = random.next(3)
+        for corner in 0..<3 {
+            from.append(order[slot] * 3 + (corner + turn) % 3)
+        }
+    }
+
+    var result = MikkSoup(name: soup.name, positions: [], normals: [], texCoords: [])
+    for at in from {
+        result.positions.append(soup.positions[at])
+        result.normals.append(soup.normals[at])
+        result.texCoords.append(soup.texCoords[at])
+    }
+
+    return (soup: result, from: from)
+}
+
+fn expectOrderDoesNotCount(seed: Int) throws {
+    let soup = MikkSoup.cylinder(around: 16, up: 4)
+    let expected = try solve(soup)
+    let (moved, from) = shuffled(soup, seed: seed)
+    let actual = try solve(moved)
+    for at in 0..<from.count {
+        expect((actual[at] - expected[from[at]]).length < close, "seed \(seed), corner \(at)")
+    }
+}
+
+// MikkTSpaceTests.Neither_the_order_of_the_triangles_nor_their_first_corner_counts,
+// which shuffles once with .NET's Random(3): here a seeded shuffle, twenty
+// of them, and two hundred nightly.
+@test
+fn neitherTheOrderOfTheTrianglesNorTheirFirstCornerCounts() throws {
+    forAll(Gen<Int>.number(in: 0...1_000_000), cases: 20) { (seed: Int) in
+        try! expectOrderDoesNotCount(seed: seed)
+    }
+}
+
+@test(tags: ["nightly"])
+fn neitherTheOrderOfTheTrianglesNorTheirFirstCornerCountsNightly() throws {
+    forAll(Gen<Int>.number(in: 0...1_000_000), cases: 200) { (seed: Int) in
+        try! expectOrderDoesNotCount(seed: seed)
+    }
+}
+
+@test
+fn aTriangleWithNoAreaTakesASpaceFromAGoodCornerItIsWeldedTo() throws {
+    let soup = MikkSoup.plane()
+    var positions = soup.positions
+    var normals = soup.normals
+    var coordinates = soup.texCoords
+    positions.append(contentsOf: [soup.positions[0], soup.positions[0], soup.positions[2]])
+    normals.append(contentsOf: [soup.normals[0], soup.normals[0], soup.normals[2]])
+    coordinates.append(contentsOf: [soup.texCoords[0], soup.texCoords[0], soup.texCoords[2]])
+    let tangents = try MikkTSpace.generate(positions, normals, coordinates)
+    expect(tangents.count == 9)
+    expect(tangents.allSatisfy { $0 == Vector4(1, 0, 0, 1) })
+}
+
+@test
+fn aDegenerateTriangleBeforeTheGoodOnesIsMovedBehindThemAndKeepsItsPlace() throws {
+    // The degenerate triangle first, then the plane: its corners still come out first.
+    let soup = MikkSoup.plane()
+    var positions: Vector3[>..] = [soup.positions[0], soup.positions[0], soup.positions[2]]
+    var normals: Vector3[>..] = [soup.normals[0], soup.normals[0], soup.normals[2]]
+    var coordinates: Vector2[>..] = [soup.texCoords[0], soup.texCoords[0], soup.texCoords[2]]
+    positions.append(contentsOf: soup.positions)
+    normals.append(contentsOf: soup.normals)
+    coordinates.append(contentsOf: soup.texCoords)
+    let tangents = try MikkTSpace.generate(positions, normals, coordinates)
+    expect(tangents.count == 9)
+    expect(tangents.allSatisfy { $0 == Vector4(1, 0, 0, 1) })
+}
+
+@test
+fn aSoupOfOnlyDegenerateTrianglesGetsTheDefaultSpace() throws {
+    let point = Vector3(1, 2, 3)
+    let other = Vector3(4, 5, 6)
+    let tangents = try MikkTSpace.generate([point, point, other, other, point, other], upward(6), [Vector2(0, 0), Vector2(1, 0), Vector2(0, 1), Vector2(0, 0), Vector2(1, 0), Vector2(0, 1)])
+    expect(tangents.count == 6)
+    expect(tangents.allSatisfy { $0 == Vector4(1, 0, 0, -1) })
+}
+
+@test
+fn aTriangleWithNoTextureAreaGetsTheDefaultSpace() throws {
+    let tangents = try MikkTSpace.generate([Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0)], upward(3), [Vector2(0.5, 0.5), Vector2(0.5, 0.5), Vector2(0.5, 0.5)])
+    expect(tangents.count == 3)
+    expect(tangents.allSatisfy { $0 == Vector4(1, 0, 0, -1) })
+}
+
+// Trap 3: every corner at one point gives the weld's grid an axis of no
+// width, and C#'s (int)NaN clamps to cell 0; a Sable conversion of NaN
+// would trap.
+@test
+fn aSoupOfThreeIdenticalPointsIsWeldedInOneCell() throws {
+    let point = Vector3(0.5, 0.5, 0.5)
+    let tangents = try MikkTSpace.generate([point, point, point], upward(3), [Vector2(0, 0), Vector2(1, 0), Vector2(0, 1)])
+    expect(tangents.count == 3)
+    expect(tangents.allSatisfy { $0 == Vector4(1, 0, 0, -1) })
+    expect(MikkTSpace.gridCell(0.5, 0.5, 0.5) == 0)
+}
+
+@test
+fn theGridCellIsClampedToTheGrid() {
+    expect(MikkTSpace.gridCell(0, 1, 0) == 0)
+    expect(MikkTSpace.gridCell(0, 1, 0.5) == 1024)
+    expect(MikkTSpace.gridCell(0, 1, 1) == 2047)
+    expect(MikkTSpace.gridCell(0, 1, 2) == 2047)
+    expect(MikkTSpace.gridCell(0, 1, -1) == 0)
+    expect(MikkTSpace.gridCell(0, 1, F32.nan) == 0)
+    expect(MikkTSpace.gridCell(0, 1, F32.infinity) == 2047)
+    expect(MikkTSpace.gridCell(0, 1, -F32.infinity) == 0)
+}
+
+// Trap 2: a seed whose low five bits are zero turns by 0, and C# shifts it
+// right by 32 masked to 0; Sable traps on a shift by 32. Trap 1: the sum
+// wraps. Expected values from C#'s uint arithmetic.
+@test(arguments: [(U32(0), U32(3)), (U32(32), U32(67)), (U32(0xFFFF_FFE0), U32(0xFFFF_FFC3)), (U32(0x8000_0000), U32(3))])
+fn aSeedWithNoTurnIsDoubledAndWraps(_ seed: U32, _ next: U32) {
+    expect((seed & 31) == 0)
+    expect(MikkTSpace.nextSortSeed(seed) == next)
+}
+
+@test
+fn thePivotSequenceFromTheOriginalSeedIsTheOriginals() {
+    var seed = MikkTSpace.sortSeed
+    var sequence: U32[>..] = []
+    for _ in 0..<6 {
+        seed = MikkTSpace.nextSortSeed(seed)
+        sequence.append(seed)
+    }
+
+    expect(sequence == [2214038998, 4187524028, 3375502458, 3025591502, 1804241382, 1311572867])
+}
+
+// A fan of `sides` triangles round one point of a flat disc facing +z, with
+// the disc's planar projection as its texture coordinates: every corner's
+// tangent is +x, right-handed.
+fn pole(_ sides: Int) -> (positions: Vector3[>..], normals: Vector3[>..], texCoords: Vector2[>..]) {
+    var positions: Vector3[>..] = []
+    var texCoords: Vector2[>..] = []
+    fn rim(_ at: Int) -> Vector3 {
+        let angle = F64.pi * 2 * F64(at % sides) / F64(sides)
+        return Vector3(F32(F64.cos(angle)), F32(F64.sin(angle)), 0)
+    }
+
+    for at in 0..<sides {
+        for point in [Vector3.zero, rim(at), rim(at + 1)] {
+            positions.append(point)
+            texCoords.append(Vector2(0.5 + 0.5 * point.x, 0.5 - 0.5 * point.y))
+        }
+    }
+
+    return (positions: positions, normals: upward(sides * 3), texCoords: texCoords)
+}
+
+// Within 1e-4 rather than Vixen's 1e-5: a rim corner of a 10,000-sided
+// fan averages two slivers whose texture area is about 1e-7, and the
+// cancellation in their F32 tangents leaves 1.3e-5 of y (Vixen's C# gives the
+// same -1.2600397e-05 at corner 551), which is rounding
+// and not a fault: the point of this test is the walk's depth. (The 256-sided
+// cone fan is held to Vixen's output in thePortGivesWhatVixenGives.)
+fn expectPole(_ sides: Int, within tolerance: F32) throws {
+    let (positions, normals, texCoords) = pole(sides)
+    let tangents = try MikkTSpace.generate(positions, normals, texCoords)
+    expect(tangents.count == sides * 3)
+    let wrong = tangents.firstIndex { ($0.xyz - Vector3.unitX).length >= tolerance || $0.w != 1 }
+    expect(wrong == none, "corner \(wrong ?? -1): \(tangents[wrong ?? 0])")
+}
+
+@test
+fn aPoleOfAThousandTrianglesIsOneGroup() throws {
+    try expectPole(1_000, within: close)
+}
+
+// The original walks a group recursively, as deep as the pole is wide;
+// Vixen's walk, and this one, is a loop.
+@test(tags: ["nightly"])
+fn aPoleOfTenThousandTrianglesDoesNotOverflowTheStack() throws {
+    try expectPole(10_000, within: 1e-4)
+}
+
+@test
+fn nothingInGivesNothingOut() throws {
+    expect((try MikkTSpace.generate([], [], [])).isEmpty)
+}
+
+@test
+fn cornersThatDoNotMakeTrianglesAreRefused() {
+    expectThrows(MikkTSpaceError.NotTriangles) { _ = try MikkTSpace.generate([Vector3.zero], [Vector3.unitX], [Vector2.zero]) }
+    expectThrows(MikkTSpaceError.LengthMismatch) { _ = try MikkTSpace.generate([Vector3.zero, Vector3.zero, Vector3.zero], [Vector3.unitX], [Vector2.zero]) }
+    expectThrows(MikkTSpaceError.LengthMismatch) { _ = try MikkTSpace.generate([Vector3.zero, Vector3.zero, Vector3.zero], [Vector3.unitX, Vector3.unitX, Vector3.unitX], [Vector2.zero]) }
+}
+
+@test
+fn eachErrorSaysWhatWasWrong() {
+    expect(MikkTSpaceError.LengthMismatch.description() == "every corner needs a position, a normal and a texture coordinate")
+    expect(MikkTSpaceError.NotTriangles.description() == "three corners make a triangle, and the corners are not a multiple of three")
+}
+
+// NaNs and infinities neither trap nor loop: the weld's partition stops at a
+// separator that is not finite, and the rest goes through as numbers.
+@test
+fn aSoupWithNaNsAndInfinitiesGivesOneValuePerCorner() throws {
+    let positions: Vector3[>..] = [Vector3(F32.nan, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(F32.infinity, 0, 0), Vector3(1, 0, 0), Vector3(0, -F32.infinity, 0), Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0)]
+    let texCoords: Vector2[>..] = [Vector2(0, 0), Vector2(1, 0), Vector2(F32.nan, 1), Vector2(0, 0), Vector2(1, 0), Vector2(0, 1), Vector2(0, 0), Vector2(1, 0), Vector2(0, 1)]
+    let tangents = try MikkTSpace.generate(positions, upward(9), texCoords)
+    expect(tangents.count == 9)
+    expect(tangents.allSatisfy { $0.w == 1 || $0.w == -1 })
+}
+
+// That many normals, every one +z.
+fn upward(_ count: Int) -> Vector3[>..] {
+    return Vector3[>..](repeating: Vector3.unitZ, count: count)
+}

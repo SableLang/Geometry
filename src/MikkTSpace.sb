@@ -1,0 +1,856 @@
+// SPDX-FileCopyrightText: Copyright (c) Rikarin
+// SPDX-FileCopyrightText: Copyright (C) 2011 by Morten S. Mikkelsen
+// SPDX-License-Identifier: Apache-2.0 AND Zlib
+//
+// A Sable port of Vixen's C# port of mikktspace.c (Vixen's
+// Core/Vixen.Geometry/MikkTSpace.cs), and so an altered version of
+// mikktspace.c, which is plainly marked here as the licence below asks: only
+// triangles are taken, memory is managed, and the code is arranged first for
+// C# and then for Sable. The original's notice stays with it, unaltered:
+//
+//   Copyright (C) 2011 by Morten S. Mikkelsen
+//
+//   This software is provided 'as-is', without any express or implied
+//   warranty.  In no event will the authors be held liable for any damages
+//   arising from the use of this software.
+//
+//   Permission is granted to anyone to use this software for any purpose,
+//   including commercial applications, and to alter it and redistribute it
+//   freely, subject to the following restrictions:
+//
+//   1. The origin of this software must not be misrepresented; you must not
+//      claim that you wrote the original software. If you use this software
+//      in a product, an acknowledgment in the product documentation would be
+//      appreciated but is not required.
+//   2. Altered source versions must be plainly marked as such, and must not be
+//      misrepresented as being the original software.
+//   3. This notice may not be removed or altered from any source distribution.
+
+module Geometry
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The tangent basis most game engines and bakers agree on, from Morten
+/// Mikkelsen's thesis: one tangent and handedness per triangle corner.
+///
+/// **Why a bake needs this one and not any tangent.** A tangent-space normal
+/// map only means something against the basis it was baked in, and a
+/// renderer rebuilds that basis from the mesh alone. A per-triangle basis is
+/// right on a flat face and subtly wrong wherever a smooth low mesh curves,
+/// which reads as shading seams along triangle edges. This algorithm is the
+/// published answer: it depends on no face order, no vertex order and no
+/// degenerate triangle, so a baker and an engine that both run it get the
+/// same frame from the same mesh. It is the basis glTF rebuilds.
+///
+/// ⚠ **A corner's answer depends on which corners it shares a tangent
+/// with**, so it is one value per triangle corner and never per indexed
+/// vertex. A hard edge needs nothing special: two normals on one point are
+/// two welded vertices, so the two sides never share a group.
+///
+/// ⚠ **Texture coordinates are taken with `v` running down the image** and
+/// turned round here (`1 − v`), as the algorithm has only ever been run
+/// elsewhere with `v` running up. That is what makes a stored sign mean the
+/// same as in every tool a map is exchanged with, and the bitangent point up
+/// the image, the green channel glTF reads.
+///
+/// ⚠ **The order-sensitive parts are ported as they are, on purpose.** The
+/// weld's partition and the edge sort's pivot sequence look like details,
+/// but the sort's passes leave the last run of edges unsorted, so on the odd
+/// mesh which triangles count as neighbours depends on them.
+///
+/// What differs from the original: quads are not taken (triangulate first),
+/// the fallbacks for a failed allocation are gone, and the recursive group
+/// walk is a loop in the same order, so a pole of thousands of triangles
+/// cannot overflow a baking thread's stack. Pure and deterministic for a
+/// given input order; the result does not depend on the order of the
+/// triangles or their first corner, up to rounding.
+///
+/// Ported from Vixen's `MikkTSpace` (`MikkTSpace.cs:71`).
+///
+/// ```sable
+/// // A quad two by three facing +z, with u along +x and the image's top along +y.
+/// let positions = [Vector3(0, 0, 0), Vector3(2, 0, 0), Vector3(2, 3, 0), Vector3(0, 0, 0), Vector3(2, 3, 0), Vector3(0, 3, 0)]
+/// let normals = [Vector3.unitZ, Vector3.unitZ, Vector3.unitZ, Vector3.unitZ, Vector3.unitZ, Vector3.unitZ]
+/// let uvs = [Vector2(0, 1), Vector2(1, 1), Vector2(1, 0), Vector2(0, 1), Vector2(1, 0), Vector2(0, 0)]
+/// let tangents = try! MikkTSpace.generate(positions, normals, uvs)
+/// assert(tangents.count == 6 && tangents.allSatisfy { $0 == Vector4(1, 0, 0, 1) })
+/// ```
+public enum MikkTSpace {
+    /// How many cells the weld's grid has along its axis.
+    package static let cells = 2048
+
+    /// The edge sort's first seed, the original's.
+    package static let sortSeed: U32 = 39871946
+
+    /// Makes one tangent per triangle corner.
+    ///
+    /// `positions` are three corners per triangle, in order; `normals` one
+    /// unit normal per corner; `texCoords` one coordinate per corner, with
+    /// `v` running down the image. Gives one per corner: a unit tangent in
+    /// `xyz`, and in `w` the sign for `bitangent = w × cross(normal,
+    /// tangent)`, 1 or −1. A corner no tangent reaches (a triangle with no
+    /// texture area and no neighbour that has one) gets `+x` and `w = −1`.
+    /// Empty for no triangles.
+    ///
+    /// Throws `LengthMismatch` if the three differ in length, and
+    /// `NotTriangles` if the length is not a multiple of three.
+    ///
+    /// ```sable
+    /// assert(try! MikkTSpace.generate([], [], []).isEmpty)
+    /// ```
+    public static fn generate(_ positions: Vector3[:], _ normals: Vector3[:], _ texCoords: Vector2[:]) throws(MikkTSpaceError) -> Vector4[>..] {
+        if normals.count != positions.count || texCoords.count != positions.count {
+            throw .LengthMismatch
+        }
+
+        if positions.count % 3 != 0 {
+            throw .NotTriangles
+        }
+
+        if positions.isEmpty {
+            return []
+        }
+
+        return MikkRun(positions, normals, texCoords).solve()
+    }
+
+    /// The edge sort's next seed after `seed`, which picks the pivot: a
+    /// rotation of the seed left by its low five bits, added to it with 3,
+    /// wrapping. Vixen's C# shifts right by `32 − turn`, which C# masks to
+    /// five bits, so a turn of 0 shifts by 0 (the original C is undefined
+    /// there); this masks the same way.
+    ///
+    /// ```sable
+    /// assert(MikkTSpace.nextSortSeed(39871946) == 2214038998)
+    /// assert(MikkTSpace.nextSortSeed(0x8000_0000) == 3)
+    /// ```
+    package static fn nextSortSeed(_ seed: U32) -> U32 {
+        let turn = seed & 31
+        let rotated = (seed << turn) | (seed >> ((32 - turn) & 31))
+        return seed &+ rotated &+ 3
+    }
+
+    /// The original's grid cell of a value between the bounds. C# turns the
+    /// NaN of a zero-width range into `int.MinValue`, which clamps to 0; here
+    /// anything not at or above 0 is 0 before it is converted.
+    package static fn gridCell(_ minimum: F32, _ maximum: F32, _ value: F32) -> Int {
+        let scaled = F32(cells) * ((value - minimum) / (maximum - minimum))
+        if !(scaled >= 0) {
+            return 0
+        }
+
+        if scaled >= F32(cells) {
+            return cells - 1
+        }
+
+        return Int(scaled)
+    }
+}
+
+// What a corner ends up with.
+private struct MikkSpace {
+    var s: Vector3
+    var orient: Bool
+}
+
+// The triangles sharing one welded vertex, with one orientation.
+private struct MikkGroup {
+    var count: Int
+    var offset: Int
+    var vertex: Int
+    var orient: Bool
+}
+
+// An edge, as its lower and higher welded corner and its triangle.
+private struct MikkEdge {
+    var low: Int
+    var high: Int
+    var face: Int
+
+    fn channel(_ channel: Int) -> Int => channel == 0 ? low : channel == 1 ? high : face
+}
+
+// A corner on its way through the weld.
+private struct MikkWeldVertex {
+    var point: Vector3
+    var index: Int
+
+    fn channel(_ channel: Int) -> F32 => channel == 0 ? point.x : channel == 1 ? point.y : point.z
+}
+
+// One run of the algorithm over one soup: Vixen's private `Run`
+// (MikkTSpace.cs:151), its steps in the original's order.
+private final class MikkRun {
+    private static let degenerate = 1
+    private static let groupWithAny = 4
+    private static let orientPreserving = 8
+    private static let unassigned = -1
+
+    // The original's not-zero test: above the smallest normal F32.
+    private static let smallestNormal: F32 = 1.17549435e-38
+
+    // The cosine of the original's default threshold of 180 degrees, which
+    // splits no group but a reversal.
+    private static let thresholdCosine: F32 = -1
+
+    private let positions: Vector3[:]
+    private let normals: Vector3[:]
+    private let texCoords: Vector2[:]
+    private let total: Int
+    private var list: Int[>..]
+    private var original: Int[>..]
+    private var flags: Int[>..]
+    private var good = 0
+
+    private var tangentS: Vector3[>..] = []
+    private var tangentT: Vector3[>..] = []
+    private var neighbours: Int[>..] = []
+    private var assigned: Int[>..] = []
+
+    private var groups: MikkGroup[>..] = []
+    private var members: Int[>..] = []
+    private var spaces: MikkSpace[>..] = []
+
+    init(_ positions: Vector3[:], _ normals: Vector3[:], _ texCoords: Vector2[:]) {
+        self.positions = positions
+        self.normals = normals
+        self.texCoords = texCoords
+        total = positions.count / 3
+        list = Int[>..](repeating: 0, count: positions.count)
+        original = Int[>..](repeating: 0, count: positions.count / 3)
+        flags = Int[>..](repeating: 0, count: positions.count / 3)
+    }
+
+    // The original's coordinates: v up, and a third component that is always one.
+    private fn coordinate(_ corner: Int) -> Vector3 => Vector3(texCoords[corner].x, 1 - texCoords[corner].y, 1)
+
+    fn solve() -> Vector4[>..] {
+        for corner in 0..<list.count {
+            list[corner] = corner
+        }
+
+        for triangle in 0..<total {
+            original[triangle] = triangle
+        }
+
+        weld()
+
+        var degenerates = 0
+        for triangle in 0..<total {
+            let p0 = point(triangle, 0)
+            let p1 = point(triangle, 1)
+            let p2 = point(triangle, 2)
+            if p0 == p1 || p0 == p2 || p1 == p2 {
+                flags[triangle] |= MikkRun.degenerate
+                degenerates += 1
+            }
+        }
+
+        good = total - degenerates
+        moveDegenerateLast()
+        initialiseTriangles()
+        let count = buildGroups()
+
+        spaces = MikkSpace[>..](repeating: MikkSpace(s: Vector3.unitX, orient: false), count: total * 3)
+
+        makeSpaces(count)
+        copyToDegenerate()
+
+        var tangents: Vector4[>..] = []
+        tangents.reserveCapacity(total * 3)
+        for space in spaces {
+            tangents.append(Vector4(space.s, space.orient ? 1 : -1))
+        }
+
+        return tangents
+    }
+
+    private fn point(_ triangle: Int, _ corner: Int) -> Vector3 => positions[list[triangle * 3 + corner]]
+
+    // Points every corner with the same position, normal and coordinate at one of them.
+    private fn weld() {
+        var lowX = positions[0].x
+        var lowY = positions[0].y
+        var lowZ = positions[0].z
+        var highX = lowX
+        var highY = lowY
+        var highZ = lowZ
+
+        // ⚠ The original's `else if`: a value updates the low or the high, never both.
+        for at in 1..<list.count {
+            let point = positions[list[at]]
+            if lowX > point.x {
+                lowX = point.x
+            } else if highX < point.x {
+                highX = point.x
+            }
+
+            if lowY > point.y {
+                lowY = point.y
+            } else if highY < point.y {
+                highY = point.y
+            }
+
+            if lowZ > point.z {
+                lowZ = point.z
+            } else if highZ < point.z {
+                highZ = point.z
+            }
+        }
+
+        let sizeX = highX - lowX
+        let sizeY = highY - lowY
+        let sizeZ = highZ - lowZ
+        let axis = sizeY > sizeX && sizeY > sizeZ ? 1 : sizeZ > sizeX ? 2 : 0
+        let minimum = axis == 0 ? lowX : axis == 1 ? lowY : lowZ
+        let maximum = axis == 0 ? highX : axis == 1 ? highY : highZ
+
+        let cells = MikkTSpace.cells
+        var counts = Int[>..](repeating: 0, count: cells)
+        var filled = Int[>..](repeating: 0, count: cells)
+        var offsets = Int[>..](repeating: 0, count: cells)
+        var table = Int[>..](repeating: 0, count: list.count)
+
+        for corner in list {
+            counts[MikkTSpace.gridCell(minimum, maximum, positions[corner][axis])] += 1
+        }
+
+        for cell in 1..<cells {
+            offsets[cell] = offsets[cell - 1] + counts[cell - 1]
+        }
+
+        for at in 0..<list.count {
+            let cell = MikkTSpace.gridCell(minimum, maximum, positions[list[at]][axis])
+            table[offsets[cell] + filled[cell]] = at
+            filled[cell] += 1
+        }
+
+        var largest = 0
+        for count in counts {
+            largest = count > largest ? count : largest
+        }
+
+        var scratch = MikkWeldVertex[>..](repeating: MikkWeldVertex(point: Vector3.zero, index: 0), count: largest)
+        for cell in 0..<cells {
+            let entries = counts[cell]
+            if entries < 2 {
+                continue
+            }
+
+            for entry in 0..<entries {
+                let at = table[offsets[cell] + entry]
+                scratch[entry] = MikkWeldVertex(point: positions[list[at]], index: at)
+            }
+
+            merge(&scratch, 0, entries - 1)
+        }
+    }
+
+    // The original's recursive spatial partition of one cell.
+    private fn merge(_ vertices: inout MikkWeldVertex[>..], _ left: Int, _ right: Int) {
+        var low = vertices[left].point
+        var high = vertices[left].point
+        for at in (left + 1)...right {
+            low = MikkRun.lesser(low, vertices[at].point)
+            high = MikkRun.greater(high, vertices[at].point)
+        }
+
+        let size = high - low
+        let axis = size.y > size.x && size.y > size.z ? 1 : size.z > size.x ? 2 : 0
+        let from = low[axis]
+        let to = high[axis]
+        let separator = 0.5 * (to + from)
+
+        if !separator.isFinite {
+            return
+        }
+
+        if separator >= to || separator <= from {
+            completeWeld(vertices, left, right)
+            return
+        }
+
+        var near = left
+        var far = right
+        while near < far {
+            var nearReady = false
+            var farReady = false
+            while !nearReady && near < far {
+                nearReady = !(vertices[near].channel(axis) < separator)
+                if !nearReady {
+                    near += 1
+                }
+            }
+
+            while !farReady && near < far {
+                farReady = vertices[far].channel(axis) < separator
+                if !farReady {
+                    far -= 1
+                }
+            }
+
+            if nearReady && farReady {
+                vertices.swapAt(near, far)
+                near += 1
+                far -= 1
+            }
+        }
+
+        if near == far {
+            if vertices[far].channel(axis) < separator {
+                near += 1
+            } else {
+                far -= 1
+            }
+        }
+
+        if left < far {
+            merge(&vertices, left, far)
+        }
+
+        if near < right {
+            merge(&vertices, near, right)
+        }
+    }
+
+    private static fn lesser(_ one: Vector3, _ two: Vector3) -> Vector3 {
+        return Vector3(one.x > two.x ? two.x : one.x, one.y > two.y ? two.y : one.y, one.z > two.z ? two.z : one.z)
+    }
+
+    private static fn greater(_ one: Vector3, _ two: Vector3) -> Vector3 {
+        return Vector3(one.x < two.x ? two.x : one.x, one.y < two.y ? two.y : one.y, one.z < two.z ? two.z : one.z)
+    }
+
+    // A corner joins the first earlier corner of its partition with exactly
+    // the same position, normal and coordinate.
+    private fn completeWeld(_ vertices: MikkWeldVertex[:], _ left: Int, _ right: Int) {
+        for at in left...right {
+            let slot = vertices[at].index
+            let corner = list[slot]
+            for earlier in left..<at {
+                let other = list[vertices[earlier].index]
+                if positions[corner] == positions[other] && normals[corner] == normals[other] && coordinate(corner) == coordinate(other) {
+                    list[slot] = other
+                    break
+                }
+            }
+        }
+    }
+
+    // Moves degenerate triangles behind the good ones, leaving the good ones in order.
+    private fn moveDegenerateLast() {
+        var search = 1
+        var at = 0
+        var finding = true
+        while at < good && finding {
+            if (flags[at] & MikkRun.degenerate) == 0 {
+                if search < at + 2 {
+                    search = at + 2
+                }
+            } else {
+                var justDegenerate = true
+                while justDegenerate && search < total {
+                    if (flags[search] & MikkRun.degenerate) == 0 {
+                        justDegenerate = false
+                    } else {
+                        search += 1
+                    }
+                }
+
+                let other = search
+                search += 1
+                if justDegenerate {
+                    finding = false
+                } else {
+                    for corner in 0..<3 {
+                        list.swapAt(at * 3 + corner, other * 3 + corner)
+                    }
+
+                    flags.swapAt(at, other)
+                    original.swapAt(at, other)
+                }
+            }
+
+            if finding {
+                at += 1
+            }
+        }
+    }
+
+    private fn initialiseTriangles() {
+        tangentS = Vector3[>..](repeating: Vector3.zero, count: good)
+        tangentT = Vector3[>..](repeating: Vector3.zero, count: good)
+        neighbours = Int[>..](repeating: -1, count: good * 3)
+        assigned = Int[>..](repeating: MikkRun.unassigned, count: good * 3)
+
+        for triangle in 0..<good {
+            flags[triangle] |= MikkRun.groupWithAny
+
+            let c0 = list[triangle * 3]
+            let c1 = list[triangle * 3 + 1]
+            let c2 = list[triangle * 3 + 2]
+            let t0 = coordinate(c0)
+            let t1 = coordinate(c1)
+            let t2 = coordinate(c2)
+            let t21x = t1.x - t0.x
+            let t21y = t1.y - t0.y
+            let t31x = t2.x - t0.x
+            let t31y = t2.y - t0.y
+            let d1 = positions[c1] - positions[c0]
+            let d2 = positions[c2] - positions[c0]
+            let area = t21x * t31y - t21y * t31x
+            let s = d1 * t31y - d2 * t21y
+            let t = d1 * -t31x + d2 * t21x
+
+            flags[triangle] |= area > 0 ? MikkRun.orientPreserving : 0
+
+            if !MikkRun.notZero(area) {
+                continue
+            }
+
+            let absolute = area.abs()
+            let lengthS = MikkRun.length(s)
+            let lengthT = MikkRun.length(t)
+            let sign: F32 = (flags[triangle] & MikkRun.orientPreserving) == 0 ? -1 : 1
+
+            if MikkRun.notZero(lengthS) {
+                tangentS[triangle] = s * (sign / lengthS)
+            }
+
+            if MikkRun.notZero(lengthT) {
+                tangentT[triangle] = t * (sign / lengthT)
+            }
+
+            if MikkRun.notZero(lengthS / absolute) && MikkRun.notZero(lengthT / absolute) {
+                flags[triangle] &= ~MikkRun.groupWithAny
+            }
+        }
+
+        buildNeighbours()
+    }
+
+    private fn buildNeighbours() {
+        var edges = MikkEdge[>..](repeating: MikkEdge(low: 0, high: 0, face: 0), count: good * 3)
+        for face in 0..<good {
+            for corner in 0..<3 {
+                let one = list[face * 3 + corner]
+                let two = list[face * 3 + (corner < 2 ? corner + 1 : 0)]
+                edges[face * 3 + corner] = MikkEdge(low: one < two ? one : two, high: !(one < two) ? one : two, face: face)
+            }
+        }
+
+        let seed = MikkTSpace.sortSeed
+        MikkRun.sortEdges(&edges, 0, edges.count - 1, 0, seed)
+
+        // ⚠ As in the original, neither of the next two passes sorts the run that ends the array.
+        var start = 0
+        for at in 1..<max(edges.count, 1) {
+            if edges[start].low != edges[at].low {
+                MikkRun.sortEdges(&edges, start, at - 1, 1, seed)
+                start = at
+            }
+        }
+
+        start = 0
+        for at in 1..<max(edges.count, 1) {
+            if edges[start].low != edges[at].low || edges[start].high != edges[at].high {
+                MikkRun.sortEdges(&edges, start, at - 1, 2, seed)
+                start = at
+            }
+        }
+
+        for at in 0..<edges.count {
+            pairUp(edges, at)
+        }
+    }
+
+    private fn pairUp(_ edges: MikkEdge[:], _ at: Int) {
+        let low = edges[at].low
+        let high = edges[at].high
+        let face = edges[at].face
+        let (fromA, toA, numberA) = edgeOf(face, low, high)
+        if neighbours[face * 3 + numberA] != -1 {
+            return
+        }
+
+        var other = at + 1
+        while other < edges.count && edges[other].low == low && edges[other].high == high {
+            let next = edges[other].face
+            let (toB, fromB, numberB) = edgeOf(next, low, high)
+            if fromA == fromB && toA == toB && neighbours[next * 3 + numberB] == -1 {
+                neighbours[face * 3 + numberA] = next
+                neighbours[next * 3 + numberB] = face
+                return
+            }
+
+            other += 1
+        }
+    }
+
+    // A triangle's edge between two welded corners, in the triangle's own direction.
+    private fn edgeOf(_ face: Int, _ low: Int, _ high: Int) -> (Int, Int, Int) {
+        let c0 = list[face * 3]
+        let c1 = list[face * 3 + 1]
+        let c2 = list[face * 3 + 2]
+        if c0 == low || c0 == high {
+            return c1 == low || c1 == high ? (c0, c1, 0) : (c2, c0, 2)
+        }
+
+        return (c1, c2, 1)
+    }
+
+    // The original's quicksort, whose pivots decide the order of equal keys.
+    private static fn sortEdges(_ edges: inout MikkEdge[>..], _ left: Int, _ right: Int, _ channel: Int, _ seed: U32) {
+        let elements = right - left + 1
+        if elements < 2 {
+            return
+        }
+
+        if elements == 2 {
+            if edges[left].channel(channel) > edges[right].channel(channel) {
+                edges.swapAt(left, right)
+            }
+
+            return
+        }
+
+        let next = MikkTSpace.nextSortSeed(seed)
+        var near = left
+        var far = right
+        let pivot = edges[Int(next % U32(elements)) + near].channel(channel)
+        repeat {
+            while edges[near].channel(channel) < pivot {
+                near += 1
+            }
+
+            while edges[far].channel(channel) > pivot {
+                far -= 1
+            }
+
+            if near <= far {
+                edges.swapAt(near, far)
+                near += 1
+                far -= 1
+            }
+        } while near <= far
+
+        if left < far {
+            sortEdges(&edges, left, far, channel, next)
+        }
+
+        if near < right {
+            sortEdges(&edges, near, right, channel, next)
+        }
+    }
+
+    private fn buildGroups() -> Int {
+        groups = MikkGroup[>..](repeating: MikkGroup(count: 0, offset: 0, vertex: 0, orient: false), count: good * 3)
+        members = Int[>..](repeating: 0, count: good * 3)
+
+        var count = 0
+        var offset = 0
+        var pending: Int[>..<] = []
+        for face in 0..<good {
+            for corner in 0..<3 {
+                if (flags[face] & MikkRun.groupWithAny) != 0 || assigned[face * 3 + corner] != MikkRun.unassigned {
+                    continue
+                }
+
+                let group = count
+                count += 1
+                assigned[face * 3 + corner] = group
+                groups[group] = MikkGroup(count: 1, offset: offset, vertex: list[face * 3 + corner], orient: (flags[face] & MikkRun.orientPreserving) != 0)
+                members[offset] = face
+
+                spread(group, neighbours[face * 3 + corner], neighbours[face * 3 + (corner > 0 ? corner - 1 : 2)], &pending)
+                offset += groups[group].count
+            }
+        }
+
+        return count
+    }
+
+    // The original's recursion as a walk in the same order, left before right.
+    private fn spread(_ group: Int, _ left: Int, _ right: Int, _ pending: inout Int[>..<]) {
+        pending.clear()
+        pending.append(right)
+        pending.append(left)
+        while !pending.isEmpty {
+            let face = pending.removeLast()
+            if face >= 0 {
+                if let corner = join(group, face) {
+                    pending.append(neighbours[face * 3 + (corner > 0 ? corner - 1 : 2)])
+                    pending.append(neighbours[face * 3 + corner])
+                }
+            }
+        }
+    }
+
+    // The corner of the face at the group's vertex, if the face joins the group.
+    private fn join(_ group: Int, _ face: Int) -> Int? {
+        let vertex = groups[group].vertex
+        let orient = groups[group].orient
+        let corner = list[face * 3] == vertex ? 0 : list[face * 3 + 1] == vertex ? 1 : 2
+
+        if assigned[face * 3 + corner] != MikkRun.unassigned {
+            return none
+        }
+
+        // The only dependence on order in the algorithm, as the original says: a triangle with no
+        // tangent of its own takes the orientation of the first group to reach it.
+        if (flags[face] & MikkRun.groupWithAny) != 0 && assigned[face * 3] == MikkRun.unassigned && assigned[face * 3 + 1] == MikkRun.unassigned && assigned[face * 3 + 2] == MikkRun.unassigned {
+            flags[face] &= ~MikkRun.orientPreserving
+            flags[face] |= orient ? MikkRun.orientPreserving : 0
+        }
+
+        if ((flags[face] & MikkRun.orientPreserving) != 0) != orient {
+            return none
+        }
+
+        members[groups[group].offset + groups[group].count] = face
+        groups[group].count += 1
+        assigned[face * 3 + corner] = group
+        return corner
+    }
+
+    private fn makeSpaces(_ count: Int) {
+        // The subgroups of one group, flattened: each a sorted run of faces.
+        var subgroupFaces: Int[>..<] = []
+        var subgroupStarts: Int[>..<] = []
+        var found: Vector3[>..<] = []
+        var joined: Int[>..<] = []
+        let threshold = MikkRun.thresholdCosine
+
+        // Read through locals in the inner loop, which is quadratic in a group's size.
+        let groupMembers = members
+        let faceFlags = flags
+        let faceS = tangentS
+        let faceT = tangentT
+
+        for group in 0..<count {
+            subgroupFaces.clear()
+            subgroupStarts.clear()
+            found.clear()
+            subgroupStarts.append(0)
+
+            let offset = groups[group].offset
+            let size = groups[group].count
+
+            // The candidates in ascending order, so each run of joined faces
+            // comes out sorted, as Vixen sorts it, without a sort per member:
+            // the members are distinct, so the run is the same either way.
+            let ascending = groupMembers[offset..<(offset + size)].sorted()
+            for member in 0..<size {
+                let face = groupMembers[offset + member]
+                let corner = assigned[face * 3] == group ? 0 : assigned[face * 3 + 1] == group ? 1 : 2
+                let normal = normals[list[face * 3 + corner]]
+                let s = MikkRun.project(faceS[face], normal)
+                let t = MikkRun.project(faceT[face], normal)
+
+                joined.clear()
+                for candidate in ascending {
+                    let either = ((faceFlags[face] | faceFlags[candidate]) & MikkRun.groupWithAny) != 0
+                    if either || face == candidate || (MikkRun.dot(s, MikkRun.project(faceS[candidate], normal)) > threshold && MikkRun.dot(t, MikkRun.project(faceT[candidate], normal)) > threshold) {
+                        joined.append(candidate)
+                    }
+                }
+
+                var index = MikkRun.find(subgroupFaces, subgroupStarts, joined)
+                if index < 0 {
+                    index = found.count
+                    subgroupFaces.append(contentsOf: joined)
+                    subgroupStarts.append(subgroupFaces.count)
+                    found.append(evaluate(joined, groups[group].vertex))
+                }
+
+                spaces[original[face] * 3 + corner] = MikkSpace(s: found[index], orient: groups[group].orient)
+            }
+        }
+    }
+
+    private static fn find(_ faces: Int[:], _ starts: Int[:], _ joined: Int[:]) -> Int {
+        for index in 0..<(starts.count - 1) {
+            let start = starts[index]
+            let end = starts[index + 1]
+            if end - start != joined.count {
+                continue
+            }
+
+            var same = true
+            for at in 0..<joined.count {
+                if faces[start + at] != joined[at] {
+                    same = false
+                    break
+                }
+            }
+
+            if same {
+                return index
+            }
+        }
+
+        return -1
+    }
+
+    // The tangent of a subgroup: its triangles' tangents, each weighted by its angle at the vertex.
+    private fn evaluate(_ faces: Int[:], _ vertex: Int) -> Vector3 {
+        var sum = Vector3.zero
+        for face in faces {
+            if (flags[face] & MikkRun.groupWithAny) != 0 {
+                continue
+            }
+
+            let corner = list[face * 3] == vertex ? 0 : list[face * 3 + 1] == vertex ? 1 : 2
+            let index = list[face * 3 + corner]
+            let normal = normals[index]
+            let next = list[face * 3 + (corner < 2 ? corner + 1 : 0)]
+            let previous = list[face * 3 + (corner > 0 ? corner - 1 : 2)]
+            let one = MikkRun.project(positions[previous] - positions[index], normal)
+            let two = MikkRun.project(positions[next] - positions[index], normal)
+            // ⚠ In F64, as C#'s Math.Acos of the clamped F32 dot.
+            let angle = F32(F64.acos(F64(MikkRun.clamp(MikkRun.dot(one, two)))))
+            sum = sum + MikkRun.project(tangentS[face], normal) * angle
+        }
+
+        return MikkRun.unit(sum)
+    }
+
+    // Gives each corner of a degenerate triangle the space of a good corner welded to it.
+    private fn copyToDegenerate() {
+        if good == total {
+            return
+        }
+
+        var first: [Int: Int] = [:]
+        for at in 0..<(good * 3) {
+            if first[list[at]] == none {
+                first[list[at]] = at
+            }
+        }
+
+        for triangle in good..<total {
+            for corner in 0..<3 {
+                if let at = first[list[triangle * 3 + corner]] {
+                    spaces[original[triangle] * 3 + corner] = spaces[original[at / 3] * 3 + at % 3]
+                }
+            }
+        }
+    }
+
+    private static fn notZero(_ value: F32) -> Bool => value.abs() > smallestNormal
+
+    private static fn notZero(_ value: Vector3) -> Bool => notZero(value.x) || notZero(value.y) || notZero(value.z)
+
+    // .NET's Vector3.Length: the square root of the dot with itself.
+    private static fn length(_ value: Vector3) -> F32 => (value.x * value.x + value.y * value.y + value.z * value.z).squareRoot()
+
+    private static fn unit(_ value: Vector3) -> Vector3 => notZero(value) ? value * (1 / length(value)) : value
+
+    private static fn project(_ value: Vector3, _ normal: Vector3) -> Vector3 => unit(value - normal * dot(normal, value))
+
+    private static fn dot(_ one: Vector3, _ two: Vector3) -> F32 => one.x * two.x + one.y * two.y + one.z * two.z
+
+    // C#'s Math.Clamp(value, -1f, 1f), NaN passing through.
+    private static fn clamp(_ value: F32) -> F32 => value < -1 ? -1 : value > 1 ? 1 : value
+}

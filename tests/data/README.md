@@ -19,6 +19,8 @@ Two runs write the same bytes. The format is `Geometry.Testing`'s
 | `welds/{name}.txt` | `FromTriangles` of `cubeSoup`, `faceted(16,16)`, `flat(8,8)` and the seven Mikk soups: the soup with the weld's remap (`soup soup`) and the welded mesh (`mesh welded`) | `EditMeshTests` (#14), `TestShapesTests`, `OracleDataTests`, `OracleSoupTests` |
 | `mikk/{name}.txt` | The seven `MikkFixtures` soups with their normals and texture coordinates; the three Awkward ones (seeds 7, 64, 274) are the only source of those soups, as .NET's `Random` made them | `MikkSoup.awkward(seed:)`, `MikkSoupTests`; #21 |
 | `mikk/known-values.txt` | Vixen's `MikkTSpaceKnownValues.txt`, copied as it is | `MikkSoupTests`; #21 |
+| `mikk-tangents/tangents.txt` | What Vixen's C# `MikkTSpace.Generate` gave for the seven Mikk soups and three more, bit for bit, in the known values' layout (`NAME COUNT`, then `x y z w` per corner, floats as `"R"`) | `MikkTSpaceTests` (#21) |
+| `mikk-tangents/{name}.txt` | The three more: the plane with a triangle of no area (`plane-degenerate`), one triangle of three identical points (`identical`), and a cone's fan of 256 triangles round its apex (`pole-256`), with their normals and texture coordinates | `MikkTSpaceTests` (#21) |
 | `test-shapes/{name}.txt` | `TestShapes.Tube()`, `Grid()` and `Box()` of Vixen's tests | `TestShapesTests`, `ComparisonsTests` |
 
 Not committed: the clamp sweep for #16 (every kind at its default size
