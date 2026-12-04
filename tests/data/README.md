@@ -1,0 +1,26 @@
+# What the C# Vixen made of the test inputs
+
+Written by `tools/oracle` from Vixen commit
+`7d70c4fcb6131c41df8d08b95bbdaebebbe527c0` (an unmodified checkout: the
+exporter refuses one with changes under `Core/`). Regenerate rather than
+edit, from the repository root:
+
+```bash
+tools/oracle/export.sh --vixen ~/Projects/Vixen
+```
+
+Two runs write the same bytes. The format is `Geometry.Testing`'s
+`OracleData` (one record per line; floats as C#'s `float.ToString("R")`);
+`Geometry.Testing.OracleData.read` reads a file.
+
+| Files | What | Read by |
+|---|---|---|
+| `shapes/{kind}.txt` | Every `ShapeKind` at `ShapeParameters.Default`: the shape (`mesh shape`: positions, faces, groups, `Triangulate()`, `Validate()`), its triangulation as a soup with the weld's remap (`soup triangles`), and the mesh `FromTriangles` welds from it (`mesh welded`) | `EditMeshTests` (#14); #16 |
+| `welds/{name}.txt` | `FromTriangles` of `cubeSoup`, `faceted(16,16)`, `flat(8,8)` and the seven Mikk soups: the soup with the weld's remap (`soup soup`) and the welded mesh (`mesh welded`) | `EditMeshTests` (#14), `TestShapesTests`, `OracleDataTests`, `OracleSoupTests` |
+| `mikk/{name}.txt` | The seven `MikkFixtures` soups with their normals and texture coordinates; the three Awkward ones (seeds 7, 64, 274) are the only source of those soups, as .NET's `Random` made them | `MikkSoup.awkward(seed:)`, `MikkSoupTests`; #21 |
+| `mikk/known-values.txt` | Vixen's `MikkTSpaceKnownValues.txt`, copied as it is | `MikkSoupTests`; #21 |
+| `test-shapes/{name}.txt` | `TestShapes.Tube()`, `Grid()` and `Box()` of Vixen's tests | `TestShapesTests`, `ComparisonsTests` |
+
+Not committed: the clamp sweep for #16 (every kind at its default size
+times 1e-3 and 1e3, and at 3, 16 and 256 sides; 1.7 MB) is written by the
+same command to `tools/oracle/data/shapes/`, which is git-ignored.
