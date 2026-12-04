@@ -20,6 +20,7 @@ Two runs write the same bytes. The format is `Geometry.Testing`'s
 | `mikk/{name}.txt` | The seven `MikkFixtures` soups with their normals and texture coordinates; the three Awkward ones (seeds 7, 64, 274) are the only source of those soups, as .NET's `Random` made them | `MikkSoup.awkward(seed:)`, `MikkSoupTests`; #21 |
 | `mikk/known-values.txt` | Vixen's `MikkTSpaceKnownValues.txt`, copied as it is | `MikkSoupTests`; #21 |
 | `test-shapes/{name}.txt` | `TestShapes.Tube()`, `Grid()` and `Box()` of Vixen's tests | `TestShapesTests`, `ComparisonsTests` |
+| `topology/{name}.txt` | Every `MeshTopology` walk from every seed (#15, `tools/oracle/TopologyWalks.cs`) of every shape as built and as welded, the three `TestShapes` and the welded Awkward soup of seed 7: loops, rings and boundary loops from every edge, coplanar regions and shells from every face (a shell as its length and FNV-1a hash), and every group | `MeshTopologyTests` |
 
 Not committed: the clamp sweep for #16 (every kind at its default size
 times 1e-3 and 1e3, and at 3, 16 and 256 sides; 1.7 MB) is written by the

@@ -1,0 +1,431 @@
+module Geometry
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// What a mesh's structure answers: the edge loop and edge ring through an
+/// edge, the coplanar region, group and shell round a face, and the boundary
+/// loop through a rim edge.
+///
+/// Each is a walk over `EditMesh`'s edge and incidence tables, a step per
+/// element it finds, and none keeps state of its own: a selection is
+/// `MeshSelection`'s, and these are what it is changed by. Every walk empties
+/// `into` first and writes its answer there, so the editor, which asks on
+/// every pointer move, reuses one array. A seed that is not an edge or a
+/// face of the mesh answers with nothing — an empty `into`, or `false` —
+/// and never traps. The answer's order is the walk's, never a hash set's.
+///
+/// Ported from Vixen's `MeshTopology` (`MeshTopology.cs:32`).
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// for z in 0...1 {
+///     for x in 0...2 {
+///         _ = mesh.addPosition(Vector3(F32(x), 0, F32(z)))
+///     }
+/// }
+/// _ = try! mesh.addFace([0, 3, 4, 1])
+/// _ = try! mesh.addFace([1, 4, 5, 2])
+/// var found: Int[>..<] = []
+/// MeshTopology.edgeRing(mesh, edge: mesh.edge(between: 0, 3), into: &found)
+/// assert(found.count == 3)
+/// MeshTopology.shell(mesh, face: 1, into: &found)
+/// assert(found == [1, 0])
+/// assert(MeshTopology.boundaryLoop(mesh, edge: mesh.edge(between: 0, 3), into: &found))
+/// assert(found == [0, 3, 4, 5, 2, 1])
+/// ```
+public enum MeshTopology {
+    /// How nearly parallel two faces must be to count as coplanar for a
+    /// selection: the dot product of their unit normals, the cosine of about
+    /// two degrees.
+    ///
+    /// Looser than `EditMesh.defaultCoplanarTolerance` (0.99996), and
+    /// deliberately: grouping decides what a mesh is and wants to be strict,
+    /// while "select this wall" is said of geometry that has been dragged a
+    /// little out of true.
+    public static let defaultCoplanarTolerance: F32 = 0.9994
+
+    /// The edge loop through an edge: the edge, then the walk from its `a`
+    /// end, then the walk from its `b` end.
+    ///
+    /// At a position where exactly four edges meet, the loop goes on along
+    /// the one that is not the edge it came by and shares no face with it;
+    /// anywhere else — a pole, a rim, a triangle fan — it stops, as it does
+    /// at an edge it has already taken. A closed loop is so listed once, and
+    /// the walk from `b` adds nothing to it.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for x in 0...3 {
+    ///     _ = mesh.addPosition(Vector3(F32(x), 0, 0))
+    ///     _ = mesh.addPosition(Vector3(F32(x), 0, 1))
+    /// }
+    /// for x in 0..<3 {
+    ///     _ = try! mesh.addFace([2 * x, 2 * x + 1, 2 * x + 3, 2 * x + 2])
+    /// }
+    /// var loop: Int[>..<] = []
+    /// // A strip's rim positions have three edges, so a loop along it stops.
+    /// MeshTopology.edgeLoop(mesh, edge: mesh.edge(between: 2, 4), into: &loop)
+    /// assert(loop == [mesh.edge(between: 2, 4)])
+    /// ```
+    public static fn edgeLoop(_ mesh: EditMesh, edge: Int, into: inout Int[>..<]) {
+        into.clear()
+        if edge < 0 || edge >= mesh.edges.count {
+            return
+        }
+
+        var seen = Set<Int>()
+        _ = seen.insert(edge)
+        into.append(edge)
+        let seed = mesh.edges[edge]
+        MeshTopology.walkLoop(mesh, from: edge, at: seed.a, seen: &seen, into: &into)
+        MeshTopology.walkLoop(mesh, from: edge, at: seed.b, seen: &seen, into: &into)
+    }
+
+    /// The edge ring through an edge: the edge, then, for each face on it in
+    /// `faces(of:)` order, the walk across quads from it — to the opposite
+    /// edge of a four-cornered face, and on into the first other face on that
+    /// edge.
+    ///
+    /// The walk stops at a face that is not a quad, at an edge with nothing
+    /// beyond it, and at an edge already taken: a ring declines rather than
+    /// guesses where no edge is opposite another.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for x in 0...2 {
+    ///     _ = mesh.addPosition(Vector3(F32(x), 0, 0))
+    ///     _ = mesh.addPosition(Vector3(F32(x), 0, 1))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 3, 2])
+    /// _ = try! mesh.addFace([2, 3, 5, 4])
+    /// var ring: Int[>..<] = []
+    /// MeshTopology.edgeRing(mesh, edge: mesh.edge(between: 2, 3), into: &ring)
+    /// assert(ring == [mesh.edge(between: 2, 3), mesh.edge(between: 0, 1), mesh.edge(between: 4, 5)])
+    /// ```
+    public static fn edgeRing(_ mesh: EditMesh, edge: Int, into: inout Int[>..<]) {
+        into.clear()
+        if edge < 0 || edge >= mesh.edges.count {
+            return
+        }
+
+        var seen = Set<Int>()
+        _ = seen.insert(edge)
+        into.append(edge)
+        for face in mesh.faces(of: edge) {
+            MeshTopology.walkRing(mesh, from: edge, through: face, seen: &seen, into: &into)
+        }
+    }
+
+    /// The faces reachable from a face across edges whose normal is within
+    /// `tolerance` of the seed's — `dot(normal(f), normal(seed)) ≥ tolerance`
+    /// — in breadth-first order, the seed first.
+    ///
+    /// Every face is measured against the face that was clicked, not the one
+    /// it was reached from: otherwise a cylinder of many sides, each a few
+    /// degrees from the next, would be swallowed whole a small step at a time.
+    /// A face with no area has a zero normal, so only a tolerance of zero or
+    /// less admits it.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for (x, y, z) in [(0, 0, 0), (1, 0, 0), (1, 0, 1), (0, 0, 1), (1, 1, 0), (1, 1, 1)] {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(y), F32(z)))
+    /// }
+    /// _ = try! mesh.addFace([0, 3, 2, 1])
+    /// _ = try! mesh.addFace([1, 2, 5, 4])
+    /// var faces: Int[>..<] = []
+    /// MeshTopology.coplanar(mesh, face: 0, into: &faces)
+    /// assert(faces == [0])
+    /// MeshTopology.coplanar(mesh, face: 0, into: &faces, tolerance: -1)
+    /// assert(faces == [0, 1])
+    /// ```
+    public static fn coplanar(_ mesh: EditMesh, face: Int, into: inout Int[>..<], tolerance: F32 = defaultCoplanarTolerance) {
+        into.clear()
+        if face < 0 || face >= mesh.faceCount {
+            return
+        }
+
+        let facing = mesh.normal(face)
+        var seen = Set<Int>()
+        _ = seen.insert(face)
+        into.append(face)
+        var neighbours: Int[>..<] = []
+        // The queue is 'into' itself: every face enqueued is appended to it
+        // at the same moment, so reading it from a cursor is the queue.
+        var next = 0
+        while next < into.count {
+            MeshTopology.neighbours(mesh, of: into[next], into: &neighbours)
+            next += 1
+            for neighbour in neighbours {
+                if mesh.normal(neighbour).dot(facing) >= tolerance && seen.insert(neighbour) {
+                    into.append(neighbour)
+                }
+            }
+        }
+    }
+
+    /// Every face filed under a group, in face order, whether or not they
+    /// touch.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for x in 0..<4 {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(x * x), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2], group: 3)
+    /// _ = try! mesh.addFace([1, 2, 3], group: 1)
+    /// _ = try! mesh.addFace([0, 2, 3], group: 3)
+    /// var faces: Int[>..<] = []
+    /// MeshTopology.group(mesh, group: 3, into: &faces)
+    /// assert(faces == [0, 2])
+    /// ```
+    public static fn group(_ mesh: EditMesh, group: Int, into: inout Int[>..<]) {
+        into.clear()
+        let faces = mesh.faces
+        for face in 0..<faces.count {
+            if faces[face].group == group {
+                into.append(face)
+            }
+        }
+    }
+
+    /// Every face joined to a face through a chain of shared edges, in
+    /// breadth-first order, the seed first. Faces that touch only at a
+    /// position are not joined.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for (x, y) in [(0, 0), (1, 0), (1, 1), (2, 1), (2, 2)] {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2])
+    /// _ = try! mesh.addFace([2, 3, 4])
+    /// var shell: Int[>..<] = []
+    /// MeshTopology.shell(mesh, face: 0, into: &shell)
+    /// assert(shell == [0])
+    /// ```
+    public static fn shell(_ mesh: EditMesh, face: Int, into: inout Int[>..<]) {
+        into.clear()
+        if face < 0 || face >= mesh.faceCount {
+            return
+        }
+
+        var seen = Set<Int>()
+        _ = seen.insert(face)
+        into.append(face)
+        var neighbours: Int[>..<] = []
+        // The queue is 'into' itself, as in 'coplanar'.
+        var next = 0
+        while next < into.count {
+            MeshTopology.neighbours(mesh, of: into[next], into: &neighbours)
+            next += 1
+            for neighbour in neighbours {
+                if seen.insert(neighbour) {
+                    into.append(neighbour)
+                }
+            }
+        }
+    }
+
+    /// The positions round the hole a boundary edge is on, in the winding
+    /// direction of the edge's one face, starting at the end that face leaves
+    /// it from; whether it closed.
+    ///
+    /// The loop follows, at each position, the one boundary edge that is not
+    /// the edge it came by. It answers `false` — with what it had walked in
+    /// `into` — for an edge that is not on a boundary (none or several
+    /// faces), for a rim that runs out (a slit), for a position where more
+    /// than two boundary edges meet (a pinch, where two rims touch, and
+    /// "round" means two things), and for a walk longer than the mesh has
+    /// edges. The direction is the face's, not the edge's stored one, so a
+    /// cap put across the hole is wound against `into` to face out.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for (x, y) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2, 3])
+    /// var rim: Int[>..<] = []
+    /// assert(MeshTopology.boundaryLoop(mesh, edge: mesh.edge(between: 3, 0), into: &rim))
+    /// assert(rim == [3, 0, 1, 2])
+    /// ```
+    public static fn boundaryLoop(_ mesh: EditMesh, edge: Int, into: inout Int[>..<]) -> Bool {
+        into.clear()
+        let edges = mesh.edges
+        if edge < 0 || edge >= edges.count || mesh.faces(of: edge).count != 1 {
+            return false
+        }
+
+        let owner = mesh.faces(of: edge)[0]
+        let (start, first) = MeshTopology.walked(mesh, face: owner, edge: edges[edge])
+        var at = first
+        var came = edge
+        into.append(start)
+        while at != start {
+            into.append(at)
+            var next = -1
+            var found = 0
+            for candidate in mesh.edges(at: at) {
+                if candidate == came || mesh.faces(of: candidate).count != 1 {
+                    continue
+                }
+
+                next = candidate
+                found += 1
+            }
+
+            // The rim ran out (a slit), or three or more boundary edges meet
+            // here (a pinch): neither is a loop, and neither is an error in a
+            // block-out under construction.
+            if found != 1 {
+                return false
+            }
+
+            came = next
+            at = edges[next].other(at)
+            // A rim that walks back over itself, as a figure-eight does:
+            // bounded by the edge count, so it costs a walk and not a hang.
+            if into.count > edges.count {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // One direction of an edge loop: from 'at', along the continuation of
+    // 'from', for as long as there is one not yet taken.
+    private static fn walkLoop(_ mesh: EditMesh, from edge: Int, at position: Int, seen: inout Set<Int>, into: inout Int[>..<]) {
+        var current = edge
+        var at = position
+        while true {
+            let next = MeshTopology.continuation(mesh, of: current, at: at)
+            if next < 0 || !seen.insert(next) {
+                return
+            }
+
+            into.append(next)
+            at = mesh.edges[next].other(at)
+            current = next
+        }
+    }
+
+    // One direction of an edge ring: across 'face' from 'edge', and on into
+    // the first other face on the edge reached, until a quad gives out.
+    private static fn walkRing(_ mesh: EditMesh, from edge: Int, through face: Int, seen: inout Set<Int>, into: inout Int[>..<]) {
+        var current = edge
+        var through = face
+        while true {
+            let next = MeshTopology.across(mesh, from: current, in: through)
+            if next < 0 || !seen.insert(next) {
+                return
+            }
+
+            into.append(next)
+            // The face on the far side of the edge just reached, where the
+            // ring goes on; a boundary edge has only the one, and it ends.
+            var beyond = -1
+            for candidate in mesh.faces(of: next) {
+                if candidate != through {
+                    beyond = candidate
+                    break
+                }
+            }
+
+            if beyond < 0 {
+                return
+            }
+
+            current = next
+            through = beyond
+        }
+    }
+
+    // The edge's ends in the order the face walks it, (from, to); the stored
+    // order when the face does not walk it at all.
+    private static fn walked(_ mesh: EditMesh, face: Int, edge: MeshEdge) -> (Int, Int) {
+        let loop = mesh.corners(of: face)
+        for corner in 0..<loop.count {
+            let from = loop[corner]
+            let to = loop[(corner + 1) % loop.count]
+            if from == edge.a && to == edge.b {
+                return (edge.a, edge.b)
+            }
+
+            if from == edge.b && to == edge.a {
+                return (edge.b, edge.a)
+            }
+        }
+
+        return (edge.a, edge.b)
+    }
+
+    // The faces across each of a face's edges, other than the face itself:
+    // in corner order, then in 'faces(of:)' order, repeats and all.
+    private static fn neighbours(_ mesh: EditMesh, of face: Int, into: inout Int[>..<]) {
+        into.clear()
+        let loop = mesh.corners(of: face)
+        for corner in 0..<loop.count {
+            let edge = mesh.edge(between: loop[corner], loop[(corner + 1) % loop.count])
+            if edge < 0 {
+                continue
+            }
+
+            for candidate in mesh.faces(of: edge) {
+                if candidate != face {
+                    into.append(candidate)
+                }
+            }
+        }
+    }
+
+    // Where a loop goes on at a position of valence four: the first edge
+    // there that is not 'edge' and shares no face with it; -1 at any other
+    // valence, or where every edge does.
+    private static fn continuation(_ mesh: EditMesh, of edge: Int, at position: Int) -> Int {
+        let meeting = mesh.edges(at: position)
+        if meeting.count != 4 {
+            return -1
+        }
+
+        for candidate in meeting {
+            if candidate != edge && !MeshTopology.adjacent(mesh, edge, candidate) {
+                return candidate
+            }
+        }
+
+        return -1
+    }
+
+    // Whether two edges share a face.
+    private static fn adjacent(_ mesh: EditMesh, _ first: Int, _ second: Int) -> Bool {
+        for face in mesh.faces(of: first) {
+            for other in mesh.faces(of: second) {
+                if face == other {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    // The edge opposite 'edge' in a four-cornered face, two corners along;
+    // -1 when the face is not a quad or does not walk the edge.
+    private static fn across(_ mesh: EditMesh, from edge: Int, in face: Int) -> Int {
+        if face < 0 || face >= mesh.faceCount || mesh.faces[face].count != 4 {
+            return -1
+        }
+
+        let loop = mesh.corners(of: face)
+        for corner in 0..<4 {
+            if mesh.edge(between: loop[corner], loop[(corner + 1) % 4]) == edge {
+                return mesh.edge(between: loop[(corner + 2) % 4], loop[(corner + 3) % 4])
+            }
+        }
+
+        return -1
+    }
+}

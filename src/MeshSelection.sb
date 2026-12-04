@@ -1,0 +1,531 @@
+module Geometry
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// What is selected in an `EditMesh`: positions, edges or faces, by index,
+/// in the order they were chosen.
+///
+/// Indices rather than references, so a selection survives everything that
+/// does not change what is joined to what — a drag, an undo of a drag —
+/// with every index still meaning what it did; after a topology change,
+/// `validate` trims what no longer exists. The order is kept because the
+/// last element chosen, `active`, is what "weld to last" and a snap base
+/// mean. `version` moves exactly when the contents change, so a highlight
+/// is rebuilt only then.
+///
+/// Elements the mesh does not have are skipped rather than trapped on: they
+/// add nothing when grown, are kept as they are by `shrink`, and cover no
+/// position. `validate` is what removes them.
+///
+/// Ported from Vixen's `MeshSelection` (`MeshSelection.cs:63`).
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// for (x, y) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+/// }
+/// _ = try! mesh.addFace([0, 1, 2, 3])
+/// let selection = MeshSelection()
+/// selection.set([2, 0])
+/// assert(selection.active == 0 && selection.centre(mesh) == Vector3(0.5, 0.5, 0))
+/// selection.grow(mesh)
+/// assert(selection.indices == [2, 0, 1, 3])
+/// selection.convert(mesh, to: MeshElementKind.Face)
+/// assert(selection.indices == [0])
+/// ```
+public final class MeshSelection {
+    private var ordered: Int[>..<] = []
+    private var members: Set<Int> = Set<Int>()
+    private var elementKind: MeshElementKind = MeshElementKind.Vertex
+    private var changes: Int = 0
+
+    /// An empty selection of vertices.
+    public init() { }
+
+    /// What the indices are of.
+    public var kind: MeshElementKind => elementKind
+
+    /// The selected indices, in the order they were chosen.
+    public var indices: Int[:] => ordered
+
+    /// How many are selected.
+    public var count: Int => ordered.count
+
+    /// Whether nothing is selected.
+    public var isEmpty: Bool => ordered.isEmpty
+
+    /// The element chosen last, or -1 when nothing is selected.
+    public var active: Int => ordered.isEmpty ? -1 : ordered[ordered.count - 1]
+
+    /// A number that moves exactly when the contents change, by one per
+    /// change: a no-op `add`, `remove` or `clear` leaves it alone.
+    public var version: Int => changes
+
+    /// Whether an index is selected.
+    public fn contains(_ index: Int) -> Bool => members.contains(index)
+
+    /// Selects an index, last; whether it was not selected already.
+    public fn add(_ index: Int) -> Bool {
+        if !members.insert(index) {
+            return false
+        }
+
+        ordered.append(index)
+        changes += 1
+        return true
+    }
+
+    /// Deselects an index, the others keeping their order; whether it was
+    /// selected. Linear in the selection's size.
+    public fn remove(_ index: Int) -> Bool {
+        if !members.remove(index) {
+            return false
+        }
+
+        for at in 0..<ordered.count {
+            if ordered[at] == index {
+                _ = ordered.remove(at: at)
+                break
+            }
+        }
+
+        changes += 1
+        return true
+    }
+
+    /// Selects an index if it was not, deselects it if it was; whether it is
+    /// selected now.
+    ///
+    /// ```sable
+    /// let selection = MeshSelection()
+    /// assert(selection.toggle(4) && !selection.toggle(4) && selection.isEmpty)
+    /// ```
+    public fn toggle(_ index: Int) -> Bool => !remove(index) && add(index)
+
+    /// The selection becomes the one index: `clear`, then `add`, so
+    /// `version` may move twice.
+    public fn set(_ index: Int) {
+        clear()
+        _ = add(index)
+    }
+
+    /// The selection becomes the indices, each once, in their order: `clear`,
+    /// then an `add` of each.
+    public fn set(_ values: Int[:]) {
+        clear()
+        for value in values {
+            _ = add(value)
+        }
+    }
+
+    /// Adds each of the indices not already selected, in their order.
+    public fn union(_ values: Int[:]) {
+        for value in values {
+            _ = add(value)
+        }
+    }
+
+    /// Deselects everything; `version` moves only if something was selected.
+    public fn clear() {
+        if ordered.isEmpty {
+            return
+        }
+
+        members.removeAll()
+        ordered.clear()
+        changes += 1
+    }
+
+    /// Selects every element of the mesh of the selection's kind, in index
+    /// order.
+    public fn all(_ mesh: EditMesh) {
+        clear()
+        for index in 0..<MeshSelection.total(mesh, kind: elementKind) {
+            _ = add(index)
+        }
+    }
+
+    /// Selects, in index order, every element of the mesh of the selection's
+    /// kind that was not selected, and nothing else.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for x in 0..<4 {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(x * x), 0))
+    /// }
+    /// let selection = MeshSelection()
+    /// selection.set([3, 1])
+    /// selection.invert(mesh)
+    /// assert(selection.indices == [0, 2])
+    /// ```
+    public fn invert(_ mesh: EditMesh) {
+        let was = members
+        clear()
+        for index in 0..<MeshSelection.total(mesh, kind: elementKind) {
+            if !was.contains(index) {
+                _ = add(index)
+            }
+        }
+    }
+
+    /// Changes the kind, keeping what is covered: `converted` to the new
+    /// kind, which becomes the selection. Nothing happens when the kind is
+    /// the same.
+    public fn convert(_ mesh: EditMesh, to kind: MeshElementKind) {
+        if kind == elementKind {
+            return
+        }
+
+        let taken = converted(mesh, to: kind)
+        elementKind = kind
+        set(taken)
+    }
+
+    /// Adds every element one step out, after those selected, in the order
+    /// it walks them: for a position, the far end of each edge at it; for an
+    /// edge, every edge at either end; for a face, every face across each of
+    /// its edges. Faces that share only a corner are not a step apart.
+    public fn grow(_ mesh: EditMesh) {
+        var taken: Int[>..<] = []
+        taken.append(contentsOf: ordered)
+        let edges = mesh.edges
+        match elementKind {
+            case .Vertex => {
+                for position in ordered {
+                    for edge in mesh.edges(at: position) {
+                        taken.append(edges[edge].other(position))
+                    }
+                }
+            }
+            case .Edge => {
+                for index in ordered {
+                    if index < 0 || index >= edges.count {
+                        continue
+                    }
+
+                    taken.append(contentsOf: mesh.edges(at: edges[index].a))
+                    taken.append(contentsOf: mesh.edges(at: edges[index].b))
+                }
+            }
+            case .Face => {
+                for face in ordered {
+                    if face < 0 || face >= mesh.faceCount {
+                        continue
+                    }
+
+                    let loop = mesh.corners(of: face)
+                    for corner in 0..<loop.count {
+                        let edge = mesh.edge(between: loop[corner], loop[(corner + 1) % loop.count])
+                        if edge >= 0 {
+                            taken.append(contentsOf: mesh.faces(of: edge))
+                        }
+                    }
+                }
+            }
+        }
+
+        self.union(taken)
+    }
+
+    /// Keeps only what is inside the selection, in its order: a position
+    /// whose every neighbour along an edge is selected; an edge whose every
+    /// neighbour at both ends is; a face whose every neighbour across an
+    /// edge is, and none of whose edges is open — a face on a rim always
+    /// shrinks away. Not `grow`'s inverse: growing a whole closed mesh
+    /// changes nothing, and shrinking it gives nothing back.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for x in 0..<5 {
+    ///     _ = mesh.addPosition(Vector3(F32(x), 0, 0))
+    ///     _ = mesh.addPosition(Vector3(F32(x), 1, 0))
+    /// }
+    /// for x in 0..<4 {
+    ///     _ = try! mesh.addFace([2 * x, 2 * x + 2, 2 * x + 3, 2 * x + 1])
+    /// }
+    /// let selection = MeshSelection()
+    /// selection.convert(mesh, to: MeshElementKind.Face)
+    /// selection.all(mesh)
+    /// selection.shrink(mesh)
+    /// assert(selection.isEmpty)
+    /// ```
+    public fn shrink(_ mesh: EditMesh) {
+        var kept: Int[>..<] = []
+        let edges = mesh.edges
+        match elementKind {
+            case .Vertex => {
+                for position in ordered {
+                    var inside = true
+                    for edge in mesh.edges(at: position) {
+                        inside = inside && members.contains(edges[edge].other(position))
+                    }
+
+                    if inside {
+                        kept.append(position)
+                    }
+                }
+            }
+            case .Edge => {
+                for index in ordered {
+                    if index < 0 || index >= edges.count || surrounded(mesh, edges[index].a) && surrounded(mesh, edges[index].b) {
+                        kept.append(index)
+                    }
+                }
+            }
+            case .Face => {
+                for face in ordered {
+                    if face < 0 || face >= mesh.faceCount {
+                        kept.append(face)
+                        continue
+                    }
+
+                    let loop = mesh.corners(of: face)
+                    var inside = true
+                    for corner in 0..<loop.count {
+                        let edge = mesh.edge(between: loop[corner], loop[(corner + 1) % loop.count])
+                        if edge < 0 {
+                            continue
+                        }
+
+                        let touching = mesh.faces(of: edge)
+                        for neighbour in touching {
+                            inside = inside && members.contains(neighbour)
+                        }
+
+                        // A boundary edge is an edge of the selection as
+                        // surely as an unselected neighbour is.
+                        inside = inside && touching.count > 1
+                    }
+
+                    if inside {
+                        kept.append(face)
+                    }
+                }
+            }
+        }
+
+        set(kept)
+    }
+
+    /// Changes the kind and deselects everything, without converting: for a
+    /// tool that means "start again in this mode". Nothing happens when the
+    /// kind is the same.
+    public fn setKind(_ kind: MeshElementKind) {
+        if kind == elementKind {
+            return
+        }
+
+        elementKind = kind
+        clear()
+    }
+
+    /// Drops every index the mesh has no element for, back to front, the
+    /// rest keeping their order; whether any were dropped. `version` moves
+    /// once if they were. A position move drops nothing.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// _ = mesh.addPosition(Vector3.zero)
+    /// let selection = MeshSelection()
+    /// selection.set([0, 5])
+    /// assert(selection.validate(mesh) && selection.indices == [0])
+    /// assert(!selection.validate(mesh))
+    /// ```
+    public fn validate(_ mesh: EditMesh) -> Bool {
+        let total = MeshSelection.total(mesh, kind: elementKind)
+        var dropped = false
+        var at = ordered.count - 1
+        while at >= 0 {
+            let index = ordered[at]
+            if index < 0 || index >= total {
+                _ = members.remove(index)
+                _ = ordered.remove(at: at)
+                dropped = true
+            }
+
+            at -= 1
+        }
+
+        if dropped {
+            changes += 1
+        }
+
+        return dropped
+    }
+
+    /// The positions the selection covers, each once, in selection order:
+    /// what a gizmo drags. Edges and faces the mesh does not have cover
+    /// nothing; a vertex index is taken as it is.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for x in 0..<3 {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(x * x), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2])
+    /// let selection = MeshSelection()
+    /// selection.setKind(MeshElementKind.Edge)
+    /// selection.set([mesh.edge(between: 2, 1), mesh.edge(between: 1, 0), 99])
+    /// var positions: Int[>..<] = []
+    /// selection.positions(mesh, into: &positions)
+    /// assert(positions == [1, 2, 0])
+    /// ```
+    public fn positions(_ mesh: EditMesh, into: inout Int[>..<]) {
+        into.clear()
+        var seen = Set<Int>()
+        let edges = mesh.edges
+        for index in ordered {
+            match elementKind {
+                case .Vertex => {
+                    if seen.insert(index) {
+                        into.append(index)
+                    }
+                }
+                case .Edge => {
+                    if index >= 0 && index < edges.count {
+                        if seen.insert(edges[index].a) {
+                            into.append(edges[index].a)
+                        }
+
+                        if seen.insert(edges[index].b) {
+                            into.append(edges[index].b)
+                        }
+                    }
+                }
+                case .Face => {
+                    if index >= 0 && index < mesh.faceCount {
+                        for corner in mesh.corners(of: index) {
+                            if seen.insert(corner) {
+                                into.append(corner)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The mean of the positions the selection covers, or none when it
+    /// covers none — never the origin, which is a place. A covered vertex
+    /// index the mesh has no position for is left out of the mean.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// _ = mesh.addPosition(Vector3(2, 0, 0))
+    /// _ = mesh.addPosition(Vector3(0, 4, 0))
+    /// let selection = MeshSelection()
+    /// assert(selection.centre(mesh) == none)
+    /// selection.set([0, 1])
+    /// assert(selection.centre(mesh) == Vector3(1, 2, 0))
+    /// ```
+    public fn centre(_ mesh: EditMesh) -> Vector3? {
+        var covered: Int[>..<] = []
+        positions(mesh, into: &covered)
+        var total = Vector3.zero
+        var counted = 0
+        let all = mesh.positions
+        for position in covered {
+            if position >= 0 && position < all.count {
+                total = total + all[position]
+                counted += 1
+            }
+        }
+
+        if counted == 0 {
+            return none
+        }
+
+        return total / F32(counted)
+    }
+
+    /// How many elements of a kind a mesh has: its positions, edges or
+    /// faces.
+    public static fn total(_ mesh: EditMesh, kind: MeshElementKind) -> Int {
+        return match kind {
+            case .Vertex => mesh.positionCount
+            case .Edge   => mesh.edges.count
+            case .Face   => mesh.faceCount
+        }
+    }
+
+    /// What the selection covers, as elements of another kind: to `Vertex`,
+    /// `positions`, in selection order; to `Edge`, every edge both of whose
+    /// ends are covered; to `Face`, every face all of whose corners are; the
+    /// last two in mesh index order. To the selection's own kind, its
+    /// indices.
+    ///
+    /// Conversion goes through positions, and so it has a quirk, kept from
+    /// Vixen as it is (#15): an edge selection converts to every face whose
+    /// corners it covers, even one with an edge that was not selected — two
+    /// opposite edges of a quad select the quad — and a face selection
+    /// converts to every edge between covered corners, a neighbour's
+    /// diagonal among them.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for (x, y) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2, 3])
+    /// let selection = MeshSelection()
+    /// selection.setKind(MeshElementKind.Edge)
+    /// selection.set([mesh.edge(between: 0, 1), mesh.edge(between: 2, 3)])
+    /// // Two opposite edges cover all four corners, so the quad is selected.
+    /// assert(selection.converted(mesh, to: MeshElementKind.Face) == [0])
+    /// ```
+    public fn converted(_ mesh: EditMesh, to kind: MeshElementKind) -> Int[>..] {
+        var taken: Int[>..] = []
+        if kind == elementKind {
+            taken.append(contentsOf: ordered)
+            return taken
+        }
+
+        var covered: Int[>..<] = []
+        positions(mesh, into: &covered)
+        if kind == MeshElementKind.Vertex {
+            taken.append(contentsOf: covered)
+            return taken
+        }
+
+        var inside = Set<Int>()
+        for position in covered {
+            _ = inside.insert(position)
+        }
+
+        if kind == MeshElementKind.Edge {
+            let edges = mesh.edges
+            for edge in 0..<edges.count {
+                if inside.contains(edges[edge].a) && inside.contains(edges[edge].b) {
+                    taken.append(edge)
+                }
+            }
+
+            return taken
+        }
+
+        for face in 0..<mesh.faceCount {
+            var whole = true
+            for corner in mesh.corners(of: face) {
+                whole = whole && inside.contains(corner)
+            }
+
+            if whole {
+                taken.append(face)
+            }
+        }
+
+        return taken
+    }
+
+    // Whether every edge at a position is selected.
+    private fn surrounded(_ mesh: EditMesh, _ position: Int) -> Bool {
+        for edge in mesh.edges(at: position) {
+            if !members.contains(edge) {
+                return false
+            }
+        }
+
+        return true
+    }
+}
