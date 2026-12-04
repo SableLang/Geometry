@@ -1,0 +1,766 @@
+module EditMeshTests
+
+// EditMesh (#14): the two graphs, an edge table that reports, face groups,
+// ear clipping and the weld. Ported from Vixen's EditMeshTests.cs (all but
+// the twelve-shape scale theory, which needs MeshShapes and is #16's),
+// EarClippingPredicateTests.cs and four of MeshPropertyTests.cs, each named
+// after its C# original; then the tests this port adds for what Vixen's did
+// not reach.
+
+import Geometry
+import Geometry.Testing
+import Sable.Math.Geometry
+import Sable.Collections
+import Sable.Testing
+
+fn cube(size: F32 = 1) -> EditMesh {
+    let soup = TestShapes.cubeSoup(size: size)
+    return EditMesh.fromTriangles(soup.positions, soup.indices)
+}
+
+// The total area of a triangle list, which a triangulation must keep.
+fn area(_ mesh: EditMesh, _ triangles: Int[:]) -> F32 {
+    var total: F32 = 0
+    var index = 0
+    while index + 2 < triangles.count {
+        let a = mesh.positions[triangles[index]]
+        let b = mesh.positions[triangles[index + 1]]
+        let c = mesh.positions[triangles[index + 2]]
+        total += (b - a).cross(c - a).length * 0.5
+        index += 3
+    }
+
+    return total
+}
+
+fn groups(_ mesh: EditMesh) -> Int {
+    var seen = Set<Int>()
+    for face in mesh.faces {
+        seen.insert(face.group)
+    }
+
+    return seen.count
+}
+
+// ---- The two graphs -------------------------------------------------------
+
+@test
+fn aCubesTwentyFourDrawingVerticesAreEightThingsYouCanDrag() {
+    let soup = TestShapes.cubeSoup()
+    let mesh = cube()
+    expect(soup.positions.count == 24)
+    expect(mesh.positionCount == 8)
+    expect(mesh.faceCount == 12)
+    expect(mesh.cornerCount == 36)
+    Invariants.expectSolid(mesh)
+}
+
+@test
+fn aCubeHasTheEighteenEdgesATriangulatedCubeHas() {
+    let mesh = cube()
+    expect(mesh.edges.count == 18)
+    for edge in 0..<mesh.edges.count {
+        expect(mesh.faces(of: edge).count == 2)
+    }
+}
+
+@test
+fn aCubesSixSidesAreSixGroupsHoweverManyTrianglesTheyAreMadeOf() {
+    let mesh = cube()
+    var seen: Int[>..] = []
+    for face in mesh.faces {
+        if !seen.contains(face.group) {
+            seen.append(face.group)
+        }
+    }
+
+    seen.sort()
+    expect(seen == [0, 1, 2, 3, 4, 5])
+}
+
+fn quad(_ mesh: EditMesh, _ at: Vector3) throws {
+    let a = mesh.addPosition(at)
+    let b = mesh.addPosition(at + Vector3.unitX)
+    let c = mesh.addPosition(at + Vector3.unitX + Vector3.unitY)
+    let d = mesh.addPosition(at + Vector3.unitY)
+    _ = try mesh.addFace([a, b, c, d])
+}
+
+@test
+fn twoWallsFacingTheSameWayAndTouchingNothingAreTwoGroups() throws {
+    let mesh = EditMesh()
+    try quad(mesh, Vector3.zero)
+    try quad(mesh, Vector3(0, 0, 5))
+    mesh.regroup()
+    expect(mesh.faceCount == 2)
+    expect(mesh.faces[0].group != mesh.faces[1].group)
+}
+
+// ---- The edge table -------------------------------------------------------
+
+@test
+fn aTJunctionIsReportedAndNotRefused() throws {
+    let mesh = EditMesh()
+    let a = mesh.addPosition(Vector3.zero)
+    let b = mesh.addPosition(Vector3.unitX)
+    let up = mesh.addPosition(Vector3.unitY)
+    let down = mesh.addPosition(-Vector3.unitY)
+    let out3 = mesh.addPosition(Vector3.unitZ)
+    _ = try mesh.addFace([a, b, up])
+    _ = try mesh.addFace([a, b, down])
+    _ = try mesh.addFace([a, b, out3])
+    let report = mesh.validate()
+    expect(!report.isManifold)
+    require(report.nonManifold.count == 1)
+    expect(mesh.faces(of: report.nonManifold[0]).count == 3)
+    expect((report.describe() ?? "").contains("non-manifold"))
+}
+
+@test
+fn anOpenSurfaceReportsItsRim() throws {
+    let mesh = EditMesh()
+    let a = mesh.addPosition(Vector3.zero)
+    let b = mesh.addPosition(Vector3.unitX)
+    let c = mesh.addPosition(Vector3.unitY)
+    _ = try mesh.addFace([a, b, c])
+    let report = mesh.validate()
+    expect(report.isManifold)
+    expect(!report.isClosed)
+    expect(report.boundary.count == 3)
+}
+
+@test
+fn aFaceWoundTheWrongWayRoundIsReported() throws {
+    let mesh = EditMesh()
+    let a = mesh.addPosition(Vector3.zero)
+    let b = mesh.addPosition(Vector3.unitX)
+    let c = mesh.addPosition(Vector3.unitY)
+    let d = mesh.addPosition(Vector3.unitX + Vector3.unitY)
+    _ = try mesh.addFace([a, b, c])
+    // The same way along the shared edge: two faces facing opposite ways.
+    _ = try mesh.addFace([b, c, d])
+    let report = mesh.validate()
+    expect(!report.isConsistent)
+    expect(report.reversed.count == 1)
+}
+
+@test
+fn aPositionNoFaceUsesIsCounted() {
+    let mesh = cube()
+    _ = mesh.addPosition(Vector3(9, 9, 9))
+    expect(mesh.validate().orphans == 1)
+}
+
+@test
+fn movingAPositionDoesNotDisturbTheEdgeTable() {
+    let mesh = cube()
+    let before = mesh.edges.toArray()
+    mesh.movePosition(0, to: Vector3(5, 5, 5))
+    expect(mesh.edges.toArray() == before)
+    expect(mesh.positions[0] == Vector3(5, 5, 5))
+}
+
+// ---- Construction and output ----------------------------------------------
+
+@test
+fn triangulatingATriangulatedMeshGivesBackWhatWentIn() {
+    let soup = TestShapes.cubeSoup()
+    let mesh = cube()
+    let triangles = mesh.triangulate()
+    expect(triangles.count == soup.indices.count)
+    // Not the same numbers, as the positions were welded, but the same
+    // triangles as places in space.
+    var index = 0
+    while index + 2 < triangles.count {
+        let a = mesh.positions[triangles[index]]
+        let b = mesh.positions[triangles[index + 1]]
+        let c = mesh.positions[triangles[index + 2]]
+        expect(a != b)
+        expect(b != c)
+        index += 3
+    }
+}
+
+@test
+fn aQuadTriangulatesIntoTwoTrianglesThatCoverIt() throws {
+    let mesh = EditMesh()
+    let a = mesh.addPosition(Vector3.zero)
+    let b = mesh.addPosition(Vector3.unitX)
+    let c = mesh.addPosition(Vector3.unitX + Vector3.unitY)
+    let d = mesh.addPosition(Vector3.unitY)
+    _ = try mesh.addFace([a, b, c, d])
+    let triangles = mesh.triangulate()
+    expect(triangles.count == 6)
+    var used: Int[>..] = []
+    for index in triangles {
+        if !used.contains(index) {
+            used.append(index)
+        }
+    }
+
+    used.sort()
+    expect(used == [a, b, c, d])
+    // Vixen's Assert.Equal(1f, area, 5): five decimal places.
+    expectClose(area(mesh, triangles), 1, within: 5e-6)
+}
+
+@test
+fn aConcaveFaceTriangulatesWithoutATriangleOutsideIt() throws {
+    let mesh = EditMesh()
+    // An L, whose reflex corner is the one a fan from the first corner cuts across.
+    for (x, y) in [(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)] {
+        _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    }
+
+    _ = try mesh.addFace([0, 1, 2, 3, 4, 5])
+    let triangles = mesh.triangulate()
+    expect(triangles.count == 12)
+    // The L's area is three; a fan from corner zero would cover four.
+    expectClose(area(mesh, triangles), 3, within: 5e-5)
+}
+
+// Both ways along each axis: the negative one is the case worth having, as
+// the two coordinates left after dropping an axis are anticlockwise only for
+// a normal the positive way.
+@test(arguments: [0, 1, 2])
+fn aConcaveFaceTriangulatesTheSameWhicheverAxisItFacesAlong(axis: Int) throws {
+    for sign in [F32(1), F32(-1)] {
+        let mesh = EditMesh()
+        for (x, y) in [(F32(0), F32(0)), (F32(2), F32(0)), (F32(2), F32(1)), (F32(1), F32(1)), (F32(1), F32(2)), (F32(0), F32(2))] {
+            let placed = match axis {
+                case 0 => Vector3(0, x, y)
+                case 1 => Vector3(y, 0, x)
+                case _ => Vector3(x, y, 0)
+            }
+
+            _ = mesh.addPosition(sign < 0 ? -placed : placed)
+        }
+
+        _ = try mesh.addFace(sign < 0 ? [5, 4, 3, 2, 1, 0] : [0, 1, 2, 3, 4, 5])
+        let triangles = mesh.triangulate()
+        expect(triangles.count == 12)
+        expectClose(area(mesh, triangles), 3, within: 5e-5, "axis \(axis), sign \(sign)")
+    }
+}
+
+@test
+fn aSeamWeldsAndExactEqualityWouldNotHave() {
+    let positions = [
+        Vector3.zero,
+        Vector3.unitX,
+        Vector3.unitY,
+        // The same point by other arithmetic: cos 0 against cos 2π.
+        Vector3(1e-8, 0, 0),
+        Vector3.unitX,
+        Vector3(1, 1, 0),
+    ]
+    let mesh = EditMesh.fromTriangles(positions, [0, 1, 2, 3, 4, 5])
+    expect(mesh.positionCount == 4)
+    expect(mesh.faceCount == 2)
+}
+
+@test
+fn aTriangleThatCollapsedDuringTheWeldIsDropped() {
+    let positions = [Vector3.zero, Vector3(1e-9, 0, 0), Vector3.unitY, Vector3.unitX, Vector3.unitZ]
+    let mesh = EditMesh.fromTriangles(positions, [0, 1, 2, 0, 3, 4])
+    expect(mesh.faceCount == 1)
+}
+
+@test
+fn theBoundsAreRoundThePositionsAndAnEmptyMeshHasNone() {
+    // Vixen's 'default', the box at the origin, and not BoundingBox.empty.
+    expect(EditMesh().bounds == BoundingBox(Vector3.zero, Vector3.zero))
+    let bounds = cube(size: 2).bounds
+    expect(bounds.minimum == Vector3(repeating: -1))
+    expect(bounds.maximum == Vector3(repeating: 1))
+}
+
+@test
+fn aNormalIsNewellsAndSurvivesANearlyCollinearCorner() throws {
+    let mesh = EditMesh()
+    let a = mesh.addPosition(Vector3.zero)
+    let b = mesh.addPosition(Vector3(1, 0, 0))
+    // Almost on the line from a to b, which makes the cross product of the
+    // first three corners noise.
+    let c = mesh.addPosition(Vector3(2, 1e-6, 0))
+    let d = mesh.addPosition(Vector3(2, 1, 0))
+    let e = mesh.addPosition(Vector3(0, 1, 0))
+    _ = try mesh.addFace([a, b, c, d, e])
+    expect(mesh.normal(0).nearEqual(Vector3.unitZ, tolerance: 1e-4), "normal is \(mesh.normal(0))")
+}
+
+// ---- Layers, copying and the refusals -------------------------------------
+
+@test
+fn aCornerLayerIsSizedToTheCornersAndEmptyMeansAbsent() throws {
+    let mesh = cube()
+    expect(mesh.normals.isEmpty)
+    try mesh.setNormals(Vector3[>..](repeating: Vector3.zero, count: mesh.cornerCount))
+    expect(mesh.normals.count == mesh.cornerCount)
+    expectThrows(MeshError.LayerSize(expected: 36, actual: 3)) {
+        try mesh.setTexCoords([Vector2.zero, Vector2.zero, Vector2.zero])
+    }
+}
+
+@test
+fn aLayerGrowsWithTheFacesAddedAfterIt() throws {
+    let mesh = cube()
+    try mesh.setNormals(Vector3[>..](repeating: Vector3.zero, count: mesh.cornerCount))
+    let a = mesh.addPosition(Vector3(4, 0, 0))
+    let b = mesh.addPosition(Vector3(5, 0, 0))
+    let c = mesh.addPosition(Vector3(4, 1, 0))
+    _ = try mesh.addFace([a, b, c])
+    expect(mesh.normals.count == mesh.cornerCount)
+}
+
+@test
+fn aCopySharesNothingWithWhatItWasCopiedFrom() {
+    let mesh = cube()
+    let copy = EditMesh(copying: mesh)
+    mesh.movePosition(0, to: Vector3(9, 9, 9))
+    mesh.setGroup(0, 42)
+    expect(mesh.positions[0] != copy.positions[0])
+    expect(mesh.faces[0].group != copy.faces[0].group)
+    Invariants.expectSolid(copy)
+}
+
+@test
+fn aFaceOfTwoCornersAndACornerNamingNothingAreRefusedAtTheDoor() {
+    let mesh = EditMesh()
+    _ = mesh.addPosition(Vector3.zero)
+    _ = mesh.addPosition(Vector3.unitX)
+    expectThrows(MeshError.TooFewCorners(count: 2)) { _ = try mesh.addFace([0, 1]) }
+    expectThrows(MeshError.CornerOutOfRange(index: 7)) { _ = try mesh.addFace([0, 1, 7]) }
+    expect(mesh.isEmpty && mesh.cornerCount == 0)
+}
+
+@test
+fn everyPrimitiveShapedSoupComesOutSolid() {
+    for size in [F32(0.5), 1, 4] {
+        let mesh = cube(size: size)
+        Invariants.expectSolid(mesh)
+        expect(mesh.validate().isSolid, mesh.validate().describe() ?? "solid")
+    }
+}
+
+// ---- EarClippingPredicateTests.cs -----------------------------------------
+
+// A rectangle with one edge subdivided a hair off the line: the shape a
+// boolean makes where a cut passes almost through a vertex.
+@test
+fn aNearlyCollinearNgonTriangulatesIntoItsOwnCornersAndCoversItsOwnArea() throws {
+    let mesh = EditMesh()
+    let corners = [
+        mesh.addPosition(Vector3(0, 0, 0)),
+        mesh.addPosition(Vector3(1, 0, 0)),
+        mesh.addPosition(Vector3(1, 1, 0)),
+        mesh.addPosition(Vector3(0.5, 1.0000001, 0)),
+        mesh.addPosition(Vector3(0, 1, 0)),
+    ]
+    _ = try mesh.addFace(corners)
+    let indices = mesh.triangulate()
+    expect(indices.count == 9)
+    expectAll(indices) { corners.contains($0) }
+    // The sum: overlapping triangles sum to more, a gap to less.
+    let covered = area(mesh, indices)
+    expect(covered >= 0.99 && covered <= 1.01, "area \(covered)")
+}
+
+// ---- MeshPropertyTests.cs -------------------------------------------------
+//
+// Each at Vixen's iteration count tagged nightly, and a tenth of it on a pull
+// request.
+
+fn boxComesOutSolid(cases: Int) {
+    forAll(Generators.point(-500, 500), Generators.point(0.01, 50), cases: cases) { (centre: Vector3, extent: Vector3) in
+        let soup = TestShapes.boxSoup(centre: centre, extent: extent)
+        let mesh = EditMesh.fromTriangles(soup.positions, soup.indices)
+        let report = mesh.validate()
+        // Five orders of magnitude of size: what the relative weld is for.
+        expect(report.isSolid, "\(centre) \(extent): \(report.describe() ?? "")")
+        expect(mesh.positionCount == 8)
+        expect(groups(mesh) == 6)
+    }
+}
+
+@test
+fn aBoxAtAnySizeAndAnywhereComesOutSolid() {
+    boxComesOutSolid(cases: 20)
+}
+
+@test(tags: ["nightly"])
+fn aBoxAtAnySizeAndAnywhereComesOutSolidInFull() {
+    boxComesOutSolid(cases: 200)
+}
+
+fn triangulatingAndRebuilding(cases: Int) {
+    forAll(Generators.point(-100, 100), Generators.point(0.05, 20), cases: cases) { (centre: Vector3, extent: Vector3) in
+        let soup = TestShapes.boxSoup(centre: centre, extent: extent)
+        let mesh = EditMesh.fromTriangles(soup.positions, soup.indices)
+        let again = EditMesh.fromTriangles(mesh.positions, mesh.triangulate())
+        expect(again.positionCount == mesh.positionCount)
+        expect(again.faceCount == mesh.faceCount)
+        expect(again.edges.count == mesh.edges.count)
+        expect(again.validate().isSolid, again.validate().describe() ?? "solid")
+    }
+}
+
+@test
+fn triangulatingAndRebuildingGivesBackTheSameMesh() {
+    triangulatingAndRebuilding(cases: 20)
+}
+
+@test(tags: ["nightly"])
+fn triangulatingAndRebuildingGivesBackTheSameMeshInFull() {
+    triangulatingAndRebuilding(cases: 200)
+}
+
+fn offsetAndBack(cases: Int) {
+    forAll(Generators.point(-100, 100), Generators.point(0.05, 20), Generators.point(-50, 50), cases: cases) { (centre: Vector3, extent: Vector3, offset: Vector3) in
+        let soup = TestShapes.boxSoup(centre: centre, extent: extent)
+        let mesh = EditMesh.fromTriangles(soup.positions, soup.indices)
+        let was = mesh.positions.toArray()
+        for index in 0..<mesh.positionCount {
+            mesh.movePosition(index, to: mesh.positions[index] + offset)
+        }
+
+        for index in 0..<mesh.positionCount {
+            mesh.movePosition(index, to: mesh.positions[index] - offset)
+        }
+
+        // Adding and subtracting a float is not the identity, but within what
+        // the numbers carry, and the structure is untouched.
+        let tolerance = extent.length.maximum(1) * 1e-4
+        for index in 0..<was.count {
+            expect(mesh.positions[index].nearEqual(was[index], tolerance: tolerance), "\(mesh.positions[index]) against \(was[index])")
+        }
+
+        expect(mesh.validate().isSolid, mesh.validate().describe() ?? "solid")
+    }
+}
+
+@test
+fn movingEveryPositionByAnOffsetAndBackIsTheIdentity() {
+    offsetAndBack(cases: 10)
+}
+
+@test(tags: ["nightly"])
+fn movingEveryPositionByAnOffsetAndBackIsTheIdentityInFull() {
+    offsetAndBack(cases: 100)
+}
+
+fn copyIsEqualAndIndependent(cases: Int) {
+    forAll(Generators.point(-100, 100), Generators.point(0.05, 20), cases: cases) { (centre: Vector3, extent: Vector3) in
+        let soup = TestShapes.boxSoup(centre: centre, extent: extent)
+        let mesh = EditMesh.fromTriangles(soup.positions, soup.indices)
+        let copy = EditMesh(copying: mesh)
+        expect(mesh.positions.toArray() == copy.positions.toArray())
+        expect(mesh.corners.toArray() == copy.corners.toArray())
+        expect(mesh.faces.toArray() == copy.faces.toArray())
+        mesh.movePosition(0, to: mesh.positions[0] + Vector3.one)
+        expect(mesh.positions[0] != copy.positions[0])
+    }
+}
+
+@test
+fn aCopyIsEqualToItsOriginalAndIndependentOfIt() {
+    copyIsEqualAndIndependent(cases: 10)
+}
+
+@test(tags: ["nightly"])
+fn aCopyIsEqualToItsOriginalAndIndependentOfItInFull() {
+    copyIsEqualAndIndependent(cases: 100)
+}
+
+// ---- New in the port ------------------------------------------------------
+
+@test
+fn theIncidenceQueriesAnswerEveryPositionAndNothingOutOfRange() throws {
+    let mesh = EditMesh()
+    for (x, y) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+        _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    }
+
+    _ = try mesh.addFace([0, 1, 2])
+    _ = try mesh.addFace([0, 2, 3])
+    // Edges in discovery order: face order, then corner order.
+    expect(mesh.edges.toArray() == [MeshEdge(a: 0, b: 1), MeshEdge(a: 1, b: 2), MeshEdge(a: 0, b: 2), MeshEdge(a: 2, b: 3), MeshEdge(a: 0, b: 3)])
+    expect(mesh.faces(of: 2).toArray() == [0, 1])
+    expect(mesh.edges(at: 0).toArray() == [0, 2, 4])
+    expect(mesh.edges(at: 2).toArray() == [1, 2, 3])
+    expect(mesh.faces(at: 0).toArray() == [0, 1])
+    expect(mesh.faces(at: 3).toArray() == [1])
+    expect(mesh.corners(of: 1).toArray() == [0, 2, 3])
+    expect(mesh.edge(between: 2, 0) == 2)
+    expect(mesh.edge(between: 1, 3) == -1)
+    expect(mesh.edges(at: -1).isEmpty && mesh.edges(at: 4).isEmpty)
+    expect(mesh.faces(at: -1).isEmpty && mesh.faces(at: 99).isEmpty)
+    // A position added after the table was built is out of its range until
+    // the topology changes.
+    _ = mesh.addPosition(Vector3(7, 7, 7))
+    expect(mesh.edges(at: 4).isEmpty)
+}
+
+@test
+fn aRepeatedCornerIsNoEdgeAndAFaceVisitingAPositionTwiceIsThereTwice() throws {
+    let mesh = EditMesh()
+    for (x, y) in [(0, 0), (2, 0), (1, 1), (2, 2), (0, 2)] {
+        _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    }
+
+    // 0 → 1 → 1 → 2: the step from 1 to 1 is no edge.
+    _ = try mesh.addFace([0, 1, 1, 2])
+    expect(mesh.edges.count == 3)
+    // A bow round 2 and back: it visits 2 twice.
+    _ = try mesh.addFace([2, 3, 4, 2, 0])
+    expect(mesh.faces(at: 2).toArray() == [0, 1, 1])
+    Invariants.expectSound(mesh)
+    expect(mesh.triangulate().count == 3 * (2 + 3))
+}
+
+@test
+fn clearingEmptiesTheFacesAndTheLayersAndKeepsThePositionsWhenAsked() throws {
+    let mesh = cube()
+    try mesh.setNormals(Vector3[>..](repeating: Vector3.unitY, count: mesh.cornerCount))
+    try mesh.setTexCoords(Vector2[>..](repeating: Vector2.one, count: mesh.cornerCount))
+    mesh.setGroup(0, 3)
+    mesh.clear(keepPositions: true)
+    expect(mesh.isEmpty && mesh.cornerCount == 0 && mesh.edges.isEmpty)
+    expect(mesh.normals.isEmpty && mesh.texCoords.isEmpty)
+    expect(mesh.positionCount == 8)
+    expect(mesh.groupSource == MeshGroupSource.Assigned)
+    expect(mesh.validate().orphans == 8)
+    mesh.clear()
+    expect(mesh.positionCount == 0)
+}
+
+@test
+fn bothLayersArePaddedAndTheirValuesKept() throws {
+    let mesh = EditMesh()
+    for (x, y) in [(0, 0), (1, 0), (0, 1)] {
+        _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    }
+
+    _ = try mesh.addFace([0, 1, 2])
+    try mesh.setNormals([Vector3.unitZ, Vector3.unitZ, Vector3.unitZ])
+    try mesh.setTexCoords([Vector2(0, 0), Vector2(1, 0), Vector2(0, 1)])
+    _ = try mesh.addFace([2, 1, 0], group: 4, smoothing: 2)
+    expect(mesh.normals.toArray() == [Vector3.unitZ, Vector3.unitZ, Vector3.unitZ, Vector3.zero, Vector3.zero, Vector3.zero])
+    expect(mesh.texCoords.toArray() == [Vector2(0, 0), Vector2(1, 0), Vector2(0, 1), Vector2.zero, Vector2.zero, Vector2.zero])
+    expect(mesh.faces[1] == MeshFace(start: 3, count: 3, group: 4, smoothing: 2))
+    expectThrows(MeshError.LayerSize(expected: 6, actual: 0)) { try mesh.setNormals([]) }
+}
+
+@test
+fn settingASmoothingGroupChangesNothingElse() {
+    let mesh = cube()
+    let edges = mesh.edges.toArray()
+    mesh.setSmoothing(3, 5)
+    expect(mesh.faces[3].smoothing == 5)
+    expect(mesh.groupSource == MeshGroupSource.Coplanarity)
+    expect(mesh.edges.toArray() == edges)
+}
+
+@test
+fn everyPairOfCoplanarFacesOnANonManifoldEdgeIsJoined() throws {
+    let mesh = EditMesh()
+    for (x, y, z) in [(0, 0, 0), (1, 0, 0), (0, 1, 0), (0, -1, 0), (0, 0, 1)] {
+        _ = mesh.addPosition(Vector3(F32(x), F32(y), F32(z)))
+    }
+
+    // Three faces on the edge 0-1: two of them in the plane z = 0, facing
+    // the same way, and one standing up from it.
+    _ = try mesh.addFace([0, 1, 2])
+    _ = try mesh.addFace([0, 1, 4])
+    _ = try mesh.addFace([1, 0, 3])
+    mesh.regroup()
+    expect(mesh.faces[0].group == 0 && mesh.faces[1].group == 1 && mesh.faces[2].group == 0)
+}
+
+@test
+fn aZeroToleranceWeldsExactlyAndCountsBothZerosAlike() {
+    let positions = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(-0.0, 0, 0), Vector3(1e-7, 0, 0), Vector3(0, 1, 0)]
+    let mesh = EditMesh.fromTriangles(positions, [0, 1, 2, 3, 4, 5], weld: 0)
+    expect(mesh.positionCount == 4)
+    expect(mesh.corners.toArray() == [0, 1, 2, 0, 3, 2])
+    // One point many times: the bounds have no diagonal, so exactly too.
+    let point = EditMesh.fromTriangles([Vector3.one, Vector3.one, Vector3.one], [0, 1, 2])
+    expect(point.positionCount == 1 && point.faceCount == 0)
+    // Nothing at all.
+    expect(EditMesh.fromTriangles([], []).isEmpty)
+}
+
+@test
+fn aWeldJoinsTheFirstPositionWithinReachAndKeepsItWhereItWas() {
+    // A diagonal of 10, so a reach of 1e-3: 1 joins 0 without moving it,
+    // and 2, within reach of where 0 is, joins it too.
+    let positions = [Vector3(0, 0, 0), Vector3(0.0008, 0, 0), Vector3(0.0004, 0, 0), Vector3(10, 0, 0), Vector3(0, 0, 0), Vector3(0, 0, 0)]
+    let mesh = EditMesh.fromTriangles(positions, [0, 1, 3, 2, 3, 4, 5], weld: 1e-4)
+    expect(mesh.positions.toArray() == [Vector3(0, 0, 0), Vector3(10, 0, 0)])
+    // Both triangles collapsed, and the trailing partial one is ignored.
+    expect(mesh.faceCount == 0)
+}
+
+@test
+fn aSoupThatIsNotANumberOrOutOfRangeWeldsWithoutTrapping() {
+    let huge = F32.greatestFiniteMagnitude
+    let positions = [Vector3(-huge, 0, 0), Vector3(huge, 0, 0), Vector3(0, huge, 0), Vector3(F32.nan, 0, 0), Vector3(F32.infinity, 1, 0), Vector3(0, 0, 1)]
+    let mesh = EditMesh.fromTriangles(positions, [0, 1, 2, 3, 4, 5])
+    Invariants.expectSound(mesh)
+    _ = mesh.validate()
+    _ = mesh.triangulate()
+}
+
+@test
+fn aTinyFaceStillHasItsNormalAndAFaceWithNoAreaHasNone() throws {
+    let mesh = EditMesh()
+    for (x, y) in [(0, 0), (1, 0), (0, 1)] {
+        _ = mesh.addPosition(Vector3(F32(x) * 1e-5, F32(y) * 1e-5, 0))
+    }
+
+    _ = try mesh.addFace([0, 1, 2])
+    // Its Newell sum is 1e-10 long, below what normalized() gives up on.
+    expect(mesh.normal(0) == Vector3.unitZ)
+    _ = try mesh.addFace([0, 0, 1])
+    expect(mesh.normal(1) == Vector3.zero)
+    expect(mesh.area(1) == 0)
+    expect(mesh.validate().degenerate == [1])
+}
+
+@test
+fn aFaceWithNoAreaIsFannedFromItsFirstCorner() throws {
+    let mesh = EditMesh()
+    for x in 0..<5 {
+        _ = mesh.addPosition(Vector3(F32(x), 0, 0))
+    }
+
+    _ = try mesh.addFace([0, 1, 2, 3, 4])
+    expect(mesh.triangulate() == [0, 1, 2, 0, 2, 3, 0, 3, 4])
+}
+
+@test
+fn aBowTieIsFannedAndKeepsItsCount() throws {
+    let mesh = EditMesh()
+    // A figure of eight whose lobes differ in size, so the Newell sum is not
+    // zero and the loop has corners that turn both ways.
+    for (x, y) in [(0, 0), (4, 4), (4, 0), (0, 4), (1, 3), (-3, -3), (-3, 0)] {
+        _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    }
+
+    _ = try mesh.addFace([0, 1, 2, 3, 4, 5, 6])
+    expect(mesh.triangulate().count == 15)
+}
+
+@test
+fn trianglesAndFacesOfManyCornersTriangulateInFaceOrder() throws {
+    let mesh = cube()
+    let first = mesh.triangulate()
+    let a = mesh.addPosition(Vector3(5, 0, 0))
+    let b = mesh.addPosition(Vector3(6, 0, 0))
+    let c = mesh.addPosition(Vector3(6, 1, 0))
+    let d = mesh.addPosition(Vector3(5, 1, 0))
+    _ = try mesh.addFace([a, b, c, d])
+    let all = mesh.triangulate()
+    expect(all.count == first.count + 6)
+    expect(all[0..<first.count].toArray() == first.toArray())
+}
+
+@test
+fn aLoopWithNoEarIsFannedFromItsFirstCorner() throws {
+    let mesh = EditMesh()
+    // Its area is not zero, yet every corner that turns the right way has
+    // another corner inside it or on its edges.
+    for (x, y) in [(1, 4), (0, 2), (0, 0), (0, 4), (0, 3)] {
+        _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    }
+
+    _ = try mesh.addFace([0, 1, 2, 3, 4])
+    expect(mesh.triangulate() == [0, 1, 2, 0, 2, 3, 0, 3, 4])
+}
+
+@test
+fn aNegativeCornerIsRefusedToo() {
+    let mesh = EditMesh()
+    _ = mesh.addPosition(Vector3.zero)
+    expectThrows(MeshError.CornerOutOfRange(index: -1)) { _ = try mesh.addFace([0, 0, -1]) }
+}
+
+@test
+fn aCellPastWhatAnI64HoldsIsSaturatedAndStillWeldsByDistance() {
+    // A reach of 2e-30: every cell is past ±2^63 and saturates into one of
+    // two, where the distance alone decides, and nothing within reach of
+    // anything else is welded.
+    let positions = [Vector3(-1, -1, -1), Vector3(1, 1, 1), Vector3(-1, 1, 1), Vector3(1, -1, -1), Vector3(1, 1, -1), Vector3(-1, -1, 1)]
+    let mesh = EditMesh.fromTriangles(positions, [0, 1, 2, 3, 4, 5], weld: 1e-30)
+    expect(mesh.positionCount == 6 && mesh.faceCount == 2)
+    // An infinite coordinate makes the reach infinite, and its cell is ∞/∞,
+    // not a number: it is the cell at zero, and everything welds into one.
+    let endless = EditMesh.fromTriangles([Vector3(F32.infinity, 0, 0), Vector3(0, 0, 0), Vector3(0, 1, 0)], [0, 1, 2])
+    expect(endless.positionCount == 1 && endless.faceCount == 0)
+}
+
+@test
+fn aTriangleNamingNoPositionIsDroppedWhereVixenThrew() {
+    // Vixen's FromTriangles throws IndexOutOfRangeException here; input is
+    // untrusted, so the port drops the triangle and keeps its positions.
+    let positions = [Vector3.zero, Vector3.unitX, Vector3.unitY, Vector3.unitZ]
+    let mesh = EditMesh.fromTriangles(positions, [0, 1, 2, 0, 1, 9, -1, 2, 3, 1, 2, 3])
+    expect(mesh.corners.toArray() == [0, 1, 2, 1, 2, 3])
+    expect(mesh.positionCount == 4)
+}
+
+@test
+fn anNGonThatIsNotANumberTriangulatesWithoutTrapping() throws {
+    let mesh = EditMesh()
+    for position in [Vector3.zero, Vector3.unitX, Vector3(F32.nan, 1, 0), Vector3.unitY, Vector3(-1, 0.5, 0)] {
+        _ = mesh.addPosition(position)
+    }
+
+    _ = try mesh.addFace([0, 1, 2, 3, 4])
+    expect(mesh.triangulate().count == 9)
+    _ = mesh.normal(0)
+    _ = mesh.validate()
+    mesh.regroup()
+}
+
+// The indices themselves, at a thousandth and a thousandfold: neither a power
+// of two, so every coordinate is re-rounded, as a unit conversion does. The
+// twelve shapes of Vixen's theory (EditMeshTests.cs:364) are #16's, and the
+// oracle soups #12's; these are the n-gons this file has.
+@test(arguments: [0, 1, 2])
+fn anNGonTriangulatesToTheSameIndicesWhateverUnitsItWasAuthoredIn(kind: Int) throws {
+    let outline: (F32, F32)[>..] = match kind {
+        // The L.
+        case 0 => [(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)]
+        // A flight of steps, whose noses are collinear by construction.
+        case 1 => [(0, 0), (4, 0), (4, 4), (3, 4), (3, 3), (2, 3), (2, 2), (1, 2), (1, 1), (0, 1)]
+        // The rectangle with an edge split a hair off the line.
+        case _ => [(0, 0), (1, 0), (1, 1), (0.5, 1.0000001), (0, 1)]
+    }
+
+    let mesh = EditMesh()
+    var loop: Int[>..] = []
+    for (x, y) in outline {
+        // Tilted out of every axis plane, so no coordinate is exact — but for
+        // the L. Its corner (1, 1) lies on the diagonal from (0, 2) to (2, 0),
+        // and tilted it lies there only to within a rounding, on one side at
+        // one scale and on it at another; the ear test counts a corner on a
+        // diagonal as inside, and only the turn test has a margin, so the
+        // first ear moves. That is Vixen's algorithm as it is, ported as it
+        // is (#14): its scale invariance holds where no corner is within a
+        // rounding of another's diagonal, as on its twelve shapes.
+        let placed = kind == 0 ? Vector3(x, y, 0) : Vector3(x * 0.7 + y * 0.1, y * 0.9 - x * 0.2, x * 0.3 + y * 0.4)
+        loop.append(mesh.addPosition(placed))
+    }
+
+    _ = try mesh.addFace(loop)
+    let reference = mesh.triangulate()
+    for scale in [F32(1e-3), 1, 1e3] {
+        let scaled = EditMesh(copying: mesh)
+        for index in 0..<scaled.positionCount {
+            scaled.movePosition(index, to: scaled.positions[index] * scale)
+        }
+
+        expect(scaled.triangulate() == reference, "at \(scale)")
+    }
+}

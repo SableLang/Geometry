@@ -1,0 +1,965 @@
+module Geometry
+
+import Sable.Math.Geometry
+
+/// An editable mesh: n-gon faces over shared positions, with an edge table
+/// beside them.
+///
+/// An indexed face set — faces as loops of corners, corners naming shared
+/// positions — and deliberately not a half-edge structure, which cannot hold
+/// a non-manifold edge: blockout geometry has them all the time (a wall
+/// meeting a floor in a T, a boolean's result, a stray internal face). A bad
+/// mesh is reported by `validate`, not refused.
+///
+/// The position graph and the shading graph are kept apart. A cube's corner
+/// is one position and three corners: welding, snapping and edge loops run
+/// on positions; normals and texture coordinates run per corner, in the two
+/// optional layers `normals` and `texCoords`, each empty or one per corner.
+/// Each face carries a `group` (what a tool selects, what a material is
+/// assigned to) and a `smoothing` group (`MeshFace`), and `groupSource` says
+/// what the groups mean.
+///
+/// The edge table and the incidence tables are rebuilt on first use after a
+/// topology change; moving a position is not one. An `EditMesh` rebuilds on
+/// read, so it is not shared across threads and is not `Sendable`.
+///
+/// Ported from Vixen's `EditMesh` (`EditMesh.cs:140`).
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// let a = mesh.addPosition(Vector3(0, 0, 0))
+/// let b = mesh.addPosition(Vector3(1, 0, 0))
+/// let c = mesh.addPosition(Vector3(1, 1, 0))
+/// let d = mesh.addPosition(Vector3(0, 1, 0))
+/// _ = try! mesh.addFace([a, b, c, d])
+/// assert(mesh.edges.count == 4 && mesh.triangulate().count == 6)
+/// assert(mesh.validate().describe() == "4 boundary edge(s)")
+/// ```
+public final class EditMesh {
+    /// How near two positions must be to count as one when a mesh is built
+    /// from triangles, as a fraction of the diagonal of their bounds. For
+    /// floating-point noise — a generator's seam, `cos 0` against `cos 2π` —
+    /// rather than for cleaning up geometry.
+    public static let defaultWeldTolerance: F32 = 1e-4
+
+    /// How nearly parallel two faces must be to be grouped together: the dot
+    /// product of their unit normals, the cosine of about half a degree.
+    public static let defaultCoplanarTolerance: F32 = 0.99996
+
+    // How far from collinear three corners must be before ear clipping
+    // believes the way they turn: thirty-two times the unit roundoff of F32,
+    // as a fraction of the same expression's permanent (turnsBeyondRounding).
+    private static let cornerMargin: F64 = 32.0 * 5.9604644775390625e-8
+
+    private var positionList: Vector3[>..<] = []
+    private var cornerList: Int[>..<] = []
+    private var faceList: MeshFace[>..<] = []
+    private var normalList: Vector3[>..<] = []
+    private var texCoordList: Vector2[>..<] = []
+
+    // The derived tables, rebuilt by 'rebuild' when 'topology' is set: the
+    // edges in discovery order, each one's faces as a run of 'edgeFaces'
+    // from 'edgeStarts', and the runs the other way, by position, filled by
+    // a counting sort.
+    private var edgeList: MeshEdge[>..<] = []
+    private var edgeIndex: [MeshEdge: Int] = [:]
+    private var edgeFaces: Int[>..<] = []
+    private var edgeStarts: Int[>..<] = []
+    private var positionEdges: Int[>..<] = []
+    private var positionEdgeStarts: Int[>..<] = []
+    private var positionFaces: Int[>..<] = []
+    private var positionFaceStarts: Int[>..<] = []
+    private var topology = true
+
+    /// Where the face groups came from. `regroup`, and so `fromTriangles`,
+    /// sets it to `Coplanarity`; `setGroup` sets it to `Assigned`. Settable,
+    /// for a mesh built face by face by something that knows the answer.
+    public var groupSource: MeshGroupSource = MeshGroupSource.Coplanarity
+
+    /// An empty mesh.
+    public init() { }
+
+    /// A deep copy of another mesh, sharing nothing with it, its
+    /// `groupSource` too: what an undo entry holds for a topology change.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// _ = mesh.addPosition(Vector3.one)
+    /// let copy = EditMesh(copying: mesh)
+    /// mesh.movePosition(0, to: Vector3.zero)
+    /// assert(copy.positions[0] == Vector3.one)
+    /// ```
+    public init(copying other: EditMesh) {
+        positionList = other.positionList
+        cornerList = other.cornerList
+        faceList = other.faceList
+        normalList = other.normalList
+        texCoordList = other.texCoordList
+        groupSource = other.groupSource
+    }
+
+    /// The shared positions: the graph a snap, a weld and a drag run on.
+    public var positions: Vector3[:] => positionList
+
+    /// Every face's corners, in face order: a position index per corner.
+    public var corners: Int[:] => cornerList
+
+    /// The faces, in increasing `start` order.
+    public var faces: MeshFace[:] => faceList
+
+    /// Per-corner normals, or empty when the mesh carries none. Empty means
+    /// absent: a layer of zeroes is a mesh whose normals are wrong, an empty
+    /// one is a mesh whose normals have not been computed.
+    public var normals: Vector3[:] => normalList
+
+    /// Per-corner texture coordinates, or empty when the mesh carries none.
+    public var texCoords: Vector2[:] => texCoordList
+
+    /// How many shared positions there are.
+    public var positionCount: Int => positionList.count
+
+    /// How many corners there are, over every face.
+    public var cornerCount: Int => cornerList.count
+
+    /// How many faces there are.
+    public var faceCount: Int => faceList.count
+
+    /// Whether there is no face. There may still be positions.
+    public var isEmpty: Bool => faceList.isEmpty
+
+    /// The edges, each once, in the order the faces and their corners first
+    /// walk them. An edge of a face that visits a position twice in a row is
+    /// no edge.
+    public var edges: MeshEdge[:] {
+        get {
+            rebuild()
+            return edgeList
+        }
+    }
+
+    /// The box round every position, used or not. An empty mesh gives the
+    /// box at the origin, `BoundingBox(.zero, .zero)`, as Vixen's `default`
+    /// does — not `BoundingBox.empty`.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// assert(mesh.bounds == BoundingBox(Vector3.zero, Vector3.zero))
+    /// _ = mesh.addPosition(Vector3(1, 2, 3))
+    /// _ = mesh.addPosition(Vector3(-1, 0, 5))
+    /// assert(mesh.bounds == BoundingBox(Vector3(-1, 0, 3), Vector3(1, 2, 5)))
+    /// ```
+    public var bounds: BoundingBox {
+        get {
+            if positionList.isEmpty {
+                return BoundingBox(Vector3.zero, Vector3.zero)
+            }
+
+            var low = positionList[0]
+            var high = positionList[0]
+            for position in positionList {
+                low = low.min(position)
+                high = high.max(position)
+            }
+
+            return BoundingBox(low, high)
+        }
+    }
+
+    /// The faces an edge belongs to, in face order: one for a boundary, two
+    /// for a manifold edge, more for a non-manifold one. A face that walks
+    /// the edge twice is in it twice. Traps for an edge that is not one.
+    public fn faces(of edge: Int) -> Int[:] {
+        rebuild()
+        let end = edge + 1 < edgeStarts.count ? edgeStarts[edge + 1] : edgeFaces.count
+        return edgeFaces[edgeStarts[edge]..<end]
+    }
+
+    /// The edge between two positions, either way round, as its index in
+    /// `edges`; -1 when no face joins them.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for x in 0..<3 {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(x * x), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2])
+    /// assert(mesh.edge(between: 2, 1) == mesh.edge(between: 1, 2))
+    /// assert(mesh.edge(between: 0, 0) == -1)
+    /// ```
+    public fn edge(between a: Int, _ b: Int) -> Int {
+        rebuild()
+        let key = a < b ? MeshEdge(a: a, b: b) : MeshEdge(a: b, b: a)
+        return edgeIndex[key] ?? -1
+    }
+
+    /// The edges that meet at a position: as many as its valence, which is
+    /// what an edge loop stops on. Empty for a position that is not one.
+    public fn edges(at position: Int) -> Int[:] {
+        rebuild()
+        return EditMesh.run(positionEdges, positionEdgeStarts, position)
+    }
+
+    /// The faces that meet at a position, one per corner of each at it, so a
+    /// face that visits it twice is there twice. Empty for a position that
+    /// is not one.
+    public fn faces(at position: Int) -> Int[:] {
+        rebuild()
+        return EditMesh.run(positionFaces, positionFaceStarts, position)
+    }
+
+    /// The positions a face runs through, in winding order. Traps for a face
+    /// that is not one.
+    public fn corners(of face: Int) -> Int[:] {
+        let entry = faceList[face]
+        return cornerList[entry.start..<entry.start + entry.count]
+    }
+
+    /// Adds a shared position, and gives its index. Not a topology change.
+    public fn addPosition(_ position: Vector3) -> Int {
+        positionList.append(position)
+        return positionList.count - 1
+    }
+
+    /// Adds a face over positions already in the mesh, its corners in
+    /// winding order, and gives its index. A corner may repeat. A layer the
+    /// mesh carries gets zeroes for the new corners.
+    ///
+    /// Throws `MeshError.TooFewCorners` for fewer than three corners and
+    /// `MeshError.CornerOutOfRange` for a corner naming no position, and then
+    /// changes nothing: neither is something anybody meant, and both would
+    /// fail further along in an operation that did not make them.
+    public fn addFace(_ loop: Int[:], group: Int = 0, smoothing: Int = 0) throws(MeshError) -> Int {
+        if loop.count < 3 {
+            throw MeshError.TooFewCorners(count: loop.count)
+        }
+
+        for index in loop {
+            if index < 0 || index >= positionList.count {
+                throw MeshError.CornerOutOfRange(index: index)
+            }
+        }
+
+        faceList.append(MeshFace(start: cornerList.count, count: loop.count, group: group, smoothing: smoothing))
+        cornerList.append(contentsOf: loop)
+        if !normalList.isEmpty {
+            normalList.append(repeating: Vector3.zero, count: loop.count)
+        }
+
+        if !texCoordList.isEmpty {
+            texCoordList.append(repeating: Vector2.zero, count: loop.count)
+        }
+
+        topology = true
+        return faceList.count - 1
+    }
+
+    /// Empties the faces, the corners and both layers, and the positions
+    /// too unless `keepPositions`. Keeping them is what every operation that
+    /// rebuilds the faces does, so that a position index a selection or a
+    /// drag holds still means the same thing. `groupSource` is left as it is.
+    public fn clear(keepPositions: Bool = false) {
+        faceList.clear()
+        cornerList.clear()
+        normalList.clear()
+        texCoordList.clear()
+        if !keepPositions {
+            positionList.clear()
+        }
+
+        topology = true
+    }
+
+    /// Moves a shared position. Not a topology change, so the edge table
+    /// survives it: a drag does not rebuild the table every frame.
+    public fn movePosition(_ index: Int, to position: Vector3) {
+        positionList[index] = position
+    }
+
+    /// Puts a face in a group, and the mesh's groups become `Assigned`: the
+    /// statement a coplanarity guess is not making.
+    public fn setGroup(_ face: Int, _ group: Int) {
+        faceList[face].group = group
+        groupSource = MeshGroupSource.Assigned
+    }
+
+    /// Puts a face in a smoothing group, zero for hard edges all round it.
+    /// Changes nothing else.
+    public fn setSmoothing(_ face: Int, _ smoothing: Int) {
+        faceList[face].smoothing = smoothing
+    }
+
+    /// Replaces the per-corner normals, one per corner; an empty slice
+    /// removes the layer only when the mesh has no corners. Throws
+    /// `MeshError.LayerSize`, and changes nothing, for another count.
+    public fn setNormals(_ values: Vector3[:]) throws(MeshError) {
+        if values.count != cornerList.count {
+            throw MeshError.LayerSize(expected: cornerList.count, actual: values.count)
+        }
+
+        normalList.clear()
+        normalList.append(contentsOf: values)
+    }
+
+    /// Replaces the per-corner texture coordinates, as `setNormals` does the normals.
+    public fn setTexCoords(_ values: Vector2[:]) throws(MeshError) {
+        if values.count != cornerList.count {
+            throw MeshError.LayerSize(expected: cornerList.count, actual: values.count)
+        }
+
+        texCoordList.clear()
+        texCoordList.append(contentsOf: values)
+    }
+
+    /// The faces as triangles: three position indices each, a face's
+    /// `count − 2` triangles after the previous face's, and nothing for a
+    /// face of fewer than three corners.
+    ///
+    /// A triangle is copied as it is. An n-gon is ear-clipped in the plane
+    /// left by dropping the axis its Newell normal is longest along, its two
+    /// other coordinates copied rather than computed, so that rescaling
+    /// rounds nothing more; every orientation is `orient2D`'s, exact. A
+    /// corner that turns by no more than rounding is clipped only when no
+    /// other will do, so collinear corners triangulate alike at any scale. A
+    /// corner within a rounding of another's diagonal has no such margin: it
+    /// may be on the diagonal at one scale and beside it at another, and the
+    /// indices then differ between the two. A face with no area, or one no corner of which is an
+    /// ear (a self-intersecting loop), is fanned from its first corner: the
+    /// count is the same whatever route a face takes.
+    ///
+    /// ```sable
+    /// // An L, whose notch a fan from the first corner would cut across.
+    /// let mesh = EditMesh()
+    /// for (x, y) in [(0, 0), (2, 0), (2, 1), (1, 1), (1, 2), (0, 2)] {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2, 3, 4, 5])
+    /// assert(mesh.triangulate() == [0, 1, 2, 0, 2, 3, 5, 0, 3, 3, 4, 5])
+    /// ```
+    public fn triangulate() -> Int[>..] {
+        var total = 0
+        for face in faceList {
+            total += (face.count - 2).max(0)
+        }
+
+        var into = Int[>..](repeating: 0, count: total * 3)
+        var at = 0
+        for face in 0..<faceList.count {
+            triangulate(face, into: &into, at: &at)
+        }
+
+        return into
+    }
+
+    // Ear-clips one face into the run of triangles it owns.
+    private fn triangulate(_ face: Int, into: inout Int[>..], at: inout Int) {
+        let entry = faceList[face]
+        if entry.count < 3 {
+            return
+        }
+
+        if entry.count == 3 {
+            into[at] = cornerList[entry.start]
+            into[at + 1] = cornerList[entry.start + 1]
+            into[at + 2] = cornerList[entry.start + 2]
+            at += 3
+            return
+        }
+
+        // Only the identity and the sign of the sum's largest component are
+        // read, and both survive a scaling that 'normal' would not.
+        let newell = newellSum(face)
+        let absX = newell.x.abs()
+        let absY = newell.y.abs()
+        let absZ = newell.z.abs()
+        if absX == 0 && absY == 0 && absZ == 0 {
+            fan(entry, into: &into, at: &at)
+            return
+        }
+
+        // The pairs kept are the cyclic ones, (y, z), (z, x), (x, y), so a
+        // normal along the dropped axis leaves the loop anticlockwise; one
+        // against it is put back by swapping the two.
+        let axis = absX >= absY && absX >= absZ ? 0 : absY >= absZ ? 1 : 2
+        let flip = newell[axis] < 0
+        var loop: Int[>..<] = []
+        var flat: (F64, F64)[>..<] = []
+        for corner in 0..<entry.count {
+            let index = cornerList[entry.start + corner]
+            loop.append(index)
+            flat.append(EditMesh.flatten(positionList[index], axis: axis, flip: flip))
+        }
+
+        let written = at
+        // Each pass clips an ear, shortening the loop, or falls back and
+        // returns: it ends with no counter to guard it.
+        while loop.count > 3 {
+            // The first sweep asks for a corner that turns by more than the
+            // coordinates can round by, so that a staircase's collinear noses
+            // triangulate alike in metres and millimetres; only a loop that
+            // has none settles for one that merely turns.
+            var corner = EditMesh.findEar(flat, certain: true)
+            if corner < 0 {
+                corner = EditMesh.findEar(flat, certain: false)
+            }
+
+            if corner < 0 {
+                // A self-intersecting loop: the fan is wrong, but predictably,
+                // and keeps the count.
+                at = written
+                fan(entry, into: &into, at: &at)
+                return
+            }
+
+            into[at] = loop[(corner + loop.count - 1) % loop.count]
+            into[at + 1] = loop[corner]
+            into[at + 2] = loop[(corner + 1) % loop.count]
+            at += 3
+            _ = loop.remove(at: corner)
+            _ = flat.remove(at: corner)
+        }
+
+        into[at] = loop[0]
+        into[at + 1] = loop[1]
+        into[at + 2] = loop[2]
+        at += 3
+    }
+
+    // The fan from a face's first corner: what a face nothing else resolves falls back to.
+    private fn fan(_ entry: MeshFace, into: inout Int[>..], at: inout Int) {
+        for corner in 1..<entry.count - 1 {
+            into[at] = cornerList[entry.start]
+            into[at + 1] = cornerList[entry.start + corner]
+            into[at + 2] = cornerList[entry.start + corner + 1]
+            at += 3
+        }
+    }
+
+    // Two of a position's coordinates, the axis dropped, each widened to F64
+    // exactly: nothing is computed, so nothing rounds.
+    private static fn flatten(_ position: Vector3, axis: Int, flip: Bool) -> (F64, F64) {
+        let (u, v) = match axis {
+            case 0 => (position.y, position.z)
+            case 1 => (position.z, position.x)
+            case _ => (position.x, position.y)
+        }
+
+        return flip ? (F64(v), F64(u)) : (F64(u), F64(v))
+    }
+
+    // The first corner of a flattened loop, in loop order, that is an ear, or -1.
+    private static fn findEar(_ flat: (F64, F64)[:], certain: Bool) -> Int {
+        for corner in 0..<flat.count {
+            let previous = (corner + flat.count - 1) % flat.count
+            let next = (corner + 1) % flat.count
+            if isEar(flat, previous, corner, next, certain: certain) {
+                return corner
+            }
+        }
+
+        return -1
+    }
+
+    // Whether a corner is an ear: it turns anticlockwise (beyond rounding,
+    // when certain), and no other corner of the loop is inside it or on its
+    // edges. Every sign is orient2D's, exact, as each is compared with zero.
+    private static fn isEar(_ flat: (F64, F64)[:], _ previous: Int, _ corner: Int, _ next: Int, certain: Bool) -> Bool {
+        let a = flat[previous]
+        let b = flat[corner]
+        let c = flat[next]
+        if orient2D(a, b, c) <= 0 {
+            return false
+        }
+
+        if certain && !turnsBeyondRounding(a, b, c) {
+            return false
+        }
+
+        for index in 0..<flat.count {
+            if index == previous || index == corner || index == next {
+                continue
+            }
+
+            let point = flat[index]
+            if orient2D(a, b, point) >= 0 && orient2D(b, c, point) >= 0 && orient2D(c, a, point) >= 0 {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // Whether (a, b, c) turns by more than the last bits of its coordinates
+    // could account for: the determinant against the permanent of the same
+    // expression. Both are of the same degree, so the ratio survives any
+    // rescaling that does not overflow.
+    private static fn turnsBeyondRounding(_ a: (F64, F64), _ b: (F64, F64), _ c: (F64, F64)) -> Bool {
+        let left = (a.0 - c.0) * (b.1 - c.1)
+        let right = (a.1 - c.1) * (b.0 - c.0)
+        return (left - right).abs() > cornerMargin * (left.abs() + right.abs())
+    }
+
+    /// A mesh made from a triangle soup: its positions welded, the triangles
+    /// added in order, and its faces regrouped.
+    ///
+    /// Two positions are welded when they are within `weld` times the
+    /// diagonal of the soup's bounds. The search is greedy, in input order:
+    /// each position joins the first earlier kept one within reach, found in
+    /// a grid of cells that size, and a kept position is where the first of
+    /// its points was. A `weld` of zero or less, or a soup of one point,
+    /// welds exactly equal positions only (`+0` and `−0` alike). A NaN
+    /// coordinate anywhere makes the weld exact, and whether NaN positions
+    /// are kept apart is unspecified; an infinite one makes the reach
+    /// infinite, so every finite position welds into the first.
+    ///
+    /// A triangle whose corners collapsed onto each other is dropped, and so
+    /// is one with an index that names no position, where Vixen threw; a
+    /// trailing partial triangle is ignored. Positions only a dropped
+    /// triangle named stay, as orphans. The faces are then grouped by
+    /// `regroup(coplanar:)`, so `groupSource` is `Coplanarity`.
+    ///
+    /// ```sable
+    /// // Two triangles of a square, as a renderer's soup: six corners, four positions.
+    /// let soup = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 1, 0), Vector3(0, 0, 0), Vector3(1, 1, 0), Vector3(0, 1, 0)]
+    /// let mesh = EditMesh.fromTriangles(soup, [0, 1, 2, 3, 4, 5])
+    /// assert(mesh.positionCount == 4 && mesh.faceCount == 2)
+    /// assert(mesh.faces[0].group == mesh.faces[1].group)
+    /// ```
+    public static fn fromTriangles(_ positions: Vector3[:], _ indices: Int[:], weld: F32 = defaultWeldTolerance, coplanar: F32 = defaultCoplanarTolerance) -> EditMesh {
+        let mesh = EditMesh()
+        let remap = EditMesh.weld(positions, tolerance: weld, into: &mesh.positionList)
+        var index = 0
+        while index + 2 < indices.count {
+            let i = indices[index]
+            let j = indices[index + 1]
+            let k = indices[index + 2]
+            index += 3
+            if i < 0 || i >= remap.count || j < 0 || j >= remap.count || k < 0 || k >= remap.count {
+                continue
+            }
+
+            let a = remap[i]
+            let b = remap[j]
+            let c = remap[k]
+            // Collapsed by the weld: no area, no normal, no edge.
+            if a != b && b != c && c != a {
+                mesh.faceList.append(MeshFace(start: mesh.cornerList.count, count: 3, group: 0))
+                mesh.cornerList.append(a)
+                mesh.cornerList.append(b)
+                mesh.cornerList.append(c)
+            }
+        }
+
+        mesh.topology = true
+        mesh.regroup(coplanar: coplanar)
+        return mesh
+    }
+
+    /// Puts every face in a group with the faces it is joined to by an edge
+    /// and is coplanar with (their unit normals' dot product at least
+    /// `coplanar`), and sets `groupSource` to `Coplanarity`: whatever the
+    /// groups meant before is gone.
+    ///
+    /// Two parallel walls no edge joins are two groups; every pair of faces
+    /// on a non-manifold edge is considered. Groups are numbered from zero in
+    /// the order their first face comes in.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for (x, y) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2], group: 7)
+    /// _ = try! mesh.addFace([0, 2, 3], group: 9)
+    /// mesh.regroup()
+    /// assert(mesh.faces[0].group == 0 && mesh.faces[1].group == 0)
+    /// ```
+    public fn regroup(coplanar: F32 = defaultCoplanarTolerance) {
+        rebuild()
+        groupSource = MeshGroupSource.Coplanarity
+        var parent = Int[>..](repeating: 0, count: faceList.count)
+        var facing = Vector3[>..](repeating: Vector3.zero, count: faceList.count)
+        for face in 0..<faceList.count {
+            parent[face] = face
+            facing[face] = normal(face)
+        }
+
+        for edge in 0..<edgeList.count {
+            let end = edge + 1 < edgeStarts.count ? edgeStarts[edge + 1] : edgeFaces.count
+            for first in edgeStarts[edge]..<end {
+                for second in first + 1..<end {
+                    let p = edgeFaces[first]
+                    let q = edgeFaces[second]
+                    if facing[p].dot(facing[q]) >= coplanar {
+                        // Union: the larger root under the smaller.
+                        let rootP = EditMesh.find(&parent, p)
+                        let rootQ = EditMesh.find(&parent, q)
+                        if rootP != rootQ {
+                            parent[rootP.max(rootQ)] = rootP.min(rootQ)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Numbered in face order, by an array rather than a dictionary, so
+        // nothing of a hash's order can reach a group id.
+        var groupOf = Int[>..](repeating: -1, count: faceList.count)
+        var groups = 0
+        for face in 0..<faceList.count {
+            let root = EditMesh.find(&parent, face)
+            if groupOf[root] < 0 {
+                groupOf[root] = groups
+                groups += 1
+            }
+
+            faceList[face].group = groupOf[root]
+        }
+    }
+
+    // A face's root, halving the path on the way.
+    private static fn find(_ parent: inout Int[>..], _ face: Int) -> Int {
+        var at = face
+        while parent[at] != at {
+            parent[at] = parent[parent[at]]
+            at = parent[at]
+        }
+
+        return at
+    }
+
+    /// A face's unit normal, by Newell's method — the area-weighted answer
+    /// over the whole loop, which a nearly collinear first three corners
+    /// cannot spoil — or zero for a face with no area.
+    ///
+    /// The sum is divided by its largest component before it is normalised,
+    /// so that the face of a tiny sphere, whose sum is shorter than
+    /// `Vector3.normalized`'s cutoff, still has its normal.
+    public fn normal(_ face: Int) -> Vector3 {
+        let total = newellSum(face)
+        let largest = total.x.abs().maximum(total.y.abs().maximum(total.z.abs()))
+        if largest == 0 {
+            return Vector3.zero
+        }
+
+        let reduced = Vector3(total.x / largest, total.y / largest, total.z / largest)
+        return reduced * (1 / reduced.length)
+    }
+
+    /// A face's area, in world units squared: half the length of its Newell
+    /// sum, so a face with no area is exactly one with no normal.
+    public fn area(_ face: Int) -> F32 => newellSum(face).length * 0.5
+
+    // Newell's area-weighted normal, before it is made unit: twice the area long.
+    private fn newellSum(_ face: Int) -> Vector3 {
+        let entry = faceList[face]
+        var total = Vector3.zero
+        for corner in 0..<entry.count {
+            let current = positionList[cornerList[entry.start + corner]]
+            let next = positionList[cornerList[entry.start + (corner + 1) % entry.count]]
+            total = total + Vector3((current.y - next.y) * (current.z + next.z), (current.z - next.z) * (current.x + next.x), (current.x - next.x) * (current.y + next.y))
+        }
+
+        return total
+    }
+
+    /// What is true of the mesh that a tool might need to know: each edge
+    /// with one face is boundary, with two that walk it the same way
+    /// reversed, with more non-manifold; a face is degenerate when its area
+    /// is at most 1e-9 of the bounds' diagonal squared; an orphan is a
+    /// position no corner names. Each list is in index order.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for (x, y) in [(0, 0), (1, 0), (0, 1), (5, 5)] {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2])
+    /// let report = mesh.validate()
+    /// assert(report.boundary == [0, 1, 2] && report.orphans == 1)
+    /// ```
+    public fn validate() -> MeshReport {
+        rebuild()
+        var nonManifold: Int[>..] = []
+        var boundary: Int[>..] = []
+        var reversed: Int[>..] = []
+        var degenerate: Int[>..] = []
+        for edge in 0..<edgeList.count {
+            let touching = faces(of: edge)
+            if touching.count == 1 {
+                boundary.append(edge)
+            } else if touching.count == 2 {
+                // Two faces walking one edge the same way face opposite ways.
+                if forwards(edgeList[edge], touching[0]) == forwards(edgeList[edge], touching[1]) {
+                    reversed.append(edge)
+                }
+            } else {
+                nonManifold.append(edge)
+            }
+        }
+
+        // Relative to the mesh's own size: an absolute floor would call every
+        // face of a small primitive degenerate.
+        let extent = bounds
+        let sliver = (extent.maximum - extent.minimum).lengthSquared * 1e-9
+        for face in 0..<faceList.count {
+            if area(face) <= sliver {
+                degenerate.append(face)
+            }
+        }
+
+        var used = Bool[>..](repeating: false, count: positionList.count)
+        for corner in cornerList {
+            used[corner] = true
+        }
+
+        var orphans = 0
+        for flag in used {
+            if !flag {
+                orphans += 1
+            }
+        }
+
+        return MeshReport(nonManifold: nonManifold, boundary: boundary, reversed: reversed, degenerate: degenerate, orphans: orphans)
+    }
+
+    // Whether a face walks an edge from a to b rather than from b to a.
+    private fn forwards(_ edge: MeshEdge, _ face: Int) -> Bool {
+        let entry = faceList[face]
+        for corner in 0..<entry.count {
+            let from = cornerList[entry.start + corner]
+            let to = cornerList[entry.start + (corner + 1) % entry.count]
+            if from == edge.a && to == edge.b {
+                return true
+            }
+
+            if from == edge.b && to == edge.a {
+                return false
+            }
+        }
+
+        return false
+    }
+
+    // Rebuilds the edge table and the incidence tables if the topology has
+    // changed since they were built.
+    private fn rebuild() {
+        if !topology {
+            return
+        }
+
+        topology = false
+        edgeList.clear()
+        edgeIndex.removeAll()
+        // Each (edge, face) pair as it is met, in face order and corner
+        // order; the edges are numbered as they are first met, so their order
+        // is the walk's and never the dictionary's.
+        var pairEdges: Int[>..<] = []
+        var pairFaces: Int[>..<] = []
+        for face in 0..<faceList.count {
+            let entry = faceList[face]
+            for corner in 0..<entry.count {
+                let from = cornerList[entry.start + corner]
+                let to = cornerList[entry.start + (corner + 1) % entry.count]
+                if from == to {
+                    continue
+                }
+
+                let key = from < to ? MeshEdge(a: from, b: to) : MeshEdge(a: to, b: from)
+                var edge = edgeList.count
+                if let known = edgeIndex[key] {
+                    edge = known
+                } else {
+                    edgeIndex[key] = edge
+                    edgeList.append(key)
+                }
+
+                pairEdges.append(edge)
+                pairFaces.append(face)
+            }
+        }
+
+        // A stable counting sort by edge keeps each edge's faces in face order.
+        EditMesh.counted(starts: &edgeStarts, values: &edgeFaces, buckets: edgeList.count, keys: pairEdges, of: pairFaces)
+        // An edge's two ends, each with the edge.
+        var endPositions: Int[>..<] = []
+        var endEdges: Int[>..<] = []
+        for edge in 0..<edgeList.count {
+            endPositions.append(edgeList[edge].a)
+            endEdges.append(edge)
+            endPositions.append(edgeList[edge].b)
+            endEdges.append(edge)
+        }
+
+        EditMesh.counted(starts: &positionEdgeStarts, values: &positionEdges, buckets: positionList.count, keys: endPositions, of: endEdges)
+        // Each corner with the face it is in: the faces are in corner order.
+        var cornerFaces: Int[>..<] = []
+        for face in 0..<faceList.count {
+            cornerFaces.append(repeating: face, count: faceList[face].count)
+        }
+
+        EditMesh.counted(starts: &positionFaceStarts, values: &positionFaces, buckets: positionList.count, keys: cornerList, of: cornerFaces)
+        // Vixen's edge table has a start per edge and none past the last,
+        // and so does this one.
+        _ = edgeStarts.removeLast()
+    }
+
+    // A stable counting sort of the values by their keys, into a run per
+    // bucket: the bucket's values are values[starts[k]..<starts[k + 1]], so
+    // 'starts' has one more than there are buckets.
+    private static fn counted(starts: inout Int[>..<], values: inout Int[>..<], buckets: Int, keys: Int[:], of items: Int[:]) {
+        starts.clear()
+        starts.append(repeating: 0, count: buckets + 1)
+        for key in keys {
+            starts[key + 1] += 1
+        }
+
+        for index in 1..<starts.count {
+            starts[index] += starts[index - 1]
+        }
+
+        values.clear()
+        values.append(repeating: 0, count: keys.count)
+        var cursor = Int[>..](repeating: 0, count: buckets)
+        for at in 0..<keys.count {
+            let key = keys[at]
+            values[starts[key] + cursor[key]] = items[at]
+            cursor[key] += 1
+        }
+    }
+
+    // One position's run out of a flat table, or none for a position that is not one.
+    private static fn run(_ values: Int[:], _ starts: Int[:], _ position: Int) -> Int[:] {
+        if position < 0 || position + 1 >= starts.count {
+            return values[0..<0]
+        }
+
+        return values[starts[position]..<starts[position + 1]]
+    }
+
+    /// Collapses near positions of a soup onto the first of each, appending
+    /// the kept ones to `into`, and gives where each source position went,
+    /// as an index of `into`. Within `tolerance` times the diagonal of the
+    /// source's bounds; by exact equality when that is zero (`weldExactly`).
+    ///
+    /// A grid of cells the size of the reach, and the twenty-seven round each
+    /// searched in x, y, z order from −1 to 1, so that two points a hair
+    /// apart either side of a cell boundary are still compared. The first
+    /// kept position within reach is joined, not the nearest: greedy, in
+    /// input order, and deterministic.
+    static fn weld(_ source: Vector3[:], tolerance: F32, into: inout Vector3[>..<]) -> Int[>..] {
+        if source.isEmpty {
+            return []
+        }
+
+        var low = source[0]
+        var high = source[0]
+        for position in source {
+            low = low.min(position)
+            high = high.max(position)
+        }
+
+        let epsilon: F32 = tolerance <= 0 ? 0 : (high - low).length * tolerance
+        if !(epsilon > 0) {
+            return weldExactly(source, into: &into)
+        }
+
+        var remap = Int[>..](repeating: 0, count: source.count)
+        var cells: [Cell: Int[>..<]] = [:]
+        let squared = epsilon * epsilon
+        for index in 0..<source.count {
+            let position = source[index]
+            let cell = EditMesh.cell(position, epsilon)
+            var at = -1
+            var x: I64 = -1
+            while at < 0 && x <= 1 {
+                var y: I64 = -1
+                while at < 0 && y <= 1 {
+                    var z: I64 = -1
+                    while at < 0 && z <= 1 {
+                        let near = Cell(x: cell.x &+ x, y: cell.y &+ y, z: cell.z &+ z)
+                        if let bucket = cells[near] {
+                            for candidate in bucket {
+                                if into[candidate].distanceSquared(to: position) <= squared {
+                                    at = candidate
+                                    break
+                                }
+                            }
+                        }
+
+                        z += 1
+                    }
+
+                    y += 1
+                }
+
+                x += 1
+            }
+
+            if at < 0 {
+                at = into.count
+                into.append(position)
+                cells.modify(cell, default: []) { $0.append(at) }
+            }
+
+            remap[index] = at
+        }
+
+        return remap
+    }
+
+    /// Collapses exactly equal positions (`+0` and `−0` alike) onto the
+    /// first of each, appending the kept ones to `into`, and gives where each
+    /// source position went. What `weld` does at zero tolerance, and what an
+    /// exact weld elsewhere in the package shares. NaN positions are
+    /// unspecified: each may or may not be kept apart.
+    static fn weldExactly(_ source: Vector3[:], into: inout Vector3[>..<]) -> Int[>..] {
+        var remap = Int[>..](repeating: 0, count: source.count)
+        var exact: [Vector3: Int] = [:]
+        for index in 0..<source.count {
+            let position = source[index]
+            if let known = exact[position] {
+                remap[index] = known
+            } else {
+                let at = into.count
+                into.append(position)
+                exact[position] = at
+                remap[index] = at
+            }
+        }
+
+        return remap
+    }
+
+    // The grid cell of a position, floor(p / size) on each axis, saturated to
+    // I64 with NaN as 0, as .NET's conversion has it: a position out of range
+    // or not a number shares a cell rather than trapping.
+    private static fn cell(_ position: Vector3, _ size: F32) -> Cell {
+        return Cell(x: saturated((position.x / size).rounded(.Down)), y: saturated((position.y / size).rounded(.Down)), z: saturated((position.z / size).rounded(.Down)))
+    }
+
+    private static fn saturated(_ value: F32) -> I64 {
+        if value.isNaN {
+            return 0
+        }
+
+        // 2^63, exactly: every F32 below it fits, and -2^63 fits.
+        let limit: F32 = 9_223_372_036_854_775_808.0
+        if value >= limit {
+            return I64.max
+        }
+
+        if value < -limit {
+            return I64.min
+        }
+
+        return I64(value)
+    }
+}
+
+// A cell of the weld's grid.
+@derive(Equatable, Hashable)
+private struct Cell {
+    var x: I64
+    var y: I64
+    var z: I64
+}
