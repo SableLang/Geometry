@@ -1,0 +1,195 @@
+// SPDX-License-Identifier: Apache-2.0
+
+using System.Diagnostics;
+using System.Globalization;
+using System.Runtime.CompilerServices;
+using Vixen.Core.Mathematics;
+using Vixen.Geometry;
+using Vixen.Geometry.Tests;
+
+namespace Geometry.Oracle;
+
+/// <summary>
+///     Runs Vixen's <c>Vixen.Geometry</c> on the fixed inputs of #12 and writes them, and what Vixen made
+///     of them, under the output directory. Nothing here is random or timed, so two runs on the same Vixen
+///     commit write the same bytes.
+/// </summary>
+static class Program {
+    static int Main(string[] args) {
+        string? vixen = null;
+        string? output = null;
+        string? large = null;
+
+        for (var at = 0; at + 1 < args.Length; at += 2) {
+            switch (args[at]) {
+                case "--vixen": vixen = args[at + 1]; break;
+                case "--out": output = args[at + 1]; break;
+                case "--large": large = args[at + 1]; break;
+                default: return Usage();
+            }
+        }
+
+        if (vixen is null || output is null || large is null || args.Length % 2 != 0) {
+            return Usage();
+        }
+
+        var commit = Git(vixen, "rev-parse", "HEAD").Trim();
+        var changed = Git(vixen, "--no-optional-locks", "status", "--porcelain", "--", "Core");
+
+        if (changed.Length > 0) {
+            Console.Error.WriteLine($"oracle: {vixen} has changes under Core/; the oracle is an unmodified checkout:\n{changed}");
+            return 1;
+        }
+
+        var files = new SortedDictionary<string, string>(StringComparer.Ordinal);
+        var sweep = new SortedDictionary<string, string>(StringComparer.Ordinal);
+
+        Shapes(commit, files, sweep);
+        Welds(commit, files);
+        Mikk(commit, vixen, files);
+        TestMeshes(commit, files);
+
+        Write(output, files);
+        Write(large, sweep);
+        Console.WriteLine($"oracle: wrote {files.Count} files to {output} and {sweep.Count} to {large}, from Vixen {commit}");
+        return 0;
+    }
+
+    static void Write(string directory, SortedDictionary<string, string> files) {
+        foreach (var (path, text) in files) {
+            var full = Path.Combine(directory, path);
+
+            Directory.CreateDirectory(Path.GetDirectoryName(full)!);
+            File.WriteAllText(full, text);
+        }
+    }
+
+    static int Usage() {
+        Console.Error.WriteLine("usage: Oracle --vixen PATH --out DIRECTORY --large DIRECTORY");
+        return 2;
+    }
+
+    /// <summary>
+    ///     Every <see cref="ShapeKind" /> at its defaults (#14, #16): the shape, its triangulation as a
+    ///     soup with the weld's remap, and the mesh <c>FromTriangles</c> welds back from it. Then the clamp
+    ///     sweep (#16): the default size scaled by 1e-3 and 1e3, and 3, 16 and 256 sides. The sweep is
+    ///     1.9 MB, so it goes to <paramref name="sweep" />, which is written where nothing is committed.
+    /// </summary>
+    static void Shapes(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
+        foreach (var kind in Enum.GetValues<ShapeKind>()) {
+            var name = Name(kind);
+            var shape = MeshShapes.Create(kind);
+            var triangles = shape.Triangulate();
+            var writer = new OracleWriter(commit);
+
+            writer.Mesh("shape", shape);
+            writer.Soup("triangles", shape.Positions, triangles, remap: Weld(shape.Positions, EditMesh.DefaultWeldTolerance));
+            writer.Mesh("welded", EditMesh.FromTriangles(shape.Positions, triangles));
+            files[$"shapes/{name}.txt"] = writer.ToString();
+
+            var defaults = ShapeParameters.Default(kind);
+
+            foreach (var scale in (float[])[1e-3f, 1e3f]) {
+                var scaled = new OracleWriter(commit);
+
+                scaled.Mesh("shape", MeshShapes.Create(defaults with { Size = defaults.Size * scale }));
+                sweep[$"shapes/{name}-size-{scale.ToString("R", CultureInfo.InvariantCulture)}.txt"] = scaled.ToString();
+            }
+
+            foreach (var sides in (int[])[3, 16, 256]) {
+                var divided = new OracleWriter(commit);
+
+                divided.Mesh("shape", MeshShapes.Create(defaults with { Sides = sides }));
+                sweep[$"shapes/{name}-sides-{sides}.txt"] = divided.ToString();
+            }
+        }
+    }
+
+    /// <summary>
+    ///     <c>FromTriangles</c> of the soups (#14): the soup with the weld's remap, and the mesh welded
+    ///     from it.
+    /// </summary>
+    static void Welds(string commit, SortedDictionary<string, string> files) {
+        void Weld(string name, Vector3[] positions, int[] indices) {
+            var writer = new OracleWriter(commit);
+
+            writer.Soup("soup", positions, indices, remap: Program.Weld(positions, EditMesh.DefaultWeldTolerance));
+            writer.Mesh("welded", EditMesh.FromTriangles(positions, indices));
+            files[$"welds/{name}.txt"] = writer.ToString();
+        }
+
+        var cube = Fixtures.CubeSoup();
+        var faceted = Fixtures.FacetedSoup(16, 16);
+        var flat = Fixtures.FlatSoup(8, 8);
+
+        Weld("cube-soup", cube.Positions, cube.Indices);
+        Weld("faceted-16-16", faceted.Positions, faceted.Indices);
+        Weld("flat-8-8", flat.Positions, flat.Indices);
+
+        foreach (var soup in MikkFixtures.All) {
+            Weld($"mikk-{soup.Name}", soup.Positions, [..Enumerable.Range(0, soup.Positions.Length)]);
+        }
+    }
+
+    /// <summary>
+    ///     Every Mikk soup with its layers (#21) — the Awkward ones because .NET's <c>Random</c> made them,
+    ///     the rest so the Sable ports of them can be checked — and the known tangents, copied.
+    /// </summary>
+    static void Mikk(string commit, string vixen, SortedDictionary<string, string> files) {
+        foreach (var soup in MikkFixtures.All) {
+            var writer = new OracleWriter(commit);
+
+            writer.Soup(soup.Name, soup.Positions, [..Enumerable.Range(0, soup.Positions.Length)], soup.Normals, soup.TexCoords);
+            files[$"mikk/{soup.Name}.txt"] = writer.ToString();
+        }
+
+        files["mikk/known-values.txt"] = File.ReadAllText(Path.Combine(vixen, "Core", "Vixen.Geometry.Tests", "MikkTSpaceKnownValues.txt"));
+    }
+
+    /// <summary>The quad test meshes of <c>TestShapes.cs</c>, so the Sable ports of them can be checked.</summary>
+    static void TestMeshes(string commit, SortedDictionary<string, string> files) {
+        void Write(string name, EditMesh mesh) {
+            var writer = new OracleWriter(commit);
+
+            writer.Mesh(name, mesh);
+            files[$"test-shapes/{name}.txt"] = writer.ToString();
+        }
+
+        Write("tube-8-3", TestShapes.Tube());
+        Write("grid-3-3", TestShapes.Grid());
+        Write("box-1", TestShapes.Box());
+    }
+
+    /// <summary><c>ShapeKind.DoorFrame</c> is <c>door-frame</c>.</summary>
+    static string Name(ShapeKind kind) =>
+        string.Concat(kind.ToString().Select(static (c, at) => at > 0 && char.IsUpper(c) ? "-" + char.ToLowerInvariant(c) : char.ToLowerInvariant(c).ToString()));
+
+    /// <summary>The weld's remap, which <c>FromTriangles</c> keeps to itself.</summary>
+    static int[] Weld(ReadOnlySpan<Vector3> source, float tolerance) => WeldOf(null, source, tolerance, []);
+
+    // ⚠ EditMesh.Weld is private; this reads it without changing Vixen.
+    [UnsafeAccessor(UnsafeAccessorKind.StaticMethod, Name = "Weld")]
+    static extern int[] WeldOf(EditMesh? owner, ReadOnlySpan<Vector3> source, float tolerance, List<Vector3> into);
+
+    static string Git(string directory, params string[] arguments) {
+        var start = new ProcessStartInfo("git") { RedirectStandardOutput = true, UseShellExecute = false };
+
+        start.ArgumentList.Add("-C");
+        start.ArgumentList.Add(directory);
+
+        foreach (var argument in arguments) {
+            start.ArgumentList.Add(argument);
+        }
+
+        using var git = Process.Start(start)!;
+        var text = git.StandardOutput.ReadToEnd();
+
+        git.WaitForExit();
+
+        if (git.ExitCode != 0) {
+            throw new InvalidOperationException($"git {string.Join(' ', arguments)} failed in {directory}");
+        }
+
+        return text;
+    }
+}
