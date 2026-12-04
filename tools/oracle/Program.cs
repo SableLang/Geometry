@@ -49,6 +49,7 @@ static class Program {
         Mikk(commit, vixen, files);
         TestMeshes(commit, files);
         Simplifier.Export(commit, files);
+        TopologyWalks.Export(commit, files);
 
         Write(output, files);
         Write(large, sweep);

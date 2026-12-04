@@ -21,6 +21,7 @@ Two runs write the same bytes. The format is `Geometry.Testing`'s
 | `mikk/known-values.txt` | Vixen's `MikkTSpaceKnownValues.txt`, copied as it is | `MikkSoupTests`; #21 |
 | `simplifier/{name}.txt` | `MeshSimplifier.Simplify` on the sphere (3 subdivisions; to a quarter, an eighth, and twice to a half with the first pass's error carried in), the 12-cell grid (boundary locked, and free), the seamed strip and a seamed 16×8 cylinder (free, and boundary locked): the input, `Topology`'s weld, seams and locked boundary, the target, and the result's corners, error and updates, in `tools/oracle/Simplifier.cs`' own format | `MeshSimplifierTests`, `ClusterShapesTests` (#22) |
 | `test-shapes/{name}.txt` | `TestShapes.Tube()`, `Grid()` and `Box()` of Vixen's tests | `TestShapesTests`, `ComparisonsTests` |
+| `topology/{name}.txt` | Every `MeshTopology` walk from every seed (#15, `tools/oracle/TopologyWalks.cs`) of every shape as built and as welded, the three `TestShapes` and the welded Awkward soup of seed 7: loops, rings and boundary loops from every edge, coplanar regions and shells from every face (a shell as its length and FNV-1a hash), and every group | `MeshTopologyTests` |
 
 Not committed: the clamp sweep for #16 (every kind at its default size
 times 1e-3 and 1e3, and at 3, 16 and 256 sides; 1.7 MB) is written by the
