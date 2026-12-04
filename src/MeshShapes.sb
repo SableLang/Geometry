@@ -1,0 +1,558 @@
+module Geometry
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Builds the parametric shapes as editable meshes, and the swept outline
+/// three of them are made of.
+///
+/// Quads wherever a quad is what the shape is made of, so an edge loop, an
+/// edge ring and a loop cut have four-sided faces to run on. Faces are
+/// grouped by what they are, not by which way they point — `groupTop`,
+/// `groupBottom`, `groupSide`, `groupFront`, `groupBack`, `groupLeft`,
+/// `groupRight`, `groupBore` — so a staircase's treads are one group at any
+/// pitch, and every shape's groups are `MeshGroupSource.Assigned`: a remesh
+/// keeps a cylinder's rim a crease and an unwrap a chart boundary. Nothing
+/// here sets normals or texture coordinates.
+///
+/// Positions and faces are made in Vixen's order, which tests and the oracle
+/// data address by index. The trigonometry is F32's `cos` and `sin`, libm's,
+/// which need not be bit-identical to .NET's `MathF`: positions agree with
+/// Vixen's to a rounding, topology exactly.
+///
+/// Ported from Vixen's `MeshShapes` (`MeshShapes.cs:276`).
+///
+/// ```sable
+/// let pipe = MeshShapes.create(ShapeParameters(kind: ShapeKind.Pipe, size: Vector3(2, 4, 2), sides: 8, inner: 0.5))
+/// assert(pipe.faceCount == 32 && pipe.validate().isClosed)
+/// assert(pipe.groupSource == MeshGroupSource.Assigned)
+/// assert(pipe.faces[8].group == MeshShapes.groupBore)
+/// ```
+public enum MeshShapes {
+    /// The group a shape's top goes in: a box's top, a cylinder's cap, a
+    /// staircase's treads, a plane. Numbers rather than an enum: a group is
+    /// an `Int` anything may renumber, and these are where a builder starts.
+    public static let groupTop: Int = 0
+
+    /// The group a shape's underside goes in.
+    public static let groupBottom: Int = 1
+
+    /// The group its sides go in: a cylinder's wall, a staircase's cheeks.
+    public static let groupSide: Int = 2
+
+    /// The group its front goes in: −Z, and a staircase's risers.
+    public static let groupFront: Int = 3
+
+    /// The group its back goes in: +Z, and the tall end of a flight of steps.
+    public static let groupBack: Int = 4
+
+    /// The group its −X face goes in.
+    public static let groupLeft: Int = 5
+
+    /// The group its +X face goes in.
+    public static let groupRight: Int = 6
+
+    /// The group the inside of a hole through it goes in: a pipe's bore, a
+    /// doorway's reveal — usually another material from what is round it.
+    public static let groupBore: Int = 7
+
+    // The smallest an opening, or the wall above it, is squeezed to.
+    private static let minimumOpening: F32 = 1e-3
+
+    /// Builds a shape in its own space. The parameters are clamped first
+    /// (`ShapeParameters.clamped`), so this never fails and never makes a
+    /// mesh with no faces.
+    ///
+    /// ```sable
+    /// let box = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(2, 3, 4)))
+    /// assert(box.bounds == BoundingBox(Vector3(-1, 0, -2), Vector3(1, 3, 2)))
+    /// let scrubbed = MeshShapes.create(ShapeParameters(kind: ShapeKind.Cylinder, size: Vector3(-4, 0, 2), sides: 1))
+    /// assert(scrubbed.faceCount == 3 + 2)
+    /// ```
+    public static fn create(_ parameters: ShapeParameters) -> EditMesh {
+        let shape = parameters.clamped()
+        let mesh = match shape.kind {
+            case .Plane     => MeshShapes.plane(shape)
+            case .Cylinder  => MeshShapes.cylinder(shape)
+            case .Cone      => MeshShapes.cone(shape)
+            case .Sphere    => MeshShapes.sphere(shape)
+            case .Capsule   => MeshShapes.capsule(shape)
+            case .Torus     => MeshShapes.torus(shape)
+            case .Stairs    => MeshShapes.stairs(shape)
+            case .Ramp      => MeshShapes.ramp(shape)
+            case .Arch      => MeshShapes.opening(shape, round: true)
+            case .Pipe      => MeshShapes.pipe(shape)
+            case .DoorFrame => MeshShapes.opening(shape, round: false)
+            case _          => MeshShapes.box(shape)
+        }
+
+        // Every face is in one of the named groups: an assignment, not a
+        // coplanarity guess.
+        mesh.groupSource = MeshGroupSource.Assigned
+        return mesh
+    }
+
+    /// Builds a shape of a kind at its default size,
+    /// `ShapeParameters.default(kind)`.
+    ///
+    /// ```sable
+    /// assert(MeshShapes.create(ShapeKind.Ramp).validate().isSolid)
+    /// ```
+    public static fn create(_ kind: ShapeKind) -> EditMesh => MeshShapes.create(ShapeParameters.default(kind))
+
+    /// Sweeps a closed outline along a straight line and caps both ends: the
+    /// poly-shape tool (click a polygon on the work plane, drag the height),
+    /// and the staircase and the ramp.
+    ///
+    /// The outline is anticlockwise in the plane `across` and `up` span,
+    /// `across` and `up` unit and perpendicular, and `along` points the way
+    /// `across.cross(up)` does; then every face points out. The positions are
+    /// the near ring, `origin + across * x + up * y`, then the far ring, the
+    /// same plus `along`. The near cap is the near ring reversed and the far
+    /// cap the far ring, both in `capGroup`; then a quad per outline edge,
+    /// `(i, i + 1, n + i + 1, n + i)`, in group `sides[i]` where given and
+    /// `capGroup + 1` past the end of `sides`.
+    ///
+    /// Fewer than three points give an empty mesh. A self-intersecting
+    /// outline gives a self-intersecting solid rather than an error. The
+    /// groups are `Assigned`.
+    ///
+    /// ```sable
+    /// let triangle = [Vector2(0, 0), Vector2(1, 0), Vector2(0, 1)]
+    /// let prism = MeshShapes.sweep(triangle, origin: Vector3.zero, across: Vector3.unitX, up: Vector3.unitY, along: Vector3(0, 0, 2))
+    /// assert(prism.positionCount == 6 && prism.faceCount == 5)
+    /// assert(prism.validate().isSolid)
+    /// assert(prism.faces[2].group == 1)
+    /// ```
+    public static fn sweep(_ outline: Vector2[:], origin: Vector3, across: Vector3, up: Vector3, along: Vector3, capGroup: Int = 0, sides: Int[:] = []) -> EditMesh {
+        let mesh = EditMesh()
+        let count = outline.count
+        if count < 3 {
+            return mesh
+        }
+
+        for point in outline {
+            _ = mesh.addPosition(origin + across * point.x + up * point.y)
+        }
+
+        for point in outline {
+            _ = mesh.addPosition(origin + along + across * point.x + up * point.y)
+        }
+
+        var near: Int[>..] = []
+        var far: Int[>..] = []
+        for point in 0..<count {
+            near.append(count - 1 - point)
+            far.append(count + point)
+        }
+
+        MeshShapes.face(mesh, near, capGroup)
+        MeshShapes.face(mesh, far, capGroup)
+        for edge in 0..<count {
+            let next = (edge + 1) % count
+            MeshShapes.quad(mesh, edge, next, count + next, count + edge, edge < sides.count ? sides[edge] : capGroup + 1)
+        }
+
+        mesh.groupSource = MeshGroupSource.Assigned
+        return mesh
+    }
+
+    /// The outline of a flight of steps in (run, rise), into `outline`,
+    /// which is emptied first: anticlockwise from the bottom of the back
+    /// edge — forward along the floor, up the tall end, then down the treads
+    /// and risers alternately, the last riser left to the closing edge. What
+    /// `sweep` makes one closed solid of. No steps is one step.
+    ///
+    /// ```sable
+    /// var outline: Vector2[>..] = []
+    /// MeshShapes.stairProfile(run: 2, rise: 2, steps: 2, into: &outline)
+    /// assert(outline == [Vector2(0, 0), Vector2(2, 0), Vector2(2, 2), Vector2(1, 2), Vector2(1, 1), Vector2(0, 1)])
+    /// ```
+    public static fn stairProfile(run: F32, rise: F32, steps: Int, into outline: inout Vector2[>..]) {
+        outline.removeAll()
+        let count = steps < 1 ? 1 : steps
+        let tread = run / F32(count)
+        let riser = rise / F32(count)
+        outline.append(Vector2(0, 0))
+        outline.append(Vector2(run, 0))
+        outline.append(Vector2(run, rise))
+        // Down from the top, so the outline stays anticlockwise.
+        var step = count - 1
+        while step >= 0 {
+            outline.append(Vector2(F32(step) * tread, F32(step + 1) * riser))
+            if step > 0 {
+                outline.append(Vector2(F32(step) * tread, F32(step) * riser))
+            }
+
+            step -= 1
+        }
+    }
+
+    // Eight corners by bit pattern (bit 0 x, bit 1 y, bit 2 z), each side
+    // anticlockwise seen from outside.
+    private static fn box(_ shape: ShapeParameters) -> EditMesh {
+        let mesh = EditMesh()
+        let half = shape.size * 0.5
+        for corner in 0..<8 {
+            _ = mesh.addPosition(Vector3((corner & 1) == 0 ? -half.x : half.x, (corner & 2) == 0 ? 0 : shape.size.y, (corner & 4) == 0 ? -half.z : half.z))
+        }
+
+        MeshShapes.quad(mesh, 1, 3, 7, 5, MeshShapes.groupRight)
+        MeshShapes.quad(mesh, 0, 4, 6, 2, MeshShapes.groupLeft)
+        MeshShapes.quad(mesh, 2, 6, 7, 3, MeshShapes.groupTop)
+        MeshShapes.quad(mesh, 0, 1, 5, 4, MeshShapes.groupBottom)
+        MeshShapes.quad(mesh, 4, 5, 7, 6, MeshShapes.groupBack)
+        MeshShapes.quad(mesh, 0, 2, 3, 1, MeshShapes.groupFront)
+        return mesh
+    }
+
+    // A grid of steps × steps cells, anticlockwise seen from above.
+    private static fn plane(_ shape: ShapeParameters) -> EditMesh {
+        let mesh = EditMesh()
+        let half = shape.size * 0.5
+        let cells = shape.steps
+        for row in 0...cells {
+            for column in 0...cells {
+                _ = mesh.addPosition(Vector3(-half.x + shape.size.x * F32(column) / F32(cells), 0, -half.z + shape.size.z * F32(row) / F32(cells)))
+            }
+        }
+
+        let stride = cells + 1
+        for row in 0..<cells {
+            for column in 0..<cells {
+                MeshShapes.quad(mesh, row * stride + column, (row + 1) * stride + column, (row + 1) * stride + column + 1, row * stride + column + 1, MeshShapes.groupTop)
+            }
+        }
+
+        return mesh
+    }
+
+    private static fn cylinder(_ shape: ShapeParameters) -> EditMesh {
+        let mesh = EditMesh()
+        MeshShapes.ring(mesh, shape.sides, shape.size.x * 0.5, shape.size.z * 0.5, 0)
+        MeshShapes.ring(mesh, shape.sides, shape.size.x * 0.5, shape.size.z * 0.5, shape.size.y)
+        MeshShapes.belt(mesh, shape.sides, 0, shape.sides, MeshShapes.groupSide)
+        MeshShapes.cap(mesh, shape.sides, shape.sides, up: true, MeshShapes.groupTop)
+        MeshShapes.cap(mesh, shape.sides, 0, up: false, MeshShapes.groupBottom)
+        return mesh
+    }
+
+    private static fn cone(_ shape: ShapeParameters) -> EditMesh {
+        let mesh = EditMesh()
+        MeshShapes.ring(mesh, shape.sides, shape.size.x * 0.5, shape.size.z * 0.5, 0)
+        let apex = mesh.addPosition(Vector3(0, shape.size.y, 0))
+        for side in 0..<shape.sides {
+            MeshShapes.face(mesh, [side, apex, (side + 1) % shape.sides], MeshShapes.groupSide)
+        }
+
+        MeshShapes.cap(mesh, shape.sides, 0, up: false, MeshShapes.groupBottom)
+        return mesh
+    }
+
+    // The poles are positions of their own and the rings between them are
+    // shared, which is what makes the quads quads.
+    private static fn sphere(_ shape: ShapeParameters) -> EditMesh {
+        let mesh = EditMesh()
+        let radius = shape.size * 0.5
+        let rings = shape.steps < 2 ? 2 : shape.steps
+        let north = mesh.addPosition(Vector3(0, shape.size.y, 0))
+        let south = mesh.addPosition(Vector3(0, 0, 0))
+        for ring in 1..<rings {
+            let pitch = F32.pi * F32(ring) / F32(rings)
+            let y = cos(pitch)
+            let scale = sin(pitch)
+            for side in 0..<shape.sides {
+                let angle = F32(side) / F32(shape.sides) * F32.tau
+                _ = mesh.addPosition(Vector3(cos(angle) * scale * radius.x, radius.y + y * radius.y, sin(angle) * scale * radius.z))
+            }
+        }
+
+        let first = 2
+        var ring = 0
+        while ring + 2 < rings {
+            MeshShapes.belt(mesh, shape.sides, first + (ring + 1) * shape.sides, first + ring * shape.sides, MeshShapes.groupSide)
+            ring += 1
+        }
+
+        MeshShapes.fan(mesh, shape.sides, first, north, forward: false, MeshShapes.groupSide)
+        MeshShapes.fan(mesh, shape.sides, first + (rings - 2) * shape.sides, south, forward: true, MeshShapes.groupSide)
+        return mesh
+    }
+
+    // The straight part is what the two hemispheres leave, and may be
+    // nothing; each end of it has a ring of its own, so there are twice
+    // `rings` rings.
+    private static fn capsule(_ shape: ShapeParameters) -> EditMesh {
+        let mesh = EditMesh()
+        let radius = Vector2(shape.size.x * 0.5, shape.size.z * 0.5)
+        let cap = radius.x.minimum(radius.y)
+        let straight = (shape.size.y - cap * 2).maximum(0)
+        let rings = shape.steps < 2 ? 2 : shape.steps
+        let north = mesh.addPosition(Vector3(0, shape.size.y, 0))
+        let south = mesh.addPosition(Vector3(0, 0, 0))
+        for ring in 1...(rings * 2) {
+            let upper = ring <= rings
+            let pitch = F32.pi * 0.5 * F32(upper ? ring : ring - rings - 1) / F32(rings)
+            let y = upper ? cap + straight + cos(pitch) * cap : cap - sin(pitch) * cap
+            let scale = upper ? sin(pitch) : cos(pitch)
+            for side in 0..<shape.sides {
+                let angle = F32(side) / F32(shape.sides) * F32.tau
+                _ = mesh.addPosition(Vector3(cos(angle) * scale * radius.x, y, sin(angle) * scale * radius.y))
+            }
+        }
+
+        let first = 2
+        let bands = rings * 2
+        var ring = 0
+        while ring + 1 < bands {
+            MeshShapes.belt(mesh, shape.sides, first + (ring + 1) * shape.sides, first + ring * shape.sides, MeshShapes.groupSide)
+            ring += 1
+        }
+
+        MeshShapes.fan(mesh, shape.sides, first, north, forward: false, MeshShapes.groupSide)
+        MeshShapes.fan(mesh, shape.sides, first + (bands - 1) * shape.sides, south, forward: true, MeshShapes.groupSide)
+        return mesh
+    }
+
+    // The tube is taken out of the extent, so `size` is the whole width of
+    // the ring with its tube, as everywhere else.
+    private static fn torus(_ shape: ShapeParameters) -> EditMesh {
+        let mesh = EditMesh()
+        let half = Vector2(shape.size.x * 0.5, shape.size.z * 0.5)
+        let tube = half.x.minimum(half.y) * shape.inner
+        let ring = Vector2(half.x - tube, half.y - tube)
+        let segments = shape.steps < 3 ? 3 : shape.steps
+        for side in 0..<shape.sides {
+            let yaw = F32(side) / F32(shape.sides) * F32.tau
+            let outward = Vector3(cos(yaw), 0, sin(yaw))
+            for segment in 0..<segments {
+                let pitch = F32(segment) / F32(segments) * F32.tau
+                _ = mesh.addPosition(Vector3(outward.x * (ring.x + cos(pitch) * tube), tube + sin(pitch) * tube, outward.z * (ring.y + cos(pitch) * tube)))
+            }
+        }
+
+        for side in 0..<shape.sides {
+            let next = (side + 1) % shape.sides
+            for segment in 0..<segments {
+                let over = (segment + 1) % segments
+                MeshShapes.quad(mesh, side * segments + segment, side * segments + over, next * segments + over, next * segments + segment, MeshShapes.groupSide)
+            }
+        }
+
+        return mesh
+    }
+
+    // The bore's quads are wound the other way round: its surface faces the
+    // axis.
+    private static fn pipe(_ shape: ShapeParameters) -> EditMesh {
+        let mesh = EditMesh()
+        let outer = Vector2(shape.size.x * 0.5, shape.size.z * 0.5)
+        let inner = outer * shape.inner
+        let sides = shape.sides
+        MeshShapes.ring(mesh, sides, outer.x, outer.y, 0)
+        MeshShapes.ring(mesh, sides, outer.x, outer.y, shape.size.y)
+        MeshShapes.ring(mesh, sides, inner.x, inner.y, 0)
+        MeshShapes.ring(mesh, sides, inner.x, inner.y, shape.size.y)
+        MeshShapes.belt(mesh, sides, 0, sides, MeshShapes.groupSide)
+        MeshShapes.belt(mesh, sides, sides * 3, sides * 2, MeshShapes.groupBore)
+        MeshShapes.annulus(mesh, sides, sides, sides * 3, up: true, MeshShapes.groupTop)
+        MeshShapes.annulus(mesh, sides, 0, sides * 2, up: false, MeshShapes.groupBottom)
+        return mesh
+    }
+
+    // The profile is (run, rise), so it lies in the +Z/+Y plane and the sweep
+    // runs along −X, which is +Z crossed into +Y.
+    private static fn stairs(_ shape: ShapeParameters) -> EditMesh {
+        var outline: Vector2[>..] = []
+        MeshShapes.stairProfile(run: shape.size.z, rise: shape.size.y, steps: shape.steps, into: &outline)
+        // The floor, the tall end, then tread and riser by turns.
+        var groups: Int[>..] = [MeshShapes.groupBottom, MeshShapes.groupBack]
+        for edge in 2..<outline.count {
+            groups.append(edge % 2 == 0 ? MeshShapes.groupTop : MeshShapes.groupFront)
+        }
+
+        return MeshShapes.sweep(outline, origin: Vector3(shape.size.x * 0.5, 0, -shape.size.z * 0.5), across: Vector3.unitZ, up: Vector3.unitY, along: Vector3(-shape.size.x, 0, 0), capGroup: MeshShapes.groupSide, sides: groups)
+    }
+
+    private static fn ramp(_ shape: ShapeParameters) -> EditMesh {
+        let outline = [Vector2(0, 0), Vector2(shape.size.z, 0), Vector2(shape.size.z, shape.size.y)]
+        let groups = [MeshShapes.groupBottom, MeshShapes.groupBack, MeshShapes.groupTop]
+        return MeshShapes.sweep(outline, origin: Vector3(shape.size.x * 0.5, 0, -shape.size.z * 0.5), across: Vector3.unitZ, up: Vector3.unitY, along: Vector3(-shape.size.x, 0, 0), capGroup: MeshShapes.groupSide, sides: groups)
+    }
+
+    // A wall with an opening, square-topped or round, built face by face as
+    // one shell. The opening's rim runs from the foot of one jamb, up and
+    // over, to the foot of the other: straight across for a door frame, a
+    // half-ellipse of `sides` segments for an arch; the rest is written
+    // against that list.
+    //
+    // Where the jambs are squeezed to nothing (`banded` false: a header as
+    // tall as the wall, or an arch as wide as it is high), the head's front
+    // and back faces run from the wall's foot to the rim's second point and
+    // past its first, which leaves a crack at each jamb's foot (and an arch's
+    // first reveal quad has no area). That is Vixen's, ported as it is: the
+    // oracle compares topology exactly (#16).
+    private static fn opening(_ shape: ShapeParameters, round: Bool) -> EditMesh {
+        let mesh = EditMesh()
+        let half = shape.size.x * 0.5
+        let depth = shape.size.z * 0.5
+        let height = shape.size.y
+        let width = shape.size.x * shape.inner * 0.5
+        // The header is a length, clamped against the wall. Vixen's
+        // Math.Clamp throws where the wall is too short to leave the minimum
+        // both above and below (under 2 mm, its range inverted), though its
+        // Create says it never throws; here the opening takes half the wall.
+        let top = height < MeshShapes.minimumOpening * 2 ? height * 0.5 : MeshShapes.clamp(height - shape.thickness, MeshShapes.minimumOpening, height - MeshShapes.minimumOpening)
+        // Where the straight jambs stop: a square head at its own top, a
+        // round one as far below the crown as the opening is wide.
+        let spring = round ? (top - width).maximum(0) : top
+        let banded = spring > MeshShapes.minimumOpening
+        var rim: Vector2[>..] = [Vector2(-width, 0), Vector2(-width, spring)]
+        if round {
+            for segment in 1..<shape.sides {
+                let angle = F32.pi * (1 - F32(segment) / F32(shape.sides))
+                rim.append(Vector2(cos(angle) * width, spring + sin(angle) * (top - spring)))
+            }
+        }
+
+        rim.append(Vector2(width, spring))
+        rim.append(Vector2(width, 0))
+        let last = rim.count - 1
+        var front = Int[>..](repeating: 0, count: rim.count)
+        var back = Int[>..](repeating: 0, count: rim.count)
+        for point in 0..<rim.count {
+            front[point] = mesh.addPosition(Vector3(rim[point].x, rim[point].y, -depth))
+            back[point] = mesh.addPosition(Vector3(rim[point].x, rim[point].y, depth))
+        }
+
+        // A position on the wall's top above every point of the head, so the
+        // band above the opening and the top share their edges.
+        var crestFront = Int[>..](repeating: 0, count: rim.count)
+        var crestBack = Int[>..](repeating: 0, count: rim.count)
+        for point in 1..<last {
+            crestFront[point] = mesh.addPosition(Vector3(rim[point].x, height, -depth))
+            crestBack[point] = mesh.addPosition(Vector3(rim[point].x, height, depth))
+        }
+
+        let leftFoot = mesh.addPosition(Vector3(-half, 0, -depth))
+        let leftFootBack = mesh.addPosition(Vector3(-half, 0, depth))
+        let leftHead = mesh.addPosition(Vector3(-half, height, -depth))
+        let leftHeadBack = mesh.addPosition(Vector3(-half, height, depth))
+        let rightFoot = mesh.addPosition(Vector3(half, 0, -depth))
+        let rightFootBack = mesh.addPosition(Vector3(half, 0, depth))
+        let rightHead = mesh.addPosition(Vector3(half, height, -depth))
+        let rightHeadBack = mesh.addPosition(Vector3(half, height, depth))
+        let leftSpring = banded ? mesh.addPosition(Vector3(-half, spring, -depth)) : leftFoot
+        let leftSpringBack = banded ? mesh.addPosition(Vector3(-half, spring, depth)) : leftFootBack
+        let rightSpring = banded ? mesh.addPosition(Vector3(half, spring, -depth)) : rightFoot
+        let rightSpringBack = banded ? mesh.addPosition(Vector3(half, spring, depth)) : rightFootBack
+        // The wall's two faces: the front faces −Z, so it winds the other way
+        // from the back.
+        if banded {
+            MeshShapes.quad(mesh, leftFoot, leftSpring, front[1], front[0], MeshShapes.groupFront)
+            MeshShapes.quad(mesh, front[last], front[last - 1], rightSpring, rightFoot, MeshShapes.groupFront)
+            MeshShapes.quad(mesh, leftFootBack, back[0], back[1], leftSpringBack, MeshShapes.groupBack)
+            MeshShapes.quad(mesh, back[last], rightFootBack, rightSpringBack, back[last - 1], MeshShapes.groupBack)
+        }
+
+        MeshShapes.quad(mesh, leftSpring, leftHead, crestFront[1], front[1], MeshShapes.groupFront)
+        MeshShapes.quad(mesh, front[last - 1], crestFront[last - 1], rightHead, rightSpring, MeshShapes.groupFront)
+        MeshShapes.quad(mesh, leftSpringBack, back[1], crestBack[1], leftHeadBack, MeshShapes.groupBack)
+        MeshShapes.quad(mesh, back[last - 1], rightSpringBack, rightHeadBack, crestBack[last - 1], MeshShapes.groupBack)
+        var segment = 1
+        while segment + 2 < rim.count {
+            MeshShapes.quad(mesh, front[segment], crestFront[segment], crestFront[segment + 1], front[segment + 1], MeshShapes.groupFront)
+            MeshShapes.quad(mesh, back[segment], back[segment + 1], crestBack[segment + 1], crestBack[segment], MeshShapes.groupBack)
+            segment += 1
+        }
+
+        // The reveal: the opening's own surface, facing into it.
+        for segment in 0..<last {
+            MeshShapes.quad(mesh, front[segment], front[segment + 1], back[segment + 1], back[segment], MeshShapes.groupBore)
+        }
+
+        // The outside: the floor either side of the opening, the two ends,
+        // and the top, one quad per span between the cuts the head made.
+        MeshShapes.quad(mesh, leftFoot, front[0], back[0], leftFootBack, MeshShapes.groupBottom)
+        MeshShapes.quad(mesh, front[last], rightFoot, rightFootBack, back[last], MeshShapes.groupBottom)
+        if banded {
+            MeshShapes.quad(mesh, leftFoot, leftFootBack, leftSpringBack, leftSpring, MeshShapes.groupLeft)
+            MeshShapes.quad(mesh, rightFoot, rightSpring, rightSpringBack, rightFootBack, MeshShapes.groupRight)
+        }
+
+        MeshShapes.quad(mesh, leftSpring, leftSpringBack, leftHeadBack, leftHead, MeshShapes.groupLeft)
+        MeshShapes.quad(mesh, rightSpring, rightHead, rightHeadBack, rightSpringBack, MeshShapes.groupRight)
+        var spanFront = leftHead
+        var spanBack = leftHeadBack
+        for point in 1..<last {
+            MeshShapes.quad(mesh, spanFront, spanBack, crestBack[point], crestFront[point], MeshShapes.groupTop)
+            spanFront = crestFront[point]
+            spanBack = crestBack[point]
+        }
+
+        MeshShapes.quad(mesh, spanFront, spanBack, rightHeadBack, rightHead, MeshShapes.groupTop)
+        return mesh
+    }
+
+    // Math.Clamp for bounds known to be in order.
+    private static fn clamp(_ value: F32, _ lower: F32, _ upper: F32) -> F32 => value < lower ? lower : value > upper ? upper : value
+
+    // `sides` positions round the Y axis at height y, in increasing angle.
+    private static fn ring(_ mesh: EditMesh, _ sides: Int, _ radiusX: F32, _ radiusZ: F32, _ y: F32) {
+        for side in 0..<sides {
+            let angle = F32(side) / F32(sides) * F32.tau
+            _ = mesh.addPosition(Vector3(cos(angle) * radiusX, y, sin(angle) * radiusZ))
+        }
+    }
+
+    // Quads between two rings of the same count, from the first position of
+    // each: swapping them turns the surface inside out, which is how a
+    // pipe's bore is built.
+    private static fn belt(_ mesh: EditMesh, _ sides: Int, _ lower: Int, _ upper: Int, _ group: Int) {
+        for side in 0..<sides {
+            let next = (side + 1) % sides
+            MeshShapes.quad(mesh, lower + side, upper + side, upper + next, lower + next, group)
+        }
+    }
+
+    // A ring closed with one n-gon. A ring's order is anticlockwise seen
+    // from below, so an upward cap walks it backwards.
+    private static fn cap(_ mesh: EditMesh, _ sides: Int, _ first: Int, up: Bool, _ group: Int) {
+        var loop: Int[>..] = []
+        for side in 0..<sides {
+            loop.append(first + (up ? sides - 1 - side : side))
+        }
+
+        MeshShapes.face(mesh, loop, group)
+    }
+
+    // Quads between two rings of different radius, closing a tube's end.
+    private static fn annulus(_ mesh: EditMesh, _ sides: Int, _ outer: Int, _ inner: Int, up: Bool, _ group: Int) {
+        for side in 0..<sides {
+            let next = (side + 1) % sides
+            if up {
+                MeshShapes.quad(mesh, outer + side, inner + side, inner + next, outer + next, group)
+            } else {
+                MeshShapes.quad(mesh, outer + side, outer + next, inner + next, inner + side, group)
+            }
+        }
+    }
+
+    // Triangles from an apex to each edge of a ring.
+    private static fn fan(_ mesh: EditMesh, _ sides: Int, _ first: Int, _ apex: Int, forward: Bool, _ group: Int) {
+        for side in 0..<sides {
+            let next = (side + 1) % sides
+            MeshShapes.face(mesh, [apex, first + (forward ? side : next), first + (forward ? next : side)], group)
+        }
+    }
+
+    private static fn quad(_ mesh: EditMesh, _ a: Int, _ b: Int, _ c: Int, _ d: Int, _ group: Int) {
+        MeshShapes.face(mesh, [a, b, c, d], group)
+    }
+
+    // Every loop here has three corners or more, each a position already
+    // added, so `addFace` cannot throw.
+    private static fn face(_ mesh: EditMesh, _ loop: Int[:], _ group: Int) {
+        _ = try! mesh.addFace(loop, group: group)
+    }
+}
