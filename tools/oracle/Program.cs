@@ -48,6 +48,7 @@ static class Program {
         Welds(commit, files);
         Mikk(commit, vixen, files);
         TestMeshes(commit, files);
+        Simplifier.Export(commit, files);
 
         Write(output, files);
         Write(large, sweep);

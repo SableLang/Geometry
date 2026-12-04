@@ -19,6 +19,7 @@ Two runs write the same bytes. The format is `Geometry.Testing`'s
 | `welds/{name}.txt` | `FromTriangles` of `cubeSoup`, `faceted(16,16)`, `flat(8,8)` and the seven Mikk soups: the soup with the weld's remap (`soup soup`) and the welded mesh (`mesh welded`) | `EditMeshTests` (#14), `TestShapesTests`, `OracleDataTests`, `OracleSoupTests` |
 | `mikk/{name}.txt` | The seven `MikkFixtures` soups with their normals and texture coordinates; the three Awkward ones (seeds 7, 64, 274) are the only source of those soups, as .NET's `Random` made them | `MikkSoup.awkward(seed:)`, `MikkSoupTests`; #21 |
 | `mikk/known-values.txt` | Vixen's `MikkTSpaceKnownValues.txt`, copied as it is | `MikkSoupTests`; #21 |
+| `simplifier/{name}.txt` | `MeshSimplifier.Simplify` on the sphere (3 subdivisions; to a quarter, an eighth, and twice to a half with the first pass's error carried in), the 12-cell grid (boundary locked, and free), the seamed strip and a seamed 16×8 cylinder (free, and boundary locked): the input, `Topology`'s weld, seams and locked boundary, the target, and the result's corners, error and updates, in `tools/oracle/Simplifier.cs`' own format | `MeshSimplifierTests`, `ClusterShapesTests` (#22) |
 | `test-shapes/{name}.txt` | `TestShapes.Tube()`, `Grid()` and `Box()` of Vixen's tests | `TestShapesTests`, `ComparisonsTests` |
 
 Not committed: the clamp sweep for #16 (every kind at its default size

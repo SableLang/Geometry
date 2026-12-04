@@ -1,0 +1,620 @@
+module Geometry
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Collapses edges by quadric error towards a triangle count, with a set of
+/// edges it may not touch.
+///
+/// Garland–Heckbert, with three deliberate deviations:
+///
+/// - **A vertex collapses onto another vertex, never onto an optimal
+///   point.** The optimal point exists in no input and would need a normal,
+///   a texture coordinate and skinning weights invented for it; and a
+///   locked boundary moved onto it would be nearly, not exactly, where it
+///   was. Collapsing onto a vertex keeps it bit-identical.
+/// - **Locked edges are locked, not weighted.** An endpoint of a locked edge
+///   is never removed, and no collapse may destroy a triangle that carries
+///   one.
+/// - **The link condition is checked,** because real meshes have fins and
+///   T-junctions: the vertices adjacent to both ends of an edge must be
+///   exactly those opposite it.
+///
+/// A seam vertex (one carrying two sets of attributes, `Topology.findSeams`)
+/// is neither removed nor collapsed onto. Each collapse also measures how
+/// far the removed vertex now is from the surface that replaced it, and
+/// accumulates that per vertex across repeated simplifications.
+///
+/// Deterministic: the candidates are ordered by (cost, from, to), a total
+/// order, and stale ones are refused by version, so the result does not
+/// depend on set or queue order. Single-threaded, and it shares no mutable
+/// input, so calls may run side by side. Input is trusted: an out-of-range
+/// index traps.
+///
+/// Ported from Vixen's `MeshSimplifier` (`MeshSimplifier.cs:47`).
+///
+/// ```sable
+/// // A fan of four triangles round a centre vertex, flat on the xz plane.
+/// let positions = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, 1), Vector3(-1, 0, 0), Vector3(0, 0, -1)]
+/// let corners = [0, 2, 1, 0, 3, 2, 0, 4, 3, 0, 1, 4]
+/// let welded = Topology.weld(positions)
+/// let seam = Topology.findSeams(welded)
+/// let error = F32[>..](repeating: 0, count: positions.count)
+///
+/// // Free, the centre goes: two triangles are left, and a flat fan loses nothing.
+/// let free = MeshSimplifier.simplify(positions, welded: welded, seam: seam, vertexError: error, corners: corners, lockedEdges: Set<I64>(), targetTriangles: 2)
+/// assert(free.corners.count == 6 && free.error == 0)
+///
+/// // With the rim locked, every collapse would take a locked edge with it.
+/// let rim = Topology.boundaryEdges(corners, welded: welded, triangles: [0, 1, 2, 3])
+/// let held = MeshSimplifier.simplify(positions, welded: welded, seam: seam, vertexError: error, corners: corners, lockedEdges: rim, targetTriangles: 2)
+/// assert(held.corners.toArray() == corners)
+/// assert(MeshSimplifier.edgeKey(3, 7) == MeshSimplifier.edgeKey(7, 3))
+/// ```
+public enum MeshSimplifier {
+    /// The key of the undirected edge between two welded vertices, the same
+    /// whichever way round they are named: the lower in the high 32 bits,
+    /// the higher in the low.
+    public static fn edgeKey(_ left: Int, _ right: Int) -> I64 {
+        let low = left < right ? left : right
+        let high = left < right ? right : left
+        return (I64(low) << 32) | (I64(high) & 0xFFFF_FFFF)
+    }
+
+    /// Simplifies a set of triangles down towards `targetTriangles`.
+    ///
+    /// `welded[source]` is the welded vertex of a source vertex
+    /// (`Topology.weld`); `seam[welded]` marks the welded vertices that carry
+    /// more than one set of attributes (`Topology.findSeams`);
+    /// `vertexError[welded]` is the deviation each has already accumulated;
+    /// `corners` holds three source indices per triangle; `lockedEdges`
+    /// holds `edgeKey`s over welded indices.
+    ///
+    /// Stops at the target, or earlier when no legal collapse is left.
+    public static fn simplify(_ positions: Vector3[:], welded: Int[:], seam: Bool[:], vertexError: F32[:], corners: Int[:], lockedEdges: Set<I64>, targetTriangles: Int) -> SimplifyResult {
+        let state = SimplifierState(positions, welded, seam, vertexError, corners, lockedEdges)
+        state.run(targetTriangles)
+        return state.result()
+    }
+}
+
+// A symmetric 4×4 quadric, the weighted sum of squared distances to planes:
+// its upper triangle, in F64, because it sums products of coordinates over
+// hundreds of collapses ('MeshSimplifier.cs:93').
+private struct Quadric {
+    var a00: F64 = 0
+    var a01: F64 = 0
+    var a02: F64 = 0
+    var a03: F64 = 0
+    var a11: F64 = 0
+    var a12: F64 = 0
+    var a13: F64 = 0
+    var a22: F64 = 0
+    var a23: F64 = 0
+    var a33: F64 = 0
+
+    init() { }
+
+    // The quadric of one plane (a unit normal and its distance), weighted,
+    // each product in Vixen's order.
+    init(plane: Vector4, weight: F64) {
+        let x = F64(plane.x)
+        let y = F64(plane.y)
+        let z = F64(plane.z)
+        let w = F64(plane.w)
+        a00 = weight * x * x
+        a01 = weight * x * y
+        a02 = weight * x * z
+        a03 = weight * x * w
+        a11 = weight * y * y
+        a12 = weight * y * z
+        a13 = weight * y * w
+        a22 = weight * z * z
+        a23 = weight * z * w
+        a33 = weight * w * w
+    }
+
+    mutating fn add(_ other: Quadric) {
+        a00 += other.a00
+        a01 += other.a01
+        a02 += other.a02
+        a03 += other.a03
+        a11 += other.a11
+        a12 += other.a12
+        a13 += other.a13
+        a22 += other.a22
+        a23 += other.a23
+        a33 += other.a33
+    }
+
+    // pᵀQp, expanded as Vixen has it.
+    fn evaluate(_ point: Vector3) -> F64 {
+        let x = F64(point.x)
+        let y = F64(point.y)
+        let z = F64(point.z)
+        return a00 * x * x + 2 * a01 * x * y + 2 * a02 * x * z + 2 * a03 * x + a11 * y * y + 2 * a12 * y * z + 2 * a13 * y + a22 * z * z + 2 * a23 * z + a33
+    }
+}
+
+// A collapse waiting on the queue: its priority (cost, from, to), smallest
+// first and compared as .NET compares the tuple (a NaN cost first), and the
+// versions of both ends when it was offered ('MeshSimplifier.cs:721').
+private struct Candidate: Comparable {
+    let cost: F64
+    let from: Int
+    let to: Int
+    let fromVersion: Int
+    let toVersion: Int
+
+    init(cost: F64, from: Int, to: Int, fromVersion: Int, toVersion: Int) {
+        self.cost = cost
+        self.from = from
+        self.to = to
+        self.fromVersion = fromVersion
+        self.toVersion = toVersion
+    }
+
+    operator < (lhs: Candidate, rhs: Candidate) -> Bool {
+        if lhs.cost < rhs.cost {
+            return true
+        }
+
+        if lhs.cost > rhs.cost {
+            return false
+        }
+
+        if lhs.cost.isNaN != rhs.cost.isNaN {
+            return lhs.cost.isNaN
+        }
+
+        if lhs.from != rhs.from {
+            return lhs.from < rhs.from
+        }
+
+        return lhs.to < rhs.to
+    }
+
+    operator == (lhs: Candidate, rhs: Candidate) -> Bool {
+        return !(lhs < rhs) && !(rhs < lhs)
+    }
+}
+
+// One simplification, over its own local numbering of the welded vertices
+// in order of first appearance, so that every per-vertex array is the size
+// of the group rather than of the mesh ('MeshSimplifier.cs:166').
+private final class SimplifierState {
+    // How long a vertex's incident list may grow before it is swept of
+    // triangles it no longer touches ('MeshSimplifier.cs:56').
+    static let compactionThreshold = 32
+
+    let positions: Vector3[:]
+    let seam: Bool[:]
+    let lockedEdges: Set<I64>
+
+    var localToWelded: Int[>..] = []
+    var weldedToLocal: [Int: Int] = [:]
+
+    var triangles: Int[>..] = []
+    var sources: Int[>..] = []
+    var initial: Int[>..] = []
+    var alive: Bool[>..] = []
+
+    var incident: Int[>..][>..] = []
+    var adjacent: Set<Int>[>..] = []
+    var quadrics: Quadric[>..] = []
+    var locked: Bool[>..] = []
+    var removed: Bool[>..] = []
+    var version: Int[>..] = []
+    var error: F32[>..] = []
+
+    let queue = PriorityQueue<Candidate>()
+
+    var liveTriangles = 0
+    var worst: F32 = 0
+
+    init(_ positions: Vector3[:], _ welded: Int[:], _ seam: Bool[:], _ vertexError: F32[:], _ corners: Int[:], _ lockedEdges: Set<I64>) {
+        self.positions = positions
+        self.seam = seam
+        self.lockedEdges = lockedEdges
+
+        triangles = Int[>..](repeating: 0, count: corners.count)
+        sources = Int[>..](repeating: 0, count: corners.count)
+        initial = Int[>..](repeating: 0, count: corners.count)
+        for corner in 0..<corners.count {
+            sources[corner] = corners[corner]
+            triangles[corner] = local(welded[corners[corner]])
+            initial[corner] = triangles[corner]
+        }
+
+        let count = localToWelded.count
+        alive = Bool[>..](repeating: false, count: corners.count / 3)
+        incident = Int[>..][>..](repeating: [], count: count)
+        adjacent = Set<Int>[>..](repeating: Set<Int>(), count: count)
+        quadrics = Quadric[>..](repeating: Quadric(), count: count)
+        locked = Bool[>..](repeating: false, count: count)
+        removed = Bool[>..](repeating: false, count: count)
+        version = Int[>..](repeating: 0, count: count)
+        error = F32[>..](repeating: 0, count: count)
+        for vertex in 0..<count {
+            error[vertex] = vertexError[localToWelded[vertex]]
+        }
+
+        build()
+    }
+
+    // The local index of a welded vertex, a new one if it has none.
+    fn local(_ vertex: Int) -> Int {
+        if let known = weldedToLocal[vertex] {
+            return known
+        }
+
+        let at = localToWelded.count
+        localToWelded.append(vertex)
+        weldedToLocal[vertex] = at
+        return at
+    }
+
+    fn position(_ local: Int) -> Vector3 => positions[localToWelded[local]]
+
+    // Adjacency, quadrics, locks and the first candidates
+    // ('MeshSimplifier.cs:253').
+    fn build() {
+        for triangle in 0..<alive.count {
+            let a = triangles[triangle * 3]
+            let b = triangles[triangle * 3 + 1]
+            let c = triangles[triangle * 3 + 2]
+
+            // Not three distinct points: no plane, no adjacency, no area.
+            if a == b || b == c || a == c {
+                continue
+            }
+
+            alive[triangle] = true
+            liveTriangles += 1
+
+            incident[a].append(triangle)
+            incident[b].append(triangle)
+            incident[c].append(triangle)
+
+            _ = adjacent[a].insert(b)
+            _ = adjacent[a].insert(c)
+            _ = adjacent[b].insert(a)
+            _ = adjacent[b].insert(c)
+            _ = adjacent[c].insert(a)
+            _ = adjacent[c].insert(b)
+
+            let (plane, area) = self.plane(a, b, c)
+            if area <= 0 {
+                continue
+            }
+
+            let quadric = Quadric(plane: plane, weight: F64(area))
+            quadrics[a].add(quadric)
+            quadrics[b].add(quadric)
+            quadrics[c].add(quadric)
+        }
+
+        for key in lockedEdges {
+            lockEnd(Int(key >> 32))
+            lockEnd(Int(key & 0xFFFF_FFFF))
+        }
+
+        // A seam is locked both ways: it may not be removed (offer refuses
+        // a locked 'from') and may not be a target (offer refuses a seam
+        // 'to').
+        for vertex in 0..<locked.count {
+            if seam[localToWelded[vertex]] {
+                locked[vertex] = true
+            }
+        }
+
+        for vertex in 0..<adjacent.count {
+            for other in adjacent[vertex] {
+                if vertex < other {
+                    offer(vertex, other)
+                    offer(other, vertex)
+                }
+            }
+        }
+    }
+
+    // Marks a welded vertex unremovable, if this group holds it.
+    fn lockEnd(_ vertex: Int) {
+        if let at = weldedToLocal[vertex] {
+            locked[at] = true
+        }
+    }
+
+    // A triangle's plane, as a unit normal and its distance, and twice its
+    // area to weight it by ('MeshSimplifier.cs:336'). The normal is the
+    // cross product times the reciprocal of its length, as .NET divides a
+    // vector by a scalar.
+    fn plane(_ a: Int, _ b: Int, _ c: Int) -> (Vector4, F32) {
+        let pa = position(a)
+        let cross = (position(b) - pa).cross(position(c) - pa)
+        let area = cross.length
+        if area <= 0 {
+            return (Vector4(0, 0, 0, 0), area)
+        }
+
+        let normal = cross * (1 / area)
+        return (Vector4(normal.x, normal.y, normal.z, -normal.dot(pa)), area)
+    }
+
+    // Puts a collapse on the queue at what it costs now
+    // ('MeshSimplifier.cs:354').
+    fn offer(_ from: Int, _ to: Int) {
+        if locked[from] || seam[localToWelded[to]] {
+            return
+        }
+
+        var quadric = quadrics[from]
+        quadric.add(quadrics[to])
+        let cost = quadric.evaluate(position(to)).maximum(0)
+        queue.push(Candidate(cost: cost, from: from, to: to, fromVersion: version[from], toVersion: version[to]))
+    }
+
+    // Collapses until the count is reached or nothing legal is left
+    // ('MeshSimplifier.cs:372').
+    fn run(_ targetTriangles: Int) {
+        while liveTriangles > targetTriangles {
+            guard let candidate = queue.pop() else {
+                break
+            }
+
+            if removed[candidate.from] || removed[candidate.to] {
+                continue
+            }
+
+            if version[candidate.from] != candidate.fromVersion || version[candidate.to] != candidate.toVersion {
+                continue
+            }
+
+            if !isLegal(candidate.from, candidate.to) {
+                continue
+            }
+
+            collapse(candidate.from, candidate.to)
+        }
+    }
+
+    // Whether a collapse leaves a surface and the locked edges alone
+    // ('MeshSimplifier.cs:394').
+    fn isLegal(_ from: Int, _ to: Int) -> Bool {
+        if locked[from] || seam[localToWelded[to]] || !adjacent[from].contains(to) {
+            return false
+        }
+
+        var shared = 0
+        for triangle in incident[from] {
+            if !alive[triangle] || !contains(triangle, to) {
+                continue
+            }
+
+            shared += 1
+
+            // The triangle goes in this collapse, and a locked edge with it.
+            if carriesLockedEdge(triangle) {
+                return false
+            }
+        }
+
+        if shared == 0 {
+            return false
+        }
+
+        // The link condition.
+        var common = 0
+        for neighbour in adjacent[from] {
+            if adjacent[to].contains(neighbour) {
+                common += 1
+            }
+        }
+
+        if common != shared {
+            return false
+        }
+
+        return !wouldFlip(from, to)
+    }
+
+    // Whether a surviving triangle of 'from' would degenerate or face the
+    // other way ('MeshSimplifier.cs:452').
+    fn wouldFlip(_ from: Int, _ to: Int) -> Bool {
+        let destination = position(to)
+        for triangle in incident[from] {
+            if !alive[triangle] || contains(triangle, to) {
+                continue
+            }
+
+            let a = triangles[triangle * 3]
+            let b = triangles[triangle * 3 + 1]
+            let c = triangles[triangle * 3 + 2]
+            let before = (position(b) - position(a)).cross(position(c) - position(a))
+            let pa = a == from ? destination : position(a)
+            let pb = b == from ? destination : position(b)
+            let pc = c == from ? destination : position(c)
+            let after = (pb - pa).cross(pc - pa)
+            if after.lengthSquared <= 0 || before.dot(after) <= 0 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // How far a point is from the live triangles at a vertex, 0 if it has
+    // none ('MeshSimplifier.cs:501').
+    fn distance(_ point: Vector3, _ vertex: Int) -> F32 {
+        var nearest = F32.greatestFiniteMagnitude
+        for triangle in incident[vertex] {
+            if !alive[triangle] {
+                continue
+            }
+
+            nearest = nearest.minimum(SimplifierState.distanceSquared(point, position(triangles[triangle * 3]), position(triangles[triangle * 3 + 1]), position(triangles[triangle * 3 + 2])))
+        }
+
+        return nearest == F32.greatestFiniteMagnitude ? 0 : nearest.squareRoot()
+    }
+
+    // The squared distance from a point to a triangle: Ericson's Voronoi
+    // region test (Real-Time Collision Detection §5.1.5), verbatim and in
+    // its branch order ('MeshSimplifier.cs:524').
+    static fn distanceSquared(_ point: Vector3, _ a: Vector3, _ b: Vector3, _ c: Vector3) -> F32 {
+        let ab = b - a
+        let ac = c - a
+        let ap = point - a
+        let d1 = ab.dot(ap)
+        let d2 = ac.dot(ap)
+        if d1 <= 0 && d2 <= 0 {
+            return (point - a).lengthSquared
+        }
+
+        let bp = point - b
+        let d3 = ab.dot(bp)
+        let d4 = ac.dot(bp)
+        if d3 >= 0 && d4 <= d3 {
+            return (point - b).lengthSquared
+        }
+
+        let cp = point - c
+        let d5 = ab.dot(cp)
+        let d6 = ac.dot(cp)
+        if d6 >= 0 && d5 <= d6 {
+            return (point - c).lengthSquared
+        }
+
+        let vc = d1 * d4 - d3 * d2
+        if vc <= 0 && d1 >= 0 && d3 <= 0 {
+            return (point - (a + ab * (d1 / (d1 - d3)))).lengthSquared
+        }
+
+        let vb = d5 * d2 - d1 * d6
+        if vb <= 0 && d2 >= 0 && d6 <= 0 {
+            return (point - (a + ac * (d2 / (d2 - d6)))).lengthSquared
+        }
+
+        let va = d3 * d6 - d5 * d4
+        if va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0 {
+            return (point - (b + (c - b) * ((d4 - d3) / (d4 - d3 + (d5 - d6))))).lengthSquared
+        }
+
+        let denominator = 1 / (va + vb + vc)
+        return (point - (a + ab * (vb * denominator) + ac * (vc * denominator))).lengthSquared
+    }
+
+    fn contains(_ triangle: Int, _ vertex: Int) -> Bool {
+        return triangles[triangle * 3] == vertex || triangles[triangle * 3 + 1] == vertex || triangles[triangle * 3 + 2] == vertex
+    }
+
+    // Whether any edge of a triangle is locked, by welded key
+    // ('MeshSimplifier.cs:587').
+    fn carriesLockedEdge(_ triangle: Int) -> Bool {
+        for corner in 0..<3 {
+            let a = localToWelded[triangles[triangle * 3 + corner]]
+            let b = localToWelded[triangles[triangle * 3 + (corner + 1) % 3]]
+            if a != b && lockedEdges.contains(MeshSimplifier.edgeKey(a, b)) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // Removes 'from' onto 'to' and offers what it touched back to the queue
+    // ('MeshSimplifier.cs:604').
+    fn collapse(_ from: Int, _ to: Int) {
+        for triangle in incident[from] {
+            if !alive[triangle] {
+                continue
+            }
+
+            if contains(triangle, to) {
+                alive[triangle] = false
+                liveTriangles -= 1
+                continue
+            }
+
+            for corner in 0..<3 {
+                if triangles[triangle * 3 + corner] == from {
+                    triangles[triangle * 3 + corner] = to
+                }
+            }
+
+            incident[to].append(triangle)
+        }
+
+        for neighbour in adjacent[from] {
+            _ = adjacent[neighbour].remove(from)
+            if neighbour == to {
+                continue
+            }
+
+            _ = adjacent[neighbour].insert(to)
+            _ = adjacent[to].insert(neighbour)
+        }
+
+        adjacent[from].removeAll()
+        _ = adjacent[to].remove(to)
+        incident[from].clear()
+
+        // A triangle stays in the lists of vertices it no longer touches;
+        // a list grown long with them is swept, in order.
+        if incident[to].count > SimplifierState.compactionThreshold {
+            var kept: Int[>..] = []
+            for triangle in incident[to] {
+                if alive[triangle] && contains(triangle, to) {
+                    kept.append(triangle)
+                }
+            }
+
+            incident[to] = kept
+        }
+
+        let absorbed = quadrics[from]
+        quadrics[to].add(absorbed)
+        removed[from] = true
+
+        // What the collapse cost, measured: the removed point's distance
+        // from the surface that replaced it, on top of what it stood for.
+        let introduced = distance(position(from), to)
+        let accumulated = error[to].maximum(error[from] + introduced)
+        error[to] = accumulated
+        worst = worst.maximum(accumulated)
+
+        version[from] += 1
+        version[to] += 1
+        for neighbour in adjacent[to] {
+            offer(neighbour, to)
+            offer(to, neighbour)
+        }
+    }
+
+    // The surviving triangles in source indices: a corner that never moved
+    // keeps its source index, a moved one the welded index of its vertex
+    // ('MeshSimplifier.cs:691').
+    fn result() -> SimplifyResult {
+        var corners: Int[>..] = []
+        corners.reserveCapacity(liveTriangles * 3)
+        var updates: (vertex: Int, error: F32)[>..] = []
+        for vertex in 0..<error.count {
+            if !removed[vertex] && error[vertex] > 0 {
+                updates.append((vertex: localToWelded[vertex], error: error[vertex]))
+            }
+        }
+
+        for triangle in 0..<alive.count {
+            if !alive[triangle] {
+                continue
+            }
+
+            for corner in 0..<3 {
+                let index = triangle * 3 + corner
+                corners.append(triangles[index] == initial[index] ? sources[index] : localToWelded[triangles[index]])
+            }
+        }
+
+        return SimplifyResult(corners: corners, error: worst, updates: updates)
+    }
+}

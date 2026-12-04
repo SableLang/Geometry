@@ -1,0 +1,162 @@
+module Geometry
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Who touches whom in a triangle list whose vertices an exporter has
+/// split: the exact weld, the attribute seams, and the boundary of a set of
+/// triangles — what `MeshSimplifier` and its callers need.
+///
+/// **Topology is decided by position, not by index.** An exporter splits a
+/// vertex wherever an attribute is discontinuous, so a UV seam, a hard
+/// normal or a change of material leaves two vertices at one point, and an
+/// adjacency built on indices reads that as a hole. Positions are compared
+/// exactly, not within a tolerance: a split vertex is a copy, the same three
+/// floats written twice, and a tolerance would also weld two surfaces placed
+/// a hair apart on purpose.
+///
+/// Ported from Vixen's `Topology` (`Topology.cs:47–130`, `:293`). Its
+/// triangle graph is the cluster build's (`Geometry.Clusters`, #55), and its
+/// `Edge` is `MeshSimplifier.edgeKey`.
+///
+/// ```sable
+/// let positions = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, 0), Vector3(0, 1, 0)]
+/// let welded = Topology.weld(positions)
+/// assert(welded.toArray() == [0, 1, 0, 3])
+///
+/// // Vertex 2 copies vertex 0's position with another texture coordinate.
+/// let uvs = [Vector2(0, 0), Vector2(1, 0), Vector2(0.5, 0), Vector2(0, 1)]
+/// let seam = Topology.findSeams(welded, texCoords: uvs)
+/// assert(seam[0] && !seam[1])
+///
+/// // One triangle over the welded vertices has three boundary edges.
+/// assert(Topology.boundaryEdges([2, 1, 3], welded: welded, triangles: [0]).count == 3)
+/// ```
+package enum Topology {
+    /// Every vertex's representative: the lowest-numbered vertex at exactly
+    /// its position (`+0` and `−0` alike). A vertex nothing shares a
+    /// position with is its own.
+    ///
+    /// The lowest, so that nothing downstream depends on hash order. The
+    /// grouping is `EditMesh`'s zero-tolerance weld (`weldExactly`), with
+    /// each group named by its first member rather than numbered. NaN
+    /// positions are unspecified, as there: each may or may not be its own.
+    ///
+    /// Ported from Vixen's `Topology.Weld` (`Topology.cs:56`).
+    package static fn weld(_ positions: Vector3[:]) -> Int[>..] {
+        var kept: Vector3[>..<] = []
+        let remap = EditMesh.weldExactly(positions, into: &kept)
+
+        // Groups are numbered in order of their first member, so the first
+        // member of group k is the vertex at which the count reaches k + 1.
+        var first: Int[>..] = []
+        first.reserveCapacity(kept.count)
+        var welded = Int[>..](repeating: 0, count: positions.count)
+        for vertex in 0..<positions.count {
+            let group = remap[vertex]
+            if group == first.count {
+                first.append(vertex)
+            }
+
+            welded[vertex] = first[group]
+        }
+
+        return welded
+    }
+
+    /// Which welded vertices carry more than one set of attributes: one flag
+    /// per vertex, meaningful at the representative `weld` gave.
+    ///
+    /// A vertex is a seam when a copy of it differs, exactly, in any layer
+    /// given: `normals`, `tangents` and `texCoords` one per vertex,
+    /// `boneIndices` and `boneWeights` four per vertex. An empty layer is
+    /// absent and agrees everywhere. Two copies that agree in everything are
+    /// one vertex an exporter split for no reason, and no seam.
+    ///
+    /// A material is not a layer: Vixen's input carries one material per
+    /// mesh, so it cannot tell two vertices apart, and it is not taken.
+    ///
+    /// Ported from Vixen's `Topology.FindSeams` (`Topology.cs:81`), which
+    /// took the whole `MeshletBuildInput`.
+    package static fn findSeams(
+        _ welded: Int[:],
+        normals: Vector3[:] = [],
+        tangents: Vector4[:] = [],
+        texCoords: Vector2[:] = [],
+        boneIndices: Int[:] = [],
+        boneWeights: F32[:] = [],
+    ) -> Bool[>..] {
+        var seam = Bool[>..](repeating: false, count: welded.count)
+        for vertex in 0..<welded.count {
+            let representative = welded[vertex]
+            if representative != vertex && !Topology.sameAttributes(vertex, representative, normals, tangents, texCoords, boneIndices, boneWeights) {
+                seam[representative] = true
+            }
+        }
+
+        return seam
+    }
+
+    // Whether every layer given agrees, exactly, between two vertices
+    // ('Topology.cs:110').
+    private static fn sameAttributes(_ left: Int, _ right: Int, _ normals: Vector3[:], _ tangents: Vector4[:], _ texCoords: Vector2[:], _ boneIndices: Int[:], _ boneWeights: F32[:]) -> Bool {
+        if !normals.isEmpty && normals[left] != normals[right] {
+            return false
+        }
+
+        if !tangents.isEmpty && tangents[left] != tangents[right] {
+            return false
+        }
+
+        if !texCoords.isEmpty && texCoords[left] != texCoords[right] {
+            return false
+        }
+
+        for influence in 0..<4 {
+            if !boneIndices.isEmpty && boneIndices[left * 4 + influence] != boneIndices[right * 4 + influence] {
+                return false
+            }
+
+            if !boneWeights.isEmpty && boneWeights[left * 4 + influence] != boneWeights[right * 4 + influence] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The edges a set of triangles has on its outside: the keys
+    /// (`MeshSimplifier.edgeKey`, over welded vertices) of the edges exactly
+    /// one triangle of the set uses. `corners` holds three vertex indices
+    /// per triangle, `triangles` which of them are in the set.
+    ///
+    /// An edge inside the set is used twice and may be collapsed; one on the
+    /// outside is shared with triangles somebody else draws and may not
+    /// move. An edge used three times or more (a fin) counts as inside. An
+    /// edge whose two ends weld together is no edge.
+    ///
+    /// Ported from Vixen's `Topology.BoundaryEdges` (`Topology.cs:293`).
+    package static fn boundaryEdges(_ corners: Int[:], welded: Int[:], triangles: Int[:]) -> Set<I64> {
+        var counts: [I64: Int] = [:]
+        for triangle in triangles {
+            for corner in 0..<3 {
+                let a = welded[corners[triangle * 3 + corner]]
+                let b = welded[corners[triangle * 3 + (corner + 1) % 3]]
+                if a == b {
+                    continue
+                }
+
+                counts.modify(MeshSimplifier.edgeKey(a, b), default: 0) { $0 += 1 }
+            }
+        }
+
+        var boundary = Set<I64>()
+        for (key, count) in counts {
+            if count == 1 {
+                _ = boundary.insert(key)
+            }
+        }
+
+        return boundary
+    }
+}
