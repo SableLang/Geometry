@@ -1,0 +1,196 @@
+module Geometry.Navigation
+
+import Sable.Math.Geometry
+
+/// The plane geometry navmesh questions reduce to, done in XZ with the
+/// height carried along.
+///
+/// A navmesh is two-and-a-half-dimensional: its polygons are planar in XZ
+/// and only their vertices know about Y. Containment, distance and winding
+/// are therefore two-dimensional, and height is recovered afterwards by
+/// interpolating across the polygon; doing it in three dimensions would
+/// answer a different question, as a point standing on a bridge is inside
+/// the polygon under it too.
+///
+/// Package-visible, as Vixen's is internal: a shape this package reasons in
+/// (the bake's area volumes, `Geometry.Testing`'s `TileProbe`), not an API.
+///
+/// Ported from Vixen's `NavGeometry` (`NavGeometry.cs:26`), the helpers the
+/// bake and the test aids use; `OutwardNormal2D`, `Distance2D` and
+/// `ClipSegment2D` serve the runtime's raycast and avoidance and stay with
+/// the engine. The `out` parameters are returned values here.
+///
+/// ```sable
+/// let square = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 0, 1), Vector3(0, 0, 1)]
+/// assert(NavGeometry.signedArea2D(square) == 2)
+/// assert(NavGeometry.containsPoint2D(Vector3(0.5, 9, 0.5), square))
+/// ```
+package enum NavGeometry {
+    /// The Y component of the cross product of two vectors read in XZ:
+    /// `left.x * right.z - left.z * right.x`.
+    ///
+    /// ```sable
+    /// assert(NavGeometry.cross2D(Vector3.unitX, Vector3.unitZ) == 1)
+    /// ```
+    package static fn cross2D(_ left: Vector3, _ right: Vector3) -> F32 => left.x * right.z - left.z * right.x
+
+    /// Which side of the directed line `from → to` a point falls on: twice
+    /// the signed area of the triangle, positive when the point is
+    /// counter-clockwise from the line in XZ.
+    ///
+    /// ```sable
+    /// assert(NavGeometry.side2D(Vector3.zero, Vector3.unitX, Vector3(0.5, 0, 2)) == 2)
+    /// ```
+    package static fn side2D(_ from: Vector3, _ to: Vector3, _ point: Vector3) -> F32 => cross2D(to - from, point - from)
+
+    /// The squared distance between two points, ignoring height.
+    ///
+    /// ```sable
+    /// assert(NavGeometry.distanceSquared2D(Vector3(0, 5, 0), Vector3(3, -5, 4)) == 25)
+    /// ```
+    package static fn distanceSquared2D(_ left: Vector3, _ right: Vector3) -> F32 {
+        let x = left.x - right.x
+        let z = left.z - right.z
+        return x * x + z * z
+    }
+
+    /// Twice the signed area of a polygon in XZ: positive when it is wound
+    /// counter-clockwise, which the tile format requires of every polygon.
+    ///
+    /// ```sable
+    /// assert(NavGeometry.signedArea2D([Vector3.zero, Vector3.unitZ, Vector3.unitX]) == -1)
+    /// ```
+    package static fn signedArea2D(_ poly: Vector3[:]) -> F32 {
+        var total: F32 = 0
+        var previous = poly.count - 1
+        for index in 0..<poly.count {
+            total += poly[previous].x * poly[index].z - poly[index].x * poly[previous].z
+            previous = index
+        }
+
+        return total
+    }
+
+    /// Whether a point is inside a polygon in XZ, by crossings: right for
+    /// any simple polygon whichever way it is wound. A point exactly on an
+    /// edge falls one way or the other depending on the edge; callers that
+    /// must not lose a point fall back to the nearest boundary point.
+    ///
+    /// ```sable
+    /// let triangle = [Vector3.zero, Vector3.unitX, Vector3.unitZ]
+    /// assert(NavGeometry.containsPoint2D(Vector3(0.2, 0, 0.2), triangle))
+    /// assert(!NavGeometry.containsPoint2D(Vector3(0.8, 0, 0.8), triangle))
+    /// ```
+    package static fn containsPoint2D(_ point: Vector3, _ poly: Vector3[:]) -> Bool {
+        var inside = false
+        var previous = poly.count - 1
+        for index in 0..<poly.count {
+            let current = poly[index]
+            let last = poly[previous]
+            if (current.z > point.z) != (last.z > point.z) && point.x < (last.x - current.x) * (point.z - current.z) / (last.z - current.z) + current.x {
+                inside = !inside
+            }
+
+            previous = index
+        }
+
+        return inside
+    }
+
+    /// The closest point of the segment `from → to` to a point, in XZ, with
+    /// the height interpolated along it; and where along it, clamped to
+    /// 0...1 (0 for a segment of no length in XZ).
+    ///
+    /// ```sable
+    /// let closest = NavGeometry.closestPointOnSegment2D(Vector3(0.5, 7, 3), Vector3.zero, Vector3(1, 2, 0))
+    /// assert(closest.point == Vector3(0.5, 1, 0) && closest.t == 0.5)
+    /// ```
+    package static fn closestPointOnSegment2D(_ point: Vector3, _ from: Vector3, _ to: Vector3) -> (point: Vector3, t: F32) {
+        let direction = to - from
+        let lengthSquared = direction.x * direction.x + direction.z * direction.z
+        let t: F32 = lengthSquared > 1e-12 ? (((point.x - from.x) * direction.x + (point.z - from.z) * direction.z) / lengthSquared).maximum(0).minimum(1) : 0
+        return (point: from + direction * t, t: t)
+    }
+
+    /// The closest point of a polygon's boundary to a point, in XZ, and the
+    /// edge it lies on (edge `i` runs from corner `i` to the next); the
+    /// first edge wins a tie.
+    ///
+    /// ```sable
+    /// let square = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 0, 1), Vector3(0, 0, 1)]
+    /// let closest = NavGeometry.closestPointOnBoundary2D(Vector3(2, 0, 0.5), square)
+    /// assert(closest.point == Vector3(1, 0, 0.5) && closest.edge == 1)
+    /// ```
+    package static fn closestPointOnBoundary2D(_ point: Vector3, _ poly: Vector3[:]) -> (point: Vector3, edge: Int) {
+        var best = poly[0]
+        var bestDistance = F32.greatestFiniteMagnitude
+        var edge = 0
+        for index in 0..<poly.count {
+            let candidate = closestPointOnSegment2D(point, poly[index], poly[(index + 1) % poly.count]).point
+            let distance = distanceSquared2D(point, candidate)
+            if distance < bestDistance {
+                bestDistance = distance
+                best = candidate
+                edge = index
+            }
+        }
+
+        return (point: best, edge: edge)
+    }
+
+    /// The height of a polygon over a point, interpolated in the fan of
+    /// triangles about its first corner; none when the point is under none
+    /// of them. A convex polygon fans about any corner, so the fan covers
+    /// exactly the polygon; interpolating rather than taking one plane
+    /// matters where the polygon is not planar, which it need not be.
+    ///
+    /// ```sable
+    /// let ramp = [Vector3(0, 0, 0), Vector3(2, 2, 0), Vector3(2, 2, 2), Vector3(0, 0, 2)]
+    /// assert(NavGeometry.height(at: Vector3(1, 50, 1), ramp) == 1)
+    /// assert(NavGeometry.height(at: Vector3(3, 0, 1), ramp) == none)
+    /// ```
+    package static fn height(at point: Vector3, _ poly: Vector3[:]) -> F32? {
+        if poly.count < 3 {
+            return none
+        }
+
+        for index in 2..<poly.count {
+            if let height = triangleHeight(at: point, poly[0], poly[index - 1], poly[index]) {
+                return height
+            }
+        }
+
+        return none
+    }
+
+    /// The height of a triangle's plane over a point inside it in XZ, to a
+    /// tolerance of 1e-4 in barycentric terms so a point on an edge two fan
+    /// triangles share is found by one of them; none outside, or for a
+    /// triangle with no area in XZ.
+    ///
+    /// ```sable
+    /// assert(NavGeometry.triangleHeight(at: Vector3(0.25, 0, 0.25), Vector3(0, 0, 0), Vector3(1, 4, 0), Vector3(0, 0, 1)) == 1)
+    /// assert(NavGeometry.triangleHeight(at: Vector3(1, 0, 1), Vector3(0, 0, 0), Vector3(1, 4, 0), Vector3(0, 0, 1)) == none)
+    /// ```
+    package static fn triangleHeight(at point: Vector3, _ a: Vector3, _ b: Vector3, _ c: Vector3) -> F32? {
+        let v0X = c.x - a.x
+        let v0Z = c.z - a.z
+        let v1X = b.x - a.x
+        let v1Z = b.z - a.z
+        let v2X = point.x - a.x
+        let v2Z = point.z - a.z
+        let denominator = v0X * v1Z - v0Z * v1X
+        if denominator.abs() < 1e-9 {
+            return none
+        }
+
+        let u = (v1Z * v2X - v1X * v2Z) / denominator
+        let v = (v0X * v2Z - v0Z * v2X) / denominator
+        let epsilon: F32 = 1e-4
+        if u < -epsilon || v < -epsilon || u + v > 1 + epsilon {
+            return none
+        }
+
+        return a.y + (c.y - a.y) * u + (b.y - a.y) * v
+    }
+}
