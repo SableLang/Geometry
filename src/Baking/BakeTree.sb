@@ -1,0 +1,973 @@
+module Geometry.Baking
+
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// The bake's own ray tree: a surface-area-heuristic hierarchy four
+/// children wide, whose leaves keep four triangles in a block, so that a
+/// node's four boxes or a block's four triangles are tested in one
+/// `SIMD<F32, 4>` pass.
+///
+/// **Why a bake does not use `TriangleTree`.** A 4K occlusion bake asks
+/// about four billion ray questions, and Vixen's plain tree managed 0.19M
+/// rays a second on two million triangles on one core. The gain is
+/// structural: the heuristic keeps rays out of boxes they have no business
+/// in, four boxes and four triangles are tested at a time, and an
+/// occlusion ray stops at its first hit, its children pushed nearest first
+/// (12% faster than unordered on two million triangles, in Vixen).
+///
+/// It also does three things `TriangleTree` does not: a facing filter
+/// (`RayFacing`, a face that does not count is passed through), a subset of
+/// a mesh's triangles (`members`, one tree per part, hits keeping the whole
+/// mesh's numbers), and the hit distance as a **fraction of the direction**,
+/// not a length: a ray is the segment `from + t · along`, `t` in `(0, 1)`.
+///
+/// **The vector test finds candidates and a scalar test decides.** Each
+/// candidate is checked again by scale-relative rules: a determinant below
+/// `1e-6` of the edges' size is no hit, and neither is one closer to the
+/// origin than `1e-6` of the triangle's first edge, so a ray that starts on
+/// a surface is not stopped by it at any scale. A triangle is struck up to
+/// `edgeTolerance` (a hundred-thousandth of itself) past its edges, which
+/// is what keeps a ray through an edge two triangles share from slipping
+/// between them; the weights of such a hit are moved onto the edge.
+///
+/// **The build is parallel and its result is not.** The binary build puts
+/// a subtree of `n` triangles in a slot range fixed by the counts alone
+/// (left child at `self + 1`, right at `self + 2 · left count`), splits by
+/// the heuristic with ties to the first axis and plane, and past depth 38,
+/// or where the heuristic finds nothing, by the median centroid along the
+/// widest axis with ties broken by triangle number; the flattening walks
+/// the result in one order. So `degree: 1` and any other degree give the
+/// same nodes and blocks to the bit. Immutable once built, and every query
+/// keeps its state on its own stack, so one tree is shared by every thread
+/// of a bake with no lock.
+///
+/// What it does with broken input: indices that are not three a triangle
+/// trap, as a programming error. A triangle with a corner naming no vertex,
+/// a corner that is not finite, or a box too large for its centroid to be
+/// finite, and a member naming no triangle, are left out: never struck,
+/// never closest, not counted in `triangleCount`. A triangle of no area is
+/// kept and never struck (the determinant guard), though it can be closest.
+/// A query with a NaN in it misses. None traps or loops.
+///
+/// Ported from Vixen's `BakeTree` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/BakeTree.cs`), all of it but the dead `TraversalCost`. Where
+/// Vixen's build forked with `Parallel.Invoke` writing straight into one
+/// node array, here each half is built into arrays of its own and copied
+/// in (#7); Vixen crashed on a NaN corner or a centroid spread too small to
+/// bin (`(int)NaN`), which here is left out or split by the median.
+///
+/// ```sable
+/// // A square of two triangles facing +Z, one unit below the origin.
+/// let tree = BakeTree(vertices: [Vector3(-1, -1, -1), Vector3(1, -1, -1), Vector3(1, 1, -1), Vector3(-1, 1, -1)], indices: [0, 1, 2, 0, 2, 3])
+/// let hit = tree.raycast(from: Vector3(0.5, -0.5, 0), along: Vector3(0, 0, -4))!
+/// assert(hit.triangle == 0 && hit.distance == 0.25 && !hit.isBackface)
+/// assert(tree.occluded(from: Vector3(0.5, -0.5, 0), along: Vector3(0, 0, -4)))
+/// assert(!tree.occluded(from: Vector3(0.5, -0.5, 0), along: Vector3(0, 0, -4), facing: .Back))
+/// assert(!tree.occluded(from: Vector3(0.5, -0.5, 0), along: Vector3(0, 0, -0.5)))
+/// assert(tree.closest(to: Vector3(3, 0, -1))!.distanceSquared == 4)
+/// ```
+@immutable
+package final class BakeTree: Sendable {
+    /// How far outside its edges a triangle still counts as struck, as a
+    /// share of the triangle: relative in the vector test, absolute on the
+    /// weights in the scalar one. The texel bake reads it too.
+    package static let edgeTolerance: F32 = 0.00001
+
+    private let vertices: Vector3[>..]
+    private let indices: Int[>..]
+    private let nodes: BakeNode[>..]
+    private let blocks: BakeBlock[>..]
+
+    /// How many triangles the tree holds.
+    package let triangleCount: Int
+
+    /// The tree over the triangles of a soup, three indices a triangle, or
+    /// over only the triangles `members` names; hits are named by their
+    /// number in the whole soup. Built on at most `degree` threads, 0 for as
+    /// many as there are workers, with the same result on any. Traps when
+    /// the indices are not three a triangle.
+    package init(vertices: Vector3[:], indices: Int[:], members: Int[:]? = none, degree: Int = 0) {
+        precondition(indices.count % 3 == 0, "\(indices.count) indices is not a whole number of triangles")
+        precondition(degree >= 0, "a tree cannot be built by \(degree) threads")
+        let corners = Vector3[>..](vertices)
+        let order = Int[>..](indices)
+        let built = buildBakeTree(corners, order, members, degree)
+        self.vertices = corners
+        self.indices = order
+        self.nodes = built.nodes
+        self.blocks = built.blocks
+        self.triangleCount = built.count
+    }
+
+    /// Whether anything that counts lies along the segment from `from` to
+    /// `from + along`, ends excluded. The first hit ends it; the children
+    /// of a node are still opened nearest first, since a ray from a surface
+    /// is usually stopped by something close.
+    package fn occluded(from origin: Vector3, along direction: Vector3, facing: RayFacing = .Any) -> Bool {
+        if nodes.isEmpty {
+            return false
+        }
+
+        let ray = BakeRay(origin, direction)
+        let whole = SIMD<F32, 4>(repeating: 1)
+        var stack = bakeEmptyStack
+        var order: F32[4] = [0, 0, 0, 0]
+        var depth = 1
+        while depth > 0 {
+            depth -= 1
+            let child = stack[depth]
+            if child < 0 {
+                if occludes(blocks[~child], ray, facing) {
+                    return true
+                }
+
+                continue
+            }
+
+            let node = nodes[child]
+            let (reached, entering) = slabs(node, ray, whole)
+            var mask = reached
+            let from = depth
+            while mask != 0 {
+                let slot = Int(mask.trailingZeroCount)
+                mask &= mask - 1
+                let enter = entering[slot]
+                var at = depth
+                depth += 1
+                while at > from && order[at - from - 1] < enter {
+                    order[at - from] = order[at - from - 1]
+                    stack[at] = stack[at - 1]
+                    at -= 1
+                }
+
+                order[at - from] = enter
+                stack[at] = Int(node.children[slot])
+            }
+        }
+
+        return false
+    }
+
+    /// The nearest hit that counts along the segment from `from` to
+    /// `from + along`, its distance the fraction of `along`; none where
+    /// there is none. A face that does not count is passed through.
+    package fn raycast(from origin: Vector3, along direction: Vector3, facing: RayFacing = .Any) -> BakeHit? {
+        if nodes.isEmpty {
+            return none
+        }
+
+        let ray = BakeRay(origin, direction)
+        var nearest: F32 = 1
+        var best: BakeHit? = none
+        var stack = bakeEmptyStack
+        var entries = bakeEmptyEntries
+        var depth = 1
+        while depth > 0 {
+            depth -= 1
+            let child = stack[depth]
+            // Tested again on the way off: a hit since it was pushed may
+            // have brought the bound in past it.
+            if entries[depth] > nearest {
+                continue
+            }
+
+            if child < 0 {
+                let block = blocks[~child]
+                var mask = candidates(block, ray, SIMD<F32, 4>(repeating: nearest))
+                while mask != 0 {
+                    let slot = Int(mask.trailingZeroCount)
+                    mask &= mask - 1
+                    guard let strike = BakeTree.strikesLane(block, slot, ray, nearest), facing.counts(isBackface: strike.isBackface) else {
+                        continue
+                    }
+
+                    nearest = strike.distance
+                    best = BakeHit(triangle: Int(block.triangles[slot]), point: origin + direction * strike.distance, distance: strike.distance, barycentric: strike.weights, isBackface: strike.isBackface)
+                }
+
+                continue
+            }
+
+            let node = nodes[child]
+            let (reached, entering) = slabs(node, ray, SIMD<F32, 4>(repeating: nearest))
+            var mask = reached
+            let from = depth
+            while mask != 0 {
+                let slot = Int(mask.trailingZeroCount)
+                mask &= mask - 1
+                let enter = entering[slot]
+                var at = depth
+                depth += 1
+                // Far first, so that the nearest is popped first and the
+                // shrinking bound culls the rest.
+                while at > from && entries[at - 1] < enter {
+                    entries[at] = entries[at - 1]
+                    stack[at] = stack[at - 1]
+                    at -= 1
+                }
+
+                entries[at] = enter
+                stack[at] = Int(node.children[slot])
+            }
+        }
+
+        return best
+    }
+
+    /// The point of the held triangles nearest the point, with the weights
+    /// of its triangle's corners there; none over an empty tree, or for a
+    /// point with a NaN in it. Of two triangles at the same distance, the
+    /// first the descent finds.
+    package fn closest(to point: Vector3) -> BakeClosest? {
+        if nodes.isEmpty {
+            return none
+        }
+
+        var found: BakeClosest? = none
+        var bound = F32.infinity
+        var stack = bakeEmptyStack
+        var entries = bakeEmptyEntries
+        var depth = 1
+        let px = SIMD<F32, 4>(repeating: point.x)
+        let py = SIMD<F32, 4>(repeating: point.y)
+        let pz = SIMD<F32, 4>(repeating: point.z)
+        let zero = SIMD<F32, 4>()
+        while depth > 0 {
+            depth -= 1
+            let child = stack[depth]
+            if entries[depth] >= bound {
+                continue
+            }
+
+            if child < 0 {
+                let block = blocks[~child]
+                for slot in 0..<bakeLeafSize {
+                    let triangle = Int(block.triangles[slot])
+                    if triangle < 0 {
+                        break
+                    }
+
+                    let a = vertices[indices[triangle * 3]]
+                    let b = vertices[indices[triangle * 3 + 1]]
+                    let c = vertices[indices[triangle * 3 + 2]]
+                    // WORKAROUND (#9): Sable's closest point on a triangle
+                    // is private; Workarounds/ClosestOnTriangle.sb is a copy.
+                    let weights = closestOnTriangle(point, a, b, c)
+                    let nearest = a * weights.x + b * weights.y + c * weights.z
+                    let distance = point.distanceSquared(to: nearest)
+                    if distance < bound {
+                        bound = distance
+                        found = BakeClosest(triangle: triangle, point: nearest, distanceSquared: distance, barycentric: weights)
+                    }
+                }
+
+                continue
+            }
+
+            let node = nodes[child]
+            let dx = (node.minX - px).max(px - node.maxX).max(zero)
+            let dy = (node.minY - py).max(py - node.maxY).max(zero)
+            let dz = (node.minZ - pz).max(pz - node.maxZ).max(zero)
+            let squared = dx * dx + dy * dy + dz * dz
+            let from = depth
+            for slot in 0..<bakeLeafSize {
+                let entry = squared[slot]
+                if node.children[slot] == bakeAbsent || entry >= bound {
+                    continue
+                }
+
+                var at = depth
+                depth += 1
+                while at > from && entries[at - 1] < entry {
+                    entries[at] = entries[at - 1]
+                    stack[at] = stack[at - 1]
+                    at -= 1
+                }
+
+                entries[at] = entry
+                stack[at] = Int(node.children[slot])
+            }
+        }
+
+        return found
+    }
+
+    /// Whether the segment from `from` to `from + along` strikes the
+    /// triangle `a`, `b`, `c` short of `limit` (a fraction of `along`), by
+    /// the very vector and scalar tests the tree's traversal makes: how far
+    /// along, whether from behind, and the corners' weights. What a test's
+    /// brute force over every triangle asks, to hold the tree to the bit.
+    ///
+    /// ```sable
+    /// let strike = BakeTree.strikes(Vector3(-1, -1, 0), Vector3(3, -1, 0), Vector3(-1, 3, 0), from: Vector3(0, 0, 1), along: Vector3(0, 0, -2))!
+    /// assert(strike.distance == 0.5 && !strike.isBackface && strike.barycentric == Vector3(0.5, 0.25, 0.25))
+    /// assert(BakeTree.strikes(Vector3(-1, -1, 0), Vector3(3, -1, 0), Vector3(-1, 3, 0), from: Vector3(0, 0, 1), along: Vector3(0, 0, -2), within: 0.5) == none)
+    /// ```
+    package static fn strikes(_ a: Vector3, _ b: Vector3, _ c: Vector3, from origin: Vector3, along direction: Vector3, within limit: F32 = 1) -> (distance: F32, isBackface: Bool, barycentric: Vector3)? {
+        let block = bakeBlock([(a, b - a, c - a, 0)])
+        let ray = BakeRay(origin, direction)
+        if (candidates(block, ray, SIMD<F32, 4>(repeating: limit)) & 1) == 0 {
+            return none
+        }
+
+        guard let strike = BakeTree.strikesLane(block, 0, ray, limit) else {
+            return none
+        }
+
+        return (distance: strike.distance, isBackface: strike.isBackface, barycentric: strike.weights)
+    }
+
+    /// Every lane of every node and block, as bits, nodes first: what two
+    /// builds are compared by.
+    package fn layoutBits() -> U32[>..] {
+        var bits: U32[>..] = []
+        bits.reserveCapacity(nodes.count * 28 + blocks.count * 40)
+        for node in nodes {
+            for lanes in [node.minX, node.minY, node.minZ, node.maxX, node.maxY, node.maxZ] {
+                for slot in 0..<4 {
+                    bits.append(lanes[slot].bits)
+                }
+            }
+
+            for slot in 0..<4 {
+                bits.append(U32.truncating(node.children[slot]))
+            }
+        }
+
+        for block in blocks {
+            for lanes in [block.x, block.y, block.z, block.edgeX1, block.edgeY1, block.edgeZ1, block.edgeX2, block.edgeY2, block.edgeZ2] {
+                for slot in 0..<4 {
+                    bits.append(lanes[slot].bits)
+                }
+            }
+
+            for slot in 0..<4 {
+                bits.append(U32.truncating(block.triangles[slot]))
+            }
+        }
+
+        return bits
+    }
+
+    // Whether the ray strikes anything that counts in the block.
+    private fn occludes(_ block: BakeBlock, _ ray: BakeRay, _ facing: RayFacing) -> Bool {
+        var mask = candidates(block, ray, SIMD<F32, 4>(repeating: 1))
+        while mask != 0 {
+            let slot = Int(mask.trailingZeroCount)
+            mask &= mask - 1
+            if let strike = BakeTree.strikesLane(block, slot, ray, 1), facing.counts(isBackface: strike.isBackface) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // The scalar test of one lane (BakeTree.cs:499): the determinant guard
+    // relative to the edges' size, the weights within the tolerance, and
+    // the distance in (0, limit) and past the self-hit guard relative to
+    // the triangle's size. It reads the block, never the mesh: on millions
+    // of triangles a ray's cost is cache misses.
+    private static fn strikesLane(_ block: BakeBlock, _ slot: Int, _ ray: BakeRay, _ limit: F32) -> (distance: F32, isBackface: Bool, weights: Vector3)? {
+        let a = Vector3(block.x[slot], block.y[slot], block.z[slot])
+        let edge1 = Vector3(block.edgeX1[slot], block.edgeY1[slot], block.edgeZ1[slot])
+        let edge2 = Vector3(block.edgeX2[slot], block.edgeY2[slot], block.edgeZ2[slot])
+        let across = ray.direction.cross(edge2)
+        let determinant = edge1.dot(across)
+        let span = edge1.lengthSquared * across.lengthSquared
+        if determinant * determinant <= bakeZeroTolerance * bakeZeroTolerance * span {
+            return none
+        }
+
+        let inverse = 1 / determinant
+        let toOrigin = ray.origin - a
+        let u = toOrigin.dot(across) * inverse
+        if u < -BakeTree.edgeTolerance || u > 1 + BakeTree.edgeTolerance {
+            return none
+        }
+
+        let along = toOrigin.cross(edge1)
+        let v = ray.direction.dot(along) * inverse
+        if v < -BakeTree.edgeTolerance || u + v > 1 + BakeTree.edgeTolerance {
+            return none
+        }
+
+        let distance = edge2.dot(along) * inverse
+        if distance <= 0 || distance >= limit || distance * distance * ray.direction.lengthSquared <= bakeZeroTolerance * bakeZeroTolerance * edge1.lengthSquared {
+            return none
+        }
+
+        return (distance: distance, isBackface: determinant < 0, weights: onTriangle(u, v))
+    }
+}
+
+// ---- Constants (BakeTree.cs:58-93; TraversalCost, never read, is not ported) ----
+
+// The most triangles a leaf holds: the width of a block.
+private const bakeLeafSize = 4
+
+// How deep the binary build goes; the heuristic stops 26 short of it, and
+// the median below halves, so no build is deeper.
+private const bakeMaxDepth = 64
+
+// How many split planes are weighed on an axis.
+private const bakeBins = 16
+
+// How many triangles a range has before its halves are built on threads
+// of their own.
+private const bakeParallelRange = 4096
+
+// A stand-in for the inverse of a zero component: finite, so that 0 times
+// it is not a NaN.
+private const bakeParallelInverse: F32 = 1e30
+
+// Vixen's MathUtil.ZeroTolerance, which the scalar test's guards square.
+private const bakeZeroTolerance: F32 = 0.000001
+
+// The child of an unused slot. Its box is inverted, but an inverted box
+// reads as all of space to a slab test: this, not the box, rules it out.
+private const bakeAbsent: I32 = 2147483647
+
+// A traversal's stack: a wide node takes a binary level at least and
+// pushes at most three siblings past itself, so bakeMaxDepth · 3 + 4.
+private let bakeEmptyStack: Int[196] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+private let bakeEmptyEntries: F32[196] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+
+// ---- Layout ----
+
+// Four children's boxes, by axis, and what each child is: a node's index,
+// the complement of a block's, or bakeAbsent.
+private struct BakeNode: Sendable {
+    var minX: SIMD<F32, 4>
+    var minY: SIMD<F32, 4>
+    var minZ: SIMD<F32, 4>
+    var maxX: SIMD<F32, 4>
+    var maxY: SIMD<F32, 4>
+    var maxZ: SIMD<F32, 4>
+    var children: SIMD<I32, 4>
+
+    static var unused: BakeNode {
+        get {
+            let zero = SIMD<F32, 4>()
+            return BakeNode(minX: zero, minY: zero, minZ: zero, maxX: zero, maxY: zero, maxZ: zero, children: SIMD<I32, 4>(repeating: bakeAbsent))
+        }
+    }
+}
+
+// Up to four triangles, each a corner and two edges, by axis. An unused
+// lane is NaN with triangle -1, so that every comparison fails and it is
+// never a candidate.
+private struct BakeBlock: Sendable {
+    var x: SIMD<F32, 4>
+    var y: SIMD<F32, 4>
+    var z: SIMD<F32, 4>
+    var edgeX1: SIMD<F32, 4>
+    var edgeY1: SIMD<F32, 4>
+    var edgeZ1: SIMD<F32, 4>
+    var edgeX2: SIMD<F32, 4>
+    var edgeY2: SIMD<F32, 4>
+    var edgeZ2: SIMD<F32, 4>
+    var triangles: SIMD<I32, 4>
+}
+
+// A ray, splatted once so that the four-wide tests do not each pay for it.
+private struct BakeRay {
+    let origin: Vector3
+    let direction: Vector3
+    let originX: SIMD<F32, 4>
+    let originY: SIMD<F32, 4>
+    let originZ: SIMD<F32, 4>
+    let directionX: SIMD<F32, 4>
+    let directionY: SIMD<F32, 4>
+    let directionZ: SIMD<F32, 4>
+    let inverseX: SIMD<F32, 4>
+    let inverseY: SIMD<F32, 4>
+    let inverseZ: SIMD<F32, 4>
+
+    init(_ origin: Vector3, _ direction: Vector3) {
+        self.origin = origin
+        self.direction = direction
+        originX = SIMD<F32, 4>(repeating: origin.x)
+        originY = SIMD<F32, 4>(repeating: origin.y)
+        originZ = SIMD<F32, 4>(repeating: origin.z)
+        directionX = SIMD<F32, 4>(repeating: direction.x)
+        directionY = SIMD<F32, 4>(repeating: direction.y)
+        directionZ = SIMD<F32, 4>(repeating: direction.z)
+        inverseX = SIMD<F32, 4>(repeating: direction.x == 0 ? bakeParallelInverse : 1 / direction.x)
+        inverseY = SIMD<F32, 4>(repeating: direction.y == 0 ? bakeParallelInverse : 1 / direction.y)
+        inverseZ = SIMD<F32, 4>(repeating: direction.z == 0 ? bakeParallelInverse : 1 / direction.z)
+    }
+}
+
+// A block of up to four triangles, each a corner, its two edges and its
+// number; the lanes past them NaN and -1.
+private fn bakeBlock(_ triangles: (Vector3, Vector3, Vector3, Int)[:]) -> BakeBlock {
+    let nan = F32.nan
+    var x: F32[4] = [nan, nan, nan, nan]
+    var y: F32[4] = [nan, nan, nan, nan]
+    var z: F32[4] = [nan, nan, nan, nan]
+    var ex1: F32[4] = [nan, nan, nan, nan]
+    var ey1: F32[4] = [nan, nan, nan, nan]
+    var ez1: F32[4] = [nan, nan, nan, nan]
+    var ex2: F32[4] = [nan, nan, nan, nan]
+    var ey2: F32[4] = [nan, nan, nan, nan]
+    var ez2: F32[4] = [nan, nan, nan, nan]
+    var numbers: I32[4] = [-1, -1, -1, -1]
+    for slot in 0..<triangles.count {
+        let (a, one, two, number) = triangles[slot]
+        x[slot] = a.x
+        y[slot] = a.y
+        z[slot] = a.z
+        ex1[slot] = one.x
+        ey1[slot] = one.y
+        ez1[slot] = one.z
+        ex2[slot] = two.x
+        ey2[slot] = two.y
+        ez2[slot] = two.z
+        numbers[slot] = I32(number)
+    }
+
+    return BakeBlock(x: SIMD<F32, 4>(x), y: SIMD<F32, 4>(y), z: SIMD<F32, 4>(z), edgeX1: SIMD<F32, 4>(ex1), edgeY1: SIMD<F32, 4>(ey1), edgeZ1: SIMD<F32, 4>(ez1), edgeX2: SIMD<F32, 4>(ex2), edgeY2: SIMD<F32, 4>(ey2), edgeZ2: SIMD<F32, 4>(ez2), triangles: SIMD<I32, 4>(numbers))
+}
+
+// ---- The four-wide tests ----
+
+// Which of a node's four children the ray enters short of the limit, as
+// bits, and where it enters each (BakeTree.cs:361). Vixen's MinNative and
+// MaxNative differ from these only with a NaN, and a ray's inverses are
+// finite stand-ins for a zero component, so a NaN comes only of a NaN or
+// infinite query, which then misses either way.
+private fn slabs(_ node: BakeNode, _ ray: BakeRay, _ limit: SIMD<F32, 4>) -> (U64, SIMD<F32, 4>) {
+    let lowX = (node.minX - ray.originX) * ray.inverseX
+    let highX = (node.maxX - ray.originX) * ray.inverseX
+    let lowY = (node.minY - ray.originY) * ray.inverseY
+    let highY = (node.maxY - ray.originY) * ray.inverseY
+    let lowZ = (node.minZ - ray.originZ) * ray.inverseZ
+    let highZ = (node.maxZ - ray.originZ) * ray.inverseZ
+    let near = lowX.min(highX).max(lowY.min(highY)).max(lowZ.min(highZ))
+    let far = lowX.max(highX).min(lowY.max(highY)).min(lowZ.max(highZ))
+    let entering = near.max(SIMD<F32, 4>())
+    let inside = entering.lanesLessOrEqual(to: far.min(limit)) & node.children.lanesNotEqual(SIMD<I32, 4>(repeating: bakeAbsent))
+    return (inside.bits, entering)
+}
+
+// Which of a block's triangles the ray may strike short of the limit, as
+// bits (BakeTree.cs:400): Möller–Trumbore with the comparisons multiplied
+// through by the determinant, so nothing is divided, and its sign folded
+// in by flipping sign bits. Every comparison fails on a NaN, which is how
+// an unused lane and a degenerate triangle drop out.
+private fn candidates(_ block: BakeBlock, _ ray: BakeRay, _ limit: SIMD<F32, 4>) -> U64 {
+    let acrossX = ray.directionY * block.edgeZ2 - ray.directionZ * block.edgeY2
+    let acrossY = ray.directionZ * block.edgeX2 - ray.directionX * block.edgeZ2
+    let acrossZ = ray.directionX * block.edgeY2 - ray.directionY * block.edgeX2
+    let determinant = block.edgeX1 * acrossX + block.edgeY1 * acrossY + block.edgeZ1 * acrossZ
+    let sign = SIMD<U32, 4>.reinterpreting(determinant) & SIMD<U32, 4>(repeating: 0x8000_0000)
+    let size = determinant.abs()
+    let toX = ray.originX - block.x
+    let toY = ray.originY - block.y
+    let toZ = ray.originZ - block.z
+    let u = flipped(toX * acrossX + toY * acrossY + toZ * acrossZ, sign)
+    let alongX = toY * block.edgeZ1 - toZ * block.edgeY1
+    let alongY = toZ * block.edgeX1 - toX * block.edgeZ1
+    let alongZ = toX * block.edgeY1 - toY * block.edgeX1
+    let v = flipped(ray.directionX * alongX + ray.directionY * alongY + ray.directionZ * alongZ, sign)
+    let distance = flipped(block.edgeX2 * alongX + block.edgeY2 * alongY + block.edgeZ2 * alongZ, sign)
+    let slack = size * SIMD<F32, 4>(repeating: BakeTree.edgeTolerance)
+    let inside = u.lanesGreaterOrEqual(to: -slack) & v.lanesGreaterOrEqual(to: -slack) & (u + v).lanesLessOrEqual(to: size + slack) & distance.lanesGreater(than: SIMD<F32, 4>()) & distance.lanesLess(than: limit * size)
+    return inside.bits
+}
+
+// The lanes with their sign bits flipped where the sign's are set.
+private fn flipped(_ lanes: SIMD<F32, 4>, _ sign: SIMD<U32, 4>) -> SIMD<F32, 4> {
+    return SIMD<F32, 4>.reinterpreting(SIMD<U32, 4>.reinterpreting(lanes) ^ sign)
+}
+
+// The weights of a hit the tolerance let in from just outside, moved onto
+// the triangle's edge (BakeTree.cs:554).
+private fn onTriangle(_ u: F32, _ v: F32) -> Vector3 {
+    var a = u.maximum(0)
+    var b = v.maximum(0)
+    let sum = a + b
+    if sum > 1 {
+        a /= sum
+        b /= sum
+    }
+
+    return Vector3((1 - a - b).maximum(0), a, b)
+}
+
+// ---- The binary build (BakeTree.cs:684-921) ----
+
+// A binary node before the tree is flattened: its box, and either its
+// triangles (start and count in the order) or, of count 0, its children's
+// slots.
+private struct BinaryNode: Sendable {
+    var minimum: Vector3
+    var maximum: Vector3
+    var start: Int
+    var count: Int
+    var left: Int
+    var right: Int
+
+    static var unused: BinaryNode => BinaryNode(minimum: Vector3.zero, maximum: Vector3.zero, start: 0, count: 0, left: 0, right: 0)
+
+    // Half the surface area of the box.
+    fn area() -> F32 {
+        let size = maximum - minimum
+        return size.x * size.y + size.y * size.z + size.z * size.x
+    }
+}
+
+// One candidate side of a split: how many triangles, and their box.
+private struct BakeBin {
+    var count: Int
+    var minimum: Vector3
+    var maximum: Vector3
+
+    static var empty: BakeBin => BakeBin(count: 0, minimum: Vector3(repeating: F32.infinity), maximum: Vector3(repeating: -F32.infinity))
+
+    fn area() -> F32 {
+        let size = maximum - minimum
+        return count == 0 ? 0 : size.x * size.y + size.y * size.z + size.z * size.x
+    }
+
+    mutating fn add(_ other: BakeBin) {
+        count += other.count
+        minimum = minimum.min(other.minimum)
+        maximum = maximum.max(other.maximum)
+    }
+}
+
+// A half of a range, built into arrays of its own on a thread of its own:
+// the order of its triangles and its nodes, from its first slot on.
+private struct BuiltPart: Sendable {
+    let order: Int[>..]
+    let nodes: BinaryNode[>..]
+}
+
+// The triangles' boxes and centroids, by triangle number, which the build
+// reads and never writes, so that one copy serves every thread.
+private struct BakeBuilder: Sendable {
+    let minimums: Vector3[>..]
+    let maximums: Vector3[>..]
+    let centroids: Vector3[>..]
+    let forks: Bool
+
+    // Makes node 'slot' of the triangles order[start ..< start + count]
+    // and splits it down to leaves of four. 'order' holds the order from
+    // 'orderBase' on, and 'nodes' the nodes from 'nodeBase' on: the whole
+    // when serial, a half's own when forked.
+    fn split(_ order: inout Int[>..], _ orderBase: Int, _ nodes: inout BinaryNode[>..], _ nodeBase: Int, slot: Int, start: Int, count: Int, depth: Int) {
+        var bounds = BakeBin.empty
+        var centres = BakeBin.empty
+        for at in start..<(start + count) {
+            let triangle = order[at - orderBase]
+            bounds.minimum = bounds.minimum.min(minimums[triangle])
+            bounds.maximum = bounds.maximum.max(maximums[triangle])
+            centres.minimum = centres.minimum.min(centroids[triangle])
+            centres.maximum = centres.maximum.max(centroids[triangle])
+        }
+
+        var node = BinaryNode(minimum: bounds.minimum, maximum: bounds.maximum, start: start, count: count, left: 0, right: 0)
+        if count <= bakeLeafSize {
+            nodes[slot - nodeBase] = node
+            return
+        }
+
+        let middle = partition(&order, orderBase, start: start, count: count, depth: depth, centres: centres)
+        // A subtree of n triangles takes at most 2n - 1 slots, so the right
+        // child's slot is fixed by the left's count alone.
+        let left = slot + 1
+        let right = slot + 2 * (middle - start)
+        node.count = 0
+        node.left = left
+        node.right = right
+        nodes[slot - nodeBase] = node
+        let leftCount = middle - start
+        let rightCount = start + count - middle
+        if !forks || count < bakeParallelRange {
+            split(&order, orderBase, &nodes, nodeBase, slot: left, start: start, count: leftCount, depth: depth + 1)
+            split(&order, orderBase, &nodes, nodeBase, slot: right, start: middle, count: rightCount, depth: depth + 1)
+            return
+        }
+
+        // WORKAROUND (#7): Sable has no parallel loop that writes disjoint
+        // parts of one array, as Vixen's Parallel.Invoke did into Nodes and
+        // Order. Each half is built into arrays of its own and copied into
+        // its slots after; the slots are the same, so is the result.
+        let leftOrder = Int[>..](order[(start - orderBase)..<(middle - orderBase)])
+        let rightOrder = Int[>..](order[(middle - orderBase)..<(start + count - orderBase)])
+        let builder = self
+        let (low, high) = parallelInvoke({ builder.part(leftOrder, slot: left, start: start, depth: depth + 1) }, { builder.part(rightOrder, slot: right, start: middle, depth: depth + 1) })
+        for k in 0..<leftCount {
+            order[start - orderBase + k] = low.order[k]
+        }
+
+        for k in 0..<rightCount {
+            order[middle - orderBase + k] = high.order[k]
+        }
+
+        for k in 0..<low.nodes.count {
+            nodes[left - nodeBase + k] = low.nodes[k]
+        }
+
+        for k in 0..<high.nodes.count {
+            nodes[right - nodeBase + k] = high.nodes[k]
+        }
+    }
+
+    // A half built on its own: its order, and its 2n - 1 slots from 'slot'.
+    fn part(_ order: Int[>..], slot: Int, start: Int, depth: Int) -> BuiltPart {
+        var own = order
+        var nodes = BinaryNode[>..](repeating: BinaryNode.unused, count: 2 * order.count - 1)
+        split(&own, start, &nodes, slot, slot: slot, start: start, count: order.count, depth: depth)
+        return BuiltPart(order: own, nodes: nodes)
+    }
+
+    // Reorders a range round its cheapest split by the binned heuristic and
+    // gives where the split is; by the median where the heuristic is past
+    // its depth or finds no split (BakeTree.cs:804). A leaf of four is a
+    // hard limit, so a range the heuristic cannot improve still splits.
+    fn partition(_ order: inout Int[>..], _ orderBase: Int, start: Int, count: Int, depth: Int, centres: BakeBin) -> Int {
+        var bestAxis = -1
+        var bestPlane = 0
+        var bestCost = F32.infinity
+        let extent = centres.maximum - centres.minimum
+        if depth < bakeMaxDepth - 26 {
+            let empty = BakeBin.empty
+            for axis in 0..<3 {
+                let width = extent[axis]
+                let origin = centres.minimum[axis]
+                let scale = F32(bakeBins) / width
+                // Vixen skips only width <= 0; a spread too small (or too
+                // large) for a finite scale it binned as (int)NaN and
+                // crashed. Here that axis is not weighed.
+                if !(width > 0) || !scale.isFinite || !(scale > 0) {
+                    continue
+                }
+
+                var bins: BakeBin[16] = [empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty, empty]
+                var rightAreas: F32[16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                var rightCounts: Int[16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+                for at in start..<(start + count) {
+                    let triangle = order[at - orderBase]
+                    let bin = binOf(centroids[triangle][axis], origin, scale)
+                    bins[bin].count += 1
+                    bins[bin].minimum = bins[bin].minimum.min(minimums[triangle])
+                    bins[bin].maximum = bins[bin].maximum.max(maximums[triangle])
+                }
+
+                var sweep = BakeBin.empty
+                var plane = bakeBins - 1
+                while plane > 0 {
+                    sweep.add(bins[plane])
+                    rightAreas[plane] = sweep.area()
+                    rightCounts[plane] = sweep.count
+                    plane -= 1
+                }
+
+                sweep = BakeBin.empty
+                for cut in 1..<bakeBins {
+                    sweep.add(bins[cut - 1])
+                    if sweep.count == 0 || rightCounts[cut] == 0 {
+                        continue
+                    }
+
+                    let cost = sweep.area() * F32(blocksOf(sweep.count)) + rightAreas[cut] * F32(blocksOf(rightCounts[cut]))
+                    // Strictly less, in a fixed axis order: a tie is the
+                    // same split on any run.
+                    if cost < bestCost {
+                        bestCost = cost
+                        bestAxis = axis
+                        bestPlane = cut
+                    }
+                }
+            }
+        }
+
+        if bestAxis < 0 {
+            return median(&order, orderBase, start: start, count: count, extent: extent)
+        }
+
+        let bestOrigin = centres.minimum[bestAxis]
+        let bestScale = F32(bakeBins) / extent[bestAxis]
+        var low = start
+        var high = start + count - 1
+        while low <= high {
+            if binOf(centroids[order[low - orderBase]][bestAxis], bestOrigin, bestScale) < bestPlane {
+                low += 1
+            } else {
+                let held = order[low - orderBase]
+                order[low - orderBase] = order[high - orderBase]
+                order[high - orderBase] = held
+                high -= 1
+            }
+        }
+
+        return low == start || low == start + count ? median(&order, orderBase, start: start, count: count, extent: extent) : low
+    }
+
+    // Splits a range at its middle, by centroid along the widest axis, ties
+    // by triangle number (BakeTree.cs:892).
+    fn median(_ order: inout Int[>..], _ orderBase: Int, start: Int, count: Int, extent: Vector3) -> Int {
+        let axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2
+        var keys: (F32, Int)[>..] = []
+        keys.reserveCapacity(count)
+        for at in start..<(start + count) {
+            let triangle = order[at - orderBase]
+            keys.append((centroids[triangle][axis], triangle))
+        }
+
+        keys.sort(by: (a: (F32, Int), b: (F32, Int)) => a.0 < b.0 || (a.0 == b.0 && a.1 < b.1))
+        for k in 0..<count {
+            order[start - orderBase + k] = keys[k].1
+        }
+
+        return start + count / 2
+    }
+}
+
+// How many blocks a count of triangles fills: what a ray pays for.
+private fn blocksOf(_ count: Int) -> Int => (count + bakeLeafSize - 1) / bakeLeafSize
+
+// The bin of a centroid coordinate; the coordinate is at least the origin
+// and the scale finite, so the product is a small number at least 0.
+private fn binOf(_ value: F32, _ origin: F32, _ scale: F32) -> Int => Int((value - origin) * scale).min(other: bakeBins - 1)
+
+// What the build gives: the four-wide nodes, the blocks, and how many
+// triangles they hold.
+private struct BakeLayout {
+    let nodes: BakeNode[>..]
+    let blocks: BakeBlock[>..]
+    let count: Int
+}
+
+// The binary build and its flattening. A triangle that cannot be held (a
+// corner naming no vertex, a box or centroid not finite) and a member
+// naming no triangle are left out here.
+private fn buildBakeTree(_ vertices: Vector3[>..], _ indices: Int[>..], _ members: Int[:]?, _ degree: Int) -> BakeLayout {
+    let all = indices.count / 3
+    var minimums = Vector3[>..](repeating: Vector3.zero, count: all)
+    var maximums = Vector3[>..](repeating: Vector3.zero, count: all)
+    var centroids = Vector3[>..](repeating: Vector3.zero, count: all)
+    var held = Bool[>..](repeating: false, count: all)
+    for triangle in 0..<all {
+        let ia = indices[triangle * 3]
+        let ib = indices[triangle * 3 + 1]
+        let ic = indices[triangle * 3 + 2]
+        if ia < 0 || ia >= vertices.count || ib < 0 || ib >= vertices.count || ic < 0 || ic >= vertices.count {
+            continue
+        }
+
+        let a = vertices[ia]
+        let b = vertices[ib]
+        let c = vertices[ic]
+        let centroid = (a + b + c) * (1 / F32(3))
+        if !a.isFinite || !b.isFinite || !c.isFinite || !centroid.isFinite {
+            continue
+        }
+
+        minimums[triangle] = a.min(b.min(c))
+        maximums[triangle] = a.max(b.max(c))
+        centroids[triangle] = centroid
+        held[triangle] = true
+    }
+
+    var order: Int[>..] = []
+    if let members = members {
+        for triangle in members {
+            if triangle >= 0 && triangle < all && held[triangle] {
+                order.append(triangle)
+            }
+        }
+    } else {
+        for triangle in 0..<all {
+            if held[triangle] {
+                order.append(triangle)
+            }
+        }
+    }
+
+    let count = order.count
+    if count == 0 {
+        return BakeLayout(nodes: [], blocks: [], count: 0)
+    }
+
+    let builder = BakeBuilder(minimums: minimums, maximums: maximums, centroids: centroids, forks: degree != 1)
+    var binary = BinaryNode[>..](repeating: BinaryNode.unused, count: 2 * count - 1)
+    builder.split(&order, 0, &binary, 0, slot: 0, start: 0, count: count, depth: 0)
+    var nodes: BakeNode[>..] = [BakeNode.unused]
+    var blocks: BakeBlock[>..] = []
+    fill(&nodes, &blocks, 0, 0, binary, order, vertices, indices)
+    return BakeLayout(nodes: nodes, blocks: blocks, count: count)
+}
+
+// ---- The flattening (BakeTree.cs:930-1072) ----
+
+// Makes wide node 'wide' of binary node 'root' and, depth first, the wide
+// nodes below it: the open child of the largest surface is opened until
+// there are four, as the one a ray is likeliest to enter.
+private fn fill(_ nodes: inout BakeNode[>..], _ blocks: inout BakeBlock[>..], _ wide: Int, _ root: Int, _ binary: BinaryNode[:], _ order: Int[:], _ vertices: Vector3[:], _ indices: Int[:]) {
+    var pending: Int[4] = [root, 0, 0, 0]
+    var used = 1
+    while used < bakeLeafSize {
+        var widest = -1
+        var area = -F32.infinity
+        for slot in 0..<used {
+            let candidate = binary[pending[slot]]
+            if candidate.count == 0 && candidate.area() > area {
+                area = candidate.area()
+                widest = slot
+            }
+        }
+
+        if widest < 0 {
+            break
+        }
+
+        let opened = binary[pending[widest]]
+        pending[widest] = opened.left
+        pending[used] = opened.right
+        used += 1
+    }
+
+    let inf = F32.infinity
+    var children: I32[4] = [bakeAbsent, bakeAbsent, bakeAbsent, bakeAbsent]
+    var minX: F32[4] = [inf, inf, inf, inf]
+    var minY: F32[4] = [inf, inf, inf, inf]
+    var minZ: F32[4] = [inf, inf, inf, inf]
+    var maxX: F32[4] = [-inf, -inf, -inf, -inf]
+    var maxY: F32[4] = [-inf, -inf, -inf, -inf]
+    var maxZ: F32[4] = [-inf, -inf, -inf, -inf]
+    for slot in 0..<used {
+        let child = binary[pending[slot]]
+        minX[slot] = child.minimum.x
+        minY[slot] = child.minimum.y
+        minZ[slot] = child.minimum.z
+        maxX[slot] = child.maximum.x
+        maxY[slot] = child.maximum.y
+        maxZ[slot] = child.maximum.z
+        if child.count > 0 {
+            children[slot] = I32(~blocks.count)
+            var triangles: (Vector3, Vector3, Vector3, Int)[>..] = []
+            for at in child.start..<(child.start + child.count) {
+                let triangle = order[at]
+                let a = vertices[indices[triangle * 3]]
+                triangles.append((a, vertices[indices[triangle * 3 + 1]] - a, vertices[indices[triangle * 3 + 2]] - a, triangle))
+            }
+
+            blocks.append(bakeBlock(triangles))
+        } else {
+            children[slot] = I32(nodes.count)
+            nodes.append(BakeNode.unused)
+        }
+    }
+
+    nodes[wide] = BakeNode(minX: SIMD<F32, 4>(minX), minY: SIMD<F32, 4>(minY), minZ: SIMD<F32, 4>(minZ), maxX: SIMD<F32, 4>(maxX), maxY: SIMD<F32, 4>(maxY), maxZ: SIMD<F32, 4>(maxZ), children: SIMD<I32, 4>(children))
+    for slot in 0..<used {
+        if children[slot] >= 0 {
+            fill(&nodes, &blocks, Int(children[slot]), pending[slot], binary, order, vertices, indices)
+        }
+    }
+}
