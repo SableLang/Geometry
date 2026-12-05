@@ -64,6 +64,7 @@ static class Program {
         Conditioning.Export(commit, files, sweep);
         Baking.Export(commit, files, sweep);
         Features.Export(commit, files, sweep);
+        Fields.Export(commit, files, sweep);
 
         Write(output, files);
         Write(large, sweep);

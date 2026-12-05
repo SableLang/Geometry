@@ -1,0 +1,233 @@
+module Geometry.Testing
+
+import Geometry
+import Geometry.Remeshing
+import Sable.IO
+import Sable.Math.Geometry
+
+/// What the C# Vixen's field stage (#38) made of one of its conditioned
+/// meshes, as `tools/oracle/Fields.cs` recorded it under
+/// `tests/data/fields/`: the curvature, the solved cross field and its
+/// singularities, the placed field, and the density.
+///
+/// The view, the feature settings, the curves and the graph are the
+/// features record named by `input` (`OracleFeatures`, under
+/// `tests/data/features/`), so they are not repeated; this record gives
+/// the field stage's own settings.
+///
+/// One record per line, a keyword and its values separated by single
+/// spaces: `input NAME`; `settings ADAPTIVITY ITERATIONS QUADS LENGTH`;
+/// `mask`, `targets` and the two singularity lists each a whole list on one
+/// line (a singularity a triangle and its index); per vertex `curvature
+/// MAX MIN DX DY DZ DEFECT`, `field x y z` and `placed x y z`; `energy MEAN
+/// MAX` and `placed-energy MEAN MAX`; `cancelled N`; `base B`. Floats are
+/// C#'s `"R"`, so each reads back as the bits Vixen had. A blank line or
+/// one starting with `#` is skipped.
+///
+/// ```sable
+/// let text = "# Vixen\ninput sphere\nsettings 0.5 30 5000 0\nmask 2 1\ncurvature 1 0.5 1 0 0 0.25\nfield 1 0 0\nenergy 0.1 0.2\nsingularities 4 1 7 -1\ncancelled 2\nbase 0.5\ntargets 0.5 0.25\n"
+/// let oracle = try! OracleField.parse(text)
+/// assert(oracle.input == "sphere" && oracle.settings.adaptivity == 0.5 && oracle.settings.fieldIterations == 30)
+/// assert(oracle.settings.densityMask == [2, 1] && oracle.maxima == [1] && oracle.defects == [0.25])
+/// assert(oracle.field == [Vector3.unitX] && oracle.energy == 0.1 && oracle.maxDeviation == 0.2)
+/// assert(oracle.singularities == [FieldSingularity(triangle: 4, index: 1), FieldSingularity(triangle: 7, index: -1)])
+/// assert(oracle.cancelled == 2 && oracle.base == 0.5 && oracle.targets == [0.5, 0.25])
+/// ```
+package struct OracleField {
+    /// The features record of the view and graph, by name.
+    package var input: String = ""
+
+    /// The settings: the field's from this record, the rest at their
+    /// defaults until `settings(with:)` fills them from the input's.
+    package var settings: RemeshSettings = RemeshSettings()
+
+    /// Per vertex, κ₁, κ₂, the principal direction and the angle defect.
+    package var maxima: F32[>..] = []
+    package var minima: F32[>..] = []
+    package var directions: Vector3[>..] = []
+    package var defects: F32[>..] = []
+
+    /// The solved field, its mean and largest edge deviation, and its
+    /// singularities.
+    package var field: Vector3[>..] = []
+    package var energy: F32 = 0
+    package var maxDeviation: F32 = 0
+    package var singularities: FieldSingularity[>..] = []
+
+    /// The placed field, the same of it, and how many pairs it cancelled.
+    package var placed: Vector3[>..] = []
+    package var placedEnergy: F32 = 0
+    package var placedMaxDeviation: F32 = 0
+    package var placedSingularities: FieldSingularity[>..] = []
+    package var cancelled: Int = 0
+
+    /// The density's base and its targets.
+    package var base: F32 = 0
+    package var targets: F32[>..] = []
+
+    /// An empty record.
+    package init() { }
+
+    /// The curvature Vixen fitted, as a field over a view with this
+    /// diagonal.
+    package fn curvature(diagonal: F32) -> CurvatureField {
+        return CurvatureField(maxima: maxima, minima: minima, directions: directions, defects: defects, diagonal: diagonal)
+    }
+
+    /// The settings with the input's feature settings in them: the angle,
+    /// the switches and the field's own.
+    package fn settings(with features: OracleFeatures) -> RemeshSettings {
+        var merged = features.settings
+        merged.adaptivity = settings.adaptivity
+        merged.fieldIterations = settings.fieldIterations
+        merged.targetQuads = settings.targetQuads
+        merged.targetEdgeLength = settings.targetEdgeLength
+        merged.densityMask = settings.densityMask
+        return merged
+    }
+
+    /// The file at the path, relative to where the tests run (the
+    /// repository root).
+    package static fn read(_ path: some PathLike) throws -> OracleField {
+        return try parse(try File.read(path))
+    }
+
+    /// The records of the text.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try OracleField.parse("singularities 1\n")
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error == OracleDataError.Malformed(line: 1, reason: "singularities wants pairs"))
+    /// }
+    /// ```
+    package static fn parse(_ text: String) throws(OracleDataError) -> OracleField {
+        var oracle = OracleField()
+        var number = 0
+        for line in text.lines() {
+            number += 1
+            if line.isEmpty || line.hasPrefix("#") {
+                continue
+            }
+
+            let fields = line.split(separator: ' ')
+            let keyword = fields[0]
+            if keyword == "curvature" {
+                let values = try floats(fields, number)
+                if values.count != 6 {
+                    throw .Malformed(line: number, reason: "curvature wants six values and has \(values.count)")
+                }
+
+                oracle.maxima.append(values[0])
+                oracle.minima.append(values[1])
+                oracle.directions.append(Vector3(values[2], values[3], values[4]))
+                oracle.defects.append(values[5])
+            } else if keyword == "field" || keyword == "placed" {
+                let values = try floats(fields, number)
+                if values.count != 3 {
+                    throw .Malformed(line: number, reason: "\(keyword) wants three values and has \(values.count)")
+                }
+
+                if keyword == "field" {
+                    oracle.field.append(Vector3(values[0], values[1], values[2]))
+                } else {
+                    oracle.placed.append(Vector3(values[0], values[1], values[2]))
+                }
+            } else if keyword == "input" && fields.count == 2 {
+                oracle.input = fields[1]
+            } else if keyword == "settings" {
+                if fields.count != 5 {
+                    throw .Malformed(line: number, reason: "settings wants four values and has \(fields.count - 1)")
+                }
+
+                let values = try floats(fields, number)
+                oracle.settings.adaptivity = values[0]
+                oracle.settings.fieldIterations = Int(values[1])
+                oracle.settings.targetQuads = Int(values[2])
+                oracle.settings.targetEdgeLength = values[3]
+            } else if keyword == "mask" {
+                oracle.settings.densityMask = try floats(fields, number)
+            } else if keyword == "targets" {
+                oracle.targets = try floats(fields, number)
+            } else if keyword == "energy" || keyword == "placed-energy" {
+                let values = try floats(fields, number)
+                if values.count != 2 {
+                    throw .Malformed(line: number, reason: "\(keyword) wants two values and has \(values.count)")
+                }
+
+                if keyword == "energy" {
+                    oracle.energy = values[0]
+                    oracle.maxDeviation = values[1]
+                } else {
+                    oracle.placedEnergy = values[0]
+                    oracle.placedMaxDeviation = values[1]
+                }
+            } else if keyword == "singularities" || keyword == "placed-singularities" {
+                let values = try ints(fields, number)
+                if values.count % 2 != 0 {
+                    throw .Malformed(line: number, reason: "\(keyword) wants pairs")
+                }
+
+                var found: FieldSingularity[>..] = []
+                var at = 0
+                while at < values.count {
+                    found.append(FieldSingularity(triangle: values[at], index: values[at + 1]))
+                    at += 2
+                }
+
+                if keyword == "singularities" {
+                    oracle.singularities = found
+                } else {
+                    oracle.placedSingularities = found
+                }
+            } else if keyword == "cancelled" {
+                let values = try ints(fields, number)
+                if values.count != 1 {
+                    throw .Malformed(line: number, reason: "cancelled wants one value and has \(values.count)")
+                }
+
+                oracle.cancelled = values[0]
+            } else if keyword == "base" {
+                let values = try floats(fields, number)
+                if values.count != 1 {
+                    throw .Malformed(line: number, reason: "base wants one value and has \(values.count)")
+                }
+
+                oracle.base = values[0]
+            } else {
+                throw .Malformed(line: number, reason: "no record is \(line)")
+            }
+        }
+
+        return oracle
+    }
+
+    // The values after the keyword, as integers.
+    private static fn ints(_ fields: String[:], _ line: Int) throws(OracleDataError) -> Int[>..] {
+        var values: Int[>..] = []
+        for field in fields[1..<fields.count] {
+            guard let value = try? Int.parse(field) else {
+                throw .Malformed(line: line, reason: "\(field) is not an integer")
+            }
+
+            values.append(value)
+        }
+
+        return values
+    }
+
+    // The values after the keyword, as floats.
+    private static fn floats(_ fields: String[:], _ line: Int) throws(OracleDataError) -> F32[>..] {
+        var values: F32[>..] = []
+        for field in fields[1..<fields.count] {
+            guard let value = try? F32.parse(field) else {
+                throw .Malformed(line: line, reason: "\(field) is not a number")
+            }
+
+            values.append(value)
+        }
+
+        return values
+    }
+}

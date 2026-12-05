@@ -1,0 +1,239 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Math.Geometry
+
+/// One level of the cross-field solve's vertex-cluster hierarchy: a graph,
+/// the field on it, and its constraints. Made by `CrossFieldSolver`; the
+/// sweep rewrites `directions` in place and nothing else.
+///
+/// **A graph and not a mesh, and it has to be.** Two contracted vertices
+/// are one node with the union of their edges: there are no triangles above
+/// level zero, no ring order and no triangle normal. What survives is what
+/// the smoothing reads: a position, a normal, a neighbour list (CSR,
+/// ascending, symmetric) and a weight per neighbour.
+///
+/// **The edge weight is where the singularity placement lives.** The energy
+/// is `Σ w · deviation`, so a heavy edge is one the field may not turn
+/// across and a light one is where turning is cheap: stiffening round a
+/// feature line pushes singularities off it, releasing at a cone pulls them
+/// on (`SingularityPass`).
+///
+/// **One colour is an independent set.** Nodes are greedily coloured in
+/// ascending order so that no two neighbours share a colour, and the
+/// sweep relaxes one colour at a time; a node of one colour reads only
+/// other colours' directions and writes only its own, so relaxing a colour
+/// in any order, on any number of threads, gives the same bits.
+///
+/// Ported from Vixen's `FieldLevel` (`CrossFieldSolver.cs:17`).
+///
+/// ```sable
+/// // Two nodes in one plane joined by an edge, one pinned along x: a
+/// // relaxed free node turns onto the pinned one's cross.
+/// let level = FieldLevel(positions: [Vector3.zero, Vector3.unitX], normals: [Vector3.unitZ, Vector3.unitZ], starts: [0, 1, 2], neighbours: [1, 0], weights: [1, 1])
+/// level.hard[0] = true
+/// level.hardDirection[0] = Vector3.unitX
+/// level.directions[0] = Vector3.unitX
+/// level.directions[1] = Vector3(1, 1, 0) * (1 / F32(2).squareRoot())
+/// level.relax(1)
+/// assert(level.directions[1].dot(Vector3.unitX) > 0.9 || level.directions[1].dot(Vector3.unitY) > 0.9)
+/// level.relax(0)
+/// assert(level.directions[0] == Vector3.unitX && level.colours == 2 && level.count == 2)
+/// ```
+package final class FieldLevel {
+    /// Cluster centroids, or the mesh's own positions at level zero.
+    package let positions: Vector3[>..]
+
+    /// Cluster normals, unit or zero.
+    package let normals: Vector3[>..]
+
+    /// Where each node's neighbours start in `neighbours`; one longer than
+    /// the node count.
+    package let starts: Int[>..]
+
+    /// Every node's neighbours, ascending within each node.
+    package let neighbours: Int[>..]
+
+    /// One weight per entry of `neighbours`, the same seen from either end.
+    package let weights: F32[>..]
+
+    /// Whether each node's cross is pinned rather than solved.
+    package var hard: Bool[>..]
+
+    /// What it is pinned to, where it is.
+    package var hardDirection: Vector3[>..]
+
+    /// The principal-curvature direction, where the anisotropy earned one.
+    package var softDirection: Vector3[>..]
+
+    /// How hard the curvature pulls.
+    package var softWeight: F32[>..]
+
+    /// A guide's direction, where a soft feature runs.
+    package var guideDirection: Vector3[>..]
+
+    /// How hard the guide pulls.
+    package var guideWeight: F32[>..]
+
+    /// Which coarser cluster each node of the *finer* level belongs to,
+    /// indexed by the fine node; empty at level zero.
+    package var parent: Int[>..]
+
+    /// Every node, grouped by colour, ascending within each group.
+    package let colourOrder: Int[>..]
+
+    /// Where each colour's group starts; one longer than the colour count.
+    package let colourStarts: Int[>..]
+
+    /// The field, which the sweep rewrites in place.
+    package var directions: Vector3[>..]
+
+    /// A level of the graph given, unconstrained, its field zero and its
+    /// colouring computed.
+    package init(positions: Vector3[>..], normals: Vector3[>..], starts: Int[>..], neighbours: Int[>..], weights: F32[>..]) {
+        let count = positions.count
+        self.positions = positions
+        self.normals = normals
+        self.starts = starts
+        self.neighbours = neighbours
+        self.weights = weights
+        self.hard = Bool[>..](repeating: false, count: count)
+        self.hardDirection = Vector3[>..](repeating: Vector3.zero, count: count)
+        self.softDirection = Vector3[>..](repeating: Vector3.zero, count: count)
+        self.softWeight = F32[>..](repeating: 0, count: count)
+        self.guideDirection = Vector3[>..](repeating: Vector3.zero, count: count)
+        self.guideWeight = F32[>..](repeating: 0, count: count)
+        self.parent = []
+        let (order, colourStarts) = FieldLevel.colour(count, starts, neighbours)
+        self.colourOrder = order
+        self.colourStarts = colourStarts
+        self.directions = Vector3[>..](repeating: Vector3.zero, count: count)
+    }
+
+    /// How many nodes there are.
+    package var count: Int => positions.count
+
+    /// How many colours the greedy colouring needed.
+    package var colours: Int => colourStarts.count - 1
+
+    /// One Gauss–Seidel update at one node, writing `directions` at that
+    /// index and nowhere else: a pinned node is set to its pin; a node with
+    /// a normal and a direction takes the sum of its own direction and each
+    /// neighbour's transported, aligned and weighted, then the curvature's
+    /// and the guide's, flattened into its plane — kept only if not zero.
+    ///
+    /// **Each contribution is aligned to the running sum**, not to the
+    /// node's current value, which converges faster and is better near a
+    /// singularity, where the current value is the thing that is wrong. That
+    /// makes the result depend on the order, which is the neighbour list's
+    /// own: fixed, so the answer is.
+    package fn relax(_ node: Int) {
+        if hard[node] {
+            directions[node] = hardDirection[node]
+            return
+        }
+
+        let normal = normals[node]
+        var sum = directions[node]
+        if normal.lengthSquared <= 0 || sum.lengthSquared <= 0 {
+            return
+        }
+
+        for at in starts[node]..<starts[node + 1] {
+            let other = neighbours[at]
+            let transported = CrossField.transport(directions[other], from: normals[other], to: normal)
+            if transported.lengthSquared <= 0 {
+                continue
+            }
+
+            sum = sum + CrossField.align(transported, sum, normal) * weights[at]
+        }
+
+        if softWeight[node] > 0 && softDirection[node].lengthSquared > 0 {
+            sum = sum + CrossField.align(softDirection[node], sum, normal) * softWeight[node]
+        }
+
+        if guideWeight[node] > 0 && guideDirection[node].lengthSquared > 0 {
+            sum = sum + CrossField.align(guideDirection[node], sum, normal) * guideWeight[node]
+        }
+
+        let flat = ScaleSafe.flatten(sum, normal)
+        if flat.lengthSquared > 0 {
+            directions[node] = flat
+        }
+    }
+
+    /// `iterations` colour-ordered Gauss–Seidel sweeps: each colour in
+    /// ascending order, each node of it in ascending order.
+    ///
+    /// **Serial, where Vixen's ran each colour as a parallel loop.** A
+    /// colour is an independent set, so the result is the same bits at any
+    /// worker count and batch size, and the serial order is one of those
+    /// configurations. Sable has no parallel loop that writes scattered
+    /// indices of one array while reading others (#7, Rikarin/Sable#569);
+    /// until it has, this sweep is serial. To undo: relax each colour's run
+    /// of `colourOrder` through that loop, with the degree and grain
+    /// `CrossFieldSolver.solve` is given.
+    package fn sweep(_ iterations: Int) {
+        for _ in 0..<iterations.max(0) {
+            for colour in 0..<colours {
+                for at in colourStarts[colour]..<colourStarts[colour + 1] {
+                    relax(colourOrder[at])
+                }
+            }
+        }
+    }
+
+    // Greedy colouring by ascending index, then a counting sort by colour
+    // ('CrossFieldSolver.cs:427'). Never a heuristic that reads a degree:
+    // the colouring has to be a property of the input.
+    private static fn colour(_ count: Int, _ starts: Int[:], _ neighbours: Int[:]) -> (Int[>..], Int[>..]) {
+        var colours = Int[>..](repeating: -1, count: count)
+        var taken = Bool[>..](repeating: false, count: 16)
+        var used = 0
+        for node in 0..<count {
+            let degree = starts[node + 1] - starts[node]
+            if taken.count < degree + 1 {
+                taken = Bool[>..](repeating: false, count: (degree + 1).max(taken.count * 2))
+            } else {
+                for at in 0..<taken.count {
+                    taken[at] = false
+                }
+            }
+
+            for at in starts[node]..<starts[node + 1] {
+                let colour = colours[neighbours[at]]
+                if colour >= 0 && colour < taken.count {
+                    taken[colour] = true
+                }
+            }
+
+            var pick = 0
+            while pick < taken.count && taken[pick] {
+                pick += 1
+            }
+
+            colours[node] = pick
+            used = used.max(pick + 1)
+        }
+
+        var groupStarts = Int[>..](repeating: 0, count: used + 1)
+        for colour in colours {
+            groupStarts[colour + 1] += 1
+        }
+
+        for colour in 0..<used {
+            groupStarts[colour + 1] += groupStarts[colour]
+        }
+
+        var order = Int[>..](repeating: 0, count: count)
+        var cursor = Int[>..](repeating: 0, count: used)
+        for node in 0..<count {
+            let colour = colours[node]
+            order[groupStarts[colour] + cursor[colour]] = node
+            cursor[colour] += 1
+        }
+
+        return (order, groupStarts)
+    }
+}

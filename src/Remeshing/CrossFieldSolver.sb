@@ -1,0 +1,466 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Math.Geometry
+
+/// Stage three of the remesher: the hierarchical, deterministic 4-RoSy
+/// solve over a conditioned surface.
+///
+/// A local smoothing operator (`FieldLevel.relax`) rather than a global
+/// solve, which is what buys linear time; a vertex-cluster hierarchy,
+/// without which the smoothing propagates one ring per sweep and a large
+/// mesh never becomes globally consistent; and four choices that exist only
+/// so the answer is the same bits twice — a geometric initialisation, a
+/// deterministic colouring, a fixed sweep count (`fieldIterations`), and
+/// every reduction in index order.
+///
+/// The constraints, per vertex with a normal: a *hard* feature vertex with
+/// a tangent is pinned to it; a *soft* one (a guide) pulls toward its
+/// tangent at `guideWeight` times the softest strength of its feature
+/// half-edges; and the principal direction pulls at `curvatureWeight`
+/// times `clamp(adaptivity, 0, 1) · min(1, anisotropy)` — anisotropy, never
+/// magnitude, so a sphere stays free.
+///
+/// The levels: level zero is the mesh's vertices, joined by every
+/// half-edge both ways (sorted, deduplicated, a half-edge from a vertex to
+/// itself left out), each edge weighted by the product of its ends'
+/// stiffness. Each coarser level pairs every unclustered node, ascending,
+/// with its unclustered neighbour at the shortest squared distance (ties
+/// to the lower index); a cluster takes its members' mean position, unit
+/// summed normal, the lowest-index member's pin, and the strongest
+/// member's pulls (the first on a tie), each flattened onto its normal;
+/// its edges are its members' edges to other clusters, weights summed.
+/// Coarsening stops at `coarsestCount` nodes, `maxLevels` levels, or a
+/// level where nothing paired. The coarsest level is initialised; then,
+/// coarsest to finest, each level is prolonged from the one above and
+/// swept.
+///
+/// What it does with broken input: an empty mesh is an empty field; a
+/// vertex with no normal (no triangle, or slivers only) keeps a zero
+/// direction; a non-manifold edge is an edge like any other; a NaN
+/// position gives that vertex no normal (see `ManifoldMesh`), and so no
+/// direction.
+///
+/// **Serial.** Vixen swept each colour in parallel; the result is the same
+/// bits at any worker count by construction, and Sable has no loop yet to
+/// run it in (#7): see `FieldLevel.sweep`.
+///
+/// Ported from Vixen's `CrossFieldSolver` (`CrossFieldSolver.cs:164`).
+///
+/// ```sable
+/// // A 33-vertex tube: the field runs round it, or along it.
+/// let tube = MeshShapes.create(ShapeParameters(kind: ShapeKind.Cylinder, size: Vector3(1, 2, 1), sides: 8, steps: 1))
+/// let (view, _) = MeshConditioner.condition(tube, ConditioningSettings(preRemeshIterations: 0))
+/// let settings = RemeshSettings(adaptivity: 0, featureAngle: 180)
+/// let field = CrossFieldSolver.solve(view, settings, FeatureDetector.detect(view, settings), CurvatureField.build(view))
+/// assert(field.count == view.vertexCount)
+/// for vertex in 0..<view.vertexCount {
+///     assert((field.direction(vertex).length - 1).abs() < 1e-5)
+/// }
+/// ```
+package enum CrossFieldSolver {
+    /// Coarsening stops at this many nodes: a graph whose diameter a fixed
+    /// sweep count crosses several times over (`CrossFieldSolver.cs:171`).
+    package static let coarsestCount: Int = 64
+
+    /// How many levels are built at most, whatever the node count.
+    package static let maxLevels: Int = 40
+
+    /// How hard a fully anisotropic vertex pulls, against a neighbour
+    /// weight of one.
+    package static let curvatureWeight: F32 = 3
+
+    /// How hard a guide at full strength pulls: harder than the curvature,
+    /// because a guide is the artist saying so.
+    package static let guideWeight: F32 = 8
+
+    /// The anisotropy at which the curvature pull is already full.
+    package static let anisotropyReference: F32 = 1
+
+    /// The field over a conditioned surface.
+    ///
+    /// `stiffness` multiplies each vertex's edge weights (one everywhere
+    /// when empty or of the wrong length). `hierarchical: false` solves on
+    /// level zero alone: not a setting, but how the tests show what the
+    /// hierarchy buys.
+    package static fn solve(_ mesh: ManifoldMesh, _ settings: RemeshSettings, _ features: FeatureGraph, _ curvature: CurvatureField, stiffness: F32[:] = [], hierarchical: Bool = true) -> CrossField {
+        if mesh.vertexCount == 0 {
+            return CrossField([])
+        }
+
+        var levels: FieldLevel[>..] = [CrossFieldSolver.base(mesh, settings, features, curvature, stiffness: stiffness)]
+        if hierarchical {
+            while levels.count < CrossFieldSolver.maxLevels && levels[levels.count - 1].count > CrossFieldSolver.coarsestCount {
+                guard let coarser = CrossFieldSolver.coarsen(levels[levels.count - 1]) else {
+                    break
+                }
+
+                levels.append(coarser)
+            }
+        }
+
+        let iterations = settings.fieldIterations.max(0)
+        CrossFieldSolver.initialize(levels[levels.count - 1])
+        var level = levels.count - 1
+        while level >= 0 {
+            if level < levels.count - 1 {
+                CrossFieldSolver.prolong(levels[level], levels[level + 1])
+            }
+
+            levels[level].sweep(iterations)
+            level -= 1
+        }
+
+        return CrossField(levels[0].directions)
+    }
+
+    /// Level zero, straight off the mesh, with its constraints; the field
+    /// `directions` when given (one per vertex), else zero. Giving the
+    /// field is how `SingularityPass` re-weights a solved field and sweeps
+    /// it again.
+    package static fn base(_ mesh: ManifoldMesh, _ settings: RemeshSettings, _ features: FeatureGraph, _ curvature: CurvatureField, stiffness: F32[:] = [], directions: Vector3[:] = []) -> FieldLevel {
+        let count = mesh.vertexCount
+        let (starts, neighbours) = CrossFieldSolver.adjacency(mesh)
+        let stiff = stiffness.count == count
+        var weights = F32[>..](repeating: 1, count: neighbours.count)
+        if stiff {
+            for vertex in 0..<count {
+                for at in starts[vertex]..<starts[vertex + 1] {
+                    // Symmetric by construction: an asymmetric weight is an
+                    // energy that is not a sum over edges.
+                    weights[at] = stiffness[vertex] * stiffness[neighbours[at]]
+                }
+            }
+        }
+
+        var normals = Vector3[>..](repeating: Vector3.zero, count: count)
+        for vertex in 0..<count {
+            normals[vertex] = mesh.vertexNormal(vertex)
+        }
+
+        let level = FieldLevel(positions: mesh.positions.toArray(), normals: normals, starts: starts, neighbours: neighbours, weights: weights)
+        let adaptivity = CrossFieldSolver.unitClamp(settings.adaptivity)
+        for vertex in 0..<count {
+            if normals[vertex].lengthSquared <= 0 {
+                continue
+            }
+
+            if features.isFeatureVertex(vertex) && features.tangent(vertex).lengthSquared > 0 {
+                if features.isHardVertex(vertex) {
+                    level.hard[vertex] = true
+                    level.hardDirection[vertex] = features.tangent(vertex)
+                } else {
+                    level.guideDirection[vertex] = features.tangent(vertex)
+                    level.guideWeight[vertex] = CrossFieldSolver.guideWeight * CrossFieldSolver.strength(features, mesh, vertex)
+                }
+            }
+
+            // Anisotropy and never magnitude: a sphere's is zero, and the
+            // field is left free to be smooth.
+            let pull = adaptivity * (curvature.anisotropy(vertex) / CrossFieldSolver.anisotropyReference).minimum(1)
+            if pull > 0 && curvature.direction(vertex).lengthSquared > 0 {
+                level.softDirection[vertex] = curvature.direction(vertex)
+                level.softWeight[vertex] = CrossFieldSolver.curvatureWeight * pull
+            }
+        }
+
+        if directions.count == count {
+            for vertex in 0..<count {
+                level.directions[vertex] = directions[vertex]
+            }
+        }
+
+        return level
+    }
+
+    // Clamp(adaptivity, 0, 1), with NaN as no pull at all (Vixen's NaN
+    // stayed NaN, and every `pull > 0` was false: the same answer).
+    private static fn unitClamp(_ value: F32) -> F32 => value > 1 ? 1 : value > 0 ? value : 0
+
+    // The softest strength of a vertex's outgoing feature half-edges, at
+    // most one ('CrossFieldSolver.cs:348').
+    private static fn strength(_ features: FeatureGraph, _ mesh: ManifoldMesh, _ vertex: Int) -> F32 {
+        var softest: F32 = 1
+        for half in mesh.outgoing(vertex) {
+            if features.isFeatureEdge(half) {
+                softest = softest.minimum(features.edgeStrength(half))
+            }
+        }
+
+        return softest
+    }
+
+    // The symmetric vertex adjacency, ascending, from the half-edges both
+    // ways rather than the rings: a ring round a bowtie stops short, and an
+    // asymmetric adjacency is an asymmetric energy ('CrossFieldSolver.cs:377').
+    private static fn adjacency(_ mesh: ManifoldMesh) -> (Int[>..], Int[>..]) {
+        let count = mesh.vertexCount
+        let triangles = mesh.triangles
+
+        // A counting pass, then each vertex's run sorted and deduplicated in
+        // place: the same lists as Vixen's per-vertex List<int>.
+        var degree = Int[>..](repeating: 0, count: count + 1)
+        for half in 0..<triangles.count {
+            let from = triangles[half]
+            let to = triangles[ManifoldMesh.next(half)]
+            if from == to || !CrossFieldSolver.valid(from, count) || !CrossFieldSolver.valid(to, count) {
+                continue
+            }
+
+            degree[from + 1] += 1
+            degree[to + 1] += 1
+        }
+
+        for vertex in 0..<count {
+            degree[vertex + 1] += degree[vertex]
+        }
+
+        var raw = Int[>..](repeating: 0, count: degree[count])
+        var cursor = Int[>..](repeating: 0, count: count)
+        for half in 0..<triangles.count {
+            let from = triangles[half]
+            let to = triangles[ManifoldMesh.next(half)]
+            if from == to || !CrossFieldSolver.valid(from, count) || !CrossFieldSolver.valid(to, count) {
+                continue
+            }
+
+            raw[degree[from] + cursor[from]] = to
+            cursor[from] += 1
+            raw[degree[to] + cursor[to]] = from
+            cursor[to] += 1
+        }
+
+        var starts = Int[>..](repeating: 0, count: count + 1)
+        var flat: Int[>..] = []
+        flat.reserveCapacity(raw.count)
+        for vertex in 0..<count {
+            starts[vertex] = flat.count
+            var run = raw[degree[vertex]..<degree[vertex + 1]].toArray()
+            run.sort()
+            for at in 0..<run.count {
+                if at == 0 || run[at] != run[at - 1] {
+                    flat.append(run[at])
+                }
+            }
+        }
+
+        starts[count] = flat.count
+        return (starts, flat)
+    }
+
+    private static fn valid(_ vertex: Int, _ count: Int) -> Bool => vertex >= 0 && vertex < count
+
+    // Greedy pairing into a coarser level, or none when nothing paired
+    // ('CrossFieldSolver.cs:494').
+    private static fn coarsen(_ fine: FieldLevel) -> FieldLevel? {
+        let fineCount = fine.count
+        var parent = Int[>..](repeating: -1, count: fineCount)
+        var clusters = 0
+        for node in 0..<fineCount {
+            if parent[node] >= 0 {
+                continue
+            }
+
+            var partner = -1
+            var shortest = F32.greatestFiniteMagnitude
+            for at in fine.starts[node]..<fine.starts[node + 1] {
+                let other = fine.neighbours[at]
+                if other == node || parent[other] >= 0 {
+                    continue
+                }
+
+                let length = (fine.positions[other] - fine.positions[node]).lengthSquared
+                if length < shortest || (length == shortest && other < partner) {
+                    shortest = length
+                    partner = other
+                }
+            }
+
+            parent[node] = clusters
+            if partner >= 0 {
+                parent[partner] = clusters
+            }
+
+            clusters += 1
+        }
+
+        if clusters >= fineCount {
+            return none
+        }
+
+        var positions = Vector3[>..](repeating: Vector3.zero, count: clusters)
+        var normals = Vector3[>..](repeating: Vector3.zero, count: clusters)
+        var members = Int[>..](repeating: 0, count: clusters)
+        var hard = Bool[>..](repeating: false, count: clusters)
+        var hardDirection = Vector3[>..](repeating: Vector3.zero, count: clusters)
+        var soft = Vector3[>..](repeating: Vector3.zero, count: clusters)
+        var softWeight = F32[>..](repeating: 0, count: clusters)
+        var guide = Vector3[>..](repeating: Vector3.zero, count: clusters)
+        var guideWeight = F32[>..](repeating: 0, count: clusters)
+
+        // Ascending over the fine nodes: every sum in index order, and the
+        // lowest-index pinned member wins.
+        for node in 0..<fineCount {
+            let cluster = parent[node]
+            positions[cluster] = positions[cluster] + fine.positions[node]
+            normals[cluster] = normals[cluster] + fine.normals[node]
+            members[cluster] += 1
+            if fine.hard[node] && !hard[cluster] {
+                hard[cluster] = true
+                hardDirection[cluster] = fine.hardDirection[node]
+            }
+
+            if fine.softWeight[node] > softWeight[cluster] {
+                softWeight[cluster] = fine.softWeight[node]
+                soft[cluster] = fine.softDirection[node]
+            }
+
+            if fine.guideWeight[node] > guideWeight[cluster] {
+                guideWeight[cluster] = fine.guideWeight[node]
+                guide[cluster] = fine.guideDirection[node]
+            }
+        }
+
+        for cluster in 0..<clusters {
+            // Times the reciprocal, as Vixen's Vector3 / int is.
+            positions[cluster] = positions[cluster] * (1 / F32(members[cluster]))
+            normals[cluster] = ScaleSafe.unit(normals[cluster])
+            hardDirection[cluster] = ScaleSafe.flatten(hardDirection[cluster], normals[cluster])
+            soft[cluster] = ScaleSafe.flatten(soft[cluster], normals[cluster])
+            guide[cluster] = ScaleSafe.flatten(guide[cluster], normals[cluster])
+        }
+
+        // Each cluster's edges to other clusters, sorted by cluster (stable,
+        // as the fine order is), equal ones' weights summed in that order.
+        var counts = Int[>..](repeating: 0, count: clusters + 1)
+        for node in 0..<fineCount {
+            for at in fine.starts[node]..<fine.starts[node + 1] {
+                if parent[node] != parent[fine.neighbours[at]] {
+                    counts[parent[node] + 1] += 1
+                }
+            }
+        }
+
+        for cluster in 0..<clusters {
+            counts[cluster + 1] += counts[cluster]
+        }
+
+        var pairs = Int[>..](repeating: 0, count: counts[clusters])
+        var pairWeights = F32[>..](repeating: 0, count: counts[clusters])
+        var cursor = Int[>..](repeating: 0, count: clusters)
+        for node in 0..<fineCount {
+            let one = parent[node]
+            for at in fine.starts[node]..<fine.starts[node + 1] {
+                let two = parent[fine.neighbours[at]]
+                if one != two {
+                    pairs[counts[one] + cursor[one]] = two
+                    pairWeights[counts[one] + cursor[one]] = fine.weights[at]
+                    cursor[one] += 1
+                }
+            }
+        }
+
+        var starts = Int[>..](repeating: 0, count: clusters + 1)
+        var flat: Int[>..] = []
+        var weights: F32[>..] = []
+        var order: Int[>..] = []
+        for cluster in 0..<clusters {
+            starts[cluster] = flat.count
+            let low = counts[cluster]
+            let high = counts[cluster + 1]
+            order.removeAll(keepingCapacity: true)
+            for at in low..<high {
+                order.append(at)
+            }
+
+            // By cluster, ties in the order the fine edges came in. Vixen's
+            // List.Sort is not stable, so its order of equal clusters' weights
+            // is unspecified; the weights it sums are whole numbers wherever
+            // Vixen coarsens (nothing in Vixen gives a stiffness
+            // to solve), and their sum is the same in any order.
+            order.sort(by: { pairs[$0] < pairs[$1] || (pairs[$0] == pairs[$1] && $0 < $1) })
+            for at in 0..<order.count {
+                let entry = order[at]
+                if at > 0 && pairs[entry] == pairs[order[at - 1]] {
+                    weights[weights.count - 1] += pairWeights[entry]
+                    continue
+                }
+
+                flat.append(pairs[entry])
+                weights.append(pairWeights[entry])
+            }
+        }
+
+        starts[clusters] = flat.count
+        let coarse = FieldLevel(positions: positions, normals: normals, starts: starts, neighbours: flat, weights: weights)
+        coarse.hard = hard
+        coarse.hardDirection = hardDirection
+        coarse.softDirection = soft
+        coarse.softWeight = softWeight
+        coarse.guideDirection = guide
+        coarse.guideWeight = guideWeight
+        coarse.parent = parent
+        return coarse
+    }
+
+    // The geometric initialisation, in place of a random one: the world
+    // axis of the position's largest-magnitude coordinate, ties rotated by
+    // node index, then the first of it and the next two whose flattening is
+    // not zero ('CrossFieldSolver.cs:671'). Magnitudes compared with each
+    // other, never with a constant, so the choice is scale-free.
+    private static fn initialize(_ level: FieldLevel) {
+        for node in 0..<level.count {
+            if level.hard[node] {
+                level.directions[node] = level.hardDirection[node]
+                continue
+            }
+
+            let normal = level.normals[node]
+            if normal.lengthSquared <= 0 {
+                continue
+            }
+
+            let position = level.positions[node]
+            let magnitude = [position.x.abs(), position.y.abs(), position.z.abs()]
+            var first = 0
+            for axis in 1..<3 {
+                if magnitude[axis] > magnitude[first] {
+                    first = axis
+                }
+            }
+
+            if magnitude[(first + 1) % 3] == magnitude[first] || magnitude[(first + 2) % 3] == magnitude[first] {
+                let rotated = (first + node % 3) % 3
+                if magnitude[rotated] == magnitude[first] {
+                    first = rotated
+                }
+            }
+
+            for attempt in 0..<3 {
+                let direction = ScaleSafe.flatten(CrossFieldSolver.axis((first + attempt) % 3), normal)
+                if direction.lengthSquared > 0 {
+                    level.directions[node] = direction
+                    break
+                }
+            }
+        }
+    }
+
+    private static fn axis(_ index: Int) -> Vector3 => index == 0 ? Vector3.unitX : index == 1 ? Vector3.unitY : Vector3.unitZ
+
+    // A coarse solution copied down: a gather, each fine node reading its
+    // cluster ('CrossFieldSolver.cs:729').
+    private static fn prolong(_ fine: FieldLevel, _ coarse: FieldLevel) {
+        for node in 0..<fine.count {
+            if fine.hard[node] {
+                fine.directions[node] = fine.hardDirection[node]
+                continue
+            }
+
+            let direction = ScaleSafe.flatten(coarse.directions[coarse.parent[node]], fine.normals[node])
+            if direction.lengthSquared > 0 {
+                fine.directions[node] = direction
+            }
+        }
+    }
+}

@@ -1,0 +1,260 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Principal curvatures, a principal direction and the angle defect, per
+/// vertex: what the cross field's soft alignment, the singularity
+/// placement and the density field read.
+///
+/// **The fit.** At each vertex, in its `TangentFrame`, the normal
+/// curvature along each ring edge is `2 (n · span) / |span|²`, and the
+/// quadratic form `κ(x, y) = a x² + 2b xy + c y²` is fitted to them by
+/// least squares over the basis `(x², 2xy, y²)`, summed in ring order (a
+/// fixed order, so the same sum on every machine), and solved by Cramer's
+/// rule. The eigenvalues of `[[a, b], [b, c]]` are the principal
+/// curvatures. A vertex with no normal, fewer than three neighbours or a
+/// fit whose determinant is under `1e-7` of its matrix's largest entry
+/// cubed (a relative test: the entries are products of unit components,
+/// of order one at every scale) has curvature zero and no direction.
+///
+/// **The field is weighted by anisotropy, `|κ₁ − κ₂|`, and never by
+/// magnitude.** On a sphere the two principal curvatures are equal, the
+/// anisotropy is zero, and the field is left free to be smooth; a weight
+/// by magnitude would be large and uniform there, pulling toward
+/// principal directions that are the noise of an ill-conditioned fit. The
+/// density wants the magnitude: small quads wherever the surface bends.
+///
+/// **Both are multiplied by the diagonal**, so they are numbers rather than
+/// reciprocal lengths, and the same at every scale.
+///
+/// **Which of the two principal directions `direction` is does not
+/// matter**: they are a quarter turn apart and a cross stands for four
+/// directions a quarter turn apart.
+///
+/// The angle defect is `2π` (`π` at a rim vertex, whose fan does not close)
+/// less the corner angles round the vertex, accumulated triangle by
+/// triangle in index order, skipping a corner with a zero edge: zero on
+/// anything developable, positive on a bump, negative on a saddle; it is
+/// what attracts singularities to cones.
+///
+/// What it does with broken input: a vertex of no triangle has no
+/// curvature and a defect of `2π`; a degenerate corner adds no angle; a
+/// NaN position makes that vertex's fit refuse (its determinant test is
+/// false) rather than spread.
+///
+/// Ported from Vixen's `CurvatureField` (`CurvatureField.cs:36`).
+///
+/// ```sable
+/// // A flat square: no curvature, and a defect of 2π less the four
+/// // quarter turns at its middle vertex. Its four neighbours cannot tell
+/// // u² from v², so the fit is singular and gives no direction.
+/// let points = [Vector3(-1, 0, -1), Vector3(1, 0, -1), Vector3(1, 0, 1), Vector3(-1, 0, 1), Vector3(0, 0, 0)]
+/// let view = ManifoldMesh.build(points: points, indices: [4, 1, 0, 4, 2, 1, 4, 3, 2, 4, 0, 3])
+/// let curvature = CurvatureField.build(view)
+/// assert(curvature.maximum(4) == 0 && curvature.minimum(4) == 0 && curvature.anisotropy(4) == 0)
+/// assert(curvature.angleDefect(4).abs() < 1e-6)
+/// assert(curvature.direction(4) == Vector3.zero)
+/// ```
+package final class CurvatureField {
+    private let maxima: F32[>..]
+    private let minima: F32[>..]
+    private let directions: Vector3[>..]
+    private let defects: F32[>..]
+    private let diagonal: F32
+
+    /// A field of these values as they are, one per vertex each: how a
+    /// test gives a later stage the curvature Vixen fitted (#54).
+    package init(maxima: F32[>..], minima: F32[>..], directions: Vector3[>..], defects: F32[>..], diagonal: F32) {
+        self.maxima = maxima
+        self.minima = minima
+        self.directions = directions
+        self.defects = defects
+        self.diagonal = diagonal
+    }
+
+    /// How many vertices it covers.
+    package var count: Int => maxima.count
+
+    /// The larger principal curvature, κ₁, in reciprocal world units.
+    package fn maximum(_ vertex: Int) -> F32 => maxima[vertex]
+
+    /// The smaller principal curvature, κ₂.
+    package fn minimum(_ vertex: Int) -> F32 => minima[vertex]
+
+    /// The direction of κ₁ in the vertex's tangent plane: a unit vector,
+    /// or zero where the fit had nothing to say.
+    package fn direction(_ vertex: Int) -> Vector3 => directions[vertex]
+
+    /// `|κ₁ − κ₂|` times the diagonal: zero on a sphere and on a plane.
+    package fn anisotropy(_ vertex: Int) -> F32 => (maxima[vertex] - minima[vertex]).abs() * diagonal
+
+    /// The larger absolute principal curvature, times the diagonal.
+    package fn magnitude(_ vertex: Int) -> F32 => maxima[vertex].abs().maximum(minima[vertex].abs()) * diagonal
+
+    /// The angle defect, in radians.
+    package fn angleDefect(_ vertex: Int) -> F32 => defects[vertex]
+
+    /// Fits the second fundamental form at every vertex.
+    ///
+    /// ```sable
+    /// let empty = CurvatureField.build(ManifoldMesh.build(points: [], indices: []))
+    /// assert(empty.count == 0)
+    /// ```
+    package static fn build(_ mesh: ManifoldMesh) -> CurvatureField {
+        let count = mesh.vertexCount
+        var maxima = F32[>..](repeating: 0, count: count)
+        var minima = F32[>..](repeating: 0, count: count)
+        var directions = Vector3[>..](repeating: Vector3.zero, count: count)
+        for vertex in 0..<count {
+            let (high, low, direction) = CurvatureField.fit(mesh, vertex)
+            maxima[vertex] = high
+            minima[vertex] = low
+            directions[vertex] = direction
+        }
+
+        return CurvatureField(maxima: maxima, minima: minima, directions: directions, defects: CurvatureField.defects(mesh), diagonal: mesh.diagonal)
+    }
+
+    // One vertex's fit ('CurvatureField.cs:136').
+    private static fn fit(_ mesh: ManifoldMesh, _ vertex: Int) -> (F32, F32, Vector3) {
+        let frame = mesh.frame(vertex)
+        if frame.normal.lengthSquared <= 0 {
+            return (0, 0, Vector3.zero)
+        }
+
+        let ring = mesh.ring(vertex)
+        if ring.count < 3 {
+            return (0, 0, Vector3.zero)
+        }
+
+        let positions = mesh.positions
+        let here = positions[vertex]
+        var m0: F32 = 0
+        var m1: F32 = 0
+        var m2: F32 = 0
+        var m3: F32 = 0
+        var m4: F32 = 0
+        var m5: F32 = 0
+        var r0: F32 = 0
+        var r1: F32 = 0
+        var r2: F32 = 0
+        for neighbour in ring {
+            let span = positions[neighbour] - here
+            let lengthSquared = span.lengthSquared
+            if lengthSquared <= 0 {
+                continue
+            }
+
+            let flat = ScaleSafe.flatten(span, frame.normal)
+            if flat.lengthSquared <= 0 {
+                continue
+            }
+
+            let x = flat.dot(frame.tangent)
+            let y = flat.dot(frame.bitangent)
+            let curvature = 2 * frame.normal.dot(span) / lengthSquared
+            let u0 = x * x
+            let u1 = 2 * x * y
+            let u2 = y * y
+            m0 += u0 * u0
+            m1 += u0 * u1
+            m2 += u0 * u2
+            m3 += u1 * u1
+            m4 += u1 * u2
+            m5 += u2 * u2
+            r0 += curvature * u0
+            r1 += curvature * u1
+            r2 += curvature * u2
+        }
+
+        // Cramer's rule by cofactors over the symmetric
+        // [[m0 m1 m2] [m1 m3 m4] [m2 m4 m5]] ('CurvatureField.cs:232').
+        let cofactor0 = m3 * m5 - m4 * m4
+        let cofactor1 = m2 * m4 - m1 * m5
+        let cofactor2 = m1 * m4 - m2 * m3
+        let determinant = m0 * cofactor0 + m1 * cofactor1 + m2 * cofactor2
+        var norm: F32 = 0
+        for entry in [m0, m1, m2, m3, m4, m5] {
+            norm = norm.maximum(entry.abs())
+        }
+
+        // Negated so that a NaN refuses, as C#'s `<=` with an early return
+        // does: no comparison with NaN is true.
+        if !(norm > 0) || !(determinant.abs() > 1e-7 * norm * norm * norm) {
+            return (0, 0, Vector3.zero)
+        }
+
+        let inverse = 1 / determinant
+        let a = (cofactor0 * r0 + cofactor1 * r1 + cofactor2 * r2) * inverse
+        let b = (cofactor1 * r0 + (m0 * m5 - m2 * m2) * r1 + (m1 * m2 - m0 * m4) * r2) * inverse
+        let c = (cofactor2 * r0 + (m1 * m2 - m0 * m4) * r1 + (m0 * m3 - m1 * m1) * r2) * inverse
+
+        let mean = (a + c) * 0.5
+        let spread = ((a - c) * 0.5 * ((a - c) * 0.5) + b * b).squareRoot()
+        let high = mean + spread
+        let low = mean - spread
+        var vx = b
+        var vy = high - a
+        if vx * vx + vy * vy <= 0 {
+            vx = high - c
+            vy = b
+        }
+
+        if vx * vx + vy * vy <= 0 {
+            vx = 1
+            vy = 0
+        }
+
+        return (high, low, ScaleSafe.unit(frame.tangent * vx + frame.bitangent * vy))
+    }
+
+    // The angle defect at every vertex, triangle by triangle in index order
+    // ('CurvatureField.cs:269').
+    private static fn defects(_ mesh: ManifoldMesh) -> F32[>..] {
+        var defects = F32[>..](repeating: 0, count: mesh.vertexCount)
+        for vertex in 0..<defects.count {
+            // A rim vertex has a fan rather than a ring: a full turn there
+            // is π, or every rim vertex reads as a sharp cone.
+            defects[vertex] = mesh.isBoundary(vertex) ? F32.pi : 2 * F32.pi
+        }
+
+        let positions = mesh.positions
+        for triangle in 0..<mesh.triangleCount {
+            let corners = mesh.corners(of: triangle)
+            if !CurvatureField.inRange(corners, positions.count) {
+                continue
+            }
+
+            for corner in 0..<3 {
+                let here = positions[corners[corner]]
+                let one = positions[corners[(corner + 1) % 3]] - here
+                let two = positions[corners[(corner + 2) % 3]] - here
+                if one.lengthSquared <= 0 || two.lengthSquared <= 0 {
+                    continue
+                }
+
+                let cosine = ScaleSafe.unit(one).dot(ScaleSafe.unit(two))
+                defects[corners[corner]] -= F32.acos(CurvatureField.clamp(cosine))
+            }
+        }
+
+        return defects
+    }
+
+    // A broken triangle names a vertex that is not there; ManifoldMesh keeps
+    // it and adds nothing for it, and so does the defect.
+    private static fn inRange(_ corners: Int[:], _ count: Int) -> Bool {
+        for corner in corners {
+            if corner < 0 || corner >= count {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // Math.Clamp(value, -1, 1): NaN stays NaN.
+    private static fn clamp(_ value: F32) -> F32 => value < -1 ? -1 : value > 1 ? 1 : value
+}

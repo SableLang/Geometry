@@ -34,6 +34,16 @@ namespace Geometry.Oracle;
 /// </remarks>
 static class Features {
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
+        foreach (var (name, mesh, settings, curves) in Cases()) {
+            var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+
+            Write(text, mesh, settings, curves, FeatureDetector.Detect(mesh, settings, curves));
+            (mesh.TriangleCount > 3000 ? sweep : files)[$"features/{name}.txt"] = text.ToString();
+        }
+    }
+
+    /// <summary>The cases, in order: also the inputs of the field stage's records (<c>Fields.cs</c>, #38).</summary>
+    internal static List<(string Name, ManifoldMesh Mesh, RemeshSettings Settings, IReadOnlyList<FeatureCurve> Curves)> Cases() {
         var cases = new List<(string Name, ManifoldMesh Mesh, RemeshSettings Settings, IReadOnlyList<FeatureCurve> Curves)>();
         var box = Condition(MeshShapes.Create(ShapeKind.Box));
 
@@ -102,12 +112,7 @@ static class Features {
             cases.Add(($"broken-{name}", MeshConditioner.Condition(mesh, new(), out _), new(), []));
         }
 
-        foreach (var (name, mesh, settings, curves) in cases) {
-            var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
-
-            Write(text, mesh, settings, curves, FeatureDetector.Detect(mesh, settings, curves));
-            (mesh.TriangleCount > 3000 ? sweep : files)[$"features/{name}.txt"] = text.ToString();
-        }
+        return cases;
     }
 
     static ManifoldMesh Condition(EditMesh source, int rounds = 0, float target = 0f) =>

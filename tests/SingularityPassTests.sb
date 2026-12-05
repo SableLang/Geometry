@@ -1,0 +1,365 @@
+module SingularityPassTests
+
+// SingularityPass (#38): Vixen's SingularityTests.cs (three facts and
+// three theories) and FieldPropertyTests.cs (two property tests, a tenth of
+// Vixen's count untagged and the whole of it nightly; Vixen ran each under
+// a wall-clock guard, dropped here, #13), each named after its C#
+// original; then the pass's own cases, and the comparison with what Vixen
+// extracted and placed on its own conditioned meshes, given Vixen's field
+// and curvature (tests/data/fields, tools/oracle/Fields.cs).
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.Collections
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// SingularityTests.Genus.
+fn genus(_ name: String) -> ManifoldMesh {
+    if name == "sphere" {
+        return FieldFixtures.condition(MeshShapes.create(ShapeKind.Sphere))
+    } else if name == "torus" {
+        return FieldFixtures.condition(MeshShapes.create(ShapeKind.Torus))
+    } else if name == "plate-one-hole" {
+        return FieldFixtures.smooth(FieldFixtures.plate(wide: 5, deep: 3, holes: [(2, 1)]), 0.35, 20)
+    }
+
+    return FieldFixtures.smooth(FieldFixtures.plate(wide: 7, deep: 3, holes: [(2, 1), (4, 1)]), 0.35, 20)
+}
+
+fn onFeature(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ found: FieldSingularity[:]) -> Int {
+    var count = 0
+    for single in found {
+        if SingularityPass.onFeatureLine(mesh, features, single.triangle) {
+            count += 1
+        }
+    }
+
+    return count
+}
+
+fn turning(_ found: FieldSingularity[:]) -> Int {
+    var total = 0
+    for single in found {
+        total += single.index.abs()
+    }
+
+    return total
+}
+
+// Every one a whole quarter turn, every triangle once: what makes the sum
+// a sum of indices.
+fn expectWholeQuarterTurns(_ what: String, _ found: FieldSingularity[:]) {
+    var triangles = Set<Int>()
+    for single in found {
+        expect(triangles.insert(single.triangle), "\(what): triangle \(single.triangle) twice")
+        expect(single.index == 1 || single.index == -1, "\(what): an index of \(single.index)")
+    }
+}
+
+// --- SingularityTests.cs ---
+
+@test(arguments: [("sphere", 2), ("torus", 0), ("plate-one-hole", 0), ("plate-two-holes", -2)])
+fn theIndexSumIsFourTimesTheEulerCharacteristic(_ name: String, _ expected: Int) {
+    let mesh = genus(name)
+    require(FieldFixtures.euler(mesh) == expected, "\(name): χ = \(FieldFixtures.euler(mesh))")
+    let field = FieldFixtures.solve(mesh, RemeshSettings(adaptivity: 0, featureAngle: 180))
+    let found = SingularityPass.extract(mesh, field)
+    expect(FieldFixtures.indexSum(found) == 4 * expected, "\(name): the indices sum to \(FieldFixtures.indexSum(found))")
+    expectWholeQuarterTurns(name, found)
+}
+
+@test(arguments: ["box", "two-boxes"])
+fn aHardSurfaceKeepsItsTurningOffTheFeatureLines(_ name: String) {
+    let mesh = FieldFixtures.fixture(name)
+    let settings = RemeshSettings()
+    let features = FeatureDetector.detect(mesh, settings)
+    let curvature = CurvatureField.build(mesh)
+    let field = CrossFieldSolver.solve(mesh, settings, features, curvature)
+    let (placed, _) = SingularityPass.place(mesh, settings, features, curvature, field)
+    let found = SingularityPass.extract(mesh, placed)
+    expect(!found.isEmpty)
+    expect(onFeature(mesh, features, found) == 0)
+}
+
+@test(arguments: ["box", "two-boxes", "stairs", "staircase"])
+fn placementNeverMakesEitherMeasureWorse(_ name: String) {
+    let mesh = FieldFixtures.fixture(name)
+    let settings = RemeshSettings()
+    let features = FeatureDetector.detect(mesh, settings)
+    let curvature = CurvatureField.build(mesh)
+    let field = CrossFieldSolver.solve(mesh, settings, features, curvature)
+    let before = SingularityPass.extract(mesh, field)
+    let (placed, cancelled) = SingularityPass.place(mesh, settings, features, curvature, field)
+    let after = SingularityPass.extract(mesh, placed)
+    expect(cancelled >= 0)
+    expect(onFeature(mesh, features, after) <= onFeature(mesh, features, before), "\(name): the placement pass put more singularities onto feature lines than it found.")
+    expect(turning(after) <= turning(before), "\(name): the placement pass added turning.")
+
+    // The index sum is not asserted unchanged: on a hard surface the
+    // constraints force turns of more than an eighth across single edges,
+    // where the period jump has no right answer.
+}
+
+@test
+fn aCylinderCarriesItsTurningAtTheRimsAndNotAlongTheWall() {
+    let mesh = FieldFixtures.fixture("cylinder")
+    let curvature = CurvatureField.build(mesh)
+    var wall: F32 = 0
+    var rim: F32 = 0
+    for vertex in 0..<mesh.vertexCount {
+        let defect = curvature.angleDefect(vertex).abs()
+        if mesh.vertexNormal(vertex).y.abs() > 0.5 {
+            rim = rim.maximum(defect)
+        } else {
+            wall = wall.maximum(defect)
+        }
+    }
+
+    expect(rim > 0.15, "The rim's angle defect is \(rim), so there is nothing to attract to.")
+
+    // The clean version: an open tube's wall is developable.
+    let tube = FieldFixtures.tube(sides: 24, rings: 24, radius: 1, length: 8)
+    let flat = CurvatureField.build(tube)
+    var worst: F32 = 0
+    for vertex in 0..<tube.vertexCount {
+        if !tube.isBoundary(vertex) {
+            worst = worst.maximum(flat.angleDefect(vertex).abs())
+        }
+
+        expect(flat.magnitude(vertex) >= 0)
+    }
+
+    expect(worst < 1e-3, "A cylinder's wall has an angle defect of \(worst), and it is developable.")
+    expect(flat.magnitude(tube.vertexCount / 2) > 1, "A tube is not flat.")
+}
+
+@test
+fn aRimVertexIsNotACone() {
+    let tube = FieldFixtures.tube(sides: 24, rings: 12, radius: 1, length: 4)
+    let curvature = CurvatureField.build(tube)
+    var rim = 0
+    for vertex in 0..<tube.vertexCount {
+        if !tube.isBoundary(vertex) {
+            continue
+        }
+
+        rim += 1
+        expect(curvature.angleDefect(vertex).abs() < 0.2, "Rim vertex \(vertex) has an angle defect of \(curvature.angleDefect(vertex)), which is a full turn's worth of arithmetic on a half turn's worth of triangles.")
+    }
+
+    expect(rim == 48)
+}
+
+@test
+fn theZerosAreAnswersRatherThanCrashes() {
+    for entry in BrokenMeshes.corpus() {
+        let (mesh, _) = MeshConditioner.condition(entry.mesh, ConditioningSettings())
+        let settings = RemeshSettings(adaptivity: 0)
+        let features = FeatureDetector.detect(mesh, settings)
+        let curvature = CurvatureField.build(mesh)
+        let field = CrossFieldSolver.solve(mesh, settings, features, curvature)
+        let found = SingularityPass.extract(mesh, field)
+        let (placed, cancelled) = SingularityPass.place(mesh, settings, features, curvature, field)
+        expect(cancelled >= 0, entry.name)
+        expect(placed.count == mesh.vertexCount)
+        for single in found {
+            expect(single.triangle >= 0 && single.triangle <= (mesh.triangleCount - 1).max(0))
+        }
+    }
+}
+
+// --- FieldPropertyTests.cs ---
+
+// A sphere or a capsule of 8–24 sides and 3–14 steps (χ = 2), or a torus
+// of 10–24 and 8–16 (χ = 0; under eight segments its tube is a prism, with
+// a crease no cross field can turn through).
+let round: Gen<(ShapeKind, Int, Int)> = Gen<ShapeKind>.element(of: [ShapeKind.Sphere, ShapeKind.Capsule]).zip(Gen<Int>.number(in: 8...24)).zip(Gen<Int>.number(in: 3...14)).map { ($0.0.0, $0.0.1, $0.1) }
+let ring: Gen<(ShapeKind, Int, Int)> = Gen<Int>.number(in: 10...24).zip(Gen<Int>.number(in: 8...16)).map { (ShapeKind.Torus, $0.0, $0.1) }
+let surface: Gen<(ShapeKind, Int, Int)> = Gen<(ShapeKind, Int, Int)>.oneOf([round, ring])
+
+fn build(_ recipe: (ShapeKind, Int, Int)) -> ManifoldMesh => FieldFixtures.condition(FieldFixtures.shape(recipe.0, sides: recipe.1, steps: recipe.2))
+
+fn indexSumHolds(cases: Int) {
+    var genera = Set<Int>()
+    forAll(surface, cases: cases) { recipe in
+        let mesh = build(recipe)
+        if mesh.triangleCount == 0 {
+            return
+        }
+
+        let euler = FieldFixtures.euler(mesh)
+        _ = genera.insert(euler)
+        let field = FieldFixtures.solve(mesh, RemeshSettings(adaptivity: 0, featureAngle: 180))
+        let found = SingularityPass.extract(mesh, field)
+        let what = "\(recipe.0) with \(recipe.1) sides and \(recipe.2) steps"
+        expect(FieldFixtures.indexSum(found) == 4 * euler, "\(what): \(mesh.vertexCount) vertices, χ = \(euler), and the indices sum to \(FieldFixtures.indexSum(found)) against \(4 * euler).")
+        expectWholeQuarterTurns(what, found)
+    }
+
+    // The guard on the guard: a run that only saw spheres proves nothing
+    // about the sign of anything.
+    expect(genera.contains(2) && genera.contains(0), "The sample only reached characteristics \(genera.toArray())")
+}
+
+@test
+fn theIndexSumIsFourTimesTheEulerCharacteristicOverASpaceOfSurfaces() {
+    indexSumHolds(cases: 12)
+}
+
+@test(tags: ["nightly"])
+fn theIndexSumIsFourTimesTheEulerCharacteristicOverASpaceOfSurfacesInFull() {
+    indexSumHolds(cases: 120)
+}
+
+fn genusZeroTurns(cases: Int) {
+    forAll(surface, cases: cases) { recipe in
+        if recipe.0 == ShapeKind.Torus {
+            return
+        }
+
+        let mesh = build(recipe)
+        if mesh.triangleCount == 0 || FieldFixtures.euler(mesh) != 2 {
+            return
+        }
+
+        let found = SingularityPass.extract(mesh, FieldFixtures.solve(mesh, RemeshSettings(adaptivity: 0, featureAngle: 180)))
+        expect(found.count >= 4, "\(recipe.0) with \(recipe.1) sides and \(recipe.2) steps: \(found.count) singularities on a sphere.")
+    }
+}
+
+@test
+fn aGenusZeroSurfaceAlwaysHasTurningToFind() {
+    genusZeroTurns(cases: 6)
+}
+
+@test(tags: ["nightly"])
+fn aGenusZeroSurfaceAlwaysHasTurningToFindInFull() {
+    genusZeroTurns(cases: 60)
+}
+
+// --- The pass's own cases ---
+
+@test
+fn aTriangleWithoutAPlaneOrADirectionHasNoIndex() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(2, 0, 0)]
+    let turning = [Vector3.unitX, Vector3(-0.5, 0.8660254, 0), Vector3(-0.5, -0.8660254, 0), Vector3.unitX]
+    let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 0, 1, 3, 0, 1, 9])
+    let field = CrossField(turning)
+    expect(SingularityPass.indexOf(view, field, 0) == 1)
+
+    // No area; a corner naming nothing.
+    expect(SingularityPass.indexOf(view, field, 1) == 0)
+    expect(SingularityPass.indexOf(view, field, 2) == 0)
+
+    // A corner with no direction.
+    expect(SingularityPass.indexOf(view, CrossField([Vector3.unitX, Vector3.zero, Vector3.unitX, Vector3.unitX]), 0) == 0)
+
+    // A field shorter than the view.
+    expect(SingularityPass.indexOf(view, CrossField([Vector3.unitX]), 0) == 0)
+}
+
+@test
+fn aCornerToCornerEdgeIsNotAFeatureLine() {
+    let mesh = FieldFixtures.fixture("box")
+    let features = FeatureDetector.detect(mesh, RemeshSettings())
+    for triangle in 0..<mesh.triangleCount {
+        expect(!SingularityPass.onFeatureLine(mesh, features, triangle))
+    }
+
+    let staircase = FieldFixtures.fixture("staircase")
+    let creased = FeatureDetector.detect(staircase, RemeshSettings())
+    var lines = 0
+    for triangle in 0..<staircase.triangleCount {
+        if SingularityPass.onFeatureLine(staircase, creased, triangle) {
+            lines += 1
+        }
+    }
+
+    expect(lines > 0)
+}
+
+@test
+fn placingOnNothingIsNothing() {
+    let empty = ManifoldMesh.build(points: [], indices: [])
+    let settings = RemeshSettings()
+    let (placed, cancelled) = SingularityPass.place(empty, settings, FeatureDetector.detect(empty, settings), CurvatureField.build(empty), CrossField([]))
+    expect(placed.count == 0 && cancelled == 0)
+
+    // A field that is not one per vertex is given back as it is.
+    let mesh = FieldFixtures.fixture("box")
+    let short = CrossField([Vector3.unitX])
+    let (back, nothing) = SingularityPass.place(mesh, settings, FeatureDetector.detect(mesh, settings), CurvatureField.build(mesh), short)
+    expect(back.count == 1 && nothing == 0)
+}
+
+// A plain sphere's field, scrambled in a patch: two opposite singularities
+// close together, which the cancellation removes.
+@test
+fn anOppositePairCloseTogetherIsCancelled() {
+    let mesh = FieldFixtures.fixture("sphere")
+    let settings = RemeshSettings(adaptivity: 0, featureAngle: 180)
+    let features = FeatureDetector.detect(mesh, settings)
+    let curvature = CurvatureField.build(mesh)
+    let solved = FieldFixtures.solve(mesh, settings)
+    let before = SingularityPass.extract(mesh, solved)
+
+    // Turn the crosses round one vertex by an eighth of a turn more at each
+    // step round its ring: a +1 and a -1 a few triangles apart.
+    var directions = solved.directions.toArray()
+    let centre = mesh.vertexCount / 3
+    let ring = mesh.ring(centre)
+    for at in 0..<ring.count {
+        let vertex = ring[at]
+        let normal = mesh.vertexNormal(vertex)
+        let angle = F32.pi * 0.5 * F32(at) / F32(ring.count)
+        let d = directions[vertex]
+        directions[vertex] = d * F32.cos(angle) + normal.cross(d) * F32.sin(angle)
+    }
+
+    let scrambled = CrossField(directions)
+    let found = SingularityPass.extract(mesh, scrambled)
+    require(found.count > before.count, "the scramble made no pair: \(found.count) against \(before.count)")
+    let (placed, cancelled) = SingularityPass.place(mesh, settings, features, curvature, scrambled)
+    let after = SingularityPass.extract(mesh, placed)
+    expect(cancelled >= 1, "nothing was cancelled")
+    expect(turning(after) < turning(found))
+    expect(FieldFixtures.indexSum(after) == 8)
+}
+
+// --- Against Vixen ---
+
+let oracleNames: String[>..] = ["box-angle-180", "box-no-groups", "box-nothing", "box-quads-400", "box", "broken-disconnected-pile", "broken-duplicate-faces", "broken-empty", "broken-inconsistent-winding", "broken-mobius", "broken-non-manifold-edge", "broken-open-surface", "broken-self-intersecting", "broken-single-triangle", "broken-single-vertex", "broken-slivers", "broken-specks", "broken-staircase-sphere", "broken-two-components-40-percent", "broken-two-components-hundredth-of-a-percent", "broken-unwelded", "broken-zero-area-triangle", "broken-zero-length-edge", "crease-seam", "cylinder-adaptivity-0", "cylinder-adaptivity-1", "cylinder", "faceted", "halved-assigned", "halved-coplanarity", "plane-crease", "plane-guide", "plane-rim", "sphere-adaptivity-0", "sphere-adaptivity-1", "sphere-crease", "sphere-guides", "sphere-iterations-0", "sphere-mask", "sphere", "staircase-adaptivity-1", "staircase-bare", "staircase", "two-boxes-length", "two-boxes"]
+
+// Extraction of Vixen's own field is exact: the same triangles, the same
+// indices. Placement, given Vixen's field and curvature, is compared as
+// the solve is: the same singularity count and index sum, the same number
+// cancelled, and the energy within 1e-3.
+fn expectSamePlacement(_ name: String, _ oracle: OracleField, _ input: OracleFeatures) {
+    let view = input.view()
+    let settings = oracle.settings(with: input)
+    let theirs = CrossField(oracle.field)
+    let extracted = SingularityPass.extract(view, theirs)
+    expect(extracted == oracle.singularities, "\(name): extracted \(extracted) from Vixen's field where Vixen extracted \(oracle.singularities)")
+    let (placed, cancelled) = SingularityPass.place(view, settings, input.graph(), oracle.curvature(diagonal: view.diagonal), theirs)
+    let found = SingularityPass.extract(view, placed)
+    expect(cancelled == oracle.cancelled, "\(name): cancelled \(cancelled) where Vixen cancelled \(oracle.cancelled)")
+    expect(found.count == oracle.placedSingularities.count && FieldFixtures.indexSum(found) == FieldFixtures.indexSum(oracle.placedSingularities), "\(name): placed \(found.count) summing to \(FieldFixtures.indexSum(found)) where Vixen placed \(oracle.placedSingularities.count) summing to \(FieldFixtures.indexSum(oracle.placedSingularities))")
+    expect((placed.energy(view) - oracle.placedEnergy).abs() <= 1e-3, "\(name): placed energy \(placed.energy(view)) where Vixen's was \(oracle.placedEnergy)")
+}
+
+@test(arguments: oracleNames)
+fn placesAsVixenDidOnItsConditionedMesh(_ name: String) throws {
+    let oracle = try OracleField.read("tests/data/fields/\(name).txt")
+    expectSamePlacement(name, oracle, try OracleFeatures.read("tests/data/features/\(oracle.input).txt"))
+}
+
+@test(tags: ["nightly"])
+fn placesAsVixenDidOnTheStairs() throws {
+    let path = "tools/oracle/data/fields/stairs.txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    expectSamePlacement("stairs", try OracleField.read(path), try OracleFeatures.read("tools/oracle/data/features/stairs.txt"))
+}

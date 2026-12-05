@@ -1,0 +1,262 @@
+module DensityFieldTests
+
+// DensityField (#38): Vixen's DensityFieldTests.cs (six facts and a
+// theory, each named after its C# original), then the field's own cases,
+// and the comparison with the density Vixen built on its own conditioned
+// meshes, given Vixen's graph and curvature (tests/data/fields,
+// tools/oracle/Fields.cs).
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn build(_ mesh: ManifoldMesh, _ settings: RemeshSettings, paint: F32[:]? = none) -> DensityField {
+    return DensityField.build(mesh, settings, FeatureDetector.detect(mesh, settings), CurvatureField.build(mesh), paint: paint)
+}
+
+// --- DensityFieldTests.cs ---
+
+@test
+fn adaptivityZeroIsOneLengthEverywhere() {
+    let mesh = FieldFixtures.fixture("sphere")
+    let settings = RemeshSettings(targetQuads: 4000, adaptivity: 0, featureAngle: 180)
+    let features = FeatureDetector.detect(mesh, settings)
+    let density = DensityField.build(mesh, settings, features, CurvatureField.build(mesh))
+    expect(features.polylines.isEmpty)
+    expect(density.base > 0)
+    for vertex in 0..<mesh.vertexCount {
+        expect(density.target(vertex) == density.base)
+    }
+
+    // Base is the budget over the area: a quad of side L covers L². Vixen's
+    // Assert.Equal(…, 4) is to four decimal places.
+    expect((mesh.area() / 4000 - density.base * density.base).abs() < 0.5e-4)
+}
+
+@test
+fn adaptivityShortensTheTargetWhereTheSurfaceBends() {
+    let mesh = FieldFixtures.smooth(FieldFixtures.plate(wide: 5, deep: 3, holes: [(2, 1)]), 0.35, 12)
+    let settings = RemeshSettings(adaptivity: 1, featureAngle: 180)
+    let features = FeatureDetector.detect(mesh, settings)
+    let curvature = CurvatureField.build(mesh)
+    let density = DensityField.build(mesh, settings, features, curvature)
+    var flattest = 0
+    var sharpest = 0
+    for vertex in 1..<mesh.vertexCount {
+        if curvature.magnitude(vertex) < curvature.magnitude(flattest) {
+            flattest = vertex
+        }
+
+        if curvature.magnitude(vertex) > curvature.magnitude(sharpest) {
+            sharpest = vertex
+        }
+    }
+
+    require(curvature.magnitude(sharpest) > 2 * curvature.magnitude(flattest), "The fixture is not curved enough for this to be a comparison.")
+    expect(density.target(sharpest) < density.target(flattest), "The sharpest vertex wants \(density.target(sharpest)) and the flattest \(density.target(flattest)).")
+    for target in density.targets {
+        expect(target >= density.base * DensityField.minScale && target <= density.base * DensityField.maxScale)
+    }
+}
+
+@test
+fn aFeatureTightensTheTargetAroundIt() {
+    let mesh = FieldFixtures.fixture("two-boxes")
+    let settings = RemeshSettings(adaptivity: 0)
+    let features = FeatureDetector.detect(mesh, settings)
+    let density = DensityField.build(mesh, settings, features, CurvatureField.build(mesh))
+    expect(!features.polylines.isEmpty)
+    var onFeature = 0
+    for vertex in 0..<mesh.vertexCount {
+        if !features.isFeatureVertex(vertex) {
+            continue
+        }
+
+        onFeature += 1
+        expect(density.target(vertex) < density.base, "Feature vertex \(vertex) wants \(density.target(vertex)) against a base of \(density.base).")
+    }
+
+    expect(onFeature > 0, "There were no feature vertices, so nothing was tested.")
+}
+
+// A uniform mask is a no-op: base is solved from the budget, which divides
+// the mask back out. Where the mask varies, a painted region is paid for by
+// the unpainted ones.
+@test
+fn theMaskRedistributesTheBudgetAndAMismatchedOneIsIgnored() {
+    let mesh = FieldFixtures.fixture("sphere")
+    let settings = RemeshSettings(adaptivity: 0, featureAngle: 180)
+    let features = FeatureDetector.detect(mesh, settings)
+    let curvature = CurvatureField.build(mesh)
+    let plain = DensityField.build(mesh, settings, features, curvature)
+    let flat = DensityField.build(mesh, settings, features, curvature, paint: F32[>..](repeating: 2, count: mesh.vertexCount))
+    let wrong = DensityField.build(mesh, settings, features, curvature, paint: [1, 1, 1])
+    for vertex in 0..<mesh.vertexCount {
+        // Vixen's Assert.Equal(…, 5): to five decimal places.
+        expect((plain.target(vertex) - flat.target(vertex)).abs() < 0.5e-5)
+        expect(plain.target(vertex) == wrong.target(vertex))
+    }
+
+    var mask = F32[>..](repeating: 1, count: mesh.vertexCount)
+    for vertex in 0..<mask.count {
+        mask[vertex] = mesh.positions[vertex].x > 0 ? 2 : 1
+    }
+
+    let painted = DensityField.build(mesh, settings, features, curvature, paint: mask)
+    for vertex in 0..<mask.count {
+        if mask[vertex] > 1 {
+            expect(painted.target(vertex) < plain.target(vertex), "Vertex \(vertex) is painted dense and wants \(painted.target(vertex)) against \(plain.target(vertex)).")
+        } else {
+            expect(painted.target(vertex) > plain.target(vertex), "Vertex \(vertex) is unpainted and wants \(painted.target(vertex)) against \(plain.target(vertex)).")
+        }
+    }
+}
+
+@test
+fn aMaskCanBeResampledOffTheSource() {
+    let source = FieldFixtures.shape(ShapeKind.Sphere, sides: 24, steps: 12)
+    let indices = source.triangulate()
+    let mesh = FieldFixtures.condition(source, 3)
+
+    // A ramp along x, so the resampled value is a known function of the
+    // position.
+    let box = source.bounds
+    let span = (box.maximum.x - box.minimum.x).maximum(F32.leastNonzeroMagnitude)
+    let positions = source.positions.toArray()
+    var mask = F32[>..](repeating: 0, count: positions.count)
+    for position in 0..<mask.count {
+        mask[position] = 1 + (positions[position].x - box.minimum.x) / span
+    }
+
+    let resampled = DensityField.resample(positions: positions, triangles: indices, mask: mask, mesh)
+    expect(resampled.count == mesh.vertexCount)
+    for vertex in 0..<mesh.vertexCount {
+        let expected = 1 + (mesh.positions[vertex].x - box.minimum.x) / span
+        expect((resampled[vertex] - expected).abs() < 0.05, "Vertex \(vertex) resampled to \(resampled[vertex]) against \(expected).")
+    }
+
+    // A mask that does not fit its own mesh is refused.
+    expect(DensityField.resample(positions: positions, triangles: indices, mask: [1], mesh).isEmpty)
+}
+
+@test(arguments: ["sphere", "two-boxes", "staircase"])
+fn theTargetScalesWithTheModel(_ name: String) {
+    let mesh = FieldFixtures.fixture(name)
+    let settings = RemeshSettings(adaptivity: 0.7)
+    let small = FieldFixtures.scaled(mesh, 1e-3)
+    let large = FieldFixtures.scaled(mesh, 1e3)
+    let one = build(small, settings)
+    let two = build(large, settings)
+    for vertex in 0..<mesh.vertexCount {
+        let expected = one.target(vertex) * 1e6
+        expect((two.target(vertex) - expected).abs() <= 1e-3 * expected.maximum(F32.leastNonzeroMagnitude), "\(name): vertex \(vertex) wants \(one.target(vertex)) at a thousandth, which scaled up is \(expected), against \(two.target(vertex)) at a thousand times.")
+    }
+}
+
+@test
+fn theZerosAreAnswersRatherThanCrashes() {
+    for entry in BrokenMeshes.corpus() {
+        let (mesh, _) = MeshConditioner.condition(entry.mesh, ConditioningSettings())
+        let density = build(mesh, RemeshSettings(adaptivity: 0, densityMask: []))
+        expect(density.targets.count == mesh.vertexCount)
+        for target in density.targets {
+            expect(target >= 0 && target.isFinite, "\(entry.name): a target of \(target).")
+        }
+    }
+}
+
+// --- The field's own cases ---
+
+@test
+fn aTargetLengthIsBaseAsItIs() {
+    let mesh = FieldFixtures.fixture("sphere")
+    let density = build(mesh, RemeshSettings(targetEdgeLength: 0.125, adaptivity: 0, featureAngle: 180))
+    expect(density.base == 0.125)
+    for target in density.targets {
+        expect(target == 0.125)
+    }
+}
+
+@test
+fn aBudgetBelowOneIsOne() {
+    let mesh = FieldFixtures.fixture("sphere")
+    let zero = build(mesh, RemeshSettings(targetQuads: 0, adaptivity: 0, featureAngle: 180))
+    let one = build(mesh, RemeshSettings(targetQuads: 1, adaptivity: 0, featureAngle: 180))
+    expect(zero.base == one.base && (zero.base * zero.base - mesh.area()).abs() < 1e-3 * mesh.area())
+}
+
+@test
+fn noAreaIsNoLength() {
+    let flat = ManifoldMesh.build(points: [Vector3.zero, Vector3.unitX, Vector3.unitX * 2], indices: [0, 1, 2])
+    let density = build(flat, RemeshSettings())
+    expect(density.base == 0 && density.targets.toArray() == [0, 0, 0])
+    let empty = build(ManifoldMesh.build(points: [], indices: []), RemeshSettings())
+    expect(empty.base == 0 && empty.targets.isEmpty)
+}
+
+@test
+fn aMaskOfZeroNegativeOrNaNPaintsNothingThere() {
+    let mesh = FieldFixtures.fixture("sphere")
+    let settings = RemeshSettings(adaptivity: 0, featureAngle: 180)
+    let plain = build(mesh, settings)
+    let count = mesh.vertexCount
+    for value in [F32(0), F32(-2), F32.nan] {
+        let painted = build(mesh, settings, paint: F32[>..](repeating: value, count: count))
+        expect(painted.targets.toArray() == plain.targets.toArray(), "a mask of \(value)")
+    }
+
+    // The setting is read when no paint is given, and only at its length.
+    var masked = settings
+    masked.densityMask = F32[>..](repeating: 1, count: count)
+    expect(build(mesh, masked).targets.toArray() == plain.targets.toArray())
+}
+
+@test
+fn resamplingRefusesWhatIsNotATriangle() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, 1)]
+    let view = ManifoldMesh.build(points: [Vector3(0.25, 1, 0.25)], indices: [])
+    expect(DensityField.resample(positions: points, triangles: [0, 2], mask: [1, 2, 3], view).isEmpty)
+    expect(DensityField.resample(positions: points, triangles: [0, 2, 5], mask: [1, 2, 3], view).isEmpty)
+    expect(DensityField.resample(positions: points, triangles: [0, 2, -1], mask: [1, 2, 3], view).isEmpty)
+
+    // A trailing index is not a triangle, and is left off.
+    let moved = DensityField.resample(positions: points, triangles: [0, 2, 1, 0], mask: [1, 1, 1], view)
+    expect(moved == [1])
+}
+
+// --- Against Vixen ---
+
+let oracleNames: String[>..] = ["box-angle-180", "box-no-groups", "box-nothing", "box-quads-400", "box", "broken-disconnected-pile", "broken-duplicate-faces", "broken-empty", "broken-inconsistent-winding", "broken-mobius", "broken-non-manifold-edge", "broken-open-surface", "broken-self-intersecting", "broken-single-triangle", "broken-single-vertex", "broken-slivers", "broken-specks", "broken-staircase-sphere", "broken-two-components-40-percent", "broken-two-components-hundredth-of-a-percent", "broken-unwelded", "broken-zero-area-triangle", "broken-zero-length-edge", "crease-seam", "cylinder-adaptivity-0", "cylinder-adaptivity-1", "cylinder", "faceted", "halved-assigned", "halved-coplanarity", "plane-crease", "plane-guide", "plane-rim", "sphere-adaptivity-0", "sphere-adaptivity-1", "sphere-crease", "sphere-guides", "sphere-iterations-0", "sphere-mask", "sphere", "staircase-adaptivity-1", "staircase-bare", "staircase", "two-boxes-length", "two-boxes"]
+
+// Base within 1e-5 of Vixen's, relative, and each target too.
+fn expectSameDensity(_ name: String, _ oracle: OracleField, _ input: OracleFeatures) {
+    let view = input.view()
+    let density = DensityField.build(view, oracle.settings(with: input), input.graph(), oracle.curvature(diagonal: view.diagonal))
+    require(oracle.targets.count == view.vertexCount, "\(name): the record does not fit its view")
+    expect((density.base - oracle.base).abs() <= 1e-5 * oracle.base.abs(), "\(name): base \(density.base) where Vixen's was \(oracle.base)")
+    var far = 0
+    for vertex in 0..<view.vertexCount {
+        if (density.target(vertex) - oracle.targets[vertex]).abs() > 1e-5 * oracle.targets[vertex].abs() {
+            far += 1
+        }
+    }
+
+    expect(far == 0, "\(name): \(far) targets are further than 1e-5 from Vixen's")
+}
+
+@test(arguments: oracleNames)
+fn buildsAsVixenDidOnItsConditionedMesh(_ name: String) throws {
+    let oracle = try OracleField.read("tests/data/fields/\(name).txt")
+    expectSameDensity(name, oracle, try OracleFeatures.read("tests/data/features/\(oracle.input).txt"))
+}
+
+@test(tags: ["nightly"])
+fn buildsAsVixenDidOnTheStairs() throws {
+    let path = "tools/oracle/data/fields/stairs.txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    expectSameDensity("stairs", try OracleField.read(path), try OracleFeatures.read("tools/oracle/data/features/stairs.txt"))
+}

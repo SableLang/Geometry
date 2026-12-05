@@ -1,0 +1,171 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A 4-RoSy cross field: one direction per vertex, standing for four a
+/// quarter turn apart, in the vertex's tangent plane. Zero where the vertex
+/// has no plane. Made by `CrossFieldSolver.solve` and
+/// `SingularityPass.place`; immutable.
+///
+/// **The representative is a direction in world space, never an angle in
+/// the vertex's frame.** `TangentFrame` is seeded from each vertex's first
+/// ring neighbour, so two adjacent frames are an arbitrary rotation apart;
+/// a field stored as angles in them, compared across an edge in two bases,
+/// converges to something smooth in the numbers and torn on the surface.
+/// Stored as directions, the frames are read only by the curvature fit.
+///
+/// **Transport is a rotation, never a projection.** Projecting onto the
+/// other plane and renormalising is nearly the same for nearly parallel
+/// normals and is not an isometry, so the holonomy round a vertex is not
+/// its angle defect and the singularity indices do not sum to four times
+/// the Euler characteristic. The shortest-arc rotation does, exactly.
+///
+/// Ported from Vixen's `CrossField` (`CrossField.cs:28`).
+///
+/// ```sable
+/// // Of the four directions a cross stands for, the one nearest a reference.
+/// let n = Vector3.unitZ
+/// assert(CrossField.align(Vector3.unitX, Vector3(0.1, 1, 0), n) == Vector3.unitY)
+/// assert(CrossField.rotation(Vector3.unitX, Vector3(-1, 0.2, 0), n) == 2)
+///
+/// // Transport carries a tangent from one plane into another.
+/// let carried = CrossField.transport(Vector3.unitX, from: Vector3.unitZ, to: Vector3.unitY)
+/// assert((carried - Vector3.unitX).length < 1e-6)
+/// let tilted = CrossField.transport(Vector3.unitY, from: Vector3.unitZ, to: Vector3.unitX)
+/// assert((tilted - Vector3.unitY).length < 1e-6)
+/// ```
+package final class CrossField {
+    private let values: Vector3[>..]
+
+    /// The field of these representatives.
+    package init(_ directions: Vector3[:]) {
+        self.values = directions.toArray()
+    }
+
+    /// How many vertices it covers.
+    package var count: Int => values.count
+
+    /// The representative at a vertex: a unit direction in its tangent
+    /// plane, or zero.
+    package fn direction(_ vertex: Int) -> Vector3 => values[vertex]
+
+    /// Every representative, for a bit-for-bit comparison.
+    package var directions: Vector3[:] => values
+
+    /// The field's smoothness: the mean over the surface's edges of the
+    /// smallest angle, in radians, between the two ends' representatives
+    /// after the best of the four rotations. Each edge once (an interior
+    /// edge from its lower half-edge, a rim edge from its only one); an edge
+    /// with a zero end is skipped; zero when no edge is left. A mean rather
+    /// than a sum, so a coarse and a fine mesh of one shape compare.
+    ///
+    /// ```sable
+    /// let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0)]
+    /// let view = ManifoldMesh.build(points: points, indices: [0, 1, 2])
+    /// let field = CrossField([Vector3.unitX, Vector3.unitY, Vector3(-1, 0, 0)])
+    /// assert(field.energy(view) == 0 && field.maxDeviation(view) == 0)
+    /// assert(CrossField([]).energy(ManifoldMesh.build(points: [], indices: [])) == 0)
+    /// ```
+    package fn energy(_ mesh: ManifoldMesh) -> F32 {
+        var total: F32 = 0
+        var edges = 0
+        self.edges(mesh) { angle in
+            total += angle
+            edges += 1
+        }
+
+        return edges == 0 ? 0 : total / F32(edges)
+    }
+
+    /// The worst edge, as the same angle `energy` averages: no more than
+    /// `π/4` for a field the mesh resolves, the precondition on the index
+    /// sum's being four times the Euler characteristic.
+    package fn maxDeviation(_ mesh: ManifoldMesh) -> F32 {
+        var worst: F32 = 0
+        self.edges(mesh) { angle in
+            worst = worst.maximum(angle)
+        }
+
+        return worst
+    }
+
+    // Every edge's deviation, once each, in half-edge order
+    // ('CrossField.cs:60').
+    private fn edges(_ mesh: ManifoldMesh, _ body: (F32) -> Void) {
+        let triangles = mesh.triangles
+        for half in 0..<triangles.count {
+            let twin = mesh.twin(half)
+            if twin >= 0 && twin < half {
+                continue
+            }
+
+            let from = triangles[half]
+            let to = triangles[ManifoldMesh.next(half)]
+            if from < 0 || to < 0 || from >= values.count || to >= values.count {
+                continue
+            }
+
+            let here = values[from]
+            let there = CrossField.transport(values[to], from: mesh.vertexNormal(to), to: mesh.vertexNormal(from))
+            if here.lengthSquared <= 0 || there.lengthSquared <= 0 {
+                continue
+            }
+
+            let best = CrossField.align(there, here, mesh.vertexNormal(from))
+            body(F32.acos(CrossField.clamp(best.dot(here))))
+        }
+    }
+
+    /// A tangent direction rotated from one normal's plane into another's,
+    /// by the shortest arc (Rodrigues). Zero in is zero out; normals exactly
+    /// parallel, or exactly opposed (no shortest arc), leave it as it is.
+    package static fn transport(_ direction: Vector3, from: Vector3, to: Vector3) -> Vector3 {
+        if direction.lengthSquared <= 0 {
+            return Vector3.zero
+        }
+
+        var axis = from.cross(to)
+        let sine = axis.length
+        let cosine = from.dot(to)
+        if sine <= 0 {
+            return direction
+        }
+
+        // Times the reciprocal, as Vixen's Vector3 / float is.
+        axis = axis * (1 / sine)
+        return direction * cosine + axis.cross(direction) * sine + axis * axis.dot(direction) * (1 - cosine)
+    }
+
+    /// Of `d`, `n × d`, `−d` and `−n × d`, the one nearest a reference
+    /// (which need not be a unit vector): the axis first, by the larger
+    /// absolute dot (`d` on a tie), then its end (the positive one on a
+    /// tie).
+    package static fn align(_ direction: Vector3, _ reference: Vector3, _ normal: Vector3) -> Vector3 {
+        let across = normal.cross(direction)
+        let one = direction.dot(reference)
+        let two = across.dot(reference)
+        if one.abs() >= two.abs() {
+            return one >= 0 ? direction : -direction
+        }
+
+        return two >= 0 ? across : -across
+    }
+
+    /// The choice `align` makes, as quarter turns anticlockwise about the
+    /// normal: 0, 1, 2 or 3.
+    package static fn rotation(_ direction: Vector3, _ reference: Vector3, _ normal: Vector3) -> Int {
+        let across = normal.cross(direction)
+        let one = direction.dot(reference)
+        let two = across.dot(reference)
+        if one.abs() >= two.abs() {
+            return one >= 0 ? 0 : 2
+        }
+
+        return two >= 0 ? 1 : 3
+    }
+
+    // Math.Clamp(value, -1, 1): NaN stays NaN.
+    private static fn clamp(_ value: F32) -> F32 => value < -1 ? -1 : value > 1 ? 1 : value
+}

@@ -1,0 +1,285 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+/// One target edge length per vertex, computed once and read by every
+/// later stage: `base × clamp(curvature × paint × feature, minScale,
+/// maxScale)`.
+///
+/// - *curvature* is `1 + adaptivity · (1 / (1 + curvatureResponse ·
+///   magnitude) − 1)`: exactly one everywhere at adaptivity zero, which is
+///   uniform squares and a real setting, not a degenerate case.
+/// - *paint* is one over the density mask, where the mask is given, fits
+///   the conditioned mesh and is positive there.
+/// - *feature* is `featureTighten` on a feature vertex, rising linearly to
+///   one at `featureReach × base` along the surface (a Dijkstra over the
+///   ring edges), so a hard edge is straddled by several quads, not one.
+///
+/// **`base` is solved from the budget, not taken from the area.** The quad
+/// budget says `∫ dA / target² = quads`; with `target = base × m(v)` and
+/// each vertex carrying a third of its triangles' area, `base² = Σ A(v) /
+/// m(v)² / quads`. Since the feature reach is in multiples of `base`, that
+/// is a fixed point, iterated from `√(area / quads)` for at most
+/// `normalisationRounds` rounds, stopping early once a round moves it by
+/// no more than `normalisationTolerance` of itself — a deterministic stop,
+/// as Vixen's is, though its class comment says "fixed counts
+/// everywhere". On a flat surface with nothing modulating it, `base` is
+/// `√(area / quads)` exactly. A given `targetEdgeLength` is `base` as it
+/// is. A consequence: a *uniform* mask is a no-op — it is where a mask
+/// varies that moves quads.
+///
+/// **Every bound is relative to `base`**, never a length, so the field
+/// scales with the model.
+///
+/// What it does with broken input: an empty mesh, no area, or a
+/// non-positive length gives every target zero; a mask of the wrong length
+/// is ignored, never truncated (it is indexed by the source's vertices,
+/// which conditioning welds and re-meshes); a mask value of zero, below
+/// zero or NaN paints nothing there.
+///
+/// Ported from Vixen's `DensityField` (`DensityField.cs:63`).
+///
+/// ```sable
+/// // A flat unit square at adaptivity zero, no feature: base everywhere,
+/// // and base is √(area / quads).
+/// let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 0, 1), Vector3(0, 0, 1)]
+/// let view = ManifoldMesh.build(points: points, indices: [0, 2, 1, 0, 3, 2])
+/// let settings = RemeshSettings(targetQuads: 4, adaptivity: 0, freezeBorder: false)
+/// let density = DensityField.build(view, settings, FeatureDetector.detect(view, settings), CurvatureField.build(view))
+/// assert(density.base == 0.5 && density.targets.toArray() == [0.5, 0.5, 0.5, 0.5])
+/// ```
+package final class DensityField {
+    /// How much shorter than `base` a target may get.
+    package static let minScale: F32 = 0.25
+
+    /// How much longer.
+    package static let maxScale: F32 = 4
+
+    /// The coefficient on the curvature magnitude.
+    package static let curvatureResponse: F32 = 0.5
+
+    /// The multiplier right on a feature line.
+    package static let featureTighten: F32 = 0.5
+
+    /// How far the tightening reaches, in multiples of `base`.
+    package static let featureReach: F32 = 3
+
+    /// The cap on the rounds solving for `base`.
+    package static let normalisationRounds: Int = 8
+
+    /// How little a round must move `base` for the solve to stop early.
+    package static let normalisationTolerance: F32 = 1e-4
+
+    private let lengths: F32[>..]
+
+    /// The length the whole surface would use if nothing modulated it.
+    package let base: F32
+
+    private init(lengths: F32[>..], base: F32) {
+        self.lengths = lengths
+        self.base = base
+    }
+
+    /// The target edge length at a vertex, in world units.
+    package fn target(_ vertex: Int) -> F32 => lengths[vertex]
+
+    /// Every target.
+    package var targets: F32[:] => lengths
+
+    /// The field over a conditioned surface. `paint`, when given, is the
+    /// mask in place of `settings.densityMask`; either is read only when it
+    /// has one value per vertex.
+    package static fn build(_ mesh: ManifoldMesh, _ settings: RemeshSettings, _ features: FeatureGraph, _ curvature: CurvatureField, paint: F32[:]? = none) -> DensityField {
+        let count = mesh.vertexCount
+        var lengths = F32[>..](repeating: 0, count: count)
+        let seed = DensityField.seed(mesh, settings)
+        if count == 0 || !(seed > 0) {
+            return DensityField(lengths: lengths, base: seed)
+        }
+
+        let given: F32[:] = paint ?? settings.densityMask
+        let mask: F32[:] = given.count == count ? given : []
+        let adaptivity = settings.adaptivity > 1 ? 1 : settings.adaptivity > 0 ? settings.adaptivity : 0
+        var standing = F32[>..](repeating: 0, count: count)
+        for vertex in 0..<count {
+            let curved = 1 / (1 + DensityField.curvatureResponse * curvature.magnitude(vertex))
+            let curvatureTerm = 1 + adaptivity * (curved - 1)
+            let density: F32 = mask.count == count ? mask[vertex] : 1
+            standing[vertex] = curvatureTerm * (density > 0 ? 1 / density : 1)
+        }
+
+        // Capped at the largest reach the solve can arrive at, so the walk
+        // is done once: base is at most seed / minScale.
+        let distances = DensityField.featureDistance(mesh, features, DensityField.featureReach * seed / DensityField.minScale)
+        let areas = DensityField.vertexAreas(mesh)
+        let solved = settings.targetEdgeLength > 0 ? seed : DensityField.normalise(seed, standing, distances, areas, settings.targetQuads.max(1))
+        let reach = DensityField.featureReach * solved
+        for vertex in 0..<count {
+            lengths[vertex] = solved * DensityField.multiplier(standing[vertex], distances[vertex], reach)
+        }
+
+        return DensityField(lengths: lengths, base: solved)
+    }
+
+    // One vertex's clamped multiplier on base ('DensityField.cs:220').
+    private static fn multiplier(_ standing: F32, _ distance: F32, _ reach: F32) -> F32 {
+        let near: F32 = reach > 0 ? (distance / reach).minimum(1) : 1
+        let featureTerm = DensityField.featureTighten + (1 - DensityField.featureTighten) * near
+        let value = standing * featureTerm
+        return value < DensityField.minScale ? DensityField.minScale : value > DensityField.maxScale ? DensityField.maxScale : value
+    }
+
+    // The base at which the field asks for the budget: a fixed point, F64
+    // sums in vertex order, at most eight rounds, stopping early
+    // ('DensityField.cs:268').
+    private static fn normalise(_ seed: F32, _ standing: F32[:], _ distances: F32[:], _ areas: F32[:], _ quads: Int) -> F32 {
+        var base = seed
+        for _ in 0..<DensityField.normalisationRounds {
+            var wanted: F64 = 0
+            let reach = DensityField.featureReach * base
+            for vertex in 0..<standing.count {
+                let multiplier = DensityField.multiplier(standing[vertex], distances[vertex], reach)
+                wanted += F64(areas[vertex] / (multiplier * multiplier))
+            }
+
+            if wanted <= 0 {
+                return base
+            }
+
+            let solved = F32((wanted / F64(quads)).squareRoot())
+            if (solved - base).abs() <= DensityField.normalisationTolerance * base {
+                return solved
+            }
+
+            base = solved
+        }
+
+        return base
+    }
+
+    // A third of each triangle's area at each corner ('DensityField.cs:306'):
+    // barycentric, never Voronoi, which is negative on an obtuse triangle.
+    private static fn vertexAreas(_ mesh: ManifoldMesh) -> F32[>..] {
+        let count = mesh.vertexCount
+        var areas = F32[>..](repeating: 0, count: count)
+        for triangle in 0..<mesh.triangleCount {
+            let third = mesh.cross(triangle).length / 6
+            for corner in mesh.corners(of: triangle) {
+                if corner >= 0 && corner < count {
+                    areas[corner] += third
+                }
+            }
+        }
+
+        return areas
+    }
+
+    /// A mask on the source's positions moved onto the conditioned mesh's
+    /// vertices: each vertex's closest source triangle (Sable's
+    /// `TriangleTree`) and the barycentric blend of the mask at its corners;
+    /// one where no triangle is found. Empty when the mask is not one value
+    /// per source position, or there is no triangle. A blend, not the
+    /// nearest vertex's value, which would print the source's tessellation
+    /// on the mask.
+    ///
+    /// Between equidistant triangles the tree may choose otherwise than
+    /// Vixen's; the blend is the same across a shared edge unless the mask
+    /// is discontinuous there.
+    ///
+    /// ```sable
+    /// let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, 1)]
+    /// let view = ManifoldMesh.build(points: [Vector3(0.25, 1, 0.25)], indices: [])
+    /// let moved = DensityField.resample(positions: points, triangles: [0, 2, 1], mask: [1, 3, 1], view)
+    /// assert(moved.count == 1 && (moved[0] - 1.5).abs() < 1e-6)
+    /// assert(DensityField.resample(positions: points, triangles: [0, 2, 1], mask: [1], view).isEmpty)
+    /// ```
+    package static fn resample(positions: Vector3[:], triangles: Int[:], mask: F32[:], _ mesh: ManifoldMesh) -> F32[>..] {
+        if mask.count != positions.count || triangles.count < 3 {
+            return []
+        }
+
+        let indices = triangles[0..<triangles.count / 3 * 3].toArray()
+        for corner in indices {
+            if corner < 0 || corner >= positions.count {
+                return []
+            }
+        }
+
+        let tree = TriangleTree(vertices: positions.toArray(), indices: indices)
+        var resampled = F32[>..](repeating: 1, count: mesh.vertexCount)
+        for vertex in 0..<mesh.vertexCount {
+            guard let closest = tree.closestPoint(to: mesh.positions[vertex]) else {
+                continue
+            }
+
+            let corner = closest.triangle * 3
+            resampled[vertex] = mask[indices[corner]] * closest.barycentric.x + mask[indices[corner + 1]] * closest.barycentric.y + mask[indices[corner + 2]] * closest.barycentric.z
+        }
+
+        return resampled
+    }
+
+    // The budget's length over the area, or the caller's own
+    // ('DensityField.cs:370').
+    private static fn seed(_ mesh: ManifoldMesh, _ settings: RemeshSettings) -> F32 {
+        if settings.targetEdgeLength > 0 {
+            return settings.targetEdgeLength
+        }
+
+        let area = mesh.area()
+        return area > 0 ? (area / F32(settings.targetQuads.max(1))).squareRoot() : 0
+    }
+
+    // Each vertex's distance along the ring edges to the nearest feature
+    // vertex, capped ('DensityField.cs:387'): along the surface, so the two
+    // sides of a thin wall are far apart. The heap is ordered by distance,
+    // then vertex; the distances do not depend on the order equal ones pop.
+    private static fn featureDistance(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ cap: F32) -> F32[>..] {
+        let count = mesh.vertexCount
+        var distances = F32[>..](repeating: cap, count: count)
+        let queue = PriorityQueue<DistanceEntry>()
+        for vertex in 0..<count {
+            if features.isFeatureVertex(vertex) {
+                distances[vertex] = 0
+                queue.push(DistanceEntry(distance: 0, vertex: vertex))
+            }
+        }
+
+        let positions = mesh.positions
+        while let entry = queue.pop() {
+            let vertex = entry.vertex
+            if entry.distance > distances[vertex] {
+                continue
+            }
+
+            for neighbour in mesh.ring(vertex) {
+                let step = entry.distance + (positions[vertex] - positions[neighbour]).length
+                if step >= distances[neighbour] {
+                    continue
+                }
+
+                distances[neighbour] = step
+                queue.push(DistanceEntry(distance: step, vertex: neighbour))
+            }
+        }
+
+        return distances
+    }
+}
+
+// A heap entry of the feature distance: by distance, then vertex.
+@derive(Equatable)
+private struct DistanceEntry: Comparable {
+    let distance: F32
+    let vertex: Int
+
+    init(distance: F32, vertex: Int) {
+        self.distance = distance
+        self.vertex = vertex
+    }
+
+    operator < (lhs: DistanceEntry, rhs: DistanceEntry) -> Bool => lhs.distance < rhs.distance || (lhs.distance == rhs.distance && lhs.vertex < rhs.vertex)
+}

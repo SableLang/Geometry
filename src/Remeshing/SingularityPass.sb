@@ -1,0 +1,472 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Reading a cross field's singularities off it, and then moving them
+/// where an artist would put them.
+///
+/// **The index of a triangle** (`indexOf`): its three corners'
+/// representatives are rotated into the triangle's own plane — one flat
+/// chart — and read as angles in one basis; each step round the triangle
+/// is rounded to whole quarter turns (half away from zero), and the index
+/// is minus their sum. **Integers summed, not float residuals**: the two
+/// agree only in exact arithmetic. The rotation into the plane is what
+/// carries the curvature, which is why the indices over a closed surface
+/// sum to four times its Euler characteristic — provided the mesh resolves
+/// the field: an edge across which it turns by more than an eighth of a
+/// turn has no right answer.
+///
+/// **The placement** (`place`), three corrections in order:
+///
+/// 1. *Cancel* opposite pairs within `pairRadius` dual steps: the patch
+///    round the two is re-seeded from its rim, its interior swept
+///    `cancelIterations` times, and the change kept only if the total
+///    turning over every triangle the patch touches went down; otherwise
+///    the patch is restored.
+/// 2. *Repel* from feature lines: the edges within `featureRings` rings of
+///    a feature vertex that is not a corner are made up to
+///    `featureStiffness` times heavier, and the field is swept
+///    `placementIterations` times at level zero.
+/// 3. *Attract* to cones: the same stiffness, divided by
+///    `1 + curvatureRelease · min(1, |angle defect| / (π/2))`.
+///
+/// Corrections two and three are each kept only if they did not raise the
+/// number of singularities on a feature line, or, with that equal, the
+/// total turning: so the field `place` returns is never worse than the
+/// one it was given on either measure. A singularity is *on a feature
+/// line* when one of its triangle's edges is a feature edge whose ends are
+/// not both corners — a corner is exempt, since a cube's eight quarter
+/// turns have nowhere else to go.
+///
+/// What it does with broken input: a triangle with no normal, no first
+/// edge in its plane or a corner with no direction has index zero; an
+/// empty mesh, or a field that is not one direction per vertex, is
+/// returned as it is with nothing cancelled.
+///
+/// Every order is fixed: singularities ascending by triangle, partners by
+/// depth then list index, patches sorted, sets and dictionaries only
+/// looked up.
+///
+/// Ported from Vixen's `SingularityPass` (`SingularityPass.cs:56`).
+///
+/// ```sable
+/// // One flat triangle, its cross still, then turning once round it.
+/// let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0)]
+/// let view = ManifoldMesh.build(points: points, indices: [0, 1, 2])
+/// let still = CrossField([Vector3.unitX, Vector3.unitX, Vector3.unitX])
+/// assert(SingularityPass.extract(view, still).isEmpty)
+/// // A third of a turn at each corner: a quarter turn in all, mod 90°.
+/// let turning = CrossField([Vector3.unitX, Vector3(-0.5, 0.8660254, 0), Vector3(-0.5, -0.8660254, 0)])
+/// assert(SingularityPass.indexOf(view, turning, 0) == 1)
+/// assert(SingularityPass.extract(view, turning) == [FieldSingularity(triangle: 0, index: 1)])
+/// ```
+package enum SingularityPass {
+    /// How many dual steps apart an opposite pair may be and still cancel.
+    package static let pairRadius: Int = 4
+
+    /// How many sweeps a cancelled pair's patch gets.
+    package static let cancelIterations: Int = 24
+
+    /// How many level-zero sweeps each stiffness correction runs: no
+    /// hierarchy, which would undo the very placement they make.
+    package static let placementIterations: Int = 12
+
+    /// How much heavier the edges round a feature line are.
+    package static let featureStiffness: F32 = 6
+
+    /// How far, in rings, the stiffening reaches.
+    package static let featureRings: Int = 2
+
+    /// How much lighter an edge at a full quarter turn of angle defect is.
+    package static let curvatureRelease: F32 = 1.5
+
+    /// Every triangle whose index is not zero, ascending.
+    package static fn extract(_ mesh: ManifoldMesh, _ field: CrossField) -> FieldSingularity[>..] {
+        return SingularityPass.extract(mesh, field.directions)
+    }
+
+    private static fn extract(_ mesh: ManifoldMesh, _ directions: Vector3[:]) -> FieldSingularity[>..] {
+        var found: FieldSingularity[>..] = []
+        for triangle in 0..<mesh.triangleCount {
+            let index = SingularityPass.index(mesh, directions, triangle)
+            if index != 0 {
+                found.append(FieldSingularity(triangle: triangle, index: index))
+            }
+        }
+
+        return found
+    }
+
+    /// The turning of the field round one triangle, in quarter turns.
+    package static fn indexOf(_ mesh: ManifoldMesh, _ field: CrossField, _ triangle: Int) -> Int {
+        return SingularityPass.index(mesh, field.directions, triangle)
+    }
+
+    // 'SingularityPass.cs:134'.
+    private static fn index(_ mesh: ManifoldMesh, _ directions: Vector3[:], _ triangle: Int) -> Int {
+        let normal = mesh.triangleNormal(triangle)
+        if normal.lengthSquared <= 0 {
+            return 0
+        }
+
+        let corners = mesh.corners(of: triangle)
+        let positions = mesh.positions
+        let tangent = ScaleSafe.flatten(positions[corners[1]] - positions[corners[0]], normal)
+        if tangent.lengthSquared <= 0 {
+            return 0
+        }
+
+        let bitangent = normal.cross(tangent)
+        guard let first = SingularityPass.angle(mesh, directions, corners[0], normal, tangent, bitangent), let second = SingularityPass.angle(mesh, directions, corners[1], normal, tangent, bitangent), let third = SingularityPass.angle(mesh, directions, corners[2], normal, tangent, bitangent) else {
+            return 0
+        }
+
+        return -(SingularityPass.jump(second - first) + SingularityPass.jump(third - second) + SingularityPass.jump(first - third))
+    }
+
+    // A corner's representative, rotated into the triangle's plane, as an
+    // angle in its basis; none where it has no direction.
+    private static fn angle(_ mesh: ManifoldMesh, _ directions: Vector3[:], _ vertex: Int, _ normal: Vector3, _ tangent: Vector3, _ bitangent: Vector3) -> F32? {
+        if vertex < 0 || vertex >= directions.count {
+            return none
+        }
+
+        let direction = CrossField.transport(directions[vertex], from: mesh.vertexNormal(vertex), to: normal)
+        if direction.lengthSquared <= 0 {
+            return none
+        }
+
+        return F32.atan2(y: direction.dot(bitangent), x: direction.dot(tangent))
+    }
+
+    // A step between two angles in whole quarter turns, half away from zero.
+    private static fn jump(_ delta: F32) -> Int {
+        return Int((delta / (F32.pi * 0.5)).rounded(.ToNearestOrAwayFromZero))
+    }
+
+    /// Whether a triangle has a feature edge whose ends are not both
+    /// corners: the interior of a feature line.
+    package static fn onFeatureLine(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ triangle: Int) -> Bool {
+        let triangles = mesh.triangles
+        for side in 0..<3 {
+            let half = triangle * 3 + side
+            if !features.isFeatureEdge(half) {
+                continue
+            }
+
+            if !features.isCorner(triangles[half]) || !features.isCorner(triangles[ManifoldMesh.next(half)]) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The three corrections, in order, on a copy of the field: the
+    /// corrected field, and how many opposite pairs were cancelled.
+    package static fn place(_ mesh: ManifoldMesh, _ settings: RemeshSettings, _ features: FeatureGraph, _ curvature: CurvatureField, _ field: CrossField) -> (field: CrossField, cancelled: Int) {
+        if mesh.vertexCount == 0 || mesh.triangleCount == 0 || field.count != mesh.vertexCount {
+            return (field: field, cancelled: 0)
+        }
+
+        // One: cancel adjacent opposite pairs, under the weights the field
+        // was solved with. The level's directions are the working field.
+        let plain = CrossFieldSolver.base(mesh, settings, features, curvature, directions: field.directions)
+        let cancelled = SingularityPass.cancel(mesh, plain)
+        var working = plain.directions
+
+        // Two: push off feature lines. Three: pull onto cones, the repulsion
+        // kept in the product — a fingertip that is a crease is a crease.
+        SingularityPass.correct(mesh, settings, features, curvature, &working, SingularityPass.repulsion(mesh, features))
+        SingularityPass.correct(mesh, settings, features, curvature, &working, SingularityPass.combined(mesh, features, curvature))
+        return (field: CrossField(working), cancelled: cancelled)
+    }
+
+    // One weighted correction, reverted unless it helped ('SingularityPass.cs:284').
+    private static fn correct(_ mesh: ManifoldMesh, _ settings: RemeshSettings, _ features: FeatureGraph, _ curvature: CurvatureField, _ working: inout Vector3[>..], _ stiffness: F32[>..]) {
+        let (beforeOnFeature, beforeTurning) = SingularityPass.score(mesh, features, working)
+        let level = CrossFieldSolver.base(mesh, settings, features, curvature, stiffness: stiffness, directions: working)
+        level.sweep(SingularityPass.placementIterations)
+        let (afterOnFeature, afterTurning) = SingularityPass.score(mesh, features, level.directions)
+        if afterOnFeature > beforeOnFeature || (afterOnFeature == beforeOnFeature && afterTurning > beforeTurning) {
+            return
+        }
+
+        working = level.directions
+    }
+
+    // How many singularities sit on a feature line, and the total turning.
+    private static fn score(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ directions: Vector3[:]) -> (Int, Int) {
+        var onFeature = 0
+        var turning = 0
+        for triangle in 0..<mesh.triangleCount {
+            let index = SingularityPass.index(mesh, directions, triangle)
+            if index == 0 {
+                continue
+            }
+
+            turning += index.abs()
+            if SingularityPass.onFeatureLine(mesh, features, triangle) {
+                onFeature += 1
+            }
+        }
+
+        return (onFeature, turning)
+    }
+
+    // Heavier edges within a few rings of a feature line's interior
+    // ('SingularityPass.cs:349'). Corners are not sources: a corner is
+    // where a singularity belongs.
+    private static fn repulsion(_ mesh: ManifoldMesh, _ features: FeatureGraph) -> F32[>..] {
+        let count = mesh.vertexCount
+        var stiffness = F32[>..](repeating: 1, count: count)
+        var depth = Int[>..](repeating: Int.max, count: count)
+        let queue = Deque<Int>()
+        for vertex in 0..<count {
+            if features.isFeatureVertex(vertex) && !features.isCorner(vertex) {
+                depth[vertex] = 0
+                queue.append(vertex)
+            }
+        }
+
+        while let vertex = queue.removeFirst() {
+            if depth[vertex] >= SingularityPass.featureRings {
+                continue
+            }
+
+            for neighbour in mesh.ring(vertex) {
+                if depth[neighbour] <= depth[vertex] + 1 {
+                    continue
+                }
+
+                depth[neighbour] = depth[vertex] + 1
+                queue.append(neighbour)
+            }
+        }
+
+        for vertex in 0..<count {
+            if depth[vertex] <= SingularityPass.featureRings {
+                // Falling off with distance, so the edge of the stiffened
+                // band is not itself a cheap ring for turning to gather in.
+                stiffness[vertex] = 1 + (SingularityPass.featureStiffness - 1) * (1 - F32(depth[vertex]) / F32(SingularityPass.featureRings + 1))
+            }
+        }
+
+        return stiffness
+    }
+
+    // The repulsion, released at the angle defect ('SingularityPass.cs:399'):
+    // the defect and never the curvature magnitude — a cylinder is curved and
+    // developable, and nothing on it should attract a singularity.
+    private static fn combined(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ curvature: CurvatureField) -> F32[>..] {
+        var stiffness = SingularityPass.repulsion(mesh, features)
+        let quarter = F32.pi * 0.5
+        for vertex in 0..<stiffness.count {
+            let defect = (curvature.angleDefect(vertex).abs() / quarter).minimum(1)
+            stiffness[vertex] = stiffness[vertex] / (1 + SingularityPass.curvatureRelease * defect)
+        }
+
+        return stiffness
+    }
+
+    // Opposite pairs a few dual steps apart, each patch re-seeded, swept and
+    // kept only if the turning over every triangle it touches went down
+    // ('SingularityPass.cs:436'). Writes the level's directions.
+    private static fn cancel(_ mesh: ManifoldMesh, _ level: FieldLevel) -> Int {
+        let found = SingularityPass.extract(mesh, level.directions)
+        if found.count < 2 {
+            return 0
+        }
+
+        var paired = Bool[>..](repeating: false, count: found.count)
+        var cancelled = 0
+        for one in 0..<found.count {
+            if paired[one] {
+                continue
+            }
+
+            let partner = SingularityPass.nearest(mesh, found, paired, one)
+            if partner < 0 {
+                continue
+            }
+
+            let (patch, interior, touched) = SingularityPass.region(mesh, found[one].triangle, found[partner].triangle)
+            let saved = patch.map { level.directions[$0] }
+            let before = SingularityPass.turning(mesh, level.directions, touched)
+
+            // Re-seeded from the rim first: the field came from a converged
+            // solve, and sweeping the same neighbourhood again reproduces
+            // the same pair to the bit.
+            SingularityPass.reseed(mesh, level, interior)
+            for _ in 0..<SingularityPass.cancelIterations {
+                for vertex in interior {
+                    level.relax(vertex)
+                }
+            }
+
+            if SingularityPass.turning(mesh, level.directions, touched) < before {
+                paired[one] = true
+                paired[partner] = true
+                cancelled += 1
+                continue
+            }
+
+            for at in 0..<patch.count {
+                level.directions[patch[at]] = saved[at]
+            }
+        }
+
+        return cancelled
+    }
+
+    // The total absolute index over the triangles, in their order.
+    private static fn turning(_ mesh: ManifoldMesh, _ directions: Vector3[:], _ triangles: Int[:]) -> Int {
+        var total = 0
+        for triangle in triangles {
+            total += SingularityPass.index(mesh, directions, triangle).abs()
+        }
+
+        return total
+    }
+
+    // The nearest unpaired singularity of the opposite index within
+    // `pairRadius` dual steps: the smallest depth, then the lower list index
+    // ('SingularityPass.cs:509').
+    private static fn nearest(_ mesh: ManifoldMesh, _ found: FieldSingularity[:], _ paired: Bool[:], _ from: Int) -> Int {
+        var reach: [Int: Int] = [found[from].triangle: 0]
+        let queue = Deque<Int>()
+        queue.append(found[from].triangle)
+        while let triangle = queue.removeFirst() {
+            let depth = reach[triangle] ?? 0
+            if depth >= SingularityPass.pairRadius {
+                continue
+            }
+
+            for side in 0..<3 {
+                let other = mesh.adjacent(triangle, side: side)
+                if other >= 0 && reach[other] == none {
+                    reach[other] = depth + 1
+                    queue.append(other)
+                }
+            }
+        }
+
+        var best = -1
+        var bestDepth = Int.max
+        for to in 0..<found.count {
+            if to == from || paired[to] || found[to].index != -found[from].index {
+                continue
+            }
+
+            if let depth = reach[found[to].triangle] {
+                if depth < bestDepth {
+                    bestDepth = depth
+                    best = to
+                }
+            }
+        }
+
+        return best
+    }
+
+    // Floods a patch's interior with its rim's direction, transported in
+    // breadth-first order from the first outside neighbour of each interior
+    // vertex, ascending; pinned vertices re-pinned ('SingularityPass.cs:552').
+    private static fn reseed(_ mesh: ManifoldMesh, _ level: FieldLevel, _ interior: Int[:]) {
+        var inside = Set<Int>()
+        for vertex in interior {
+            _ = inside.insert(vertex)
+        }
+
+        var seeded = Set<Int>()
+        let queue = Deque<Int>()
+        for vertex in interior {
+            for neighbour in mesh.ring(vertex) {
+                if !inside.contains(neighbour) && seeded.insert(vertex) {
+                    level.directions[vertex] = CrossField.transport(level.directions[neighbour], from: mesh.vertexNormal(neighbour), to: mesh.vertexNormal(vertex))
+                    queue.append(vertex)
+                    break
+                }
+            }
+        }
+
+        while let vertex = queue.removeFirst() {
+            for neighbour in mesh.ring(vertex) {
+                if !inside.contains(neighbour) || !seeded.insert(neighbour) {
+                    continue
+                }
+
+                level.directions[neighbour] = CrossField.transport(level.directions[vertex], from: mesh.vertexNormal(vertex), to: mesh.vertexNormal(neighbour))
+                queue.append(neighbour)
+            }
+        }
+
+        for vertex in interior {
+            if level.hard[vertex] {
+                level.directions[vertex] = level.hardDirection[vertex]
+            }
+        }
+    }
+
+    // The patch (what is saved and restored), its interior (what moves: the
+    // vertices whose whole ring is in the patch) and every triangle at a
+    // patch vertex (what decides), each sorted ('SingularityPass.cs:610').
+    private static fn region(_ mesh: ManifoldMesh, _ one: Int, _ two: Int) -> (Int[>..], Int[>..], Int[>..]) {
+        var vertices = Set<Int>()
+        var patch: Int[>..] = []
+        var reach: [Int: Int] = [one: 0, two: 0]
+        let queue = Deque<Int>()
+        queue.append(one)
+        queue.append(two)
+        while let triangle = queue.removeFirst() {
+            for corner in mesh.corners(of: triangle) {
+                if vertices.insert(corner) {
+                    patch.append(corner)
+                }
+            }
+
+            let depth = reach[triangle] ?? 0
+            if depth >= SingularityPass.pairRadius {
+                continue
+            }
+
+            for side in 0..<3 {
+                let other = mesh.adjacent(triangle, side: side)
+                if other >= 0 && reach[other] == none {
+                    reach[other] = depth + 1
+                    queue.append(other)
+                }
+            }
+        }
+
+        patch.sort()
+        var interior: Int[>..] = []
+        var triangles = Set<Int>()
+        var affected: Int[>..] = []
+        for vertex in patch {
+            var rim = false
+            for neighbour in mesh.ring(vertex) {
+                if !vertices.contains(neighbour) {
+                    rim = true
+                    break
+                }
+            }
+
+            if !rim {
+                interior.append(vertex)
+            }
+
+            for half in mesh.outgoing(vertex) {
+                if triangles.insert(half / 3) {
+                    affected.append(half / 3)
+                }
+            }
+        }
+
+        affected.sort()
+        return (patch, interior, affected)
+    }
+}

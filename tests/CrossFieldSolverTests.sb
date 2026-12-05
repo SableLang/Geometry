@@ -1,0 +1,280 @@
+module CrossFieldSolverTests
+
+// CrossFieldSolver (#38): Vixen's FieldDeterminismTests.cs — its twelve
+// worker-count cases skipped until Sable has the loop the parallel sweep
+// needs (#7, Rikarin/Sable#569), its two facts run — then the solver's own
+// cases, and the comparison with the field Vixen solved on its own
+// conditioned meshes, given Vixen's graph and curvature (tests/data/fields,
+// tools/oracle/Fields.cs).
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// FieldDeterminismTests.Fixture: big enough that a colour's sweep would
+// be split across workers, structured enough to be worth comparing.
+fn capsule() -> ManifoldMesh => FieldFixtures.condition(FieldFixtures.shape(ShapeKind.Capsule, sides: 48, steps: 24))
+
+fn sameBits(_ one: CrossField, _ two: CrossField) -> Bool {
+    if one.count != two.count {
+        return false
+    }
+
+    for vertex in 0..<one.count {
+        let a = one.direction(vertex)
+        let b = two.direction(vertex)
+        if a.x.bits != b.x.bits || a.y.bits != b.y.bits || a.z.bits != b.z.bits {
+            return false
+        }
+    }
+
+    return true
+}
+
+// --- FieldDeterminismTests.cs ---
+
+// Workers {1, 4, 16} × batch {0, 1, 37, 512}, as `degree` × `grain`.
+@test(arguments: [(1, 0), (1, 1), (1, 37), (1, 512), (4, 0), (4, 1), (4, 37), (4, 512), (16, 0), (16, 1), (16, 37), (16, 512)])
+fn aSolveIsTheSameBitsAtAnyWorkerCountAndBatchSize(_ workers: Int, _ batch: Int) throws {
+    try skip(if: true, "the sweep is serial until Sable has a parallel loop over scattered disjoint writes (#7, Rikarin/Sable#569); \(workers) workers, batch \(batch)")
+}
+
+@test
+fn tenRunsAreTenIdenticalAnswers() {
+    let mesh = capsule()
+    let settings = RemeshSettings()
+    let features = FeatureDetector.detect(mesh, settings)
+    let curvature = CurvatureField.build(mesh)
+    let first = CrossFieldSolver.solve(mesh, settings, features, curvature)
+    require(mesh.vertexCount > 1000, "\(mesh.vertexCount) vertices is not enough to split")
+    require(SingularityPass.extract(mesh, first).count >= 8, "The field has no structure in it, so identical output proves nothing.")
+    for _ in 1..<10 {
+        let again = CrossFieldSolver.solve(mesh, RemeshSettings(), FeatureDetector.detect(mesh, RemeshSettings()), CurvatureField.build(mesh))
+        expect(sameBits(first, again))
+    }
+
+    // And the placement pass, which has its own dictionaries, queues and
+    // sets in it.
+    let (placed, cancelled) = SingularityPass.place(mesh, settings, features, curvature, first)
+    for _ in 1..<5 {
+        let (again, count) = SingularityPass.place(mesh, settings, features, curvature, CrossFieldSolver.solve(mesh, settings, features, curvature))
+        expect(cancelled == count)
+        expect(sameBits(placed, again))
+    }
+}
+
+@test
+fn oneColourIsASetOfIndependentVertices() {
+    let mesh = capsule()
+    let settings = RemeshSettings()
+    let level = CrossFieldSolver.base(mesh, settings, FeatureDetector.detect(mesh, settings), CurvatureField.build(mesh))
+    expect(level.count == mesh.vertexCount)
+    expect(level.colours >= 4, "\(level.colours) colours on a triangle mesh is suspiciously few.")
+    var colour = Int[>..](repeating: -1, count: level.count)
+    var seen = 0
+    for group in 0..<level.colours {
+        for at in level.colourStarts[group]..<level.colourStarts[group + 1] {
+            colour[level.colourOrder[at]] = group
+            seen += 1
+
+            // Ascending within a colour: the sweep order is a property of
+            // the input.
+            if at > level.colourStarts[group] {
+                expect(level.colourOrder[at] > level.colourOrder[at - 1])
+            }
+        }
+    }
+
+    expect(seen == level.count)
+    for node in 0..<level.count {
+        for at in level.starts[node]..<level.starts[node + 1] {
+            expect(colour[node] != colour[level.neighbours[at]])
+        }
+    }
+}
+
+// --- The solver's own cases ---
+
+@test
+fn anEmptyMeshIsAnEmptyField() {
+    let empty = ManifoldMesh.build(points: [], indices: [])
+    let settings = RemeshSettings()
+    let field = CrossFieldSolver.solve(empty, settings, FeatureDetector.detect(empty, settings), CurvatureField.build(empty))
+    expect(field.count == 0)
+}
+
+@test
+fn theAdjacencyIsSymmetricSortedAndWithoutRepeats() {
+    let mesh = FieldFixtures.fixture("two-boxes")
+    let settings = RemeshSettings()
+    let level = CrossFieldSolver.base(mesh, settings, FeatureDetector.detect(mesh, settings), CurvatureField.build(mesh))
+    for node in 0..<level.count {
+        for at in level.starts[node]..<level.starts[node + 1] {
+            let other = level.neighbours[at]
+            expect(other != node)
+            if at > level.starts[node] {
+                expect(other > level.neighbours[at - 1])
+            }
+
+            var back = false
+            for there in level.starts[other]..<level.starts[other + 1] {
+                back = back || level.neighbours[there] == node
+            }
+
+            expect(back, "\(node) → \(other) has no way back")
+            expect(level.weights[at] == 1)
+        }
+    }
+}
+
+@test
+fn aHardFeatureIsPinnedAndAGuidePulls() {
+    let mesh = FieldFixtures.fixture("box")
+    let settings = RemeshSettings()
+    let features = FeatureDetector.detect(mesh, settings)
+    let field = CrossFieldSolver.solve(mesh, settings, features, CurvatureField.build(mesh))
+    var pinned = 0
+    for vertex in 0..<mesh.vertexCount {
+        if features.isHardVertex(vertex) && features.tangent(vertex).lengthSquared > 0 {
+            pinned += 1
+            expect(field.direction(vertex) == features.tangent(vertex))
+        }
+    }
+
+    expect(pinned == 8)
+
+    // A plane with a soft guide across its middle: the cross along it.
+    let plane = FieldFixtures.condition(FieldFixtures.shape(ShapeKind.Plane, sides: 8, steps: 8))
+    let middle = (plane.bounds.minimum.z + plane.bounds.maximum.z) * 0.5
+    let guide = FeatureCurve(points: [Vector3(plane.bounds.minimum.x, 0, middle), Vector3(plane.bounds.maximum.x, 0, middle)], source: FeatureSource.Guide, strength: 0.5)
+    let free = RemeshSettings(adaptivity: 0, freezeBorder: false)
+    let guided = FeatureDetector.detect(plane, free, curves: [guide])
+    let level = CrossFieldSolver.base(plane, free, guided, CurvatureField.build(plane))
+    var pulled = 0
+    for vertex in 0..<plane.vertexCount {
+        if guided.isFeatureVertex(vertex) {
+            pulled += 1
+            expect(!level.hard[vertex] && level.guideWeight[vertex] == CrossFieldSolver.guideWeight * 0.5)
+        }
+    }
+
+    expect(pulled > 0)
+    let solved = CrossFieldSolver.solve(plane, free, guided, CurvatureField.build(plane))
+    for vertex in 0..<plane.vertexCount {
+        let along = CrossField.align(solved.direction(vertex), Vector3.unitX, plane.vertexNormal(vertex)).dot(Vector3.unitX)
+        expect(along > 0.99, "vertex \(vertex) is \(along) along the guide")
+    }
+}
+
+@test
+fn noSweepIsTheInitialisationProlongedAndAFlatSolveIsLevelZero() {
+    let mesh = FieldFixtures.fixture("sphere")
+    let settings = RemeshSettings(adaptivity: 0, featureAngle: 180, fieldIterations: 0)
+    let features = FeatureDetector.detect(mesh, settings)
+    let curvature = CurvatureField.build(mesh)
+    let unswept = CrossFieldSolver.solve(mesh, settings, features, curvature)
+    let negative = CrossFieldSolver.solve(mesh, RemeshSettings(adaptivity: 0, featureAngle: 180, fieldIterations: -3), features, curvature)
+    expect(sameBits(unswept, negative))
+
+    // Unswept and unprolonged, each vertex starts on a world axis
+    // flattened into its plane.
+    let flat = CrossFieldSolver.solve(mesh, settings, features, curvature, hierarchical: false)
+    for vertex in 0..<mesh.vertexCount {
+        let direction = flat.direction(vertex)
+        let normal = mesh.vertexNormal(vertex)
+        let onAxis = direction == ScaleSafe.flatten(Vector3.unitX, normal) || direction == ScaleSafe.flatten(Vector3.unitY, normal) || direction == ScaleSafe.flatten(Vector3.unitZ, normal)
+        expect(onAxis, "vertex \(vertex) starts at \(direction)")
+    }
+}
+
+@test
+fn aStiffnessOfTheWrongLengthIsNone() {
+    let mesh = FieldFixtures.fixture("cylinder")
+    let settings = RemeshSettings()
+    let features = FeatureDetector.detect(mesh, settings)
+    let curvature = CurvatureField.build(mesh)
+    let plain = CrossFieldSolver.solve(mesh, settings, features, curvature)
+    let wrong = CrossFieldSolver.solve(mesh, settings, features, curvature, stiffness: [2, 2, 2])
+    expect(sameBits(plain, wrong))
+
+    // A uniform stiffness of two is every weight four: the same field
+    // up to rounding, since every contribution scales together but the
+    // pulls do not.
+    let stiff = CrossFieldSolver.base(mesh, settings, features, curvature, stiffness: F32[>..](repeating: 2, count: mesh.vertexCount))
+    for weight in stiff.weights {
+        expect(weight == 4)
+    }
+}
+
+@test
+fn aVertexOfNoTriangleKeepsNoDirection() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(1, 1, 0), Vector3(9, 9, 9)]
+    let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 2, 1, 3, 0, 0, 1])
+    let settings = RemeshSettings(adaptivity: 1, freezeBorder: false)
+    let field = FieldFixtures.solve(view, settings)
+    expect(field.count == 5)
+    expect(field.direction(4) == Vector3.zero)
+    for vertex in 0..<4 {
+        expect((field.direction(vertex).length - 1).abs() < 1e-5)
+    }
+}
+
+// --- Against Vixen ---
+
+let oracleNames: String[>..] = ["box-angle-180", "box-no-groups", "box-nothing", "box-quads-400", "box", "broken-disconnected-pile", "broken-duplicate-faces", "broken-empty", "broken-inconsistent-winding", "broken-mobius", "broken-non-manifold-edge", "broken-open-surface", "broken-self-intersecting", "broken-single-triangle", "broken-single-vertex", "broken-slivers", "broken-specks", "broken-staircase-sphere", "broken-two-components-40-percent", "broken-two-components-hundredth-of-a-percent", "broken-unwelded", "broken-zero-area-triangle", "broken-zero-length-edge", "crease-seam", "cylinder-adaptivity-0", "cylinder-adaptivity-1", "cylinder", "faceted", "halved-assigned", "halved-coplanarity", "plane-crease", "plane-guide", "plane-rim", "sphere-adaptivity-0", "sphere-adaptivity-1", "sphere-crease", "sphere-guides", "sphere-iterations-0", "sphere-mask", "sphere", "staircase-adaptivity-1", "staircase-bare", "staircase", "two-boxes-length", "two-boxes"]
+
+// #38's tolerances, as #54 sets them: the same singularity count and index
+// sum, the energy within 1e-3, and each vertex's cross within 1° of
+// Vixen's (modulo a quarter turn) on 99% of the vertices. Bits are not
+// expected: acos, atan2 and the rotation are evaluated a million times in
+// a Gauss–Seidel solve that carries every ulp forward.
+fn expectSameField(_ name: String, _ oracle: OracleField, _ input: OracleFeatures) {
+    let view = input.view()
+    let settings = oracle.settings(with: input)
+    let field = CrossFieldSolver.solve(view, settings, input.graph(), oracle.curvature(diagonal: view.diagonal))
+    require(oracle.field.count == view.vertexCount, "\(name): the record does not fit its view")
+    let found = SingularityPass.extract(view, field)
+    expect(found.count == oracle.singularities.count, "\(name): \(found.count) singularities where Vixen had \(oracle.singularities.count)")
+    expect(FieldFixtures.indexSum(found) == FieldFixtures.indexSum(oracle.singularities), "\(name): the indices sum to \(FieldFixtures.indexSum(found)) where Vixen's summed to \(FieldFixtures.indexSum(oracle.singularities))")
+    expect((field.energy(view) - oracle.energy).abs() <= 1e-3, "\(name): energy \(field.energy(view)) where Vixen's was \(oracle.energy)")
+    let theirs = CrossField(oracle.field)
+    var far = 0
+    var zero = 0
+    for vertex in 0..<view.vertexCount {
+        let here = field.direction(vertex)
+        let there = theirs.direction(vertex)
+        if (here.lengthSquared <= 0) != (there.lengthSquared <= 0) {
+            zero += 1
+            continue
+        }
+
+        if here.lengthSquared <= 0 {
+            continue
+        }
+
+        let cosine = CrossField.align(there, here, view.vertexNormal(vertex)).dot(here)
+        if FieldFixtures.degrees(F32.acos(cosine < -1 ? -1 : cosine > 1 ? 1 : cosine)) > 1 {
+            far += 1
+        }
+    }
+
+    expect(zero == 0, "\(name): \(zero) vertices have a direction on one side only")
+    expect(F32(far) <= 0.01 * F32(view.vertexCount), "\(name): \(far) of \(view.vertexCount) vertices are more than 1° from Vixen's cross")
+}
+
+@test(arguments: oracleNames)
+fn solvesAsVixenDidOnItsConditionedMesh(_ name: String) throws {
+    let oracle = try OracleField.read("tests/data/fields/\(name).txt")
+    expectSameField(name, oracle, try OracleFeatures.read("tests/data/features/\(oracle.input).txt"))
+}
+
+@test(tags: ["nightly"])
+fn solvesAsVixenDidOnTheStairs() throws {
+    let path = "tools/oracle/data/fields/stairs.txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    expectSameField("stairs", try OracleField.read(path), try OracleFeatures.read("tools/oracle/data/features/stairs.txt"))
+}

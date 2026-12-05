@@ -1,0 +1,258 @@
+module CrossFieldTests
+
+// CrossField (#38): Vixen's CrossFieldTests.cs (four facts and four
+// theories, each named after its C# original), then the type's own
+// members — transport, align, rotation, energy — on their own.
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// CrossFieldTests.Curvature: the mean anisotropy and magnitude over the
+// vertices whose ring determines the fit (not on a rim, valence four or
+// more).
+fn meanCurvature(_ mesh: ManifoldMesh) -> (F32, F32) {
+    let curvature = CurvatureField.build(mesh)
+    var anisotropy: F32 = 0
+    var magnitude: F32 = 0
+    var count = 0
+    for vertex in 0..<mesh.vertexCount {
+        if mesh.isBoundary(vertex) || mesh.valence(vertex) < 4 {
+            continue
+        }
+
+        anisotropy += curvature.anisotropy(vertex)
+        magnitude += curvature.magnitude(vertex)
+        count += 1
+    }
+
+    return count == 0 ? (0, 0) : (anisotropy / F32(count), magnitude / F32(count))
+}
+
+fn clamp(_ value: F32) -> F32 => value < -1 ? -1 : value > 1 ? 1 : value
+
+// --- CrossFieldTests.cs ---
+
+@test
+fn theAlignmentWeightIsAnisotropyAndNotCurvature() {
+    let (sphereAnisotropy, sphereMagnitude) = meanCurvature(FieldFixtures.fixture("sphere"))
+    let (cylinderAnisotropy, cylinderMagnitude) = meanCurvature(FieldFixtures.fixture("cylinder"))
+    expect(sphereAnisotropy < 0.25 * CrossFieldSolver.anisotropyReference, "A sphere's mean anisotropy is \(sphereAnisotropy), which is not \"the weight is zero and the field is free\".")
+    expect(cylinderAnisotropy > 2 * CrossFieldSolver.anisotropyReference, "A cylinder's mean anisotropy is \(cylinderAnisotropy), so nothing would align to its axis.")
+
+    // The guard: a sphere is not flat. A fit that returned zero everywhere
+    // would pass the anisotropy test by having measured nothing.
+    expect(sphereMagnitude > 1, "A sphere's mean curvature magnitude is \(sphereMagnitude), so the fit found no curvature.")
+    expect(cylinderMagnitude > 1)
+}
+
+@test(arguments: [F32(0), F32(0.5), F32(1)])
+fn aSphereStaysSmoothAtEveryAdaptivity(_ adaptivity: F32) {
+    let mesh = FieldFixtures.fixture("sphere")
+    let field = FieldFixtures.solve(mesh, RemeshSettings(adaptivity: adaptivity))
+    let degrees = FieldFixtures.degrees(field.energy(mesh))
+    expect(degrees < 6, "At adaptivity \(adaptivity) the mean edge deviation is \(degrees)°, which is a field chasing noise.")
+}
+
+@test(arguments: [F32(0), F32(1)])
+fn aCylinderRunsAlongItsAxis(_ adaptivity: F32) {
+    let mesh = FieldFixtures.fixture("cylinder")
+    let field = FieldFixtures.solve(mesh, RemeshSettings(adaptivity: adaptivity))
+    var aligned: F32 = 0
+    var count = 0
+    for vertex in 0..<mesh.vertexCount {
+        let direction = field.direction(vertex)
+
+        // The walls only: a cap's tangent plane contains the axis nowhere.
+        if direction.lengthSquared <= 0 || mesh.vertexNormal(vertex).y.abs() > 0.5 {
+            continue
+        }
+
+        aligned += CrossField.align(direction, Vector3.unitY, mesh.vertexNormal(vertex)).dot(Vector3.unitY).abs()
+        count += 1
+    }
+
+    expect(count > 32, "Only \(count) wall vertices, which proves little.")
+    expect(aligned / F32(count) > 0.95, "The mean alignment to the axis is \(aligned / F32(count)).")
+}
+
+@test(arguments: [48, 128])
+fn theHierarchyIsWhatMakesTheFieldGlobal(_ meridians: Int) {
+    let mesh = FieldFixtures.condition(FieldFixtures.shape(ShapeKind.Sphere, sides: meridians, steps: meridians / 2))
+    let settings = RemeshSettings(adaptivity: 0, featureAngle: 180)
+    let features = FeatureDetector.detect(mesh, settings)
+    let curvature = CurvatureField.build(mesh)
+    let hierarchical = CrossFieldSolver.solve(mesh, settings, features, curvature)
+    let flat = CrossFieldSolver.solve(mesh, settings, features, curvature, hierarchical: false)
+    let one = SingularityPass.extract(mesh, hierarchical)
+    let two = SingularityPass.extract(mesh, flat)
+    expect(FieldFixtures.indexSum(one) == 8)
+    expect(FieldFixtures.indexSum(two) == 8)
+    expect(one.count == 8)
+    expect(two.count > one.count, "The flat solve found \(two.count) singularities and the hierarchy \(one.count), so the hierarchy bought nothing and this fixture is too easy.")
+    expect(hierarchical.energy(mesh) < flat.energy(mesh), "Hierarchical energy \(FieldFixtures.degrees(hierarchical.energy(mesh)))° against flat \(FieldFixtures.degrees(flat.energy(mesh)))°.")
+}
+
+@test
+fn theFieldDoesNotSeeTheSeamInTheFrames() {
+    let mesh = FieldFixtures.fixture("sphere")
+    let field = FieldFixtures.solve(mesh, RemeshSettings(adaptivity: 0, featureAngle: 180))
+    let triangles = mesh.triangles
+    var worstFrame: F32 = 0
+    var atWorst = -1
+    for half in 0..<triangles.count {
+        let from = triangles[half]
+        let to = triangles[ManifoldMesh.next(half)]
+        let here = mesh.frame(from)
+        let there = CrossField.transport(mesh.frame(to).tangent, from: mesh.vertexNormal(to), to: mesh.vertexNormal(from))
+        if here.tangent.lengthSquared <= 0 || there.lengthSquared <= 0 {
+            continue
+        }
+
+        let apart = F32.acos(clamp(here.tangent.dot(there)))
+        if apart > worstFrame {
+            worstFrame = apart
+            atWorst = half
+        }
+    }
+
+    require(FieldFixtures.degrees(worstFrame) > 90, "The frames only disagree by \(FieldFixtures.degrees(worstFrame))°, so there is no seam to cross.")
+    let vertex = triangles[atWorst]
+    let neighbour = triangles[ManifoldMesh.next(atWorst)]
+    let transported = CrossField.transport(field.direction(neighbour), from: mesh.vertexNormal(neighbour), to: mesh.vertexNormal(vertex))
+    let deviation = F32.acos(clamp(CrossField.align(transported, field.direction(vertex), mesh.vertexNormal(vertex)).dot(field.direction(vertex))))
+    expect(FieldFixtures.degrees(deviation) < 10, "Across the worst frame seam the field turns by \(FieldFixtures.degrees(deviation))°, which is a field that inherited the frames' discontinuity.")
+}
+
+@test
+fn anOpenRimIsSolvedRatherThanSkipped() {
+    let mesh = FieldFixtures.tube(sides: 16, rings: 24, radius: 1, length: 8)
+    for freeze in [false, true] {
+        let settings = RemeshSettings(adaptivity: 0, featureAngle: 180, freezeBorder: freeze)
+        let field = FieldFixtures.solve(mesh, settings)
+        var rim = 0
+        for vertex in 0..<mesh.vertexCount {
+            expect(field.direction(vertex).lengthSquared > 0, "Vertex \(vertex) has no representative at all.")
+            expect(field.direction(vertex).dot(mesh.vertexNormal(vertex)).abs() < 1e-3, "Vertex \(vertex)'s representative left its tangent plane.")
+            if mesh.isBoundary(vertex) {
+                rim += 1
+            }
+        }
+
+        expect(rim == 32)
+        expect(FieldFixtures.degrees(field.energy(mesh)) < 5, "Freeze \(freeze): the mean deviation is \(FieldFixtures.degrees(field.energy(mesh)))°.")
+    }
+}
+
+@test
+fn theZerosAreAnswersRatherThanCrashes() {
+    for entry in BrokenMeshes.corpus() {
+        let (mesh, _) = MeshConditioner.condition(entry.mesh, ConditioningSettings())
+        let field = FieldFixtures.solve(mesh, RemeshSettings(adaptivity: 0, guides: [], densityMask: []))
+        expect(field.count == mesh.vertexCount)
+        for vertex in 0..<mesh.vertexCount {
+            if mesh.vertexNormal(vertex).lengthSquared <= 0 {
+                continue
+            }
+
+            let length = field.direction(vertex).lengthSquared
+            expect((length - 1).abs() < 1e-3, "\(entry.name): vertex \(vertex)'s representative has length \(length.squareRoot()).")
+        }
+    }
+}
+
+// On a sphere the two scales' fields are rotated members of one family
+// (its continuous symmetry, and an initialisation that breaks exact ties
+// of coordinate magnitudes the other way once a thousandth perturbs them by
+// an ulp), so only the structure is compared there.
+@test(arguments: [("sphere", false), ("cylinder", true), ("two-boxes", true)])
+fn theSolveHasTheSameStructureSixOrdersOfMagnitudeApart(_ name: String, _ rigid: Bool) {
+    let mesh = FieldFixtures.fixture(name)
+    let settings = RemeshSettings()
+    let small = FieldFixtures.scaled(mesh, 1e-3)
+    let large = FieldFixtures.scaled(mesh, 1e3)
+    let one = FieldFixtures.solve(small, settings)
+    let two = FieldFixtures.solve(large, settings)
+    expect(SingularityPass.extract(small, one).count == SingularityPass.extract(large, two).count)
+    let here = FieldFixtures.degrees(one.energy(small))
+    let there = FieldFixtures.degrees(two.energy(large))
+    expect((here - there).abs() <= 0.1 * here.maximum(there).maximum(0.1), "\(name): the energy is \(here) at a thousandth against \(there) at a thousand times.")
+    if !rigid {
+        return
+    }
+
+    // A shape with no continuous symmetry has one answer, and both scales
+    // have to find it.
+    let apart = FieldFixtures.degrees(FieldFixtures.apart(mesh, one, two))
+    expect(apart < 0.5, "\(name): the two scales' fields are \(apart) degrees apart.")
+}
+
+// --- The members on their own ---
+
+@test
+fn transportIsARotationThatKeepsTheLength() {
+    let from = Vector3(0, 0, 1)
+    let to = Vector3(0.6, 0, 0.8)
+    let carried = CrossField.transport(Vector3(0, 3, 0), from: from, to: to)
+    expect((carried.length - 3).abs() < 1e-5)
+    expect(carried.dot(to).abs() < 1e-5, "\(carried) is not in the plane it was carried to")
+
+    // Along the axis of the rotation it does not move; across it, it tilts
+    // with the plane.
+    expect((carried - Vector3(0, 3, 0)).length < 1e-5)
+    let tilted = CrossField.transport(Vector3.unitX, from: from, to: to)
+    expect((tilted - Vector3(0.8, 0, -0.6)).length < 1e-5, "\(tilted)")
+}
+
+@test
+fn transportLeavesWhatItCannotRotate() {
+    expect(CrossField.transport(Vector3.zero, from: Vector3.unitZ, to: Vector3.unitX) == Vector3.zero)
+    expect(CrossField.transport(Vector3.unitX, from: Vector3.unitZ, to: Vector3.unitZ) == Vector3.unitX)
+
+    // Exactly opposed: no shortest arc, and the direction is left alone.
+    expect(CrossField.transport(Vector3.unitX, from: Vector3.unitZ, to: -Vector3.unitZ) == Vector3.unitX)
+    expect(CrossField.transport(Vector3.unitX, from: Vector3.zero, to: Vector3.unitZ) == Vector3.unitX)
+}
+
+@test
+fn alignPicksTheAxisFirstAndThenItsEnd() {
+    let n = Vector3.unitZ
+    let d = Vector3.unitX
+    expect(CrossField.align(d, Vector3(1, 0.2, 0), n) == d && CrossField.rotation(d, Vector3(1, 0.2, 0), n) == 0)
+    expect(CrossField.align(d, Vector3(0.2, 1, 0), n) == Vector3.unitY && CrossField.rotation(d, Vector3(0.2, 1, 0), n) == 1)
+    expect(CrossField.align(d, Vector3(-1, 0.2, 0), n) == -d && CrossField.rotation(d, Vector3(-1, 0.2, 0), n) == 2)
+    expect(CrossField.align(d, Vector3(0.2, -1, 0), n) == -Vector3.unitY && CrossField.rotation(d, Vector3(0.2, -1, 0), n) == 3)
+
+    // Ties: the direction over its perpendicular, the positive end over the
+    // negative.
+    expect(CrossField.align(d, Vector3(1, 1, 0), n) == d && CrossField.rotation(d, Vector3(1, 1, 0), n) == 0)
+    expect(CrossField.align(d, Vector3.zero, n) == d && CrossField.rotation(d, Vector3.zero, n) == 0)
+}
+
+@test
+fn theEnergyIsTheMeanAndTheWorstOfTheEdges() {
+    // A square of two triangles, flat; one vertex's cross turned by 30°.
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(1, 1, 0)]
+    let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 2, 1, 3])
+    let turned = Vector3(F32.cos(F32.pi / 6), F32.sin(F32.pi / 6), 0)
+    let field = CrossField([Vector3.unitX, Vector3.unitY, -Vector3.unitX, turned])
+
+    // Five edges; the turned vertex is on two of them.
+    expect((field.energy(view) - 2 * F32.pi / 6 / 5).abs() < 1e-5, "\(field.energy(view))")
+    expect((field.maxDeviation(view) - F32.pi / 6).abs() < 1e-5)
+
+    // A zero end is no edge at all; no edge is zero.
+    let holes = CrossField([Vector3.zero, Vector3.zero, Vector3.zero, Vector3.unitX])
+    expect(holes.energy(view) == 0 && holes.maxDeviation(view) == 0)
+    expect(field.count == 4 && field.direction(3) == turned && field.directions.toArray() == [Vector3.unitX, Vector3.unitY, -Vector3.unitX, turned])
+}
+
+@test
+fn aFieldOverABrokenTriangleSkipsWhatIsNotThere() {
+    let view = ManifoldMesh.build(points: [Vector3.zero, Vector3.unitX, Vector3.unitY], indices: [0, 1, 9])
+    let field = CrossField([Vector3.unitX, Vector3.unitX, Vector3.unitX])
+    expect(field.energy(view) == 0 && field.maxDeviation(view) == 0)
+}
