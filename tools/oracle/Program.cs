@@ -62,6 +62,7 @@ static class Program {
         Remeshing.Export(commit, files, sweep);
         Navigation.Export(commit, files, sweep);
         Conditioning.Export(commit, files, sweep);
+        Baking.Export(commit, files, sweep);
 
         Write(output, files);
         Write(large, sweep);

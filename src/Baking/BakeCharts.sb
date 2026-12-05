@@ -1,0 +1,527 @@
+module Geometry.Baking
+
+import Geometry
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// The target's triangles laid out over its UV atlas, and which of them
+/// owns each texel.
+///
+/// **Claiming comes before casting, and the lowest triangle wins.** A texel
+/// is claimed by every triangle that touches its square (`AtlasRaster`
+/// says why a pixel-centre rule loses a chart's outer row); its owner is
+/// the lowest of them in face order, and the highest is kept beside it as
+/// the `other`, so that a texel on an edge two triangles share can sample
+/// the side its centre really lies on rather than read the shared edge
+/// from the owner's clamp. Two charts overlapping in the atlas are a
+/// packing defect, and a bake that blended them would hide it; one that
+/// let the later win would depend on the order work was done in.
+///
+/// **The same at every thread count.** Vixen rasterised triangles in
+/// parallel and took each texel's minimum and maximum with atomic
+/// compare-exchange loops. Sable has no atomics on array elements yet
+/// (#10), so here the triangles are first bucketed by the rows their boxes
+/// touch, serially, and then the rows are rasterised in parallel, each row
+/// one thread's, taking minimum and maximum with plain stores. Minimum and
+/// maximum do not depend on order, so the owners and others are Vixen's to
+/// the bit at any `degree`. The bucketing costs four bytes per row of
+/// every triangle's box, plus four per row of the atlas. A row's flag is
+/// read off its owners afterwards rather than stored by the rasteriser.
+///
+/// Each texel's owner and other are 32-bit, as Vixen's were: a target of
+/// `I32.max` triangles or more traps.
+///
+/// What it does with odd input: a target face of fewer than three corners
+/// makes no triangle. A triangle with a corner that is not finite in the
+/// atlas claims nothing (Vixen's claimed a box its conversions made up). A
+/// triangle with no area claims what its edges and corners touch, as
+/// `AtlasRaster.overlaps` says. A triangle partly off the atlas claims
+/// what is on it. Normals not one per corner are replaced by the faces'
+/// flat ones. A target without one coordinate per corner, a cage not laid
+/// out as the target, or parts not one per face trap: the bake refuses
+/// those before it builds the charts.
+///
+/// Ported from Vixen's `BakeCharts` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/BakeCharts.cs:44`), taking the atlas's size, the maps, the
+/// cage and the parts rather than the bake's settings (#30), which are not
+/// here yet.
+///
+/// ```sable
+/// // One quad over the whole atlas, as two triangles: 0 owns the texels it
+/// // touches, and those on the diagonal both share have 1 as their other.
+/// let mesh = EditMesh()
+/// _ = mesh.addPosition(Vector3(0, 0, 0))
+/// _ = mesh.addPosition(Vector3(1, 0, 0))
+/// _ = mesh.addPosition(Vector3(1, 1, 0))
+/// _ = mesh.addPosition(Vector3(0, 1, 0))
+/// _ = try! mesh.addFace([0, 1, 2, 3])
+/// try! mesh.setTexCoords([Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 1)])
+/// let charts = BakeCharts.build(mesh, resolution: 4, rows: 4)
+/// assert(charts.triangles.count == 2 && charts.rowsWithContent() == 4)
+/// assert(charts.claim(0).owner == 0 && charts.claim(0).other == 1 && charts.other(0) != none)
+/// assert(charts.claim(12).owner == 1 && charts.claim(12).other == 1 && charts.other(12) == none)
+/// assert(charts.owner(12)!.scaled[2] == Vector2(0, 4))
+/// ```
+@immutable
+package final class BakeCharts: Sendable {
+    /// The owner of a texel no triangle touches: Vixen's `int.MaxValue`.
+    package static let unclaimed: Int = 2_147_483_647
+
+    /// The atlas's width, in texels.
+    package let resolution: Int
+
+    /// The atlas's rows.
+    package let rows: Int
+
+    private let chartTriangles: ChartTriangle[>..]
+    private let claims: TexelClaim[>..]
+    private let rowHasContent: Bool[>..]
+
+    private init(resolution: Int, rows: Int, triangles: ChartTriangle[>..], claims: TexelClaim[>..], rowHasContent: Bool[>..]) {
+        self.resolution = resolution
+        self.rows = rows
+        self.chartTriangles = triangles
+        self.claims = claims
+        self.rowHasContent = rowHasContent
+    }
+
+    /// The target's triangles, each face fanned from its first corner, in
+    /// face order.
+    package var triangles: ChartTriangle[:] => chartTriangles
+
+    /// The triangle owning a texel, or `none` where none touches it.
+    package fn owner(_ index: Int) -> ChartTriangle? {
+        let claim = claims[index]
+        return claim.owner == I32.max ? none : chartTriangles[Int(claim.owner)]
+    }
+
+    /// A second triangle touching a texel, for a sample that falls off the
+    /// owner: the highest one touching it, or `none` where the owner is the
+    /// only one.
+    package fn other(_ index: Int) -> ChartTriangle? {
+        let claim = claims[index]
+        return claim.other < 0 || claim.other == claim.owner ? none : chartTriangles[Int(claim.other)]
+    }
+
+    /// A texel's owner and other as numbers, as Vixen held them: the owner
+    /// `unclaimed` and the other -1 where no triangle touches it.
+    package fn claim(_ index: Int) -> (owner: Int, other: Int) {
+        let claim = claims[index]
+        return (owner: Int(claim.owner), other: Int(claim.other))
+    }
+
+    /// Whether a row of the atlas holds no chart at all, so can be skipped.
+    package fn rowIsEmpty(_ row: Int) -> Bool => !rowHasContent[row]
+
+    /// How many rows hold chart content: the denominator of a bake's
+    /// progress.
+    package fn rowsWithContent() -> Int {
+        var count = 0
+        for row in rowHasContent {
+            if row {
+                count += 1
+            }
+        }
+
+        return count
+    }
+
+    /// Writes into `coverage`, one per texel, which texels are chart
+    /// content, and gives how many are.
+    package fn claimCoverage(_ coverage: inout Bool[:]) -> Int {
+        precondition(coverage.count == claims.count, "coverage of \(coverage.count) texels for an atlas of \(claims.count)")
+        var covered = 0
+        for index in 0..<claims.count {
+            let claimed = claims[index].owner != I32.max
+            coverage[index] = claimed
+            if claimed {
+                covered += 1
+            }
+        }
+
+        return covered
+    }
+
+    /// Lays a target's triangles out over its atlas of `resolution` texels
+    /// by `rows` and claims the texels, on at most `degree` threads (0: as
+    /// many as there are workers).
+    ///
+    /// `maps` says whether the triangles carry their UV islands (for the
+    /// islands, the borders or the bounds); `cage`, laid out as the target,
+    /// gives each triangle its cage corners; `parts`, one per target face,
+    /// its part. A cancelled build stops claiming rows, and leaves the
+    /// charts incomplete.
+    package static fn build(_ target: EditMesh, resolution: Int, rows: Int, maps: MeshMaps = .None, cage: EditMesh? = none, parts: Int[:]? = none, degree: Int = 0, cancel: CancellationToken = .never) -> BakeCharts {
+        precondition(resolution >= 0 && rows >= 0, "an atlas of \(resolution) × \(rows) texels")
+        precondition(degree >= 0, "charts cannot be built by \(degree) threads")
+        precondition(target.texCoords.count == target.cornerCount, "a target with \(target.texCoords.count) texture coordinates for \(target.cornerCount) corners has no atlas")
+        let flat: Vector3[>..] = target.normals.count == target.cornerCount ? [] : geometric(target)
+        let shading: Vector3[:] = flat.isEmpty ? target.normals : flat
+        let averaged = averaged(target, shading)
+        let triangles = chartTriangles(target, resolution, rows, maps, cage, parts, shading, averaged)
+        precondition(triangles.count < Int(I32.max), "\(triangles.count) triangles are too many for a 32-bit claim")
+        let claims = raster(triangles, resolution, rows, degree, cancel)
+
+        // A row has content when a texel in it is claimed: what Vixen's
+        // rasteriser flagged as it went, read off the owners after.
+        var flags = Bool[>..](repeating: false, count: rows)
+        for row in 0..<rows {
+            var at = row * resolution
+            let end = at + resolution
+            while at < end {
+                if claims[at].owner != I32.max {
+                    flags[row] = true
+                    break
+                }
+
+                at += 1
+            }
+        }
+
+        return BakeCharts(resolution: resolution, rows: rows, triangles: triangles, claims: claims, rowHasContent: flags)
+    }
+
+    /// One normal per corner for a target that has none: its face's flat
+    /// unit normal, scale-safe, or zero for a face with no area.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// _ = mesh.addPosition(Vector3(0, 0, 0))
+    /// _ = mesh.addPosition(Vector3(0.001, 0, 0))
+    /// _ = mesh.addPosition(Vector3(0, 0.001, 0))
+    /// _ = try! mesh.addFace([0, 1, 2])
+    /// assert(BakeCharts.geometric(mesh) == [Vector3.unitZ, Vector3.unitZ, Vector3.unitZ])
+    /// ```
+    package static fn geometric(_ target: EditMesh) -> Vector3[>..] {
+        var normals = Vector3[>..](repeating: Vector3.zero, count: target.cornerCount)
+        for face in 0..<target.faceCount {
+            let entry = target.faces[face]
+            let normal = ScaleSafe.unit(target.normal(face))
+            for at in 0..<entry.count {
+                normals[entry.start + at] = normal
+            }
+        }
+
+        return normals
+    }
+
+    /// Each corner's normal, averaged with every other corner standing on
+    /// the same point: the directions the bake's rays follow.
+    ///
+    /// **By coordinates, not by position index.** A file splits a vertex
+    /// for a hard edge, so the two sides of an edge may arrive as two
+    /// positions at one point; an average by index would leave exactly that
+    /// edge unaveraged. Points are the same when their coordinates are
+    /// equal, `+0` and `−0` alike, and NaN equal to NaN, as .NET's
+    /// dictionary had them.
+    ///
+    /// **A corner that agrees with its neighbours is left bit for bit as it
+    /// was**, so a smooth surface casts the rays it always cast: a point's
+    /// corners are replaced by their normalised sum only where some corner
+    /// differs from the running sum's direction (by a squared length of
+    /// `1e-10` or more). A sum of no length keeps each corner's own.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// _ = mesh.addPosition(Vector3(0, 0, 0))
+    /// _ = mesh.addPosition(Vector3(1, 0, 0))
+    /// _ = mesh.addPosition(Vector3(0, 1, 0))
+    /// _ = mesh.addPosition(Vector3(0, 0, 1))
+    /// _ = try! mesh.addFace([0, 1, 2])
+    /// _ = try! mesh.addFace([0, 3, 1])
+    /// let up = Vector3.unitZ
+    /// let back = -Vector3.unitY
+    /// let averaged = BakeCharts.averaged(mesh, [up, up, up, back, back, back])
+    /// let split = (up + back).normalized()
+    /// assert((averaged[0] - split).length < 1e-6 && (averaged[3] - split).length < 1e-6)
+    /// assert(averaged[2] == up && averaged[4] == back)
+    /// ```
+    package static fn averaged(_ target: EditMesh, _ shading: Vector3[:]) -> Vector3[>..] {
+        // Vixen kept two dictionaries keyed by the point; here one gives a
+        // slot, and the sums and flags are arrays.
+        var slots: [AveragedPoint: Int] = [:]
+        var sums: Vector3[>..] = []
+        var differ: Bool[>..] = []
+        var slotOf = Int[>..](repeating: 0, count: shading.count)
+        let faces = target.faces
+        let corners = target.corners
+        let positions = target.positions
+        for face in 0..<faces.count {
+            let entry = faces[face]
+            for at in 0..<entry.count {
+                let key = AveragedPoint(positions[corners[entry.start + at]])
+                let normal = shading[entry.start + at]
+                if let slot = slots[key] {
+                    let sum = sums[slot]
+                    sums[slot] = sum + normal
+                    differ[slot] = differ[slot] || normal != agreeing(sum, normal)
+                    slotOf[entry.start + at] = slot
+                } else {
+                    slots[key] = sums.count
+                    slotOf[entry.start + at] = sums.count
+                    sums.append(normal)
+                    differ.append(false)
+                }
+            }
+        }
+
+        var averaged = Vector3[>..](repeating: Vector3.zero, count: shading.count)
+        for face in 0..<faces.count {
+            let entry = faces[face]
+            for at in 0..<entry.count {
+                let corner = shading[entry.start + at]
+                let slot = slotOf[entry.start + at]
+                let unit = differ[slot] ? ScaleSafe.unit(sums[slot]) : corner
+                averaged[entry.start + at] = unit.lengthSquared > 0 ? unit : corner
+            }
+        }
+
+        return averaged
+    }
+
+    // What a running sum says about whether the corners so far agree with a
+    // new one: the new one itself when the sum points its way (a sum of
+    // copies of a vector is a multiple of it), else the sum's direction.
+    // Vixen's 'First'.
+    private static fn agreeing(_ sum: Vector3, _ normal: Vector3) -> Vector3 {
+        let unit = ScaleSafe.unit(sum)
+        return (unit - normal).lengthSquared < 1e-10 ? normal : unit
+    }
+
+    // The target's faces fanned into triangles from their first corners,
+    // each with the tangents a renderer rebuilds for it: MikkTSpace over the
+    // triangles the atlas is rasterised from, so a quad here is split where
+    // it is split in the file a renderer reads.
+    private static fn chartTriangles(_ target: EditMesh, _ resolution: Int, _ rows: Int, _ maps: MeshMaps, _ cage: EditMesh?, _ parts: Int[:]?, _ shading: Vector3[:], _ averaged: Vector3[:]) -> ChartTriangle[>..] {
+        if let cage = cage {
+            precondition(cage.faceCount == target.faceCount && cage.cornerCount == target.cornerCount, "a cage of \(cage.faceCount) faces and \(cage.cornerCount) corners for a target of \(target.faceCount) and \(target.cornerCount)")
+        }
+
+        if let parts = parts {
+            precondition(parts.count == target.faceCount, "\(parts.count) parts for \(target.faceCount) faces")
+        }
+
+        let islands: Int[>..]? = BakeBuffers.wantsIslands(maps) ? UvIslands.of(target) : none
+        let size = Vector2(F32(resolution), F32(rows))
+        let faces = target.faces
+        let loops = target.corners
+        let positions = target.positions
+        let texCoords = target.texCoords
+
+        // Sized exactly, where Vixen's lists reserved two triangles a face:
+        // a triangle here is a value, not a reference.
+        var count = 0
+        for entry in faces {
+            count += (entry.count - 2).max(0)
+        }
+
+        var made: ChartTriangle[>..] = []
+        var corners: Vector3[>..] = []
+        var normals: Vector3[>..] = []
+        var coordinates: Vector2[>..] = []
+        made.reserveCapacity(count)
+        corners.reserveCapacity(count * 3)
+        normals.reserveCapacity(count * 3)
+        coordinates.reserveCapacity(count * 3)
+        let zero2 = Vector2.zero
+        let zero3 = Vector3.zero
+        let zero4 = Vector4.zero
+        for face in 0..<faces.count {
+            let entry = faces[face]
+            if let cage = cage {
+                precondition(cage.faces[face].count == entry.count, "the cage's face \(face) has \(cage.faces[face].count) corners and the target's \(entry.count)")
+            }
+
+            var corner = 1
+            while corner + 1 < entry.count {
+                let slots: Int[3] = [entry.start, entry.start + corner, entry.start + corner + 1]
+                var scaled: Vector2[3] = [zero2, zero2, zero2]
+                var points: Vector3[3] = [zero3, zero3, zero3]
+                var shaded: Vector3[3] = [zero3, zero3, zero3]
+                var rays: Vector3[3] = [zero3, zero3, zero3]
+                var outer: Vector3[3] = [zero3, zero3, zero3]
+                for at in 0..<3 {
+                    let slot = slots[at]
+                    let coordinate = texCoords[slot]
+                    scaled[at] = coordinate * size
+                    points[at] = positions[loops[slot]]
+                    shaded[at] = shading[slot]
+                    rays[at] = averaged[slot]
+                    corners.append(points[at])
+                    normals.append(shading[slot])
+                    coordinates.append(coordinate)
+                    if let cage = cage {
+                        outer[at] = cage.positions[cage.corners[cage.faces[face].start + slot - entry.start]]
+                    }
+                }
+
+                let flat = ScaleSafe.unit((points[1] - points[0]).cross(points[2] - points[0]))
+                let part = if let parts = parts { parts[face] } else { -1 }
+                let island = if let islands = islands { islands[face] } else { -1 }
+                made.append(ChartTriangle(scaled: scaled, points: points, shading: shaded, rays: rays, cage: cage == none ? none : outer, tangents: [zero4, zero4, zero4], normal: flat, part: part, island: island))
+                corner += 1
+            }
+        }
+
+        // One soup and one MikkTSpace run, the tangents copied back three to
+        // a triangle. The three arrays are the same length and whole
+        // triangles, so it cannot refuse them.
+        let solved = try! MikkTSpace.generate(corners, normals, coordinates)
+        for triangle in 0..<made.count {
+            made[triangle].tangents = [solved[triangle * 3], solved[triangle * 3 + 1], solved[triangle * 3 + 2]]
+        }
+
+        return made
+    }
+
+    // Claims every texel each triangle touches: owner the lowest, other the
+    // highest. WORKAROUND (#10): Vixen ran over triangles in parallel with
+    // atomic minimum and maximum per texel; with no atomics on array
+    // elements in Sable, the triangles are bucketed by row and the rows run
+    // in parallel, each row's texels one thread's. To undo: run over
+    // triangles with 'AtomicArray<I32>.min'/'max' and drop the buckets.
+    private static fn raster(_ triangles: ChartTriangle[:], _ resolution: Int, _ rows: Int, _ degree: Int, _ cancel: CancellationToken) -> TexelClaim[>..] {
+        var claims = TexelClaim[>..](repeating: TexelClaim(owner: I32.max, other: -1), count: resolution * rows)
+        if claims.isEmpty || triangles.isEmpty {
+            return claims
+        }
+
+        // The atlas corners, three a triangle, and the rows each triangle's
+        // box touches, as runs of one array: 'starts[row]' up to
+        // 'starts[row + 1]' in 'members', each run in triangle order.
+        var corners = Vector2[>..](repeating: Vector2.zero, count: triangles.count * 3)
+        var starts = I32[>..](repeating: 0, count: rows + 1)
+        for triangle in 0..<triangles.count {
+            let scaled = triangles[triangle].scaled
+            corners[triangle * 3] = scaled[0]
+            corners[triangle * 3 + 1] = scaled[1]
+            corners[triangle * 3 + 2] = scaled[2]
+            if let box = texelBox(scaled[0], scaled[1], scaled[2], resolution, rows) {
+                for row in box.y0...box.y1 {
+                    starts[row + 1] += 1
+                }
+            }
+        }
+
+        var total = 0
+        for row in 0..<rows {
+            total += Int(starts[row + 1])
+            precondition(total < Int(I32.max), "the triangles' boxes cover \(total) rows, too many to bucket")
+            starts[row + 1] = I32(total)
+        }
+
+        var members = I32[>..](repeating: 0, count: total)
+        var cursor = starts.map { Int($0) }
+        for triangle in 0..<triangles.count {
+            let scaled = triangles[triangle].scaled
+            if let box = texelBox(scaled[0], scaled[1], scaled[2], resolution, rows) {
+                for row in box.y0...box.y1 {
+                    members[cursor[row]] = I32(triangle)
+                    cursor[row] += 1
+                }
+            }
+        }
+
+        let width = resolution
+        let height = rows
+        let runs = starts
+        let bucketed = members
+        let atlas = corners
+        claims.parallelModifyChunks(of: width, degree: degree) { (chunk: ArrayChunk<TexelClaim>) -> Void in
+            if cancel.isCancellationRequested {
+                return
+            }
+
+            let y = chunk.startIndex / width
+            let low = F32(y)
+            let high = F32(y + 1)
+            var at = Int(runs[y])
+            let end = Int(runs[y + 1])
+            while at < end {
+                let triangle = bucketed[at]
+                let index = Int(triangle) * 3
+                let a = atlas[index]
+                let b = atlas[index + 1]
+                let c = atlas[index + 2]
+                let box = texelBox(a, b, c, width, height)!
+                for x in box.x0...box.x1 {
+                    if AtlasRaster.overlaps(a, b, c, Vector2(F32(x), low), Vector2(F32(x + 1), high)) {
+                        var claim = chunk[x]
+                        if triangle < claim.owner {
+                            claim.owner = triangle
+                        }
+
+                        if triangle > claim.other {
+                            claim.other = triangle
+                        }
+
+                        chunk[x] = claim
+                    }
+                }
+
+                at += 1
+            }
+        }
+
+        return claims
+    }
+
+    // The texels a triangle could touch, or none where it lies off the atlas
+    // or a corner is not finite. Floor and ceiling and then a texel of slack
+    // on each side: a triangle ending at x = 4 still touches the edge of
+    // texel 3, and the separating axes decide, so the box only has to be
+    // generous. Clamped to the atlas before the conversion to Int, where
+    // Vixen converted first (saturating) and then added its slack, which
+    // wrapped for a corner 2^31 texels off the atlas.
+    private static fn texelBox(_ a: Vector2, _ b: Vector2, _ c: Vector2, _ width: Int, _ height: Int) -> (x0: Int, y0: Int, x1: Int, y1: Int)? {
+        if !(a.x.isFinite && a.y.isFinite && b.x.isFinite && b.y.isFinite && c.x.isFinite && c.y.isFinite) {
+            return none
+        }
+
+        let minimum = a.min(b.min(c))
+        let maximum = a.max(b.max(c))
+        let wide = F32(width)
+        let tall = F32(height)
+        if maximum.x < 0 || maximum.y < 0 || minimum.x > wide || minimum.y > tall {
+            return none
+        }
+
+        // Here minimum ≤ the size and maximum ≥ 0, so only the far sides
+        // need clamping before the conversion.
+        let x0 = (Int(minimum.x.maximum(-1).floor()) - 1).clamped(to: 0...(width - 1))
+        let y0 = (Int(minimum.y.maximum(-1).floor()) - 1).clamped(to: 0...(height - 1))
+        let x1 = (Int(maximum.x.minimum(wide).ceiling()) + 1).clamped(to: 0...(width - 1))
+        let y1 = (Int(maximum.y.minimum(tall).ceiling()) + 1).clamped(to: 0...(height - 1))
+        return (x0: x0, y0: y0, x1: x1, y1: y1)
+    }
+}
+
+// A texel's owner and other, side by side so that one row of the atlas is
+// one run of one array, which a thread changes where it is.
+private struct TexelClaim: Sendable {
+    var owner: I32
+    var other: I32
+}
+
+// A point as .NET's dictionary keyed it: its coordinates' bits, with −0 as
+// +0 and every NaN as one NaN, so that equal is .NET's 'Equals'.
+@derive(Equatable, Hashable)
+private struct AveragedPoint {
+    let x: U32
+    let y: U32
+    let z: U32
+
+    init(_ point: Vector3) {
+        x = AveragedPoint.bits(point.x)
+        y = AveragedPoint.bits(point.y)
+        z = AveragedPoint.bits(point.z)
+    }
+
+    static fn bits(_ value: F32) -> U32 {
+        if value.isNaN {
+            return 0x7FC0_0000
+        }
+
+        return value == 0 ? 0 : value.bits
+    }
+}

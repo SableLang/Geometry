@@ -35,6 +35,7 @@ Two runs write the same bytes. The format is `Geometry.Testing`'s
 | `cleanup/{name}.txt`, `cleanup/{name}-meshes.txt` | The rest of `MeshOperations` (#18, `tools/oracle/Cleanup.cs`) on the same inputs as `operations/`: knife (five strokes, two of them refused), weld (three), merge by distance (fine and coarse), dissolve (one edge, several), delete, stitch (as it is, and with positions added on edges, two coincident), compact (as it is, and after a delete), detach (moved, copied) and append (onto itself, into an empty mesh), twenty-one cases each: the manifest (`case`, `cut`, `add`, `made`) and the meshes, each result and a detach's taken mesh (`NAME-taken`), without triangles | `MeshOperationsTests` |
 | `remeshing/{kind}.txt` | The remesher's foundation (#35, `tools/oracle/Remeshing.cs`, Vixen's `ManifoldMesh.cs`, `TriangleSoup.cs`, `ScaleSafe.cs` and `SurfaceProjector.cs` compiled into the exporter) on every shape but the four large ones: `TriangleSoup.From`'s soup, `ManifoldMesh.Build`'s twins, rings, outgoing half-edges, boundary flags, vertex normals, tangents, triangle normals, defects, area and diagonal, and what `SurfaceProjector.Project` gave for 100 seeded queries, in `OracleView`'s format | `ManifoldMeshTests`, `TriangleSoupTests`, `SurfaceProjectorTests`, `OracleViewTests` |
 | `conditioning/{name}.txt`, `conditioning/reports.txt` | `MeshConditioner.Condition` (#36, `tools/oracle/Conditioning.cs`, with Vixen's `MeshConditioner.cs`, `IsotropicRemesh.cs`, `VoxelShrinkwrap.cs`, `WindingNumberField.cs` and `BrokenMeshes.cs` compiled into the exporter) of every `BrokenMeshes` entry and the default sphere without faces 40 and 200 (`two-holes`): the input (`mesh source`), and the conditioned mesh with no pre-remesh round (`mesh bare`) and with holes of up to 0.3 filled too (`mesh filled`); and each report (`report NAME CASE` and 13 integers, read by `OracleConditioning`) for those two cases, the defaults (`default`) and, for `self-intersecting`, the shrinkwrap | `MeshConditionerTests`, `BrokenMeshesTests`, `OracleConditioningTests` |
+| `baking/{target}.txt`, `baking/{target}-{width}x{rows}.txt` | The bake's texel layout (#29, `tools/oracle/Baking.cs`; Vixen's internal `BakeCharts.Build` reached by reflection) on #53's targets, the unwrapped icosphere of 3 subdivisions (`sphere`) and the hard box (`hard-box`): the target (`mesh target`), and at 256² (and the box at 256 × 128 too) the atlas (`atlas WIDTH ROWS TRIANGLES`), every row's owners and others run-length encoded (`owners Y VALUE COUNT ...`, `others Y ...`; unclaimed is `int.MaxValue`, no other `-1`) and the row flags (`rows`), in that file's own format | `BakeChartsTests` |
 
 Not committed: the clamp sweep for #16 (every kind at its default size
 times 1e-3 and 1e3, and at 3, 16 and 256 sides; 1.7 MB) is written by the
@@ -55,4 +56,8 @@ the zipline floors, NavAreaVolumeTests' four volumes on its 20 m room and
 the tile cache's obstacles on its corridor level, the pillared room whole,
 the ring of 48 blocks, the asset level, the corridor level, and the
 benchmark level at 40 and 80 m with 0.2 and 0.3 m cells), read by the
-nightly tests of `HeightfieldTests` and `CompactHeightfieldTests`.
+nightly tests of `HeightfieldTests` and `CompactHeightfieldTests`; and
+the bake's texel layout at 1024² for the icosphere and the hard box, and the
+band of 256 × 128 (`baking/band.txt`, 27 MB) at 256² and 1024²
+(`baking/`, 34 MB in all), read by `BakeChartsTests`' nightly test and
+`benches/BakeChartsBench.sb`.

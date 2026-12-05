@@ -1,0 +1,551 @@
+module BakeChartsTests
+
+// BakeCharts (#29). Vixen tests it only through MapBaker.Bake (ported in
+// #31: the sliver, the triangle with no area, the gutter, the tangents);
+// these are the issue's own.
+//
+// The raster is held to a brute force that is Vixen's loop as it was — over
+// triangles, each claiming the texels of its box that it overlaps with a
+// minimum and a maximum — on soups whose charts overlap everywhere, at
+// every thread count. And to Vixen's own owners, others and row flags, to
+// the bit, on the targets of #53's benchmark meshes (tools/oracle/
+// Baking.cs): the icosphere and the hard box at 256² (and the box at
+// 256 × 128) on a pull request; those at 1024² and the band at both
+// sizes nightly, from the uncommitted sweep.
+
+import Geometry
+import Geometry.Baking
+import Geometry.Testing
+import Sable.Concurrency
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+// A seeded xorshift stream.
+struct Stream {
+    var state: U64
+
+    init(seed: Int) {
+        state = U64.truncating(seed) &* 0x9E37_79B9_7F4A_7C15 ^ 0xD1B5_4A32_D192_ED03
+        if state == 0 {
+            state = 1
+        }
+    }
+
+    mutating fn next() -> U64 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        return state
+    }
+
+    // A number in 0...1, in steps of 1/4096.
+    mutating fn unit() -> F32 => F32(next() % 4097) / 4096
+}
+
+// A soup of separate triangles with their own corners and random
+// coordinates in -0.1...1.1, so the charts overlap and run off the atlas.
+fn soup(_ count: Int, seed: Int) -> EditMesh {
+    var stream = Stream(seed: seed)
+    let mesh = EditMesh()
+    var coordinates: Vector2[>..] = []
+    for _ in 0..<count {
+        let first = mesh.positionCount
+        for _ in 0..<3 {
+            _ = mesh.addPosition(Vector3(stream.unit(), stream.unit(), stream.unit()))
+            let u = stream.unit() * 1.2 - 0.1
+            let v = stream.unit() * 1.2 - 0.1
+            coordinates.append(Vector2(u, v))
+        }
+
+        _ = try! mesh.addFace([first, first + 1, first + 2])
+    }
+
+    try! mesh.setTexCoords(coordinates)
+    return mesh
+}
+
+// Vixen's loop, over triangles in order: each claims the texels of its box
+// it overlaps, the owner the lowest and the other the highest.
+fn bruteClaims(_ charts: BakeCharts) -> (owners: Int[>..], others: Int[>..]) {
+    let width = charts.resolution
+    let height = charts.rows
+    var owners = Int[>..](repeating: BakeCharts.unclaimed, count: width * height)
+    var others = Int[>..](repeating: -1, count: width * height)
+    for triangle in 0..<charts.triangles.count {
+        let scaled = charts.triangles[triangle].scaled
+        let low = scaled[0].min(scaled[1].min(scaled[2]))
+        let high = scaled[0].max(scaled[1].max(scaled[2]))
+        if !(low.x.isFinite && low.y.isFinite && high.x.isFinite && high.y.isFinite) {
+            continue
+        }
+
+        if high.x < 0 || high.y < 0 || low.x > F32(width) || low.y > F32(height) {
+            continue
+        }
+
+        let x0 = (Int(low.x.floor()) - 1).clamped(to: 0...(width - 1))
+        let y0 = (Int(low.y.floor()) - 1).clamped(to: 0...(height - 1))
+        let x1 = (Int(high.x.ceiling()) + 1).clamped(to: 0...(width - 1))
+        let y1 = (Int(high.y.ceiling()) + 1).clamped(to: 0...(height - 1))
+        for y in y0...y1 {
+            for x in x0...x1 {
+                if AtlasRaster.overlaps(scaled[0], scaled[1], scaled[2], Vector2(F32(x), F32(y)), Vector2(F32(x + 1), F32(y + 1))) {
+                    let index = y * width + x
+                    owners[index] = owners[index].min(triangle)
+                    others[index] = others[index].max(triangle)
+                }
+            }
+        }
+    }
+
+    return (owners: owners, others: others)
+}
+
+fn claims(_ charts: BakeCharts) -> (owners: Int[>..], others: Int[>..]) {
+    var owners: Int[>..] = []
+    var others: Int[>..] = []
+    for index in 0..<charts.resolution * charts.rows {
+        let claim = charts.claim(index)
+        owners.append(claim.owner)
+        others.append(claim.other)
+    }
+
+    return (owners: owners, others: others)
+}
+
+fn rowFlags(_ charts: BakeCharts) -> Bool[>..] {
+    var flags: Bool[>..] = []
+    for row in 0..<charts.rows {
+        flags.append(!charts.rowIsEmpty(row))
+    }
+
+    return flags
+}
+
+@test(arguments: [(1, 32, 32), (2, 64, 48), (3, 17, 61), (4, 128, 128)])
+fn theRasterIsVixensLoopOverTriangles(_ seed: Int, _ resolution: Int, _ rows: Int) {
+    let mesh = soup(60, seed: seed)
+    let charts = BakeCharts.build(mesh, resolution: resolution, rows: rows, degree: 1)
+    let expected = bruteClaims(charts)
+    let actual = claims(charts)
+    expect(actual.owners == expected.owners)
+    expect(actual.others == expected.others)
+    var flags: Bool[>..] = []
+    for row in 0..<rows {
+        var claimed = false
+        for x in 0..<resolution {
+            claimed = claimed || expected.owners[row * resolution + x] != BakeCharts.unclaimed
+        }
+
+        flags.append(claimed)
+    }
+
+    expect(rowFlags(charts) == flags)
+}
+
+@test(arguments: [0, 2, 3, 8])
+fn aBuildIsTheSameAtEveryThreadCount(_ degree: Int) {
+    let mesh = soup(400, seed: 11)
+    let serial = BakeCharts.build(mesh, resolution: 96, rows: 80, degree: 1)
+    let parallel = BakeCharts.build(mesh, resolution: 96, rows: 80, degree: degree)
+    let one = claims(serial)
+    let other = claims(parallel)
+    expect(one.owners == other.owners && one.others == other.others)
+    expect(rowFlags(serial) == rowFlags(parallel))
+    expect(serial.triangles.toArray() == parallel.triangles.toArray())
+}
+
+@test
+fn ownerAndOtherAreTheLowestAndTheHighest() {
+    // Three triangles stacked over one texel: 0 owns it, 2 is its other.
+    let mesh = EditMesh()
+    var coordinates: Vector2[>..] = []
+    for _ in 0..<3 {
+        let first = mesh.positionCount
+        _ = mesh.addPosition(Vector3(0, 0, 0))
+        _ = mesh.addPosition(Vector3(1, 0, 0))
+        _ = mesh.addPosition(Vector3(0, 1, 0))
+        _ = try! mesh.addFace([first, first + 1, first + 2])
+        coordinates.append(contentsOf: [Vector2(0.1, 0.1), Vector2(0.4, 0.1), Vector2(0.1, 0.4)])
+    }
+
+    try! mesh.setTexCoords(coordinates)
+    let charts = BakeCharts.build(mesh, resolution: 4, rows: 4)
+    expect(charts.claim(0).owner == 0 && charts.claim(0).other == 2)
+    expect(charts.owner(0)! == charts.triangles[0])
+    expect(charts.other(0)! == charts.triangles[2])
+    expect(charts.owner(15) == none && charts.other(15) == none)
+    expect(charts.claim(15).owner == BakeCharts.unclaimed && charts.claim(15).other == -1)
+    expect(charts.rowsWithContent() == 2 && charts.rowIsEmpty(3) && !charts.rowIsEmpty(1))
+    var coverage = Bool[>..](repeating: true, count: 16)
+    expect(charts.claimCoverage(&coverage) == 4)
+    expect(coverage == [true, true, false, false, true, true, false, false, false, false, false, false, false, false, false, false])
+}
+
+@test
+fn aTriangleOffTheAtlasOrNotFiniteClaimsNothing() {
+    let mesh = EditMesh()
+    for _ in 0..<4 {
+        let first = mesh.positionCount
+        _ = mesh.addPosition(Vector3(0, 0, 0))
+        _ = mesh.addPosition(Vector3(1, 0, 0))
+        _ = mesh.addPosition(Vector3(0, 1, 0))
+        _ = try! mesh.addFace([first, first + 1, first + 2])
+    }
+
+    let nan = F32.nan
+    let infinity = F32.infinity
+    try! mesh.setTexCoords([
+        Vector2(1.5, 0.2), Vector2(1.9, 0.2), Vector2(1.5, 0.6),
+        Vector2(0.2, -0.9), Vector2(0.6, -0.9), Vector2(0.2, -0.5),
+        Vector2(nan, 0.2), Vector2(0.6, 0.2), Vector2(0.2, 0.6),
+        Vector2(0.2, 0.2), Vector2(infinity, 0.2), Vector2(0.2, 0.6),
+    ])
+    let charts = BakeCharts.build(mesh, resolution: 8, rows: 8)
+    expect(charts.rowsWithContent() == 0)
+    var coverage = Bool[>..](repeating: true, count: 64)
+    expect(charts.claimCoverage(&coverage) == 0)
+}
+
+@test
+fn aTriangleFarOffTheAtlasStillClaimsWhatItCovers() {
+    // A corner 2^40 texels away: Vixen's conversion wrapped its box; here it
+    // is clamped, and the triangle covers the atlas's left column.
+    let mesh = EditMesh()
+    _ = mesh.addPosition(Vector3(0, 0, 0))
+    _ = mesh.addPosition(Vector3(1, 0, 0))
+    _ = mesh.addPosition(Vector3(0, 1, 0))
+    _ = try! mesh.addFace([0, 1, 2])
+    try! mesh.setTexCoords([Vector2(-1e9, -0.5), Vector2(0.1, -0.5), Vector2(0.1, 1.5)])
+    let charts = BakeCharts.build(mesh, resolution: 4, rows: 4)
+    expect(claims(charts).owners == bruteClaims(charts).owners)
+    expect(charts.claim(0).owner == 0 && charts.claim(12).owner == 0)
+}
+
+@test
+fn anEmptyTargetOrAtlasClaimsNothing() {
+    let empty = BakeCharts.build(EditMesh(), resolution: 4, rows: 2)
+    expect(empty.triangles.isEmpty && empty.rowsWithContent() == 0)
+    let mesh = soup(3, seed: 5)
+    let nothing = BakeCharts.build(mesh, resolution: 0, rows: 0)
+    expect(nothing.triangles.count == 3 && nothing.rowsWithContent() == 0)
+}
+
+@test
+fn aCancelledBuildClaimsNothing() {
+    let source = CancellationTokenSource()
+    source.cancel()
+    let charts = BakeCharts.build(soup(20, seed: 3), resolution: 16, rows: 16, cancel: source.token)
+    expect(charts.triangles.count == 20 && charts.rowsWithContent() == 0)
+}
+
+// A quad, a pentagon and a triangle, sharing positions, with normals and
+// coordinates per corner.
+fn fans() -> EditMesh {
+    let mesh = EditMesh()
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 1, 0), Vector3(0, 1, 0), Vector3(2, 0, 0), Vector3(2, 1, 0.5), Vector3(1.5, 1.5, 0.25), Vector3(0.5, 2, 0)]
+    for point in points {
+        _ = mesh.addPosition(point)
+    }
+
+    _ = try! mesh.addFace([0, 1, 2, 3])
+    _ = try! mesh.addFace([1, 4, 5, 6, 2])
+    _ = try! mesh.addFace([3, 2, 7])
+    var coordinates: Vector2[>..] = []
+    for face in 0..<mesh.faceCount {
+        for position in mesh.corners(of: face) {
+            let p = points[position]
+            coordinates.append(Vector2(p.x * 0.4 + 0.05, p.y * 0.4 + 0.05))
+        }
+    }
+
+    try! mesh.setTexCoords(coordinates)
+    return mesh
+}
+
+@test
+fn facesAreFannedFromTheirFirstCornerWithTheirTangents() {
+    let mesh = fans()
+    let charts = BakeCharts.build(mesh, resolution: 16, rows: 8)
+    expect(charts.triangles.count == 2 + 3 + 1)
+
+    // The fans, in face order.
+    let expected = [0, 1, 2, 0, 2, 3, 1, 4, 5, 1, 5, 6, 1, 6, 2, 3, 2, 7]
+    var positions: Vector3[>..] = []
+    var normals: Vector3[>..] = []
+    var coordinates: Vector2[>..] = []
+    let shading = BakeCharts.geometric(mesh)
+    for triangle in 0..<6 {
+        let corners = [expected[triangle * 3], expected[triangle * 3 + 1], expected[triangle * 3 + 2]]
+        let chart = charts.triangles[triangle]
+        for at in 0..<3 {
+            expect(chart.points[at] == mesh.positions[corners[at]])
+        }
+
+        // Where the corners' coordinates are, in texels.
+        let face = triangle < 2 ? 0 : triangle < 5 ? 1 : 2
+        let start = mesh.faces[face].start
+        let fan = triangle < 2 ? triangle : triangle < 5 ? triangle - 2 : 0
+        let slots = [start, start + fan + 1, start + fan + 2]
+        for at in 0..<3 {
+            expect(chart.scaled[at] == mesh.texCoords[slots[at]] * Vector2(16, 8))
+            expect(chart.shading[at] == shading[slots[at]])
+            positions.append(mesh.positions[corners[at]])
+            normals.append(shading[slots[at]])
+            coordinates.append(mesh.texCoords[slots[at]])
+        }
+
+        expect(chart.normal == ScaleSafe.unit((chart.points[1] - chart.points[0]).cross(chart.points[2] - chart.points[0])))
+        expect(chart.part == -1 && chart.island == -1 && chart.cage == none)
+    }
+
+    // One MikkTSpace run over the whole fan soup.
+    let tangents = try! MikkTSpace.generate(positions, normals, coordinates)
+    for triangle in 0..<charts.triangles.count {
+        for at in 0..<3 {
+            expect(charts.triangles[triangle].tangents[at] == tangents[triangle * 3 + at])
+        }
+    }
+}
+
+@test
+fn theTargetsOwnNormalsShadeWhenItHasOnePerCorner() {
+    let mesh = fans()
+    var normals: Vector3[>..] = []
+    for corner in 0..<mesh.cornerCount {
+        normals.append(Vector3(0, F32(corner) * 0.1, 1).normalized())
+    }
+
+    try! mesh.setNormals(normals)
+    let charts = BakeCharts.build(mesh, resolution: 16, rows: 8)
+    expect(charts.triangles[1].shading[2] == normals[3])
+    expect(charts.triangles[3].shading[1] == normals[6])
+}
+
+@test
+fn islandsPartsAndTheCageAreCarried() {
+    let mesh = fans()
+    let cage = EditMesh(copying: mesh)
+    for position in 0..<cage.positionCount {
+        cage.movePosition(position, to: cage.positions[position] + Vector3(0, 0, 0.5))
+    }
+
+    let parts = [7, 8, 9]
+    let charts = BakeCharts.build(mesh, resolution: 16, rows: 8, maps: .Borders, cage: cage, parts: parts)
+    let islands = UvIslands.of(mesh)
+    for triangle in 0..<charts.triangles.count {
+        let face = triangle < 2 ? 0 : triangle < 5 ? 1 : 2
+        let chart = charts.triangles[triangle]
+        expect(chart.part == parts[face] && chart.island == islands[face])
+        for at in 0..<3 {
+            expect(chart.cage![at] == chart.points[at] + Vector3(0, 0, 0.5))
+        }
+    }
+
+    // Without islands asked for, none are found.
+    let plain = BakeCharts.build(mesh, resolution: 16, rows: 8, maps: [.AmbientOcclusion, .Id])
+    expect(plain.triangles.allSatisfy { $0.island == -1 })
+}
+
+// ---- Averaged ----
+
+@test
+fn aSmoothVertexKeepsItsNormalBitForBit() {
+    // Two faces meeting at points whose corners agree to within rounding:
+    // each corner keeps the very bits it had.
+    let mesh = EditMesh()
+    _ = mesh.addPosition(Vector3(0, 0, 0))
+    _ = mesh.addPosition(Vector3(1, 0, 0))
+    _ = mesh.addPosition(Vector3(0, 1, 0))
+    _ = mesh.addPosition(Vector3(1, 1, 0.1))
+    _ = try! mesh.addFace([0, 1, 2])
+    _ = try! mesh.addFace([1, 3, 2])
+    let n = Vector3(0.1, 0.2, 0.9).normalized()
+    let m = Vector3(0.1, 0.2, 0.9 + 1e-7).normalized()
+    let shading = [n, n, n, m, m, m]
+    let averaged = BakeCharts.averaged(mesh, shading)
+    for corner in 0..<6 {
+        expect(averaged[corner].x.bits == shading[corner].x.bits && averaged[corner].y.bits == shading[corner].y.bits && averaged[corner].z.bits == shading[corner].z.bits)
+    }
+}
+
+@test
+fn aSplitVertexIsAveraged() {
+    // Two faces of a hard edge, on positions of their own at the same
+    // points: averaged across by coordinates, not by index.
+    let mesh = EditMesh()
+    _ = mesh.addPosition(Vector3(0, 0, 0))
+    _ = mesh.addPosition(Vector3(1, 0, 0))
+    _ = mesh.addPosition(Vector3(0, 1, 0))
+    _ = mesh.addPosition(Vector3(0, 0, 0))
+    _ = mesh.addPosition(Vector3(1, 0, 0))
+    _ = mesh.addPosition(Vector3(0, 0, -1))
+    _ = try! mesh.addFace([0, 1, 2])
+    _ = try! mesh.addFace([3, 5, 4])
+    let up = Vector3.unitZ
+    let side = Vector3.unitY * -1
+    let averaged = BakeCharts.averaged(mesh, [up, up, up, side, side, side])
+    let half = ScaleSafe.unit(up + side)
+    expect(averaged[0] == half && averaged[1] == half && averaged[3] == half && averaged[5] == half)
+    expect(averaged[2] == up && averaged[4] == side)
+}
+
+@test
+fn aSumOfNoLengthKeepsEachCornersOwn() {
+    let mesh = EditMesh()
+    _ = mesh.addPosition(Vector3(0, 0, 0))
+    _ = mesh.addPosition(Vector3(1, 0, 0))
+    _ = mesh.addPosition(Vector3(0, 1, 0))
+    _ = try! mesh.addFace([0, 1, 2])
+    _ = try! mesh.addFace([0, 2, 1])
+    let up = Vector3.unitZ
+    let down = Vector3.unitZ * -1
+    let averaged = BakeCharts.averaged(mesh, [up, up, up, down, down, down])
+    expect(averaged.toArray() == [up, up, up, down, down, down])
+}
+
+@test
+fn negativeZeroIsThePointZeroIs() {
+    // −0 and +0 are one point, as in .NET's dictionary; and a NaN point is
+    // one point with every NaN point of the same other coordinates.
+    let negative = F32(-0.0)
+    expect(negative.bits != F32(0).bits && negative == 0)
+    let mesh = EditMesh()
+    _ = mesh.addPosition(Vector3(0, 0, 0))
+    _ = mesh.addPosition(Vector3(1, 0, 0))
+    _ = mesh.addPosition(Vector3(0, 1, 0))
+    _ = mesh.addPosition(Vector3(negative, negative, negative))
+    _ = mesh.addPosition(Vector3(F32.nan, 2, 0))
+    _ = mesh.addPosition(Vector3(F32.nan, 2, 0))
+    _ = try! mesh.addFace([0, 1, 2])
+    _ = try! mesh.addFace([3, 4, 1])
+    _ = try! mesh.addFace([5, 2, 1])
+    let up = Vector3.unitZ
+    let side = Vector3.unitX
+    let averaged = BakeCharts.averaged(mesh, [up, up, up, side, side, side, up, up, up])
+    let half = ScaleSafe.unit(up + side)
+    expect(averaged[0] == half && averaged[3] == half)
+    // The two NaN points are one, so their corners are averaged.
+    expect(averaged[4] == half && averaged[6] == half)
+    var points: [Vector3: Int] = [:]
+    points[Vector3(0, 0, 0)] = 1
+    expect(points[Vector3(negative, negative, negative)] == 1)
+}
+
+@test
+fn aTargetWithoutNormalsIsShadedFlat() {
+    let mesh = fans()
+    let flat = BakeCharts.geometric(mesh)
+    for face in 0..<mesh.faceCount {
+        let entry = mesh.faces[face]
+        for at in 0..<entry.count {
+            expect(flat[entry.start + at] == ScaleSafe.unit(mesh.normal(face)))
+        }
+    }
+
+    // A face with no area has no normal.
+    let sliver = EditMesh()
+    _ = sliver.addPosition(Vector3(0, 0, 0))
+    _ = sliver.addPosition(Vector3(1, 0, 0))
+    _ = sliver.addPosition(Vector3(2, 0, 0))
+    _ = try! sliver.addFace([0, 1, 2])
+    expect(BakeCharts.geometric(sliver).toArray() == [Vector3.zero, Vector3.zero, Vector3.zero])
+}
+
+// ---- Vixen's own claims ----
+
+// What Vixen's BakeCharts.Build claimed, as tools/oracle/Baking.cs writes
+// it: per row, the owners and the others run-length encoded, then the
+// row flags.
+struct VixenClaims {
+    var width: Int = 0
+    var rows: Int = 0
+    var triangles: Int = 0
+    var owners: Int[>..] = []
+    var others: Int[>..] = []
+    var flags: Bool[>..] = []
+}
+
+fn readClaims(_ path: String) throws -> VixenClaims {
+    var claims = VixenClaims()
+    for line in (try File.read(path)).lines() {
+        if line.isEmpty || line.hasPrefix("#") {
+            continue
+        }
+
+        let fields = line.split(separator: ' ')
+        var values: Int[>..] = []
+        for field in fields[1..<fields.count] {
+            values.append(try Int.parse(field))
+        }
+
+        if fields[0] == "atlas" {
+            claims.width = values[0]
+            claims.rows = values[1]
+            claims.triangles = values[2]
+        } else if fields[0] == "owners" || fields[0] == "others" {
+            var expanded: Int[>..] = []
+            var at = 1
+            while at + 1 < values.count {
+                for _ in 0..<values[at + 1] {
+                    expanded.append(values[at])
+                }
+
+                at += 2
+            }
+
+            require(expanded.count == claims.width, "row \(values[0]) of \(path) has \(expanded.count) texels")
+            if fields[0] == "owners" {
+                claims.owners.append(contentsOf: expanded)
+            } else {
+                claims.others.append(contentsOf: expanded)
+            }
+        } else if fields[0] == "rows" {
+            for value in values {
+                claims.flags.append(value == 1)
+            }
+        }
+    }
+
+    return claims
+}
+
+// Builds the target's charts at the atlas Vixen's file was made at, on
+// every worker and on one, and holds the owners, the others, the coverage
+// and the row flags to Vixen's, exactly.
+fn claimsAsVixenDid(_ meshPath: String, _ claimsPath: String) throws {
+    try skip(if: !File.exists(meshPath) || !File.exists(claimsPath), "\(meshPath) or \(claimsPath) is not there: run tools/oracle/export.sh")
+    let mesh = (try OracleData.read(meshPath)).mesh(named: "target")!.editMesh()
+    let vixen = try readClaims(claimsPath)
+    require(vixen.owners.count == vixen.width * vixen.rows && vixen.others.count == vixen.owners.count)
+    for degree in [0, 1] {
+        let charts = BakeCharts.build(mesh, resolution: vixen.width, rows: vixen.rows, degree: degree)
+        expect(charts.triangles.count == vixen.triangles)
+        let ours = claims(charts)
+        var owners = 0
+        var others = 0
+        var claimed = 0
+        for index in 0..<ours.owners.count {
+            owners += ours.owners[index] == vixen.owners[index] ? 0 : 1
+            others += ours.others[index] == vixen.others[index] ? 0 : 1
+            claimed += vixen.owners[index] == BakeCharts.unclaimed ? 0 : 1
+        }
+
+        expect(owners == 0 && others == 0, "\(claimsPath) at degree \(degree): \(owners) owners and \(others) others differ")
+        expect(rowFlags(charts) == vixen.flags)
+        var coverage = Bool[>..](repeating: false, count: ours.owners.count)
+        expect(charts.claimCoverage(&coverage) == claimed)
+    }
+}
+
+@test(arguments: [("sphere", "256x256"), ("hard-box", "256x256"), ("hard-box", "256x128")])
+fn ownersAndOthersAreVixens(_ target: String, _ atlas: String) throws {
+    try claimsAsVixenDid("tests/data/baking/\(target).txt", "tests/data/baking/\(target)-\(atlas).txt")
+}
+
+// The 1024² atlases and the band are in the uncommitted sweep.
+@test(tags: ["nightly"], arguments: [("tests/data/baking/sphere", "sphere-1024x1024"), ("tests/data/baking/hard-box", "hard-box-1024x1024"), ("tools/oracle/data/baking/band", "band-256x256"), ("tools/oracle/data/baking/band", "band-1024x1024")])
+fn ownersAndOthersAreVixensAtFullSize(_ target: String, _ atlas: String) throws {
+    try claimsAsVixenDid("\(target).txt", "tools/oracle/data/baking/\(atlas).txt")
+}
