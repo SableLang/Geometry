@@ -27,10 +27,13 @@ Two runs write the same bytes. The format is `Geometry.Testing`'s
 | `clusters/{name}.txt` | `Topology.BuildTriangleGraph` and `GraphPartitioner.Partition` into 2, 3, 5, 7, 8, 13, 16 and 40 parts (#55, `tools/oracle/Clusters.cs`' own format): of the 8- and 16-cell grids, the spheres of 2 and 3 subdivisions, the 2-subdivision sphere as a soup and a fold with a fin and doubly shared pairs (positions, corners, weld, graph, partitions); and, graphs `FromPairs` built, of the 16, 20 and 24 lattices, two disjoint squares, a path of 5, 6 nodes with no edges and the 3-subdivision sphere's 40 clusters weighted by shared edges (graph, partitions) | `GraphPartitionerTests` |
 | `test-shapes/{name}.txt` | `TestShapes.Tube()`, `Grid()` and `Box()` of Vixen's tests | `TestShapesTests`, `ComparisonsTests` |
 | `topology/{name}.txt` | Every `MeshTopology` walk from every seed (#15, `tools/oracle/TopologyWalks.cs`) of every shape as built and as welded, the three `TestShapes` and the welded Awkward soup of seed 7: loops, rings and boundary loops from every edge, coplanar regions and shells from every face (a shell as its length and FNV-1a hash), and every group | `MeshTopologyTests` |
+| `operations/{name}.txt`, `operations/{name}-meshes.txt` | The modelling verbs (#17, `tools/oracle/Operations.cs`) on the three `TestShapes` and every shape but the four large ones: extrude, inset, bevel, loop cut, subdivide, bridge, fill and flip, twenty-one cases each: the manifest of cases and what each verb gave (`case`, `made`, `unresolved`), and the meshes, the input with face 0 deleted (`holed`) and each result, without triangles | `MeshOperationsTests` |
 
 Not committed: the clamp sweep for #16 (every kind at its default size
 times 1e-3 and 1e3, and at 3, 16 and 256 sides; 1.7 MB) is written by the
 same command to `tools/oracle/data/shapes/`, which is git-ignored; so are
 the other nine hundred boolean pairs (`boolean/pairs-1.txt` to `pairs-9.txt`)
 and the two 256-sided cylinders' union, difference and intersection
-(`boolean/deep.txt`), read by `MeshBooleanTests`' nightly tests.
+(`boolean/deep.txt`), read by `MeshBooleanTests`' nightly tests; and the
+sphere, capsule, torus and pipe's `operations/` files (1.1 MB), read by
+`MeshOperationsTests`' nightly test.

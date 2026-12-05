@@ -1,0 +1,141 @@
+module Geometry
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// The loop cut: a ring of quads cut across, once or more.
+///
+/// Ported from Vixen's `LoopCut` (`MeshOperations.cs:362–429`) and its
+/// helpers `Split` and `Ordered` (:1712–1774). Two changes from Vixen
+/// (#17): the quads a cut makes keep the smoothing group of the quad they
+/// were cut from, where Vixen dropped it; and a face the ring ends at — a
+/// triangle, an n-gon, the cap of a cylinder — takes the cut's new
+/// positions on its edge as corners, where Vixen left them in the middle of
+/// its edge, a T-junction.
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// for x in 0...2 {
+///     _ = mesh.addPosition(Vector3(F32(x), 0, 0))
+///     _ = mesh.addPosition(Vector3(F32(x), 0, 1))
+/// }
+/// _ = try! mesh.addFace([0, 1, 3, 2])
+/// _ = try! mesh.addFace([2, 3, 5, 4])
+/// // Across both quads, through the middle of the three edges 0–1, 2–3, 4–5.
+/// let made = MeshOperations.loopCut(mesh, edge: mesh.edge(between: 2, 3))
+/// assert(made.count == 4 && mesh.faceCount == 4 && mesh.positionCount == 9)
+/// assert(mesh.positions[6] == Vector3(1, 0, 0.5))
+/// ```
+extension MeshOperations {
+    /// Cuts across the ring of quads an edge is part of
+    /// (`MeshTopology.edgeRing`), `cuts` times (fewer is one), and gives the
+    /// quads the cut made.
+    ///
+    /// Each edge the ring crosses gets `cuts` new positions: one cut at
+    /// `slide` of the way along it (clamped to 0...1; NaN is the middle),
+    /// more evenly spaced, `slide` ignored. The slide is measured from the
+    /// edge's **lower** position index, not along the ring: where the ring
+    /// runs from a higher index to a lower, 0.25 is a quarter from the far
+    /// end. Each quad with exactly two of the ring's edges becomes
+    /// `cuts + 1` quads, in its group and smoothing group; a face with one,
+    /// or with three or more, takes the new positions on those edges as
+    /// corners, so no edge is left split on one side and whole on the other.
+    ///
+    /// The ring stops at a face that is not a quad, so a cut through a strip
+    /// with a triangle in it stops there. An edge that is not one cuts
+    /// nothing and gives nothing. The per-corner layers are discarded, as by
+    /// every verb that rebuilds.
+    public static fn loopCut(_ mesh: EditMesh, edge: Int, cuts: Int = 1, slide: F32 = 0.5) -> Int[] {
+        let count = cuts < 1 ? 1 : cuts
+        let along = slide.isNaN ? 0.5 : slide < 0 ? 0 : slide > 1 ? 1 : slide
+        var ring: Int[>..<] = []
+        MeshTopology.edgeRing(mesh, edge: edge, into: &ring)
+        if ring.isEmpty {
+            return []
+        }
+
+        // The cuts along each crossed edge, made one after another from its
+        // 'a' end, so that the faces either side agree which is which.
+        var first: [Int: Int] = [:]
+        var crossing = Set<Int>()
+        for crossed in ring {
+            let ends = mesh.edges[crossed]
+            first[crossed] = mesh.positionCount
+            _ = crossing.insert(crossed)
+            for cut in 0..<count {
+                let at = count == 1 ? along : F32(cut + 1) / F32(count + 1)
+                _ = mesh.addPosition(mesh.positions[ends.a].lerp(to: mesh.positions[ends.b], by: at))
+            }
+        }
+
+        var table: MeshLoop[>..] = []
+        var made: Int[>..] = []
+        for face in 0..<mesh.faceCount {
+            let record = mesh.faces[face]
+            let loop = mesh.corners(of: face)
+            guard loop.count == 4, let (low, high) = MeshOperations.split(mesh, loop, crossing) else {
+                table.append(MeshLoop(MeshOperations.stitchedCuts(mesh, loop, first, crossing, count), group: record.group, smooth: record.smoothing))
+                continue
+            }
+
+            // The quad becomes cuts + 1, walked from the first crossed edge
+            // to the second.
+            var previousLow = low.from
+            var previousHigh = high.to
+            for cut in 0..<count {
+                let atLow = first[low.edge]! + MeshOperations.ordered(mesh, low.edge, low.from, cut, count)
+                let atHigh = first[high.edge]! + MeshOperations.ordered(mesh, high.edge, high.to, cut, count)
+                made.append(table.count)
+                table.append(MeshLoop([previousLow, atLow, atHigh, previousHigh], group: record.group, smooth: record.smoothing))
+                previousLow = atLow
+                previousHigh = atHigh
+            }
+
+            made.append(table.count)
+            table.append(MeshLoop([previousLow, low.to, high.from, previousHigh], group: record.group, smooth: record.smoothing))
+        }
+
+        let placed = MeshOperations.replace(mesh, table)
+        return MeshOperations.placed(made, placed)
+    }
+
+    // The two edges of a quad the ring crosses, each as the quad walks it;
+    // 'none' unless there are exactly two (one is the ring's end, three a
+    // quad it entered twice, and neither cuts into quads).
+    private static fn split(_ mesh: EditMesh, _ loop: Int[:], _ ring: Set<Int>) -> ((edge: Int, from: Int, to: Int), (edge: Int, from: Int, to: Int))? {
+        var found: (edge: Int, from: Int, to: Int)[>..] = []
+        for corner in 0..<loop.count {
+            let from = loop[corner]
+            let to = loop[(corner + 1) % loop.count]
+            let edge = mesh.edge(between: from, to)
+            if edge >= 0 && ring.contains(edge) {
+                found.append((edge: edge, from: from, to: to))
+            }
+        }
+
+        return found.count == 2 ? (found[0], found[1]) : none
+    }
+
+    // Which of an edge's cuts is the 'cut'-th from the end 'from': the cuts
+    // were made from the edge's 'a' end, so a face walking it from 'b'
+    // counts them backwards, or the two sides of the cut cross in an X.
+    private static fn ordered(_ mesh: EditMesh, _ edge: Int, _ from: Int, _ cut: Int, _ count: Int) -> Int => mesh.edges[edge].a == from ? cut : count - 1 - cut
+
+    // A face's loop with the cuts on any of its crossed edges put in as
+    // corners, in the order the face walks the edge.
+    private static fn stitchedCuts(_ mesh: EditMesh, _ loop: Int[:], _ first: [Int: Int], _ crossing: Set<Int>, _ count: Int) -> Int[] {
+        var stitched: Int[>..] = []
+        for corner in 0..<loop.count {
+            let from = loop[corner]
+            stitched.append(from)
+            let edge = mesh.edge(between: from, loop[(corner + 1) % loop.count])
+            if edge >= 0 && crossing.contains(edge) {
+                for cut in 0..<count {
+                    stitched.append(first[edge]! + MeshOperations.ordered(mesh, edge, from, cut, count))
+                }
+            }
+        }
+
+        return stitched as Int[]
+    }
+}

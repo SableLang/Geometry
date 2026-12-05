@@ -1,0 +1,304 @@
+module Geometry
+
+import Sable.Math.Geometry
+
+/// The bevel: each chosen edge replaced by a strip of faces, cutting the
+/// corner off.
+///
+/// Ported from Vixen's `Bevel` (`MeshOperations.cs:256–360`) and its
+/// helpers `Pull`, `Back` and `Blend` (:1800–1859), with three of Vixen's
+/// defects fixed (#17): the rows of a strip of more than one segment are
+/// made once and shared, where Vixen made each interior row twice and the
+/// strip's faces shared no edge; the ends of a bevelled edge are closed,
+/// where Vixen left a hole at each; and the strip is wound as the faces
+/// beside it are, where Vixen wound it by which of the two faces came first.
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// for corner in 0..<8 {
+///     _ = mesh.addPosition(Vector3(F32(corner & 1), F32((corner >> 1) & 1), F32((corner >> 2) & 1)))
+/// }
+/// for loop in [[1, 3, 7, 5], [0, 4, 6, 2], [2, 6, 7, 3], [0, 1, 5, 4], [4, 5, 7, 6], [0, 2, 3, 1]] {
+///     _ = try! mesh.addFace(loop, group: mesh.faceCount)
+/// }
+/// let (faces, unresolved) = MeshOperations.bevel(mesh, edges: [0], width: 0.25, segments: 2)
+/// assert(faces.count == 2 && unresolved == 0 && mesh.faceCount == 8)
+/// assert(mesh.validate().isClosed && mesh.validate().isConsistent)
+/// ```
+extension MeshOperations {
+    /// Bevels edges, each on its own, `segments` faces across (one is a
+    /// chamfer; fewer is one), and gives the faces it made — each edge's
+    /// strip, in edge order, and then the faces that close the ends of
+    /// edges whose ends meet more than three faces — with the number of
+    /// edges and corners it could not resolve.
+    ///
+    /// The edges are taken once each, ascending; one that is not an edge of
+    /// the mesh is skipped. An edge without exactly two faces cannot be
+    /// bevelled ("cut the corner between these two faces" means nothing
+    /// there) and counts as unresolved. Each of its two faces is pulled back
+    /// from it: each end moves along the face's **other** edge at that
+    /// corner by `width`, at most 0.45 of that edge's length, so a bevel too
+    /// wide narrows rather than turns the face inside out. The strip between
+    /// the two pulled pairs is `segments` quads, blended evenly, wound as the
+    /// faces beside it are, in a group of their own (after the highest, one
+    /// more per edge), smoothing zero.
+    ///
+    /// The end of a bevelled edge is closed: where three faces meet there
+    /// (a box's corner) the third face takes the end of the strip in place
+    /// of the corner it lost; where more meet, the two faces across the
+    /// pulled faces' other edges each take their pulled corner, and a face
+    /// (in the strip's group) fills the end. An end on the mesh's boundary is
+    /// left open. A corner where two chosen edges meet is the miniature
+    /// research problem the bevel does not solve: it is counted as
+    /// unresolved, once for each such position, and left as the independent
+    /// bevels make it, unpatched and not closed.
+    ///
+    /// The per-corner layers are discarded, as by every verb that rebuilds.
+    public static fn bevel(_ mesh: EditMesh, edges: Int[:], width: F32, segments: Int) -> (faces: Int[], unresolved: Int) {
+        let count = segments < 1 ? 1 : segments
+        var unresolved = 0
+        var sorted = edges.toArray()
+        sorted.sort()
+        var chosen: Int[>..] = []
+        for at in 0..<sorted.count {
+            let edge = sorted[at]
+            if (at > 0 && sorted[at - 1] == edge) || edge < 0 || edge >= mesh.edges.count {
+                continue
+            }
+
+            if mesh.faces(of: edge).count != 2 {
+                unresolved += 1
+                continue
+            }
+
+            chosen.append(edge)
+        }
+
+        if chosen.isEmpty {
+            return (faces: [], unresolved: unresolved)
+        }
+
+        // Every position two chosen edges meet at is a corner this bevel
+        // cannot patch, counted before anything is built.
+        var touched: [Int: Int] = [:]
+        for edge in chosen {
+            for end in [mesh.edges[edge].a, mesh.edges[edge].b] {
+                let times = (touched[end] ?? 0) + 1
+                touched[end] = times
+                if times == 2 {
+                    unresolved += 1
+                }
+            }
+        }
+
+        var table = MeshOperations.table(mesh)
+        var made: Int[>..] = []
+        var closing: MeshLoop[>..] = []
+        var group = MeshOperations.highest(mesh) + 1
+        for edge in chosen {
+            let a = mesh.edges[edge].a
+            let b = mesh.edges[edge].b
+            let one = mesh.faces(of: edge)[0]
+            let two = mesh.faces(of: edge)[1]
+            let first = MeshOperations.pull(mesh, &table, one, a, b, width)
+            let second = MeshOperations.pull(mesh, &table, two, a, b, width)
+
+            // Each row once, shared by the quads either side of it.
+            var rowsA: Int[>..] = [first.a]
+            var rowsB: Int[>..] = [first.b]
+            for step in 1..<count {
+                rowsA.append(MeshOperations.blend(mesh, first.a, second.a, F32(step) / F32(count)))
+            }
+
+            for step in 1..<count {
+                rowsB.append(MeshOperations.blend(mesh, first.b, second.b, F32(step) / F32(count)))
+            }
+
+            rowsA.append(second.a)
+            rowsB.append(second.b)
+
+            // The first face walks its pulled pair as it walked a to b; the
+            // strip walks that edge the other way.
+            let flipped = MeshOperations.walks(mesh.corners(of: one), a, b)
+            for step in 0..<count {
+                made.append(table.count)
+                if flipped {
+                    table.append(MeshLoop([rowsA[step + 1], rowsB[step + 1], rowsB[step], rowsA[step]], group: group))
+                } else {
+                    table.append(MeshLoop([rowsA[step], rowsB[step], rowsB[step + 1], rowsA[step + 1]], group: group))
+                }
+            }
+
+            if touched[a] == 1 {
+                MeshOperations.close(mesh, &table, &closing, end: a, away: b, one, two, rowsA, group)
+            }
+
+            if touched[b] == 1 {
+                MeshOperations.close(mesh, &table, &closing, end: b, away: a, one, two, rowsB, group)
+            }
+
+            group += 1
+        }
+
+        for entry in closing {
+            made.append(table.count)
+            table.append(entry)
+        }
+
+        let placed = MeshOperations.replace(mesh, table)
+        return (faces: MeshOperations.placed(made, placed), unresolved: unresolved)
+    }
+
+    // Closes one end of a bevelled edge: 'rows' runs from the first face's
+    // pulled corner to the second's, across the strip's end.
+    private static fn close(_ mesh: EditMesh, _ table: inout MeshLoop[>..], _ closing: inout MeshLoop[>..], end: Int, away: Int, _ one: Int, _ two: Int, _ rows: Int[:], _ group: Int) {
+        let towardsOne = MeshOperations.beside(mesh.corners(of: one), end, away)
+        let towardsTwo = MeshOperations.beside(mesh.corners(of: two), end, away)
+        let acrossOne = MeshOperations.across(mesh, end, towardsOne, not: one, nor: two)
+        let acrossTwo = MeshOperations.across(mesh, end, towardsTwo, not: two, nor: one)
+        if acrossOne < 0 || acrossTwo < 0 {
+            return
+        }
+
+        var reversed = rows.toArray()
+        reversed.reverse()
+        if acrossOne == acrossTwo {
+            // Three faces at the corner: the third loses it to the strip's
+            // end, walked from the side of the first face's other edge.
+            let chain = MeshOperations.before(mesh.corners(of: acrossOne), towardsOne, end) ? rows.toArray() : reversed
+            table[acrossOne].loop = MeshOperations.spliced(table[acrossOne].loop, at: end, chain, keep: false)
+            return
+        }
+
+        // More: each face across takes its pulled corner beside the end, and
+        // a face fills the gap between them.
+        let oneFirst = MeshOperations.before(mesh.corners(of: acrossOne), towardsOne, end)
+        let firstRow: Int[] = [rows[0]]
+        let lastRow: Int[] = [rows[rows.count - 1]]
+        table[acrossOne].loop = MeshOperations.spliced(table[acrossOne].loop, at: end, firstRow, keep: true, after: !oneFirst)
+        let twoFirst = MeshOperations.before(mesh.corners(of: acrossTwo), towardsTwo, end)
+        table[acrossTwo].loop = MeshOperations.spliced(table[acrossTwo].loop, at: end, lastRow, keep: true, after: !twoFirst)
+        var gap: Int[>..] = [end]
+        gap.append(contentsOf: oneFirst ? rows.toArray() : reversed)
+        closing.append(MeshLoop(gap as Int[], group: group))
+    }
+
+    // A face's two corners on an edge, pulled back into the face by a
+    // width; the face's entry in the table takes them in their place.
+    private static fn pull(_ mesh: EditMesh, _ table: inout MeshLoop[>..], _ face: Int, _ a: Int, _ b: Int, _ width: F32) -> (a: Int, b: Int) {
+        let loop = mesh.corners(of: face)
+        let first = mesh.addPosition(MeshOperations.back(mesh, loop, a, b, width))
+        let second = mesh.addPosition(MeshOperations.back(mesh, loop, b, a, width))
+        for corner in 0..<table[face].loop.count {
+            if table[face].loop[corner] == a {
+                table[face].loop[corner] = first
+            } else if table[face].loop[corner] == b {
+                table[face].loop[corner] = second
+            }
+        }
+
+        return (a: first, b: second)
+    }
+
+    // A corner moved back into its face along its other edge there (not the
+    // one to 'away'), by 'width' but at most 0.45 of that edge; where it is,
+    // for a corner the face does not have or an edge of no length.
+    private static fn back(_ mesh: EditMesh, _ loop: Int[:], _ corner: Int, _ away: Int, _ width: F32) -> Vector3 {
+        let other = MeshOperations.beside(loop, corner, away)
+        if other < 0 {
+            return mesh.positions[corner]
+        }
+
+        let span = mesh.positions[other] - mesh.positions[corner]
+        let length = span.length
+        if length <= 0 {
+            return mesh.positions[corner]
+        }
+
+        let reach = length * 0.45
+        return mesh.positions[corner] + span / length * (width < reach ? width : reach)
+    }
+
+    // A position part of the way between two, added; either end itself at
+    // or past it.
+    private static fn blend(_ mesh: EditMesh, _ a: Int, _ b: Int, _ along: F32) -> Int {
+        if along <= 0 {
+            return a
+        }
+
+        if along >= 1 {
+            return b
+        }
+
+        return mesh.addPosition(mesh.positions[a].lerp(to: mesh.positions[b], by: along))
+    }
+
+    // The neighbour of 'corner' in a loop that is not 'away' (the previous
+    // one, unless that is 'away'), or -1 when the loop does not have it.
+    private static fn beside(_ loop: Int[:], _ corner: Int, _ away: Int) -> Int {
+        guard let at = loop.firstIndex(of: corner) else {
+            return -1
+        }
+
+        let previous = loop[(at + loop.count - 1) % loop.count]
+        return previous == away ? loop[(at + 1) % loop.count] : previous
+    }
+
+    // The one face on the edge 'a'–'b' that is neither of two, or -1 when
+    // there is no edge, no such face, or more than one.
+    private static fn across(_ mesh: EditMesh, _ a: Int, _ b: Int, not first: Int, nor second: Int) -> Int {
+        let edge = b < 0 ? -1 : mesh.edge(between: a, b)
+        if edge < 0 {
+            return -1
+        }
+
+        var found = -1
+        for face in mesh.faces(of: edge) {
+            if face != first && face != second {
+                if found >= 0 {
+                    return -1
+                }
+
+                found = face
+            }
+        }
+
+        return found
+    }
+
+    // Whether a loop walks straight from 'from' to 'to'.
+    private static fn walks(_ loop: Int[:], _ from: Int, _ to: Int) -> Bool {
+        for corner in 0..<loop.count {
+            if loop[corner] == from && loop[(corner + 1) % loop.count] == to {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // Whether 'first' comes straight before 'then' in a loop.
+    private static fn before(_ loop: Int[:], _ first: Int, _ then: Int) -> Bool => MeshOperations.walks(loop, first, then)
+
+    // A loop with 'chain' put in at the first 'at': in its place, or kept
+    // and the chain before it (or after it, with 'after').
+    private static fn spliced(_ loop: Int[:], at: Int, _ chain: Int[:], keep: Bool, after: Bool = false) -> Int[] {
+        guard let place = loop.firstIndex(of: at) else {
+            return loop.toArray() as Int[]
+        }
+
+        var spliced: Int[>..] = []
+        spliced.append(contentsOf: loop[0..<place])
+        if keep && after {
+            spliced.append(at)
+        }
+
+        spliced.append(contentsOf: chain)
+        if keep && !after {
+            spliced.append(at)
+        }
+
+        spliced.append(contentsOf: loop[(place + 1)...])
+        return spliced as Int[]
+    }
+}

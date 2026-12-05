@@ -54,6 +54,7 @@ static class Program {
         Clusters.Export(commit, files);
         DistanceFields.Export(commit, files);
         Boolean.Export(commit, files, sweep);
+        Operations.Export(commit, files, sweep);
 
         Write(output, files);
         Write(large, sweep);

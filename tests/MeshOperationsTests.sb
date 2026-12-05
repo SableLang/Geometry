@@ -1,0 +1,1054 @@
+module MeshOperationsTests
+
+// MeshOperations' modelling verbs (#17): extrude, inset, bevel, loop cut,
+// subdivide, bridge, fill and flip, and the rebuild helpers they share.
+// Ported from Vixen's MeshOperationTests.cs and the extrude property of
+// MeshPropertyTests.cs, each test named after its C# original; then the
+// tests this port adds (the three fixed defects, the triangle-ended loop
+// cut, the layers a rebuild discards, untrusted selections, the helpers);
+// then the comparison with what Vixen's verbs gave on the oracle's meshes.
+//
+// xUnit's Assert.Equal(expected, actual, n) rounds both to n decimal places;
+// it is written here as a difference under half a unit of the last place.
+
+import Geometry
+import Geometry.Testing
+import Sable.Math.Geometry
+import Sable.Collections
+import Sable.IO
+import Sable.Testing
+
+// The face whose normal points most nearly up (Vixen's `Top`).
+fn top(_ mesh: EditMesh) -> Int {
+    var best = 0
+    for face in 1..<mesh.faceCount {
+        if mesh.normal(face).y > mesh.normal(best).y {
+            best = face
+        }
+    }
+
+    return best
+}
+
+// The face whose normal points most nearly down.
+fn bottom(_ mesh: EditMesh) -> Int {
+    var best = 0
+    for face in 1..<mesh.faceCount {
+        if mesh.normal(face).y < mesh.normal(best).y {
+            best = face
+        }
+    }
+
+    return best
+}
+
+// The mesh with one face taken out: #18's `delete`, which the fill tests use.
+fn without(_ mesh: EditMesh, _ face: Int) {
+    let table = MeshOperations.table(mesh)
+    var kept: MeshLoop[>..] = []
+    for entry in 0..<table.count {
+        if entry != face {
+            kept.append(table[entry])
+        }
+    }
+
+    _ = MeshOperations.replace(mesh, kept)
+}
+
+// The first edge with one face, or -1.
+fn rim(_ mesh: EditMesh) -> Int {
+    for edge in 0..<mesh.edges.count {
+        if mesh.faces(of: edge).count == 1 {
+            return edge
+        }
+    }
+
+    return -1
+}
+
+// Gives the mesh a normal and a texture coordinate on every corner.
+fn layered(_ mesh: EditMesh) -> EditMesh {
+    try! mesh.setNormals(Int[>..](repeating: 0, count: mesh.cornerCount).map { _ in Vector3.unitY })
+    try! mesh.setTexCoords(Int[>..](repeating: 0, count: mesh.cornerCount).map { _ in Vector2(0.5, 0.5) })
+    return mesh
+}
+
+// ---- Extrude --------------------------------------------------------------
+
+@test
+fn extrudingABoxFaceMakesATallerBox() {
+    let mesh = TestShapes.box(size: 2)
+    let made = MeshOperations.extrude(mesh, faces: [top(mesh)], distance: 3)
+    expect(made.count == 1)
+    // Six sides became ten: the five not extruded, the one that moved, and
+    // four walls.
+    expect(mesh.faceCount == 10)
+    expect((Invariants.volume(mesh) - (8 + 2 * 2 * 3)).abs() < 5e-4, "volume \(Invariants.volume(mesh))")
+    Invariants.expectSolid(mesh, allowingOrphans: true)
+}
+
+@test
+fn anExtrudeOfZeroStillBuildsTheWalls() {
+    let mesh = TestShapes.box()
+    _ = MeshOperations.extrude(mesh, faces: [top(mesh)], distance: 0)
+    // A drag's first frame: the walls are there with no area yet, which is
+    // why this asks for soundness and not solidity.
+    expect(mesh.faceCount == 10)
+    Invariants.expectSound(mesh)
+}
+
+@test
+fn extrudingARegionGivesOneBoxAndExtrudingIndividuallyGivesSeveral() {
+    let together = TestShapes.grid(width: 2, depth: 1)
+    let apart = TestShapes.grid(width: 2, depth: 1)
+    _ = MeshOperations.extrude(together, faces: [0, 1], distance: 1)
+    _ = MeshOperations.extrude(apart, faces: [0, 1], distance: 1, individually: true)
+    // As a together the edge between the two quads is interior and gets no
+    // wall; individually it is rim to both.
+    expect(apart.faceCount > together.faceCount, "individually should make more faces: \(apart.faceCount) against \(together.faceCount)")
+    Invariants.expectSound(together)
+    Invariants.expectSound(apart)
+}
+
+@test
+fn extrudingAlongAnAxisMovesTheFaceThatWayRatherThanAlongItsNormal() {
+    let mesh = TestShapes.box(size: 2)
+    let made = MeshOperations.extrude(mesh, faces: [top(mesh)], along: Vector3(4, 0, 0))
+    require(made.count == 1)
+    let centre = MeshOperations.average(mesh, mesh.corners(of: made[0]))
+    expect((centre.x - 4).abs() < 5e-4)
+    expect((centre.y - 1).abs() < 5e-4)
+    Invariants.expectSound(mesh)
+}
+
+@test
+fn extrudingNothingDoesNothing() {
+    let mesh = TestShapes.box()
+    let was = mesh.faceCount
+    expect(MeshOperations.extrude(mesh, faces: [], distance: 1).isEmpty)
+    expect(MeshOperations.extrude(mesh, faces: [99], distance: 1).isEmpty)
+    expect(mesh.faceCount == was)
+}
+
+// ---- Inset ----------------------------------------------------------------
+
+@test
+fn insettingAFaceLeavesARingRoundASmallerOne() {
+    let mesh = TestShapes.box(size: 2)
+    let made = MeshOperations.inset(mesh, faces: [top(mesh)], amount: 0.25)
+    require(made.count == 1)
+    expect(mesh.faceCount == 10)
+    // Smaller and in the same plane, which is what an inset is.
+    expect(mesh.area(made[0]) < 4, "the inner face should be smaller")
+    expect((mesh.normal(made[0]).y - 1).abs() < 5e-4)
+    Invariants.expectSolid(mesh, allowingOrphans: true)
+}
+
+@test
+fn anInsetPastTheMiddleCollapsesRatherThanTurningInsideOut() {
+    let mesh = TestShapes.box(size: 2)
+    let made = MeshOperations.inset(mesh, faces: [top(mesh)], amount: 50)
+    // A point, not a bow tie: no area left, a reported degeneracy rather
+    // than a self-intersection.
+    for face in made {
+        expect(mesh.area(face) <= 1e-4)
+    }
+
+    Invariants.expectSound(mesh)
+}
+
+// ---- Bevel ----------------------------------------------------------------
+
+@test
+fn bevellingOneEdgeOfABoxCutsTheCornerOffIt() {
+    let mesh = TestShapes.box(size: 2)
+    let was = mesh.faceCount
+    let (made, unresolved) = MeshOperations.bevel(mesh, edges: [0], width: 0.3, segments: 1)
+    expect(made.count == 1)
+    expect(mesh.faceCount == was + 1)
+    expect(unresolved == 0)
+    Invariants.expectSound(mesh)
+}
+
+@test
+fn aBevelWithSegmentsMakesAFacePerSegment() {
+    let mesh = TestShapes.box(size: 2)
+    let (made, _) = MeshOperations.bevel(mesh, edges: [0], width: 0.3, segments: 3)
+    expect(made.count == 3)
+    Invariants.expectSound(mesh)
+}
+
+@test
+fn aBevelReportsTheCornersItCouldNotResolveRatherThanProducingThem() {
+    let mesh = TestShapes.box(size: 2)
+    // Two edges meeting at a corner: the miniature research problem.
+    let first = 0
+    var second = -1
+    for edge in 1..<mesh.edges.count {
+        if mesh.edges[edge].touches(mesh.edges[first].a) || mesh.edges[edge].touches(mesh.edges[first].b) {
+            second = edge
+            break
+        }
+    }
+
+    let (_, unresolved) = MeshOperations.bevel(mesh, edges: [first, second], width: 0.2, segments: 1)
+    expect(unresolved > 0, "a shared corner should be reported")
+    Invariants.expectSound(mesh)
+}
+
+@test
+fn aNonManifoldEdgeCannotBeBevelledAndIsCounted() {
+    let mesh = TestShapes.grid(width: 1, depth: 1)
+    let (_, unresolved) = MeshOperations.bevel(mesh, edges: [0], width: 0.2, segments: 1)
+    // A grid's every edge is a boundary edge: there is no corner between
+    // two faces where there is only one.
+    expect(unresolved == 1)
+}
+
+// ---- Loop cut and subdivide -----------------------------------------------
+
+@test
+fn aLoopCutThroughATubeDoublesItsBands() {
+    let mesh = TestShapes.tube(sides: 8, bands: 2)
+    let was = mesh.faceCount
+    // An edge along the tube, whose ring crosses all eight sides.
+    let made = MeshOperations.loopCut(mesh, edge: mesh.edge(between: 0, 8))
+    expect(mesh.faceCount == was + 8)
+    // The eight quads the ring ran through became sixteen; the other band
+    // is untouched.
+    expect(made.count == 16)
+    Invariants.expectSound(mesh)
+}
+
+@test
+fn aLoopCutOfThreePutsThreeLoopsIn() {
+    let mesh = TestShapes.tube(sides: 8, bands: 1)
+    let was = mesh.faceCount
+    _ = MeshOperations.loopCut(mesh, edge: mesh.edge(between: 0, 8), cuts: 3)
+    expect(mesh.faceCount == was * 4)
+    Invariants.expectSound(mesh)
+}
+
+@test
+fn aLoopCutSlidesWhereItIsTold() {
+    let mesh = TestShapes.tube(sides: 8, bands: 1)
+    _ = MeshOperations.loopCut(mesh, edge: mesh.edge(between: 0, 8), cuts: 1, slide: 0.25)
+    // The tube runs from −0.5 to 0.5 in y, so a quarter along is −0.25.
+    expect(mesh.positions.contains { ($0.y + 0.25).abs() < 1e-4 }, "the cut should sit a quarter of the way along")
+    Invariants.expectSound(mesh)
+}
+
+// Arch and DoorFrame are the shapes with a quad where one crossed edge is
+// walked against its stored order and the other is not: the case `ordered`
+// exists for, which total area cannot see (the crossed strips' bow ties
+// cancel), so this asks every face for an area of its own.
+@test(arguments: [ShapeKind.DoorFrame, .Arch])
+fn aLoopCutNeverLeavesAFaceWithNoArea(_ kind: ShapeKind) {
+    let seeds = MeshShapes.create(kind).edges.count
+    var looked = 0
+    for seed in 0..<seeds {
+        let mesh = MeshShapes.create(kind)
+        let made = MeshOperations.loopCut(mesh, edge: seed, cuts: 3)
+        for face in made {
+            looked += 1
+            expect(mesh.area(face) > 1e-4, "\(kind) seed \(seed) face \(face) has no area: the two sides of the cut crossed over")
+        }
+    }
+
+    // The assertions are inside the loop: a seed that stopped making faces
+    // would leave them unreached and green.
+    expect(looked > 200, "only \(looked) faces were looked at")
+}
+
+@test
+fn subdividingAQuadMakesFour() {
+    let mesh = TestShapes.box()
+    let made = MeshOperations.subdivide(mesh, faces: [0])
+    expect(made.count == 4)
+    expect(mesh.faceCount == 9)
+    for face in made {
+        expect(mesh.faces[face].count == 4)
+    }
+
+    Invariants.expectSolid(mesh, allowingOrphans: true)
+}
+
+@test
+fn subdividingTheWholeBoxTwiceIsSixteenFacesASide() {
+    let mesh = TestShapes.box()
+    _ = MeshOperations.subdivide(mesh, faces: [0, 1, 2, 3, 4, 5], count: 2)
+    expect(mesh.faceCount == 6 * 16)
+    Invariants.expectSolid(mesh, allowingOrphans: true)
+}
+
+// ---- Bridge and fill ------------------------------------------------------
+
+@test
+fn bridgingTwoFacesMakesATubeAndRemovesThem() {
+    let mesh = TestShapes.box(size: 2)
+    let made = MeshOperations.bridge(mesh, top(mesh), bottom(mesh))
+    expect(made.count == 4)
+    // Six faces less two, and four walls: a tube through the box's middle.
+    expect(mesh.faceCount == 8)
+    Invariants.expectSound(mesh)
+}
+
+@test
+fn bridgingFacesOfDifferentShapesDeclinesRatherThanGuessing() {
+    let mesh = TestShapes.box()
+    _ = mesh.addPosition(Vector3(3, 0, 0))
+    _ = mesh.addPosition(Vector3(4, 0, 0))
+    _ = mesh.addPosition(Vector3(3.5, 1, 0))
+    let triangle = try! mesh.addFace([mesh.positionCount - 3, mesh.positionCount - 2, mesh.positionCount - 1])
+    let was = mesh.faceCount
+    expect(MeshOperations.bridge(mesh, 0, triangle).isEmpty)
+    expect(mesh.faceCount == was)
+}
+
+@test
+fn fillingAHoleClosesTheMeshAgain() {
+    let mesh = TestShapes.box()
+    without(mesh, 0)
+    expect(!mesh.validate().isClosed)
+    expect(MeshOperations.fillHole(mesh, edge: rim(mesh)) != none)
+    Invariants.expectSolid(mesh, allowingOrphans: true)
+}
+
+@test
+fn aFillWoundTheWrongWayWouldBeReportedAndIsNot() {
+    let mesh = TestShapes.box()
+    without(mesh, 2)
+    _ = MeshOperations.fillHole(mesh, edge: rim(mesh))
+    // A cap wound as the rim's own faces walk it faces into the mesh.
+    expect(mesh.validate().reversed.isEmpty)
+}
+
+// ---- Flip -----------------------------------------------------------------
+
+@test
+fn flippingEveryFaceTurnsABoxInsideOutAndFlippingAgainPutsItBack() {
+    let mesh = TestShapes.box()
+    let was = Invariants.volume(mesh)
+    expect(MeshOperations.flip(mesh) == 6)
+    expect((Invariants.volume(mesh) + was).abs() < 5e-5)
+    _ = MeshOperations.flip(mesh)
+    expect((Invariants.volume(mesh) - was).abs() < 5e-5)
+    Invariants.expectSolid(mesh, allowingOrphans: true)
+}
+
+@test
+fn flippingOneFaceOfASolidIsReportedAsTheInconsistencyItIs() {
+    let mesh = TestShapes.box()
+    _ = MeshOperations.flip(mesh, faces: [0])
+    expect(!mesh.validate().reversed.isEmpty)
+    Invariants.expectSound(mesh)
+}
+
+// ---- The property (MeshPropertyTests.cs:223) ------------------------------
+
+// Despite Vixen's name ("undoing the recorded copy"), what it checks is that
+// the copy taken before a verb is a mesh of its own, untouched by it.
+fn extrudeLeavesTheCopy(cases: Int) {
+    forAll(Generators.point(-50, 50), Generators.point(0.1, 10), cases: cases) { (centre: Vector3, extent: Vector3) in
+        let soup = TestShapes.boxSoup(centre: centre, extent: extent)
+        let mesh = EditMesh.fromTriangles(soup.positions, soup.indices)
+        let was = EditMesh(copying: mesh)
+        _ = MeshOperations.extrude(mesh, faces: [0, 1], distance: extent.y)
+        expect(was.faceCount == soup.indices.count / 3)
+        expect(was.validate().isSolid, was.validate().describe() ?? "solid")
+    }
+}
+
+@test
+fn extrudingAFaceAndUndoingTheRecordedCopyGivesTheMeshBack() {
+    extrudeLeavesTheCopy(cases: 10)
+}
+
+@test(tags: ["nightly"])
+fn extrudingAFaceAndUndoingTheRecordedCopyGivesTheMeshBackInFull() {
+    extrudeLeavesTheCopy(cases: 100)
+}
+
+// ---- Vixen's defects, fixed (#17) -----------------------------------------
+
+// Bug 2: Vixen re-pointed only the two faces on the edge, so the third face
+// at each end still ran through the old corner and the box had two holes.
+// Every edge of a box, so the strip is wound both ways round (bug 5: Vixen
+// wound it by which of the edge's faces came first).
+@test(arguments: [1, 3])
+fn bevellingAnyEdgeOfABoxLeavesItSolid(_ segments: Int) {
+    for edge in 0..<12 {
+        let mesh = TestShapes.box(size: 2)
+        let (made, unresolved) = MeshOperations.bevel(mesh, edges: [edge], width: 0.3, segments: segments)
+        expect(made.count == segments && unresolved == 0)
+        expect(mesh.faceCount == 6 + segments)
+        Invariants.expectSolid(mesh, allowingOrphans: true)
+        // The corner cut off is a prism of 0.3 × 0.3 / 2 × 2 at one segment;
+        // more segments only blend between the same two pairs.
+        expect((Invariants.volume(mesh) - (8 - 0.09)).abs() < 1e-3, "edge \(edge): volume \(Invariants.volume(mesh))")
+    }
+}
+
+// Bug 1: each interior row was made twice, so the strip's quads shared no
+// edge. Three segments make two rows, four new positions, not eight.
+@test
+fn theRowsOfABevelAreSharedByTheQuadsEitherSide() {
+    let mesh = TestShapes.box(size: 2)
+    let was = mesh.positionCount
+    let (made, _) = MeshOperations.bevel(mesh, edges: [0], width: 0.3, segments: 3)
+    expect(mesh.positionCount == was + 4 + 4)
+    for at in 0..<made.count - 1 {
+        let shared = mesh.corners(of: made[at]).filter { mesh.corners(of: made[at + 1]).contains($0) }
+        expect(shared.count == 2, "strip quads \(at) and \(at + 1) share \(shared.count) corners")
+    }
+}
+
+// An octahedron: four triangles meet at each corner, wound outwards.
+fn octahedron() -> EditMesh {
+    let mesh = EditMesh()
+    for position in [Vector3.unitX, -Vector3.unitX, Vector3.unitY, -Vector3.unitY, Vector3.unitZ, -Vector3.unitZ] {
+        _ = mesh.addPosition(position)
+    }
+
+    for octant in 0..<8 {
+        let x = (octant & 1) == 0 ? 0 : 1
+        let y = (octant & 2) == 0 ? 2 : 3
+        let z = (octant & 4) == 0 ? 4 : 5
+        // An odd number of negative axes turns the octant inside out.
+        let flipped = (x + y + z) % 2 == 1
+        _ = try! mesh.addFace(flipped ? [x, z, y] : [x, y, z])
+    }
+
+    return mesh
+}
+
+// Where more than three faces meet at an end, the two across take their
+// pulled corners and a face fills the end: an octahedron's every corner.
+@test(arguments: [1, 2])
+fn aBevelWhoseEndsMeetFourFacesFillsThem(_ segments: Int) {
+    let mesh = octahedron()
+    Invariants.expectSolid(mesh)
+    let was = Invariants.volume(mesh)
+    let faces = mesh.faceCount
+    let (made, unresolved) = MeshOperations.bevel(mesh, edges: [0], width: 0.1, segments: segments)
+    expect(unresolved == 0)
+    // The strip, and a face at each end.
+    expect(made.count == segments + 2 && mesh.faceCount == faces + segments + 2)
+    Invariants.expectSolid(mesh, allowingOrphans: true)
+    expect(Invariants.volume(mesh) < was)
+}
+
+// A corner two chosen edges share is counted, and the rest of each still
+// bevels; the ends that are not shared close.
+@test
+fn twoBevelsThatShareNoCornerLeaveTheBoxSolid() {
+    let mesh = TestShapes.box(size: 2)
+    // The top's edges 2–6 and 3–7 are opposite each other.
+    let (made, unresolved) = MeshOperations.bevel(mesh, edges: [mesh.edge(between: 2, 6), mesh.edge(between: 3, 7)], width: 0.25, segments: 2)
+    expect(made.count == 4 && unresolved == 0)
+    Invariants.expectSolid(mesh, allowingOrphans: true)
+}
+
+@test
+fn aBevelSkipsWhatIsNotAnEdgeAndTakesADuplicateOnce() {
+    let mesh = TestShapes.box(size: 2)
+    let (made, unresolved) = MeshOperations.bevel(mesh, edges: [-1, 0, 0, 99], width: 0.3, segments: 0)
+    expect(made.count == 1 && unresolved == 0)
+    let (left, nothing) = MeshOperations.bevel(mesh, edges: [-4, 1000], width: 0.3, segments: 1)
+    expect(left.isEmpty && nothing == 0)
+}
+
+// An end on the mesh's boundary has nothing to close: the strip's end is
+// open there, as the grid's rim is.
+@test
+fn aBevelEndingOnTheBoundaryLeavesThatEndOpen() {
+    let mesh = TestShapes.grid(width: 2, depth: 1)
+    let (made, unresolved) = MeshOperations.bevel(mesh, edges: [mesh.edge(between: 1, 4)], width: 0.25, segments: 1)
+    expect(made.count == 1 && unresolved == 0 && mesh.faceCount == 3)
+    let report = mesh.validate()
+    expect(report.isConsistent && report.isManifold && report.degenerate.isEmpty)
+    // The rim was six edges; the two pulled-back pairs and the strip's two
+    // ends make it eight, with the old edge's corners left over.
+    expect(report.boundary.count == 8 && report.orphans == 2)
+}
+
+// Bug 3: loopCut and subdivide passed the group and not the smoothing group.
+@test
+fn aLoopCutKeepsTheSmoothingGroup() {
+    let mesh = TestShapes.tube(sides: 8, bands: 1)
+    for face in 0..<mesh.faceCount {
+        mesh.setSmoothing(face, 3)
+    }
+
+    let made = MeshOperations.loopCut(mesh, edge: mesh.edge(between: 0, 8))
+    expect(!made.isEmpty)
+    for face in mesh.faces {
+        expect(face.smoothing == 3)
+    }
+}
+
+@test
+fn subdividingKeepsTheSmoothingGroup() {
+    let mesh = TestShapes.box()
+    mesh.setSmoothing(0, 5)
+    mesh.setSmoothing(1, 6)
+    let made = MeshOperations.subdivide(mesh, faces: [0], count: 2)
+    expect(made.count == 16)
+    for face in made {
+        expect(mesh.faces[face].smoothing == 5)
+    }
+
+    // The neighbour that took the midpoints keeps its own.
+    expect(mesh.faces.contains { $0.smoothing == 6 })
+}
+
+@test
+fn anExtrudeKeepsTheSmoothingGroupOfTheFacesItMoves() {
+    let mesh = TestShapes.box()
+    mesh.setSmoothing(top(mesh), 2)
+    let made = MeshOperations.extrude(mesh, faces: [top(mesh)], distance: 1)
+    expect(mesh.faces[made[0]].smoothing == 2)
+}
+
+// Item 4: a ring that ends at a triangle crossed the triangle's edge, which
+// Vixen left whole on the triangle's side and split on the quad's — a
+// T-junction. The triangle takes the cut's position as a corner instead.
+@test
+fn aLoopCutThatEndsAtATriangleLeavesNoCrack() {
+    let mesh = TestShapes.box()
+    // The +x side, [1, 3, 7, 5], as two triangles.
+    let table = MeshOperations.table(mesh)
+    var split: MeshLoop[>..] = [MeshLoop([1, 3, 7], group: 0), MeshLoop([1, 7, 5], group: 0)]
+    for entry in 1..<table.count {
+        split.append(table[entry])
+    }
+
+    _ = MeshOperations.replace(mesh, split)
+    Invariants.expectSolid(mesh)
+    // Across the top (2, 6, 7, 3) from the edge 2–6, and the other way
+    // through the -x side and the bottom: ending at the triangles' edges 3–7
+    // and 1–5.
+    let made = MeshOperations.loopCut(mesh, edge: mesh.edge(between: 2, 6))
+    expect(!made.isEmpty)
+    Invariants.expectSolid(mesh, allowingOrphans: true)
+    // The triangles each took a corner.
+    expect(mesh.faces[0].count == 4 && mesh.faces[1].count == 4)
+}
+
+// ---- The layers a rebuild discards ----------------------------------------
+
+// Every verb but fillHole rebuilds through `EditMesh.clear`, which empties
+// the per-corner layers: Vixen's behaviour, kept, so that a change to it is
+// a decision.
+@test
+fn everyVerbThatRebuildsDiscardsTheLayers() {
+    let verbs: (String, (EditMesh) -> Void)[] = [
+        ("extrude", { _ = MeshOperations.extrude($0, faces: [2], distance: 1) }),
+        ("extrude individually", { _ = MeshOperations.extrude($0, faces: [2, 3], distance: 1, individually: true) }),
+        ("extrude along", { _ = MeshOperations.extrude($0, faces: [2], along: Vector3.unitX) }),
+        ("inset", { _ = MeshOperations.inset($0, faces: [2], amount: 0.1) }),
+        ("bevel", { _ = MeshOperations.bevel($0, edges: [0], width: 0.1, segments: 1) }),
+        ("loop cut", { _ = MeshOperations.loopCut($0, edge: 0) }),
+        ("subdivide", { _ = MeshOperations.subdivide($0, faces: [0]) }),
+        ("bridge", { _ = MeshOperations.bridge($0, 2, 3) }),
+        ("flip", { _ = MeshOperations.flip($0) }),
+    ]
+    for (name, verb) in verbs {
+        let mesh = layered(TestShapes.box())
+        verb(mesh)
+        expect(mesh.normals.isEmpty && mesh.texCoords.isEmpty, "\(name) kept the layers")
+    }
+}
+
+@test
+fn fillingAHoleKeepsTheLayersAndGivesTheCapZeroes() {
+    let mesh = TestShapes.box()
+    without(mesh, 0)
+    _ = layered(mesh)
+    let cap = MeshOperations.fillHole(mesh, edge: rim(mesh))!
+    expect(mesh.normals.count == mesh.cornerCount && mesh.texCoords.count == mesh.cornerCount)
+    let start = mesh.faces[cap].start
+    expect(mesh.normals[start] == Vector3.zero && mesh.normals[0] == Vector3.unitY)
+}
+
+// ---- Untrusted selections -------------------------------------------------
+
+@test
+fn flippingAnEmptySelectionFlipsEverything() {
+    let mesh = TestShapes.box()
+    expect(MeshOperations.flip(mesh, faces: []) == 6)
+    expect(Invariants.volume(mesh) < 0)
+    expect(MeshOperations.flip(mesh, faces: [-1, 40]) == 0)
+    expect(MeshOperations.flip(EditMesh()) == 0)
+}
+
+@test
+fn aVerbOnAFaceOrEdgeThatIsNotOneDoesNothing() {
+    let mesh = TestShapes.box()
+    expect(MeshOperations.inset(mesh, faces: [-3, 6], amount: 0.1).isEmpty)
+    expect(MeshOperations.extrude(mesh, faces: [6], along: Vector3.unitX).isEmpty)
+    expect(MeshOperations.loopCut(mesh, edge: -1).isEmpty)
+    expect(MeshOperations.loopCut(mesh, edge: 12).isEmpty)
+    expect(MeshOperations.subdivide(mesh, faces: [9]).isEmpty)
+    expect(MeshOperations.bridge(mesh, 0, 0).isEmpty)
+    expect(MeshOperations.bridge(mesh, -1, 0).isEmpty)
+    expect(MeshOperations.bridge(mesh, 0, 6).isEmpty)
+    // Every edge of a closed box has two faces: no hole to fill.
+    expect(MeshOperations.fillHole(mesh, edge: 0) == none)
+    expect(MeshOperations.fillHole(mesh, edge: -1) == none)
+    expect(mesh.faceCount == 6)
+    Invariants.expectSolid(mesh)
+}
+
+@test
+fn aLoopCutClampsItsSlideAndTakesNaNAsTheMiddle() {
+    for (slide, y) in [(F32(-3), F32(-0.5)), (F32(7), F32(0.5)), (F32.nan, F32(0))] {
+        let mesh = TestShapes.tube(sides: 4, bands: 1)
+        _ = MeshOperations.loopCut(mesh, edge: mesh.edge(between: 0, 4), cuts: 0, slide: slide)
+        // Cut where it was told, or at an end, which makes faces of no area.
+        expect(mesh.positions[8].y == y, "slide \(slide) cut at \(mesh.positions[8].y)")
+        Invariants.expectSound(mesh)
+    }
+}
+
+@test
+fn insettingIndividuallyMovesEachFaceTowardsItsOwnMiddle() {
+    let mesh = TestShapes.grid(width: 2, depth: 1)
+    let made = MeshOperations.inset(mesh, faces: [0, 1], amount: 0.25, individually: true)
+    expect(made.count == 2 && mesh.faceCount == 2 + 2 * 4)
+    // Each corner of a unit square moves a quarter towards its own square's
+    // middle, so the inner squares are (1 − 0.25√2)² each, and the moved
+    // faces are the inner ones, not walls Vixen's numbering would give.
+    let side: F32 = 1 - 0.25 * F32(2).squareRoot()
+    for face in made {
+        expect((mesh.area(face) - side * side).abs() < 1e-5, "face \(face) has area \(mesh.area(face))")
+        expect(mesh.normal(face).y.abs() > 0.99)
+    }
+}
+
+@test
+fn subdividingAFaceThatVisitsAPositionTwiceGivesThatEdgeAMidpointToo() {
+    let mesh = EditMesh()
+    for (x, z) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+        _ = mesh.addPosition(Vector3(F32(x), 0, F32(z)))
+    }
+
+    _ = try! mesh.addFace([0, 0, 3, 2, 1])
+    let made = MeshOperations.subdivide(mesh, faces: [0])
+    // Five corners, five quads; the one at the doubled corner has the
+    // zero-length edge's midpoint, which is that corner again.
+    expect(made.count == 5)
+    expect(mesh.positions[4] == Vector3.zero)
+    Invariants.expectSound(mesh)
+}
+
+// A face of the mesh with fewer than three different positions goes in
+// every rebuild; what the verb gives is still the faces it made, where
+// Vixen gave table entries shifted by the face dropped before them.
+@test
+fn aDegenerateFaceDroppedByTheRebuildDoesNotShiftWhatIsGiven() {
+    let mesh = TestShapes.box()
+    _ = try! mesh.addFace([0, 0, 1])
+    // Face 6; the top's entry comes after it, and is face 5 once it has gone.
+    let made = MeshOperations.extrude(mesh, faces: [2], distance: 1)
+    expect(made == [5])
+    expect(mesh.faceCount == 10)
+    expect(mesh.normal(made[0]).y > 0.99)
+}
+
+// ---- The helpers #18 shares -----------------------------------------------
+
+@test
+fn remapCollapsesWeldedCornersAndDropsWhatIsLeftWithNoArea() {
+    let mesh = TestShapes.box()
+    // 3 onto 2: the top (2, 6, 7, 3) and the -z side lose a corner each and
+    // stay, as triangles, and the faces on 2–3 become ... a corner apiece.
+    MeshOperations.remap(mesh, [3: 2])
+    expect(mesh.faceCount == 6)
+    var triangles = 0
+    for face in mesh.faces {
+        if face.count == 3 {
+            triangles += 1
+        }
+    }
+
+    expect(triangles == 2)
+    Invariants.expectSound(mesh)
+    // A first corner welded to the last collapses too, and a triangle
+    // welded to a line goes.
+    let strip = EditMesh()
+    for x in 0..<4 {
+        _ = strip.addPosition(Vector3(F32(x), 0, 0))
+    }
+
+    _ = try! strip.addFace([0, 1, 2, 3])
+    _ = try! strip.addFace([0, 1, 2])
+    MeshOperations.remap(strip, [3: 0, 2: 1])
+    expect(strip.faceCount == 0)
+}
+
+@test
+fn mergeJoinsTwoFacesAcrossTheirEdgeEitherWayRound() {
+    let mesh = TestShapes.grid(width: 2, depth: 1)
+    // Faces 0 (0, 1, 4, 3) and 1 (1, 2, 5, 4) share 1–4.
+    expect(MeshOperations.merge(mesh, 0, 1, 1, 4)! == [4, 3, 0, 1, 2, 5])
+    expect(MeshOperations.merge(mesh, 1, 0, 4, 1)! == [1, 2, 5, 4, 3, 0])
+    // Faces that do not share the edge.
+    expect(MeshOperations.merge(mesh, 0, 1, 0, 1) == none)
+    // Two triangles on one edge, wound alike: neither walks it back.
+    let fold = EditMesh()
+    for x in 0..<4 {
+        _ = fold.addPosition(Vector3(F32(x), F32(x * x), 0))
+    }
+
+    _ = try! fold.addFace([0, 1, 2])
+    _ = try! fold.addFace([0, 1, 3])
+    expect(MeshOperations.merge(fold, 0, 1, 0, 1) == none)
+}
+
+@test
+fn pairReadsAnEdgesEndsOrNothing() {
+    let mesh = TestShapes.box()
+    let ends = MeshOperations.pair(mesh, 0)!
+    expect(ends.a == mesh.edges[0].a && ends.b == mesh.edges[0].b)
+    expect(MeshOperations.pair(mesh, -1) == none)
+    expect(MeshOperations.pair(mesh, 12) == none)
+}
+
+@test
+fn theRegionHelpersAnswerAsVixensDid() {
+    let mesh = TestShapes.box()
+    expect(MeshOperations.region(mesh, [5, 2, 2, -1, 6]) == [2, 5])
+    expect(MeshOperations.highest(mesh) == 5)
+    expect(MeshOperations.highest(EditMesh()) == -1)
+    expect(MeshOperations.distinct([4, 4, 1, 4]) == 2)
+    expect(MeshOperations.average(mesh, []) == Vector3.zero)
+    expect(MeshOperations.average(mesh, [0, 7]) == Vector3.zero)
+    expect(MeshOperations.placed([0, 1, 2], [0, -1, 1]) == [0, 1])
+    // Highest first, so each face is still where it was when its turn came.
+    var order: Int[>..] = []
+    // Each turn here drops face 0 and gives the face it was asked for, so
+    // the faces after it come down by one.
+    let made = MeshOperations.separately(mesh, [1, 4, 4]) { (each: EditMesh, face: Int) -> (made: Int[], renumbered: Int[]) in
+        order.append(face)
+        var renumbered: Int[>..] = []
+        for old in 0..<6 {
+            renumbered.append(old - 1)
+        }
+
+        return (made: [face], renumbered: renumbered as Int[])
+    }
+
+    // Face 4, then face 1 (now 0) whose turn moved the 4 to 3; the first
+    // turn's face 0, the second's, dropped: -1 is left out.
+    expect(order.toArray() == [4, 0] && made == [3, 0])
+}
+
+// ---- The oracle (#17 with #12) --------------------------------------------
+//
+// Each verb on the oracle's meshes, as tools/oracle recorded Vixen's in
+// tests/data/operations (Operations.cs): the mesh it left — groups, faces,
+// corners and report exactly, positions within 1e-6 of the bounds' diagonal —
+// and the faces it gave. Where this port fixed a defect of Vixen's, the
+// comparison is of what the fix leaves alone, and says so:
+//
+// - extrude and inset individually: the mesh is Vixen's; the faces given are
+//   not compared, Vixen's being numbered as each turn left the table
+//   (separately).
+// - bevel of one segment: the positions are Vixen's, and so are the strips
+//   but for their winding (a strip may be Vixen's reversed, bug 5); every
+//   other face is Vixen's once the bevelled edges' ends and the positions
+//   the bevel made are taken out of both (bug 2: the ends closed); faces
+//   after Vixen's are the ends filled where more than three faces meet. The
+//   report is not compared: closing the ends is what changes it.
+// - bevel of more segments: only the count unresolved (bug 1: rows shared).
+// - loop cut: the quads it made are Vixen's but for their smoothing group
+//   (bug 3, Vixen's zero); every other face is Vixen's once the cut's new
+//   positions are taken out of it (item 4: a face the ring ends at takes
+//   them), and the report has no more boundary or reversed edges than
+//   Vixen's.
+// - subdivide: everything but the smoothing group of the faces it made (bug 3).
+
+let oracleTolerance: F32 = 1e-6
+
+fn integers(_ text: String) throws -> Int[>..] {
+    var found: Int[>..] = []
+    if text.isEmpty {
+        return found
+    }
+
+    for field in text.split(separator: ',') {
+        found.append(try Int.parse(field))
+    }
+
+    return found
+}
+
+// The faces a case's verb gave, and its count unresolved (a bevel's).
+fn run(_ mesh: EditMesh, _ verb: String, _ arguments: [String: String]) throws -> (made: Int[], unresolved: Int) {
+    let individually = arguments["individually"] == "true"
+    if verb == "extrude" {
+        return (made: MeshOperations.extrude(mesh, faces: try integers(arguments["faces"]!), distance: try F32.parse(arguments["distance"]!), individually: individually), unresolved: 0)
+    }
+
+    if verb == "along" {
+        let offset = arguments["offset"]!.split(separator: ',')
+        let along = Vector3(try F32.parse(offset[0]), try F32.parse(offset[1]), try F32.parse(offset[2]))
+        return (made: MeshOperations.extrude(mesh, faces: try integers(arguments["faces"]!), along: along), unresolved: 0)
+    }
+
+    if verb == "inset" {
+        return (made: MeshOperations.inset(mesh, faces: try integers(arguments["faces"]!), amount: try F32.parse(arguments["amount"]!), individually: individually), unresolved: 0)
+    }
+
+    if verb == "bevel" {
+        let (faces, unresolved) = MeshOperations.bevel(mesh, edges: try integers(arguments["edges"]!), width: try F32.parse(arguments["width"]!), segments: try Int.parse(arguments["segments"]!))
+        return (made: faces, unresolved: unresolved)
+    }
+
+    if verb == "loop-cut" {
+        return (made: MeshOperations.loopCut(mesh, edge: try Int.parse(arguments["edge"]!), cuts: try Int.parse(arguments["cuts"]!), slide: try F32.parse(arguments["slide"]!)), unresolved: 0)
+    }
+
+    if verb == "subdivide" {
+        return (made: MeshOperations.subdivide(mesh, faces: try integers(arguments["faces"]!), count: try Int.parse(arguments["count"]!)), unresolved: 0)
+    }
+
+    if verb == "bridge" {
+        return (made: MeshOperations.bridge(mesh, try Int.parse(arguments["first"]!), try Int.parse(arguments["second"]!)), unresolved: 0)
+    }
+
+    if verb == "fill" {
+        if let face = MeshOperations.fillHole(mesh, edge: try Int.parse(arguments["edge"]!)) {
+            return (made: [face], unresolved: 0)
+        }
+
+        return (made: [], unresolved: 0)
+    }
+
+    require(verb == "flip", "no verb \(verb)")
+    return (made: [MeshOperations.flip(mesh, faces: try integers(arguments["faces"]!))], unresolved: 0)
+}
+
+// A face's corners less those 'drop' names.
+fn kept(_ corners: Int[:], _ drop: (Int) -> Bool) -> Int[>..] {
+    var kept: Int[>..] = []
+    for corner in corners {
+        if !drop(corner) {
+            kept.append(corner)
+        }
+    }
+
+    return kept
+}
+
+// The expected mesh's corners of a face.
+fn recorded(_ expected: OracleMesh, _ face: Int) -> Int[:] {
+    let record = expected.faces[face]
+    return expected.corners[record.start..<record.start + record.count]
+}
+
+// The diagonal of the positions' bounds, as Comparisons scales by.
+fn diagonal(_ positions: Vector3[:]) -> F32 {
+    if positions.isEmpty {
+        return 0
+    }
+
+    var low = positions[0]
+    var high = positions[0]
+    for position in positions {
+        low = low.min(position)
+        high = high.max(position)
+    }
+
+    return (high - low).length
+}
+
+// How a mesh differs from Vixen's face by face, the faces 'fixed' names
+// compared by 'same' (given mine and Vixen's corners) and their smoothing
+// left out when 'smoothing' is false, every other face's corners once 'drop'
+// has taken out what it names; the positions within the tolerance.
+fn facewise(_ actual: EditMesh, _ expected: OracleMesh, fixed: Set<Int>, smoothing: Bool, same: (Int[:], Int[:]) -> Bool, drop: (Int) -> Bool) -> String[>..] {
+    var found: String[>..] = []
+    if let difference = Comparisons.firstDifference(actual.positions, expected.positions, within: oracleTolerance * diagonal(expected.positions)) {
+        found.append("positions differ \(difference)")
+    }
+
+    if actual.faceCount < expected.faces.count {
+        found.append("\(actual.faceCount) faces, Vixen \(expected.faces.count)")
+        return found
+    }
+
+    for face in 0..<expected.faces.count {
+        let mine = actual.faces[face]
+        let theirs = expected.faces[face]
+        if mine.group != theirs.group || (mine.smoothing != theirs.smoothing && (smoothing || !fixed.contains(face))) {
+            found.append("face \(face): \(mine), Vixen \(theirs)")
+        }
+
+        let corners = actual.corners(of: face)
+        let others = recorded(expected, face)
+        let agree = fixed.contains(face) ? same(corners, others) : kept(corners, drop) == kept(others, drop)
+        if !agree {
+            found.append("face \(face): corners \(corners.toArray()), Vixen \(others.toArray())")
+        }
+    }
+
+    return found
+}
+
+fn reversedList(_ values: Int[:]) -> Int[>..] {
+    var reversed = values.toArray()
+    reversed.reverse()
+    return reversed
+}
+
+fn asSet(_ values: Int[:]) -> Set<Int> {
+    var set = Set<Int>()
+    for value in values {
+        _ = set.insert(value)
+    }
+
+    return set
+}
+
+// Every case of one input, compared as the section's comment says; gives
+// how many cases were compared in full and how many by a rule.
+fn compareWithVixen(_ name: String, in root: String) throws -> (exact: Int, ruled: Int) {
+    let meshes = try OracleData.read("\(root)/operations/\(name)-meshes.txt")
+    var source: OracleMesh? = none
+    var input = EditMesh()
+    var before = 0
+    var ends = Set<Int>()
+    var verb = ""
+    var arguments: [String: String] = [:]
+    var result: (made: Int[], unresolved: Int) = (made: [], unresolved: 0)
+    var exact = 0
+    var ruled = 0
+    for line in try File.readLines("\(root)/operations/\(name).txt") {
+        if line.isEmpty || line.hasPrefix("#") {
+            continue
+        }
+
+        let fields = line.split(separator: ' ')
+        let keyword = fields[0]
+        if keyword == "source" {
+            source = try OracleData.read("tests/data/\(fields[1])").mesh(named: fields[2])
+            continue
+        }
+
+        let what = "\(name) \(fields[1])"
+        if keyword == "case" {
+            verb = fields[2]
+            arguments = [:]
+            for field in fields[3..<fields.count] {
+                let pair = field.split(separator: '=')
+                arguments[pair[0]] = pair.count > 1 ? pair[1] : ""
+            }
+
+            input = arguments["input"] == "holed" ? require(meshes.mesh(named: "holed")).editMesh() : require(source).editMesh()
+            before = input.positionCount
+            ends = Set<Int>()
+            if verb == "bevel" {
+                for edge in try integers(arguments["edges"]!) {
+                    if edge >= 0 && edge < input.edges.count {
+                        _ = ends.insert(input.edges[edge].a)
+                        _ = ends.insert(input.edges[edge].b)
+                    }
+                }
+            }
+
+            result = try run(input, verb, arguments)
+            continue
+        }
+
+        if keyword == "unresolved" {
+            expect(result.unresolved == (try Int.parse(fields[2])), "\(what): \(result.unresolved) unresolved, Vixen \(fields[2])")
+            continue
+        }
+
+        require(keyword == "made", "\(what): no record \(keyword)")
+        var theirs: Int[>..] = []
+        for field in fields[2..<fields.count] {
+            theirs.append(try Int.parse(field))
+        }
+
+        let expected = require(meshes.mesh(named: fields[1]))
+        let segments = verb == "bevel" ? try Int.parse(arguments["segments"]!) : 0
+        let cut = before
+        var differences: String[>..] = []
+        if segments > 1 {
+            // Bug 1: only the count unresolved, compared on its own line.
+            ruled += 1
+        } else if segments == 1 {
+            // Bugs 2 and 5.
+            ruled += 1
+            let leading = result.made.count >= theirs.count ? result.made[0..<theirs.count].toArray() : result.made.toArray()
+            if leading != theirs {
+                differences.append("made \(result.made), Vixen \(theirs)")
+            }
+
+            if input.faceCount != expected.faces.count + (result.made.count - theirs.count) {
+                differences.append("\(input.faceCount) faces, Vixen \(expected.faces.count) and \(result.made.count - theirs.count) ends")
+            }
+
+            let removed = ends
+            differences.append(contentsOf: facewise(input, expected, fixed: asSet(theirs), smoothing: true, same: { mine, others in mine.toArray() == others.toArray() || mine.toArray() == reversedList(others) }, drop: { $0 >= cut || removed.contains($0) }))
+            // What the fixes are for: fewer holes and no strip wound against
+            // its neighbours.
+            let report = input.validate()
+            if report.boundary.count > expected.report.boundary.count || !report.reversed.isEmpty {
+                differences.append("\(report.describe() ?? "sound"), Vixen \(expected.report.describe() ?? "sound")")
+            }
+        } else if verb == "loop-cut" || verb == "subdivide" {
+            // Bug 3, and for a loop cut item 4.
+            ruled += 1
+            if result.made.toArray() != theirs {
+                differences.append("made \(result.made), Vixen \(theirs)")
+            }
+
+            if input.faceCount != expected.faces.count {
+                differences.append("\(input.faceCount) faces, Vixen \(expected.faces.count)")
+            }
+
+            let stitched = verb == "loop-cut"
+            differences.append(contentsOf: facewise(input, expected, fixed: asSet(theirs), smoothing: false, same: { mine, others in mine.toArray() == others.toArray() }, drop: { stitched && $0 >= cut }))
+            let report = input.validate()
+            if stitched {
+                if report.boundary.count > expected.report.boundary.count || report.reversed.count > expected.report.reversed.count {
+                    differences.append("\(report.describe() ?? "sound"), Vixen \(expected.report.boundary.count) boundary")
+                }
+            } else {
+                differences.append(contentsOf: Comparisons.differences(report, expected.report))
+            }
+        } else {
+            exact += 1
+            differences.append(contentsOf: Comparisons.differences(input, expected, tolerance: oracleTolerance))
+            differences.append(contentsOf: Comparisons.differences(input.validate(), expected.report))
+            if arguments["individually"] != "true" && result.made.toArray() != theirs {
+                differences.append("made \(result.made), Vixen \(theirs)")
+            }
+        }
+
+        for difference in differences {
+            recordFailure("\(what): \(difference)")
+        }
+    }
+
+    return (exact: exact, ruled: ruled)
+}
+
+@test(arguments: ["tube-8-3", "grid-3-3", "box-1", "box", "plane", "cylinder", "cone", "stairs", "ramp", "arch", "door-frame"])
+fn everyVerbOnTheOraclesMeshesIsVixens(_ name: String) throws {
+    let (exact, ruled) = try compareWithVixen(name, in: "tests/data")
+    // Twenty-one cases: fourteen compared in full, seven by their rules.
+    expect(exact == 14 && ruled == 7, "\(name): \(exact) in full and \(ruled) by a rule")
+}
+
+@test(tags: ["nightly"], arguments: ["sphere", "capsule", "torus", "pipe"])
+fn everyVerbOnTheLargeShapesIsVixens(_ name: String) throws {
+    let path = "tools/oracle/data/operations/\(name).txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    let (exact, ruled) = try compareWithVixen(name, in: "tools/oracle/data")
+    expect(exact == 14 && ruled == 7, "\(name): \(exact) in full and \(ruled) by a rule")
+}

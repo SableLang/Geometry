@@ -1,0 +1,259 @@
+module Geometry
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// The rebuild machinery every modelling verb shares, `package` so that
+/// #18's cleanup verbs use it as it is: a verb reads the faces into a table
+/// of `MeshLoop`s, changes the table, and `replace` writes it back.
+///
+/// Ported from Vixen's private helpers (`MeshOperations.cs:1377–1680`):
+/// `Replace`, `Table`, `Distinct`, `Region`, `Separately`, `Highest`,
+/// `Average`, `Remap`, `Merge` and `Pair`.
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// for (x, y) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+/// }
+/// _ = try! mesh.addFace([0, 1, 2], group: 4)
+/// _ = try! mesh.addFace([0, 2, 3], group: 7)
+/// assert(MeshOperations.highest(mesh) == 7)
+/// assert(MeshOperations.region(mesh, [1, 9, 0, 1, -2]) == [0, 1])
+/// // The shared edge 0–2 goes, and one loop is left.
+/// assert(MeshOperations.merge(mesh, 0, 1, 0, 2)! == [2, 3, 0, 1])
+/// ```
+extension MeshOperations {
+    /// Empties the faces, keeping the positions, and adds the table's
+    /// entries back in order: each one with at least three different
+    /// positions, the rest dropped. Gives the face each entry became, -1
+    /// for one dropped (`placed`).
+    ///
+    /// A position keeps its index, so a selection and an undo record still
+    /// mean what they did; the per-corner layers are emptied with the faces
+    /// (`EditMesh.clear`). A face of the mesh with fewer than three
+    /// different positions (`[0, 0, 1]`) goes too, whatever the verb.
+    package static fn replace(_ mesh: EditMesh, _ table: MeshLoop[:]) -> Int[] {
+        mesh.clear(keepPositions: true)
+        var placed: Int[>..] = []
+        placed.reserveCapacity(table.count)
+        for entry in table {
+            if MeshOperations.distinct(entry.loop) >= 3 {
+                // Cannot throw: three corners or more, and every corner one
+                // of the positions the table was read from or added to.
+                placed.append(try! mesh.addFace(entry.loop, group: entry.group, smoothing: entry.smooth))
+            } else {
+                placed.append(-1)
+            }
+        }
+
+        return placed as Int[]
+    }
+
+    /// The faces a list of table entries became, after `replace` gave
+    /// `placed`, those dropped left out. Vixen gave the entries' indices,
+    /// which are the faces' only while no entry before them is dropped.
+    package static fn placed(_ entries: Int[:], _ placed: Int[:]) -> Int[] {
+        var faces: Int[>..] = []
+        for entry in entries {
+            if placed[entry] >= 0 {
+                faces.append(placed[entry])
+            }
+        }
+
+        return faces as Int[]
+    }
+
+    /// The mesh's faces as a table, in face order, each with its group and
+    /// smoothing group.
+    package static fn table(_ mesh: EditMesh) -> MeshLoop[>..] {
+        var table: MeshLoop[>..] = []
+        table.reserveCapacity(mesh.faceCount)
+        for face in 0..<mesh.faceCount {
+            table.append(MeshOperations.entry(mesh, face))
+        }
+
+        return table
+    }
+
+    /// One face as a table entry, its corners copied.
+    package static fn entry(_ mesh: EditMesh, _ face: Int) -> MeshLoop {
+        let record = mesh.faces[face]
+        return MeshLoop(mesh.corners(of: face).toArray() as Int[], group: record.group, smooth: record.smoothing)
+    }
+
+    /// How many different positions a loop names.
+    package static fn distinct(_ loop: Int[:]) -> Int {
+        var seen = Set<Int>()
+        for corner in loop {
+            _ = seen.insert(corner)
+        }
+
+        return seen.count
+    }
+
+    /// The faces of a selection that are faces of the mesh, each once,
+    /// ascending.
+    package static fn region(_ mesh: EditMesh, _ faces: Int[:]) -> Int[>..] {
+        var seen = Set<Int>()
+        var chosen: Int[>..] = []
+        for face in faces {
+            if face >= 0 && face < mesh.faceCount && seen.insert(face) {
+                chosen.append(face)
+            }
+        }
+
+        chosen.sort()
+        return chosen
+    }
+
+    /// Runs a verb on each face of a selection on its own, the highest face
+    /// first, and gives what each made, in that order, as the mesh numbers
+    /// its faces at the end.
+    ///
+    /// The verb gives the faces it made and, for each face the mesh had
+    /// before it, the face that is now (-1 for one gone); the faces earlier
+    /// turns made and the faces still to come are renumbered by it. Vixen
+    /// gave each turn's faces as that turn numbered them, which the turns
+    /// after it renumber: two faces inset individually gave a wall as the
+    /// second inner face.
+    package static fn separately(_ mesh: EditMesh, _ faces: Int[:], _ operation: (EditMesh, Int) -> (made: Int[], renumbered: Int[])) -> Int[] {
+        var pending = MeshOperations.region(mesh, faces)
+        var made: Int[>..] = []
+        var at = pending.count - 1
+        while at >= 0 {
+            if pending[at] >= 0 {
+                let turn = operation(mesh, pending[at])
+                for earlier in 0..<made.count {
+                    made[earlier] = made[earlier] >= 0 ? turn.renumbered[made[earlier]] : -1
+                }
+
+                for later in 0..<at {
+                    pending[later] = pending[later] >= 0 ? turn.renumbered[pending[later]] : -1
+                }
+
+                made.append(contentsOf: turn.made)
+            }
+
+            at -= 1
+        }
+
+        return made.filter { $0 >= 0 } as Int[]
+    }
+
+    /// The largest group a face is in, or -1 for a mesh with no face: a new
+    /// group is this plus one.
+    package static fn highest(_ mesh: EditMesh) -> Int {
+        var highest = -1
+        for face in mesh.faces {
+            if face.group > highest {
+                highest = face.group
+            }
+        }
+
+        return highest
+    }
+
+    /// The mean of some of a mesh's positions, a position as often as it is
+    /// named; zero for none.
+    package static fn average(_ mesh: EditMesh, _ positions: Int[:]) -> Vector3 {
+        if positions.isEmpty {
+            return Vector3.zero
+        }
+
+        var total = Vector3.zero
+        for position in positions {
+            total = total + mesh.positions[position]
+        }
+
+        return total / F32(positions.count)
+    }
+
+    /// Rewrites every corner through a map (a position the map does not
+    /// name stays), and rebuilds. Corners that come out the same one after
+    /// the other collapse into one, the last and the first too, so a quad
+    /// with two corners welded is a triangle and not a quad with an edge of
+    /// no length; a face left with fewer than three corners goes.
+    package static fn remap(_ mesh: EditMesh, _ map: [Int: Int]) {
+        var table: MeshLoop[>..] = []
+        for face in 0..<mesh.faceCount {
+            var kept: Int[>..] = []
+            for corner in mesh.corners(of: face) {
+                let at = map[corner] ?? corner
+                if kept.isEmpty || kept[kept.count - 1] != at {
+                    kept.append(at)
+                }
+            }
+
+            if kept.count > 2 && kept[0] == kept[kept.count - 1] {
+                _ = kept.removeLast()
+            }
+
+            if kept.count >= 3 {
+                let record = mesh.faces[face]
+                table.append(MeshLoop(kept as Int[], group: record.group, smooth: record.smoothing))
+            }
+        }
+
+        _ = MeshOperations.replace(mesh, table)
+    }
+
+    /// The two faces either side of the edge `a`–`b` as one loop, the edge
+    /// gone, or `none` when neither face walks it from `a` to `b` with the
+    /// other walking it back, or when fewer than three corners are left.
+    ///
+    /// Either orientation: an edge is stored low to high, which says
+    /// nothing about which way a face walks it. The loop starts after the
+    /// edge's far end in the face that walks it `a` to `b`, goes round that
+    /// face and then round the other.
+    package static fn merge(_ mesh: EditMesh, _ first: Int, _ second: Int, _ a: Int, _ b: Int) -> Int[]? {
+        var one = mesh.corners(of: first)
+        var two = mesh.corners(of: second)
+        var start = MeshOperations.find(one, a, b)
+        var other = MeshOperations.find(two, b, a)
+        if start < 0 || other < 0 {
+            let swap = one
+            one = two
+            two = swap
+            start = MeshOperations.find(one, a, b)
+            other = MeshOperations.find(two, b, a)
+        }
+
+        if start < 0 || other < 0 {
+            return none
+        }
+
+        var loop: Int[>..] = []
+        for step in 1..<one.count {
+            loop.append(one[(start + step) % one.count])
+        }
+
+        for step in 1..<two.count {
+            loop.append(two[(other + step) % two.count])
+        }
+
+        return loop.count >= 3 ? loop as Int[] : none
+    }
+
+    /// An edge's two positions, read before a rebuild renumbers the edges,
+    /// or `none` for an edge that is not one.
+    package static fn pair(_ mesh: EditMesh, _ edge: Int) -> (a: Int, b: Int)? {
+        if edge < 0 || edge >= mesh.edges.count {
+            return none
+        }
+
+        let ends = mesh.edges[edge]
+        return (a: ends.a, b: ends.b)
+    }
+
+    // Where a loop walks from 'from' straight to 'to', or -1.
+    private static fn find(_ loop: Int[:], _ from: Int, _ to: Int) -> Int {
+        for corner in 0..<loop.count {
+            if loop[corner] == from && loop[(corner + 1) % loop.count] == to {
+                return corner
+            }
+        }
+
+        return -1
+    }
+}
