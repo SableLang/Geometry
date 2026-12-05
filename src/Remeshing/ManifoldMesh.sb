@@ -1,0 +1,482 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// A triangle surface with twin half-edges, one-rings in fan order and a
+/// tangent frame per vertex: the read-only structure every stage of the
+/// remesher after conditioning works on.
+///
+/// **Two structures for two jobs.** `EditMesh` keeps an indexed face set
+/// with an explicit edge table *so that* non-manifold geometry is reported
+/// rather than refused — right for an editable mesh, wrong for a field
+/// solve. So the conversion is a stage: conditioning builds this from a
+/// `TriangleSoup`, the solver works here, and extraction hands back an
+/// `EditMesh` of quads.
+///
+/// **The one-ring is in fan order**, which is why this type exists rather
+/// than a few helpers over `EditMesh`, whose `edges(at:)` come in the order
+/// its edge table found them. A cross field integrates a rotation round a
+/// vertex, a smoothing step weights neighbours by the angle they subtend, a
+/// curvature fit reads consecutive neighbours: each reads a ring out of
+/// order as a ring of another shape.
+///
+/// **Immutable, built in one pass from flat arrays**, never by calling back
+/// into `EditMesh`. Half-edge `h` runs from `triangles[h]` to
+/// `triangles[next(h)]` and belongs to triangle `h / 3`, so no corner table
+/// is needed.
+///
+/// **What it does with broken input**, none of which throws, traps or
+/// loops:
+///
+/// - *A non-manifold edge* — a third triangle on it, or a second walking it
+///   the same way (inconsistent winding) — is left unpaired: those
+///   half-edges have no twin, count in `defects`, and the rings round them
+///   are open fans rather than cycles. Wrong, but not a crash.
+/// - *A degenerate triangle* stays. A half-edge from a vertex to itself is
+///   unpaired and counts in `defects`, and the vertex may appear in its own
+///   ring; a triangle of no area adds nothing to a normal, and its own
+///   normal is zero.
+/// - *A NaN or infinite position* makes the normal of every vertex of a
+///   triangle touching it zero (and the tangent the fallback), and the
+///   `area` and `diagonal` NaN or infinite; nothing traps.
+/// - *An index naming no vertex* (negative, or past the end) breaks its
+///   triangle. A broken triangle keeps its place in `triangles`, so that
+///   triangle numbers and groups still line up, and is otherwise left out:
+///   its three half-edges have no twin and count in `defects`, it is in no
+///   vertex's `outgoing` or ring, it adds nothing to a normal, its `cross`
+///   and normal are zero, and `toEditMesh` leaves it out. Vixen read out of
+///   range here.
+/// - *A trailing index or two* that make no whole triangle are dropped from
+///   `build(points:indices:groups:source:)` and each counts in `defects`;
+///   `build(_:)` refuses them, as Vixen's did.
+/// - *A vertex whose fans do not agree* (a bowtie) has its ring walk cut
+///   off after as many steps as it has outgoing half-edges.
+///
+/// Single-threaded, every sum in index or ring order, and the twin table a
+/// dictionary that is only looked up, never iterated: the same arrays give
+/// the same view, bit for bit.
+///
+/// Ported from Vixen's `ManifoldMesh` (`ManifoldMesh.cs:57`).
+///
+/// ```sable
+/// // Two triangles sharing the edge 1–2: a square, open all round.
+/// let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(1, 1, 0)]
+/// let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 2, 1, 3])
+/// assert(view.adjacent(0, side: 1) == 1 && view.adjacent(1, side: 0) == 0)
+/// assert(view.ring(1).toArray() == [3, 2, 0] && view.isBoundary(1))
+/// assert(view.vertexNormal(0) == Vector3.unitZ && view.area() == 1)
+/// ```
+package final class ManifoldMesh {
+    private let points: Vector3[>..]
+    private let indices: Int[>..]
+    private let groups: Int[>..]
+
+    // Per half-edge: the one running the other way along its edge, or -1.
+    private let twins: Int[>..]
+
+    // The rings, flattened: vertex v's runs from ringStarts[v] to
+    // ringStarts[v + 1]. The outgoing half-edges likewise.
+    private let rings: Int[>..]
+    private let ringStarts: Int[>..]
+    private let outgoingEdges: Int[>..]
+    private let outgoingStarts: Int[>..]
+
+    private let normals: Vector3[>..]
+    private let tangents: Vector3[>..]
+    private let boundary: Bool[>..]
+
+    // Per triangle: whether a corner names no vertex.
+    private let broken: Bool[>..]
+
+    /// How many half-edges the twin table could not pair: those of a
+    /// boundary, of a non-manifold edge, of a degenerate or broken triangle,
+    /// and any trailing index. Zero on a closed, conditioned surface.
+    /// Reported rather than thrown: conditioning builds a view of its own
+    /// unconditioned input to measure what it is about to fix.
+    package let defects: Int
+
+    /// Where the per-triangle groups came from, carried from the mesh
+    /// conditioning started at: the feature detector reads a group
+    /// boundary as a crease only when the groups were assigned.
+    package let groupSource: MeshGroupSource
+
+    private init(points: Vector3[>..], indices: Int[>..], groups: Int[>..], twins: Int[>..], rings: Int[>..], ringStarts: Int[>..], outgoingEdges: Int[>..], outgoingStarts: Int[>..], normals: Vector3[>..], tangents: Vector3[>..], boundary: Bool[>..], broken: Bool[>..], defects: Int, groupSource: MeshGroupSource) {
+        self.points = points
+        self.indices = indices
+        self.groups = groups
+        self.twins = twins
+        self.rings = rings
+        self.ringStarts = ringStarts
+        self.outgoingEdges = outgoingEdges
+        self.outgoingStarts = outgoingStarts
+        self.normals = normals
+        self.tangents = tangents
+        self.boundary = boundary
+        self.broken = broken
+        self.defects = defects
+        self.groupSource = groupSource
+    }
+
+    /// The vertices.
+    package var positions: Vector3[:] => points
+
+    /// Three vertex indices per triangle, in winding order.
+    package var triangles: Int[:] => indices
+
+    /// How many vertices there are.
+    package var vertexCount: Int => points.count
+
+    /// How many triangles there are.
+    package var triangleCount: Int => indices.count / 3
+
+    /// The box round every vertex; the box at the origin when there is
+    /// none, as Vixen's `default` is.
+    package var bounds: BoundingBox => points.isEmpty ? BoundingBox(Vector3.zero, Vector3.zero) : BoundingBox(containing: points)
+
+    /// The length of the bounding box's diagonal: what every relative
+    /// tolerance is a fraction of. Zero for an empty view.
+    package var diagonal: F32 {
+        get {
+            let extent = bounds
+            return (extent.maximum - extent.minimum).length
+        }
+    }
+
+    /// A vertex's area-weighted unit normal: the raw cross products of its
+    /// triangles summed, so a sliver's noisy normal gets the vote its area
+    /// earns, then `ScaleSafe.unit`. Zero where every incident triangle has
+    /// no area, or the vertex has none.
+    package fn vertexNormal(_ vertex: Int) -> Vector3 => normals[vertex]
+
+    /// A vertex's frame: see `TangentFrame` for why the tangent is where it
+    /// is. Always finite.
+    package fn frame(_ vertex: Int) -> TangentFrame {
+        let normal = normals[vertex]
+        let tangent = tangents[vertex]
+        return TangentFrame(normal: normal, tangent: tangent, bitangent: normal.cross(tangent))
+    }
+
+    /// A vertex's neighbours in fan order, the winding's own direction. For
+    /// an interior vertex the ring closes: the last neighbour is adjacent to
+    /// the first. For a boundary vertex it is open, starts at the open end
+    /// and has one more neighbour than the vertex has triangles. Empty for a
+    /// vertex of no triangle.
+    package fn ring(_ vertex: Int) -> Int[:] => rings[ringStarts[vertex]..<ringStarts[vertex + 1]]
+
+    /// How many neighbours a vertex has: six is regular on a triangle mesh.
+    package fn valence(_ vertex: Int) -> Int => ringStarts[vertex + 1] - ringStarts[vertex]
+
+    /// Whether a vertex is the end of a half-edge with no twin: on an open
+    /// rim, a non-manifold edge or a degenerate one.
+    package fn isBoundary(_ vertex: Int) -> Bool => boundary[vertex]
+
+    /// The half-edges leaving a vertex, so every triangle touching it, in
+    /// build order rather than fan order: what "every triangle at this
+    /// vertex" wants, without walking the whole triangle table.
+    package fn outgoing(_ vertex: Int) -> Int[:] => outgoingEdges[outgoingStarts[vertex]..<outgoingStarts[vertex + 1]]
+
+    /// A triangle's three corners, in winding order, as given: a broken
+    /// triangle's name no vertex.
+    package fn corners(of triangle: Int) -> Int[:] => indices[triangle * 3..<triangle * 3 + 3]
+
+    /// Which group a triangle belongs to, carried from the source.
+    package fn group(of triangle: Int) -> Int => groups[triangle]
+
+    /// The half-edge running the other way along the same edge, or -1 where
+    /// it has none.
+    package fn twin(_ half: Int) -> Int => twins[half]
+
+    /// The triangle across one side of a triangle — side 0 runs from corner
+    /// 0 to corner 1, and so on round — or -1 where that side has no twin.
+    package fn adjacent(_ triangle: Int, side: Int) -> Int {
+        let other = twins[triangle * 3 + side]
+        return other < 0 ? -1 : other / 3
+    }
+
+    /// A triangle's unit normal, from its winding: `ScaleSafe.normal`, zero
+    /// only for a triangle with no area at all, or a broken one. Against
+    /// zero rather than an absolute epsilon, which would declare every
+    /// triangle of a small enough model degenerate.
+    package fn triangleNormal(_ triangle: Int) -> Vector3 {
+        if broken[triangle] {
+            return Vector3.zero
+        }
+
+        return ScaleSafe.normal(points[indices[triangle * 3]], points[indices[triangle * 3 + 1]], points[indices[triangle * 3 + 2]])
+    }
+
+    /// Twice a triangle's area, as a vector: its raw cross product. Zero for
+    /// a broken triangle.
+    package fn cross(_ triangle: Int) -> Vector3 {
+        if broken[triangle] {
+            return Vector3.zero
+        }
+
+        return ManifoldMesh.cross(points, indices, triangle)
+    }
+
+    /// The whole surface's area: each triangle's in index order.
+    package fn area() -> F32 {
+        var total: F32 = 0
+        for triangle in 0..<triangleCount {
+            total += cross(triangle).length * 0.5
+        }
+
+        return total
+    }
+
+    /// The way back out: an `EditMesh` of the same triangles over the same
+    /// positions, each in its group, with the same `groupSource`. A broken
+    /// triangle is left out, so faces after one are numbered one lower.
+    ///
+    /// **Positions are added one by one, never through
+    /// `EditMesh.fromTriangles`**, which welds: a non-manifold edge is
+    /// repaired by *cutting* it, which puts two coincident positions where
+    /// there was one, and any weld merges them straight back into the edge
+    /// that was just fixed.
+    ///
+    /// ```sable
+    /// // Two triangles meeting at coincident but distinct positions stay apart.
+    /// let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(1, 1, 0)]
+    /// let mesh = ManifoldMesh.build(points: points, indices: [0, 1, 2, 4, 3, 5]).toEditMesh()
+    /// assert(mesh.positionCount == 6 && mesh.faceCount == 2)
+    /// ```
+    package fn toEditMesh() -> EditMesh {
+        let mesh = EditMesh()
+        for position in points {
+            _ = mesh.addPosition(position)
+        }
+
+        for triangle in 0..<triangleCount {
+            if !broken[triangle] {
+                _ = try? mesh.addFace(indices[triangle * 3..<triangle * 3 + 3], group: groups[triangle])
+            }
+        }
+
+        mesh.groupSource = groupSource
+        return mesh
+    }
+
+    /// Builds the view of a soup, copying its lists. Throws when the index
+    /// list is not whole triangles; reports, in `defects`, everything else.
+    package static fn build(_ soup: TriangleSoup) throws(ManifoldMeshError) -> ManifoldMesh {
+        if soup.triangles.count % 3 != 0 {
+            throw ManifoldMeshError.NotWholeTriangles(count: soup.triangles.count)
+        }
+
+        return ManifoldMesh.build(points: soup.positions, indices: soup.triangles, groups: soup.groups, source: soup.groupSource)
+    }
+
+    /// Builds the view of flat arrays: three indices per triangle and a
+    /// group per triangle. A `groups` of any other length is read as all
+    /// zero. `source` defaults to `Coplanarity`, the safe reading: a caller
+    /// that does not know may not have a group boundary read as a crease.
+    package static fn build(points: Vector3[:], indices: Int[:], groups: Int[:] = [], source: MeshGroupSource = MeshGroupSource.Coplanarity) -> ManifoldMesh {
+        let count = indices.count / 3
+        let corners = indices[0..<count * 3].toArray()
+        let vertexCount = points.count
+        var broken = Bool[>..](repeating: false, count: count)
+        for triangle in 0..<count {
+            for corner in 0..<3 {
+                let index = corners[triangle * 3 + corner]
+                if index < 0 || index >= vertexCount {
+                    broken[triangle] = true
+                }
+            }
+        }
+
+        var defects = indices.count - corners.count
+        let twins = ManifoldMesh.pair(corners, broken, &defects)
+        let positions = points.toArray()
+        let (rings, ringStarts, outgoingEdges, outgoingStarts, boundary) = ManifoldMesh.walk(vertexCount, corners, broken, twins)
+        let (normals, tangents) = ManifoldMesh.frames(positions, corners, broken, rings, ringStarts)
+        let faceGroups = groups.count == count ? groups.toArray() : Int[>..](repeating: 0, count: count)
+        return ManifoldMesh(points: positions, indices: corners, groups: faceGroups, twins: twins, rings: rings, ringStarts: ringStarts, outgoingEdges: outgoingEdges, outgoingStarts: outgoingStarts, normals: normals, tangents: tangents, boundary: boundary, broken: broken, defects: defects, groupSource: source)
+    }
+
+    /// The next half-edge round the same triangle.
+    package static fn next(_ half: Int) -> Int => half - half % 3 + (half + 1) % 3
+
+    /// The previous half-edge round the same triangle.
+    package static fn previous(_ half: Int) -> Int => half - half % 3 + (half + 2) % 3
+
+    // The twin of each half-edge, or -1 ('ManifoldMesh.cs:371'). Keyed on
+    // the ordered pair a half-edge runs backwards along, so two triangles
+    // are joined only when they walk their shared edge in opposite
+    // directions: an inconsistently wound pair reports as two boundaries
+    // rather than pairing into a ring that turns inside out halfway round.
+    // Only looked up, never iterated, so no hash order reaches the result.
+    private static fn pair(_ corners: Int[:], _ broken: Bool[:], _ defects: inout Int) -> Int[>..] {
+        var twins = Int[>..](repeating: -1, count: corners.count)
+        var seen: [I64: Int] = [:]
+        seen.reserveCapacity(corners.count)
+        var unpaired = 0
+        for half in 0..<corners.count {
+            let from = corners[half]
+            let to = corners[ManifoldMesh.next(half)]
+            if from == to || broken[half / 3] {
+                unpaired += 1
+                continue
+            }
+
+            // The opposite direction is what a manifold neighbour walks.
+            if let other = seen.remove(ManifoldMesh.key(to, from)) {
+                twins[half] = other
+                twins[other] = half
+                continue
+            }
+
+            if !seen.insert(half, forKey: ManifoldMesh.key(from, to)) {
+                // A third face on the edge, or a second walking it the same
+                // way: left as a boundary.
+                unpaired += 1
+            }
+        }
+
+        defects += unpaired + seen.count
+        return twins
+    }
+
+    // The ordered one-ring of every vertex, flattened, its outgoing
+    // half-edges by a counting sort, and which vertices are on a rim
+    // ('ManifoldMesh.cs:417').
+    //
+    // The walk is twin(previous(h)): for h running v → a in the triangle
+    // (v, a, b), previous(h) runs b → v and its twin v → b, one step round
+    // the fan in the winding's direction. Rotating the other way stops
+    // where h has no twin, so a fan with an open side is started from the
+    // half-edge that has none; started anywhere else, an open fan's ring
+    // begins in the middle and is missing its far half.
+    private static fn walk(_ vertexCount: Int, _ corners: Int[:], _ broken: Bool[:], _ twins: Int[:]) -> (Int[>..], Int[>..], Int[>..], Int[>..], Bool[>..]) {
+        var boundary = Bool[>..](repeating: false, count: vertexCount)
+        for half in 0..<corners.count {
+            if twins[half] < 0 && !broken[half / 3] {
+                boundary[corners[half]] = true
+                boundary[corners[ManifoldMesh.next(half)]] = true
+            }
+        }
+
+        var outStarts = Int[>..](repeating: 0, count: vertexCount + 1)
+        for half in 0..<corners.count {
+            if !broken[half / 3] {
+                outStarts[corners[half] + 1] += 1
+            }
+        }
+
+        for vertex in 0..<vertexCount {
+            outStarts[vertex + 1] += outStarts[vertex]
+        }
+
+        var outgoing = Int[>..](repeating: 0, count: outStarts[vertexCount])
+        var cursor = Int[>..](repeating: 0, count: vertexCount)
+        for half in 0..<corners.count {
+            if !broken[half / 3] {
+                let from = corners[half]
+                outgoing[outStarts[from] + cursor[from]] = half
+                cursor[from] += 1
+            }
+        }
+
+        var ring: Int[>..] = []
+        ring.reserveCapacity(corners.count)
+        var starts = Int[>..](repeating: 0, count: vertexCount + 1)
+        for vertex in 0..<vertexCount {
+            starts[vertex] = ring.count
+            let low = outStarts[vertex]
+            let high = outStarts[vertex + 1]
+            if low == high {
+                continue
+            }
+
+            var start = outgoing[low]
+            for at in low..<high {
+                if twins[outgoing[at]] < 0 {
+                    start = outgoing[at]
+                    break
+                }
+            }
+
+            var half = start
+            var steps = 0
+            while true {
+                ring.append(corners[ManifoldMesh.next(half)])
+                let back = ManifoldMesh.previous(half)
+                let twin = twins[back]
+                if twin < 0 {
+                    // The fan is open: the last triangle's third corner is
+                    // its far end.
+                    ring.append(corners[back])
+                    break
+                }
+
+                half = twin
+
+                // A closed fan comes back to where it started; the step
+                // count is the guard for a bowtie, whose fans do not agree.
+                steps += 1
+                if half == start || steps > high - low {
+                    break
+                }
+            }
+        }
+
+        starts[vertexCount] = ring.count
+        return (ring, starts, outgoing, outStarts, boundary)
+    }
+
+    // A normal and a tangent per vertex ('ManifoldMesh.cs:531'). The normal
+    // sums the raw cross products, area-weighting them, so that the slivers
+    // marching cubes leaves do not each get the vote of a real triangle.
+    private static fn frames(_ points: Vector3[:], _ corners: Int[:], _ broken: Bool[:], _ ring: Int[:], _ ringStarts: Int[:]) -> (Vector3[>..], Vector3[>..]) {
+        var normals = Vector3[>..](repeating: Vector3.zero, count: points.count)
+        var tangents = Vector3[>..](repeating: Vector3.zero, count: points.count)
+        for triangle in 0..<broken.count {
+            if broken[triangle] {
+                continue
+            }
+
+            let cross = ManifoldMesh.cross(points, corners, triangle)
+            normals[corners[triangle * 3]] += cross
+            normals[corners[triangle * 3 + 1]] += cross
+            normals[corners[triangle * 3 + 2]] += cross
+        }
+
+        for vertex in 0..<points.count {
+            normals[vertex] = ScaleSafe.unit(normals[vertex])
+            tangents[vertex] = ManifoldMesh.tangent(points, ring, ringStarts, normals[vertex], vertex)
+        }
+
+        return (normals, tangents)
+    }
+
+    // The first ring neighbour flattened into the tangent plane, or a
+    // fallback that cannot collapse: the world axis least parallel to the
+    // normal, as EditMesh.triangulate picks a plane.
+    private static fn tangent(_ points: Vector3[:], _ ring: Int[:], _ ringStarts: Int[:], _ normal: Vector3, _ vertex: Int) -> Vector3 {
+        if normal.lengthSquared <= 0 {
+            return Vector3.unitX
+        }
+
+        if ringStarts[vertex + 1] > ringStarts[vertex] {
+            let flat = ScaleSafe.flatten(points[ring[ringStarts[vertex]]] - points[vertex], normal)
+            if flat.lengthSquared > 0 {
+                return flat
+            }
+        }
+
+        let guide = normal.x.abs() < 0.9 ? Vector3.unitX : Vector3.unitY
+        return ScaleSafe.unit(normal.cross(guide))
+    }
+
+    private static fn cross(_ points: Vector3[:], _ corners: Int[:], _ triangle: Int) -> Vector3 {
+        let a = points[corners[triangle * 3]]
+        let b = points[corners[triangle * 3 + 1]]
+        let c = points[corners[triangle * 3 + 2]]
+        return (b - a).cross(c - a)
+    }
+
+    // An ordered vertex pair as one key.
+    private static fn key(_ from: Int, _ to: Int) -> I64 => (I64(from) << 32) | I64(to)
+}

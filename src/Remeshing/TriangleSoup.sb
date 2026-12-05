@@ -1,0 +1,170 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Math.Geometry
+
+/// Positions, triangles and a group per triangle, in flat lists the
+/// conditioning steps rewrite.
+///
+/// **The scratch form conditioning passes from step to step.** A weld
+/// renumbers every index, a de-speck deletes triangles, a cut adds
+/// positions and an isotropic round does all three — none of which an
+/// `EditMesh` is a convenient shape for, and none of which the read-only
+/// `ManifoldMesh` permits. Conditioning reads its source's arrays once with
+/// `from`, works here, and builds a `ManifoldMesh` from the result.
+///
+/// The lists are open, as Vixen's are: a step that rewrites them is
+/// trusted to leave three indices per triangle and a group per triangle.
+/// `ManifoldMesh.build` checks the first and reads around the second.
+///
+/// **The groups are carried, and so is where they came from.** Face groups
+/// are one of the feature detector's sources: dropping them in stage one
+/// silently removes a feature source from stage two, and `groupSource` is
+/// what lets it tell a material boundary from a coplanarity guess. A split
+/// inherits its parent's group, a collapse keeps the survivor's, and a
+/// shrinkwrap, which has none, writes zero.
+///
+/// Ported from Vixen's `TriangleSoup` (`TriangleSoup.cs:24`).
+///
+/// ```sable
+/// let soup = TriangleSoup.from(MeshShapes.create(ShapeKind.Box))
+/// assert(soup.triangleCount == 12 && soup.groups.count == 12)
+/// soup.positions.append(Vector3(9, 9, 9))
+/// assert(soup.compact() == 1 && soup.positions.count == 8)
+/// ```
+package final class TriangleSoup {
+    /// The positions, shared between triangles.
+    package var positions: Vector3[>..] = []
+
+    /// Three position indices per triangle, in winding order.
+    package var triangles: Int[>..] = []
+
+    /// One group per triangle, carried from the source.
+    package var groups: Int[>..] = []
+
+    /// Where `groups` came from: the source mesh's answer, passed along,
+    /// as conditioning never changes what a group id means.
+    package var groupSource: MeshGroupSource = MeshGroupSource.Coplanarity
+
+    /// An empty soup.
+    package init() { }
+
+    /// A soup of the lists given.
+    package init(positions: Vector3[:], triangles: Int[:], groups: Int[:] = [], groupSource: MeshGroupSource = MeshGroupSource.Coplanarity) {
+        self.positions = positions.toArray()
+        self.triangles = triangles.toArray()
+        self.groups = groups.toArray()
+        self.groupSource = groupSource
+    }
+
+    /// How many whole triangles there are.
+    package var triangleCount: Int => triangles.count / 3
+
+    /// The box round every position, or the box at the origin when there are
+    /// none, as Vixen's `default` is. A NaN coordinate makes it NaN.
+    package var bounds: BoundingBox {
+        get {
+            if positions.isEmpty {
+                return BoundingBox(Vector3.zero, Vector3.zero)
+            }
+
+            var low = positions[0]
+            var high = positions[0]
+            for position in positions {
+                low = low.min(position)
+                high = high.max(position)
+            }
+
+            return BoundingBox(low, high)
+        }
+    }
+
+    /// The length of the bounding box's diagonal, which every tolerance in
+    /// conditioning is a fraction of: a fixed epsilon is a claim about how
+    /// big a model is.
+    package var diagonal: F32 {
+        get {
+            let extent = bounds
+            return (extent.maximum - extent.minimum).length
+        }
+    }
+
+    /// A copy of the source's positions and its triangulation, with a group
+    /// beside each triangle. `EditMesh.triangulate` emits `count - 2`
+    /// triangles per face of three corners or more, in face order, which is
+    /// what lets each triangle find its face's group without a second
+    /// table.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for (x, y) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2, 3], group: 7)
+    /// let soup = TriangleSoup.from(mesh)
+    /// assert(soup.triangles.count == 6 && soup.groups.toArray() == [7, 7])
+    /// ```
+    package static fn from(_ source: EditMesh) -> TriangleSoup {
+        let soup = TriangleSoup()
+        soup.groupSource = source.groupSource
+        soup.positions.append(contentsOf: source.positions)
+        soup.triangles.append(contentsOf: source.triangulate())
+        for face in source.faces {
+            for _ in 0..<(face.count - 2).max(0) {
+                soup.groups.append(face.group)
+            }
+        }
+
+        return soup
+    }
+
+    /// Adds one triangle and its group.
+    package fn add(_ a: Int, _ b: Int, _ c: Int, group: Int) {
+        triangles.append(a)
+        triangles.append(b)
+        triangles.append(c)
+        groups.append(group)
+    }
+
+    /// Drops every position no triangle names and renumbers the rest in the
+    /// order the triangles first name them; gives how many went. An orphan
+    /// is not wrong, but it is a vertex the field solve would give a frame
+    /// and never visit.
+    ///
+    /// An index naming no position (negative, or past the end) is not a
+    /// reference: it becomes -1, which names none either, so the view built
+    /// from the soup still sees it as broken.
+    package fn compact() -> Int {
+        var remap = Int[>..](repeating: -1, count: positions.count)
+        var kept: Vector3[>..] = []
+        kept.reserveCapacity(positions.count)
+        for index in triangles {
+            if index >= 0 && index < positions.count && remap[index] < 0 {
+                remap[index] = kept.count
+                kept.append(positions[index])
+            }
+        }
+
+        let dropped = positions.count - kept.count
+        for at in 0..<triangles.count {
+            let index = triangles[at]
+            triangles[at] = index >= 0 && index < remap.count ? remap[index] : -1
+        }
+
+        positions = kept
+        return dropped
+    }
+
+    /// Twice a triangle's area, as a vector: the cross product of its two
+    /// edges from the first corner. Traps for a triangle or a corner that is
+    /// not one.
+    package fn cross(_ triangle: Int) -> Vector3 {
+        let a = positions[triangles[triangle * 3]]
+        let b = positions[triangles[triangle * 3 + 1]]
+        let c = positions[triangles[triangle * 3 + 2]]
+        return (b - a).cross(c - a)
+    }
+
+    /// A triangle's area, in world units squared.
+    package fn area(_ triangle: Int) -> F32 => cross(triangle).length * 0.5
+}

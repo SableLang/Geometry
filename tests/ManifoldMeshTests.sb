@@ -1,0 +1,518 @@
+module ManifoldMeshTests
+
+// ManifoldMesh (#35): Vixen's eleven ManifoldMeshTests.cs, each named after
+// its C# original; then what the port adds: each kind of untrusted input
+// (non-manifold edges, inconsistent winding, degenerate triangles, NaNs,
+// indices out of range, a trailing index, a bowtie), and the comparison
+// with what Vixen's ManifoldMesh.Build made of every shape
+// (tests/data/remeshing, tools/oracle/Remeshing.cs).
+//
+// The broken meshes are #13's BrokenMeshes, built here until that lands in
+// Geometry.Testing: OpenSurface, TJunction, SingleVertex, SingleTriangle
+// ('BrokenMeshes.cs:56-74, 162-187, 238').
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn view(_ mesh: EditMesh) -> ManifoldMesh => try! ManifoldMesh.build(TriangleSoup.from(mesh))
+
+fn openSurface() -> EditMesh => MeshShapes.create(ShapeParameters(kind: ShapeKind.Plane, size: ShapeParameters.default(ShapeKind.Plane).size, sides: 6, steps: 6))
+
+fn singleVertex() -> EditMesh {
+    let mesh = EditMesh()
+    _ = mesh.addPosition(Vector3.zero)
+    return mesh
+}
+
+fn singleTriangle() -> EditMesh {
+    let mesh = EditMesh()
+    _ = mesh.addPosition(Vector3.zero)
+    _ = mesh.addPosition(Vector3.unitX)
+    _ = mesh.addPosition(Vector3.unitZ)
+    _ = try! mesh.addFace([0, 1, 2])
+    return mesh
+}
+
+// A floor with a wall standing on its seam: the seam 0–1 has three faces.
+fn tJunction() -> EditMesh {
+    let mesh = EditMesh()
+    for position in [Vector3(-1, 0, 0), Vector3(1, 0, 0), Vector3(-1, 0, -1), Vector3(1, 0, -1), Vector3(-1, 0, 1), Vector3(1, 0, 1), Vector3(-1, 1, 0), Vector3(1, 1, 0)] {
+        _ = mesh.addPosition(position)
+    }
+
+    for face in [[2, 3, 1], [2, 1, 0], [0, 1, 5], [0, 5, 4], [0, 6, 7], [0, 7, 1]] {
+        _ = try! mesh.addFace(face)
+    }
+
+    return mesh
+}
+
+// How many triangles run along the edge between two vertices.
+fn sharing(_ view: ManifoldMesh, _ a: Int, _ b: Int) -> Int {
+    var count = 0
+    for half in view.outgoing(a) {
+        if view.corners(of: half / 3).contains(b) {
+            count += 1
+        }
+    }
+
+    return count
+}
+
+fn hasTriangle(_ view: ManifoldMesh, _ a: Int, _ b: Int, _ c: Int) -> Bool {
+    for half in view.outgoing(a) {
+        let corners = view.corners(of: half / 3)
+        if corners.contains(b) && corners.contains(c) {
+            return true
+        }
+    }
+
+    return false
+}
+
+// ---- Vixen's ----------------------------------------------------------------
+
+@test
+fn theRingOfAnInteriorVertexIsInFanOrderAndCloses() {
+    let view = view(MeshShapes.create(ShapeKind.Sphere))
+    var checkedAny = false
+    for vertex in 0..<view.vertexCount {
+        if view.isBoundary(vertex) {
+            continue
+        }
+
+        let ring = view.ring(vertex)
+        expect(ring.count >= 3, "vertex \(vertex) has a ring of \(ring.count)")
+        for step in 0..<ring.count {
+            let a = ring[step]
+            let b = ring[(step + 1) % ring.count]
+            expect(hasTriangle(view, vertex, a, b), "the ring of \(vertex) steps from \(a) to \(b), which share no triangle with it: build order, not fan order")
+        }
+
+        checkedAny = true
+    }
+
+    expect(checkedAny)
+}
+
+// And the same claim held against the structure it is deliberately not: if
+// the two orders agreed everywhere, the fixture would test nothing.
+@test
+fn theBuildOrderRingAndTheFanOrderRingAreNotTheSame() {
+    let mesh = MeshShapes.create(ShapeKind.Sphere)
+    let view = view(mesh)
+    var differs = false
+    for vertex in 0..<view.vertexCount {
+        let ring = view.ring(vertex)
+        let edges = mesh.edges(at: vertex)
+        if ring.count != edges.count {
+            continue
+        }
+
+        for step in 0..<ring.count {
+            if mesh.edges[edges[step]].other(vertex) != ring[step] {
+                differs = true
+            }
+        }
+    }
+
+    expect(differs, "EditMesh.edges(at:) and ManifoldMesh.ring agree everywhere on a sphere, so the fan ordering is untested by this fixture")
+}
+
+@test
+fn theRingOfABoundaryVertexIsOpenAndStartsAtTheRim() {
+    let view = view(openSurface())
+    var checkedAny = false
+    for vertex in 0..<view.vertexCount {
+        if !view.isBoundary(vertex) {
+            continue
+        }
+
+        let ring = view.ring(vertex)
+        expect(ring.count >= 2, "boundary vertex \(vertex) has a ring of \(ring.count)")
+
+        // Consecutive pairs share a triangle; the ring does not wrap.
+        for step in 0..<ring.count - 1 {
+            expect(hasTriangle(view, vertex, ring[step], ring[step + 1]), "the boundary ring of \(vertex) is out of order at step \(step)")
+        }
+
+        // An open fan of k triangles has k + 1 neighbours, a closed one k:
+        // the difference between a walk from the rim and from the middle.
+        expect(ring.count == view.outgoing(vertex).count + 1, "boundary vertex \(vertex) has \(view.outgoing(vertex).count) triangles and a ring of \(ring.count)")
+        expect(sharing(view, vertex, ring[0]) == 1)
+        expect(sharing(view, vertex, ring[ring.count - 1]) == 1)
+        checkedAny = true
+    }
+
+    expect(checkedAny)
+}
+
+// Three decimal places, as xUnit's Assert.Equal(expected, actual, 3) has it.
+@test
+fn everyFrameIsOrthonormal() {
+    let view = view(MeshShapes.create(ShapeKind.Torus))
+    for vertex in 0..<view.vertexCount {
+        let frame = view.frame(vertex)
+        expectClose(frame.normal.length, 1, within: 5e-4)
+        expectClose(frame.tangent.length, 1, within: 5e-4)
+        expectClose(frame.bitangent.length, 1, within: 5e-4)
+        expectClose(frame.normal.dot(frame.tangent), 0, within: 5e-4)
+        expectClose(frame.normal.dot(frame.bitangent), 0, within: 5e-4)
+        expectClose(frame.tangent.dot(frame.bitangent), 0, within: 5e-4)
+    }
+}
+
+// docs/plan/41 § D14: the same input gives the same frame, every time.
+@test
+fn theFramesAreTheSameOnEveryBuild() {
+    let mesh = MeshShapes.create(ShapeKind.Capsule)
+    let first = view(mesh)
+    let second = view(mesh)
+    for vertex in 0..<first.vertexCount {
+        expect(first.frame(vertex) == second.frame(vertex))
+    }
+}
+
+@test
+fn adjacencyAgreesInBothDirections() {
+    let view = view(MeshShapes.create(ShapeKind.Box))
+    for triangle in 0..<view.triangleCount {
+        for side in 0..<3 {
+            let neighbour = view.adjacent(triangle, side: side)
+            if neighbour < 0 {
+                continue
+            }
+
+            var back = false
+            for other in 0..<3 {
+                back = back || view.adjacent(neighbour, side: other) == triangle
+            }
+
+            expect(back, "triangle \(triangle) names \(neighbour) but is not named back")
+        }
+    }
+}
+
+@test
+fn aBoxIsClosedAndHasNoDefects() {
+    let view = view(MeshShapes.create(ShapeKind.Box))
+    expect(view.defects == 0)
+    for vertex in 0..<view.vertexCount {
+        expect(!view.isBoundary(vertex))
+    }
+}
+
+// Vixen's runs MeshConditioner on the T-junction and checks the result is
+// manifold with a cut made. The conditioner is #36's; until it is here, the
+// cut it makes is made by hand — the wall's two triangles get their own
+// copies of the seam's two positions — and the way back out must keep the
+// copies apart, as a weld would not.
+@test
+fn toEditMeshKeepsCoincidentPositionsApart() {
+    let soup = TriangleSoup.from(tJunction())
+    expect(!soup.positions.isEmpty)
+    let original = try! ManifoldMesh.build(soup)
+    expect(original.defects > 0)
+    expect(!original.toEditMesh().validate().isManifold)
+
+    soup.positions.append(soup.positions[0])
+    soup.positions.append(soup.positions[1])
+    for triangle in 4..<6 {
+        for corner in 0..<3 {
+            if soup.triangles[triangle * 3 + corner] == 0 {
+                soup.triangles[triangle * 3 + corner] = 8
+            } else if soup.triangles[triangle * 3 + corner] == 1 {
+                soup.triangles[triangle * 3 + corner] = 9
+            }
+        }
+    }
+
+    let mesh = (try! ManifoldMesh.build(soup)).toEditMesh()
+    expect(mesh.positionCount == 10 && mesh.faceCount == 6)
+    expect(mesh.validate().isManifold, "the cut was welded back")
+}
+
+@test
+fn anEmptyMeshBuildsIntoAnEmptyView() {
+    let view = view(EditMesh())
+    expect(view.vertexCount == 0)
+    expect(view.triangleCount == 0)
+    expect(view.defects == 0)
+    expect(view.area() == 0)
+    expect(view.diagonal == 0)
+}
+
+// No triangles means no normal, so the frame is not orthonormal; but it is
+// finite, which is the whole of the contract for a degenerate vertex.
+@test
+fn aVertexWithNoTrianglesHasAnEmptyRingAndAUsableFrame() {
+    let view = view(singleVertex())
+    expect(view.vertexCount == 1)
+    expect(view.ring(0).isEmpty)
+    expect(view.valence(0) == 0)
+    let frame = view.frame(0)
+    expect(!(frame.tangent.x + frame.tangent.y + frame.tangent.z).isNaN)
+    expect(!(frame.normal.x + frame.normal.y + frame.normal.z).isNaN)
+}
+
+@test
+fn aSingleTriangleIsThreeBoundaryVerticesAndNoAdjacency() {
+    let view = view(singleTriangle())
+    expect(view.triangleCount == 1)
+    for vertex in 0..<3 {
+        expect(view.isBoundary(vertex))
+        expect(view.valence(vertex) == 2)
+    }
+
+    for side in 0..<3 {
+        expect(view.adjacent(0, side: side) == -1)
+    }
+}
+
+// ---- The port's: what each kind of untrusted input gets --------------------
+
+@test
+fn aSoupThatIsNotWholeTrianglesIsRefused() {
+    let soup = TriangleSoup(positions: [Vector3.zero, Vector3.unitX, Vector3.unitY], triangles: [0, 1, 2, 0])
+    expectThrows(ManifoldMeshError.NotWholeTriangles(count: 4)) {
+        _ = try ManifoldMesh.build(soup)
+    }
+
+    expect(ManifoldMeshError.NotWholeTriangles(count: 4).description().contains("4"))
+}
+
+@test
+fn aTrailingIndexIsDroppedAndCounted() {
+    let view = ManifoldMesh.build(points: [Vector3.zero, Vector3.unitX, Vector3.unitY], indices: [0, 1, 2, 0, 1])
+    expect(view.triangleCount == 1 && view.triangles.count == 3)
+    expect(view.defects == 5)
+}
+
+// The seam of the T-junction has three faces: two pair, the third is left
+// as a boundary and counted, and nothing loops.
+@test
+fn aNonManifoldEdgeIsABoundaryAndADefect() {
+    let view = view(tJunction())
+    expect(view.defects > 0)
+    expect(view.isBoundary(0) && view.isBoundary(1))
+    var unpaired = 0
+    for half in 0..<view.triangles.count {
+        if view.twin(half) < 0 {
+            unpaired += 1
+        } else {
+            expect(view.twin(view.twin(half)) == half)
+        }
+    }
+
+    expect(unpaired == view.defects)
+}
+
+// Two triangles walking their shared edge the same way do not pair.
+@test
+fn anInconsistentWindingIsLeftUnpaired() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(1, 1, 0)]
+    let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 1, 2, 3])
+    expect(view.adjacent(0, side: 1) == -1 && view.adjacent(1, side: 0) == -1)
+    expect(view.defects == 6)
+}
+
+// A triangle with a repeated corner keeps its place; its zero-length edge
+// is unpaired, and it adds nothing to a normal. Its 1 → 0 edge still pairs
+// with the first triangle's 0 → 1, as Vixen's does, and its 0 → 1 is a
+// second walk of that edge: four defects, not six.
+@test
+fn aDegenerateTriangleIsKeptAndHasNoNormal() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0)]
+    let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 0, 0, 1], groups: [4, 5])
+    expect(view.triangleCount == 2 && view.group(of: 1) == 5)
+    expect(view.triangleNormal(1) == Vector3.zero && view.cross(1) == Vector3.zero)
+    expect(view.vertexNormal(0) == Vector3.unitZ)
+    expect(view.twin(3) == -1)
+    expect(view.defects == 4)
+    for vertex in 0..<3 {
+        expect(view.frame(vertex).tangent.isFinite)
+    }
+}
+
+@test
+fn aNaNPositionZeroesTheNormalsItTouchesAndNothingTraps() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(F32.nan, 0, 0)]
+    let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 2, 1, 3])
+    expect(view.vertexNormal(3) == Vector3.zero)
+    expect(view.vertexNormal(1) == Vector3.zero)
+    expect(view.frame(3).tangent == Vector3.unitX)
+    expect(view.area().isNaN)
+    expect(view.diagonal.isNaN)
+    expect(view.triangleNormal(1) == Vector3.zero)
+    expect(view.adjacent(0, side: 1) == 1)
+}
+
+// An index naming no vertex breaks its triangle, which keeps its place and
+// group and is otherwise left out.
+@test
+fn anIndexOutOfRangeBreaksItsTriangle() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(1, 1, 0)]
+    let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 2, 1, 7, -1, 2, 3, 2, 1, 3], groups: [1, 2, 3, 4])
+    expect(view.triangleCount == 4)
+    expect(view.corners(of: 1).toArray() == [2, 1, 7])
+    expect(view.group(of: 3) == 4)
+    expect(view.cross(1) == Vector3.zero && view.triangleNormal(2) == Vector3.zero)
+    for half in 3..<9 {
+        expect(view.twin(half) == -1)
+    }
+
+    // Triangle 3 pairs with triangle 0 across 1–2, as if 1 and 2 were not there.
+    expect(view.adjacent(0, side: 1) == 3)
+    expect(view.outgoing(3).toArray() == [11])
+    expect(view.ring(1).toArray() == [3, 2, 0])
+    expect(view.defects == 6 + 4)
+    let mesh = view.toEditMesh()
+    expect(mesh.faceCount == 2 && mesh.faces[1].group == 4)
+    expect(view.area() == 1)
+}
+
+// Two fans meeting at one vertex: its ring walk stops after as many steps
+// as it has outgoing half-edges rather than looping.
+@test
+fn aBowtieRingWalkEnds() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 1, 0), Vector3(-1, 0, 0), Vector3(-1, -1, 0), Vector3(0, 1, 0), Vector3(0, -1, 0)]
+    // Two closed-ish fans round 0, sharing nothing: 0-1-2-5 and 0-3-4-6.
+    let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 0, 2, 5, 0, 3, 4, 0, 4, 6])
+    expect(view.isBoundary(0))
+    expect(view.valence(0) <= view.outgoing(0).count + 1)
+    expect(view.ring(0).count >= 3)
+}
+
+// A fan whose twin walk comes back to its start without closing: every
+// half-edge paired, so no open end to start from.
+@test
+fn aClosedRingIsWalkedOnce() {
+    let view = view(MeshShapes.create(ShapeKind.Box))
+    for vertex in 0..<view.vertexCount {
+        expect(view.valence(vertex) == view.outgoing(vertex).count)
+    }
+}
+
+@test
+fn theGroupsAndTheirSourceAreCarried() {
+    let mesh = MeshShapes.create(ShapeKind.Box)
+    mesh.groupSource = MeshGroupSource.Assigned
+    let view = view(mesh)
+    expect(view.groupSource == MeshGroupSource.Assigned)
+    let back = view.toEditMesh()
+    expect(back.groupSource == MeshGroupSource.Assigned)
+    for triangle in 0..<view.triangleCount {
+        expect(back.faces[triangle].group == view.group(of: triangle))
+    }
+
+    let wrong = ManifoldMesh.build(points: view.positions, indices: view.triangles, groups: [1, 2])
+    expect(wrong.group(of: 0) == 0 && wrong.groupSource == MeshGroupSource.Coplanarity)
+}
+
+@test
+fn theBoundsAndAreaOfABox() {
+    let view = view(MeshShapes.create(ShapeKind.Box))
+    let size = view.bounds.maximum - view.bounds.minimum
+    expectClose(view.diagonal, size.length, within: 0)
+    expectClose(view.area(), 2 * (size.x * size.y + size.y * size.z + size.z * size.x), within: 1e-4)
+    for triangle in 0..<view.triangleCount {
+        expectClose(view.triangleNormal(triangle).length, 1, within: 1e-6)
+        expect(view.cross(triangle).dot(view.triangleNormal(triangle)) > 0)
+    }
+}
+
+@test
+fn nextAndPreviousGoRoundATriangle() {
+    expect([0, 1, 2, 3, 4, 5].map { ManifoldMesh.next($0) } == [1, 2, 0, 4, 5, 3])
+    expect([0, 1, 2, 3, 4, 5].map { ManifoldMesh.previous($0) } == [2, 0, 1, 5, 3, 4])
+}
+
+// A millimetre sphere's normals are its unscaled ones (ScaleSafe's sweep).
+@test(arguments: [F32(1e-3), 1e3])
+fn everyVertexNormalOfAScaledSphereIsTheUnscaledOne(_ factor: F32) {
+    let soup = TriangleSoup.from(MeshShapes.create(ShapeKind.Sphere))
+    let unscaled = try! ManifoldMesh.build(soup)
+    for at in 0..<soup.positions.count {
+        soup.positions[at] = soup.positions[at] * factor
+    }
+
+    let scaled = try! ManifoldMesh.build(soup)
+    for vertex in 0..<scaled.vertexCount {
+        expect((scaled.vertexNormal(vertex) - unscaled.vertexNormal(vertex)).length < 1e-5, "vertex \(vertex) at \(factor)")
+        expect((scaled.frame(vertex).tangent - unscaled.frame(vertex).tangent).length < 1e-4, "vertex \(vertex) at \(factor)")
+    }
+}
+
+// ---- What Vixen built --------------------------------------------------------
+
+fn sameBits(_ actual: Vector3, _ expected: Vector3) -> Bool => actual.x.bits == expected.x.bits && actual.y.bits == expected.y.bits && actual.z.bits == expected.z.bits
+
+fn matchesVixen(_ path: String, _ name: String) throws {
+    let data = try OracleView.read(path)
+    let view = ManifoldMesh.build(points: data.positions, indices: data.triangles, groups: data.groups, source: data.groupSource)
+    expect(view.groupSource == data.groupSource, "\(name): group source")
+    var twins: Int[>..] = []
+    for half in 0..<view.triangles.count {
+        twins.append(view.twin(half))
+    }
+
+    var ring: Int[>..] = []
+    var ringStarts: Int[>..] = [0]
+    var outgoing: Int[>..] = []
+    var outgoingStarts: Int[>..] = [0]
+    var boundary: Bool[>..] = []
+    for vertex in 0..<view.vertexCount {
+        ring.append(contentsOf: view.ring(vertex))
+        ringStarts.append(ring.count)
+        outgoing.append(contentsOf: view.outgoing(vertex))
+        outgoingStarts.append(outgoing.count)
+        boundary.append(view.isBoundary(vertex))
+    }
+
+    expect(twins == data.twins, "\(name): twins differ: \(Comparisons.firstDifference(twins, data.twins) ?? "")")
+    expect(ring == data.ring && ringStarts == data.ringStarts, "\(name): rings differ: \(Comparisons.firstDifference(ring, data.ring) ?? "")")
+    expect(outgoing == data.outgoing && outgoingStarts == data.outgoingStarts, "\(name): outgoing differs")
+    expect(boundary == data.boundary, "\(name): boundary differs")
+    expect(view.defects == data.defects, "\(name): \(view.defects) defects for \(data.defects)")
+    expect(data.normals.count == view.vertexCount && data.tangents.count == view.vertexCount && data.triangleNormals.count == view.triangleCount, "\(name): counts")
+    var normals = 0
+    var tangents = 0
+    for vertex in 0..<data.normals.count.min(view.vertexCount) {
+        if !sameBits(view.vertexNormal(vertex), data.normals[vertex]) {
+            normals += 1
+        }
+
+        if !sameBits(view.frame(vertex).tangent, data.tangents[vertex]) {
+            tangents += 1
+        }
+    }
+
+    var triangleNormals = 0
+    for triangle in 0..<data.triangleNormals.count.min(view.triangleCount) {
+        if !sameBits(view.triangleNormal(triangle), data.triangleNormals[triangle]) {
+            triangleNormals += 1
+        }
+    }
+
+    expect(normals == 0, "\(name): \(normals) vertex normals differ in their bits")
+    expect(tangents == 0, "\(name): \(tangents) tangents differ in their bits")
+    expect(triangleNormals == 0, "\(name): \(triangleNormals) triangle normals differ in their bits")
+    expect(view.area().bits == data.area.bits, "\(name): area \(view.area()) for \(data.area)")
+    expect(view.diagonal.bits == data.diagonal.bits, "\(name): diagonal \(view.diagonal) for \(data.diagonal)")
+}
+
+@test(arguments: ["box", "plane", "cylinder", "cone", "stairs", "ramp", "arch", "door-frame"])
+fn matchesVixensView(_ name: String) throws {
+    try matchesVixen("tests/data/remeshing/\(name).txt", name)
+}
+
+@test(tags: ["nightly"], arguments: ["sphere", "capsule", "torus", "pipe"])
+fn matchesVixensViewOfALargeShape(_ name: String) throws {
+    let path = "tools/oracle/data/remeshing/\(name).txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    try matchesVixen(path, name)
+}

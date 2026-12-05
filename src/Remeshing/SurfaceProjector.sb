@@ -1,0 +1,327 @@
+module Geometry.Remeshing
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The closest point on a fixed set of triangles, found through a uniform
+/// grid: what the pre-remesh reprojects onto every round.
+///
+/// **Tangential relaxation moves a vertex toward the centroid of its ring,
+/// and on a curved surface that centroid is inside it**: five rounds shrink
+/// a sphere visibly and round every corner off a boolean. So each round is
+/// projected back onto the surface. The projector is **built once, over
+/// the input as it stood before relaxation, and never rebuilt**:
+/// reprojecting onto the previous round's mesh is a random walk whose
+/// target has already drifted, so the drift compounds rather than being
+/// corrected (`MeshConditioner.cs:135-138`).
+///
+/// A uniform grid rather than a tree: the input is marching-cubes output,
+/// whose triangles are all within a few times one another's size, the case
+/// a grid is right for and a tree's build cost buys nothing on. The grid
+/// has `steps + 1` cells along each axis, `steps` the cube root of the
+/// triangle count plus one, clamped to 1…128, and cells `diagonal / steps`
+/// wide; a triangle is listed in every cell its box overlaps.
+///
+/// `F32.cbrt` decides only the grid's size, so a last-bit difference from
+/// .NET's `MathF.Cbrt` changes the speed and not the answer, except on an
+/// exact tie in distance between two triangles, where the first found
+/// wins.
+///
+/// What it does with broken input: a triangle with a corner naming no
+/// vertex, and a trailing index or two, are left out of the grid; a
+/// triangle with a NaN corner is never nearer than another; a query with a
+/// NaN or infinite coordinate is given back as it is. None traps or loops.
+///
+/// Ported from Vixen's `SurfaceProjector` (`SurfaceProjector.cs:33`).
+/// Divisions by the cell size multiply by its reciprocal, as Vixen's
+/// `Vector3 / float` does, so the cells are Vixen's to the bit; and the
+/// shells are walked over their part inside the grid only, in Vixen's
+/// order, rather than over the whole shell, so that a query far outside
+/// the grid costs what one beside it does.
+///
+/// ```sable
+/// // A unit square in the xy-plane, as two triangles.
+/// let projector = SurfaceProjector.build(positions: [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 1, 0), Vector3(0, 1, 0)], triangles: [0, 1, 2, 0, 2, 3])
+/// assert(projector.project(Vector3(0.25, 0.5, 3)) == Vector3(0.25, 0.5, 0))
+/// assert(projector.project(Vector3(5, 0.5, 0)) == Vector3(1, 0.5, 0))
+/// assert(projector.distance(Vector3(0.5, 0.5, -2)) == 2)
+/// ```
+package final class SurfaceProjector {
+    // Past this many cells from the grid a query's cell is clamped: the
+    // bound the search stops on is then smaller than the true one, which
+    // only stops it later, and an F32 query that far out cannot tell one
+    // triangle from another by its cell anyway.
+    private static let farthestCell = 16777216
+
+    private let positions: Vector3[>..]
+    private let triangles: Int[>..]
+
+    // The triangles of each cell, flattened: cell i's run from
+    // cellStarts[i] to cellStarts[i + 1], in triangle order. Cell (x, y, z)
+    // is (z · resolution + y) · resolution + x.
+    private let cells: Int[>..]
+    private let cellStarts: Int[>..]
+
+    private let origin: Vector3
+    private let spacing: F32
+    private let resolution: Int
+
+    private init(positions: Vector3[>..], triangles: Int[>..], cells: Int[>..], cellStarts: Int[>..], origin: Vector3, spacing: F32, resolution: Int) {
+        self.positions = positions
+        self.triangles = triangles
+        self.cells = cells
+        self.cellStarts = cellStarts
+        self.origin = origin
+        self.spacing = spacing
+        self.resolution = resolution
+    }
+
+    /// Whether there is no surface to project onto: no triangle listed in
+    /// any cell.
+    package var isEmpty: Bool => cells.isEmpty
+
+    /// Indexes a triangle set, three indices per triangle, into a uniform
+    /// grid over its positions' bounding box: two passes and a counting
+    /// sort, so a grid of two million cells is two integer arrays. No
+    /// triangle (or no position) gives an empty projector, which gives
+    /// every query back.
+    package static fn build(positions: Vector3[:], triangles: Int[:]) -> SurfaceProjector {
+        let count = triangles.count / 3
+        if count == 0 || positions.isEmpty {
+            return SurfaceProjector(positions: [], triangles: [], cells: [], cellStarts: [0], origin: Vector3.zero, spacing: 1, resolution: 1)
+        }
+
+        let box = BoundingBox(containing: positions)
+        let diagonal = (box.maximum - box.minimum).length
+
+        // The cell size is derived from the mesh, never fixed: about one
+        // triangle per cell, in a range that keeps the table small on two
+        // triangles and useful on two million.
+        let steps = (Int.clamping(F32.cbrt(F32(count))) + 1).clamped(to: 1...128)
+        var spacing: F32 = diagonal > 0 ? diagonal / F32(steps) : 1
+        if !(spacing > 0) || !spacing.isFinite {
+            spacing = 1
+        }
+
+        let resolution = steps + 1
+        let total = resolution * resolution * resolution
+        let origin = box.minimum
+        let inverse = 1 / spacing
+        var starts = Int[>..](repeating: 0, count: total + 1)
+        var lows = Int[>..](repeating: 0, count: count * 3)
+        var highs = Int[>..](repeating: -1, count: count * 3)
+        for triangle in 0..<count {
+            let ia = triangles[triangle * 3]
+            let ib = triangles[triangle * 3 + 1]
+            let ic = triangles[triangle * 3 + 2]
+            if ia < 0 || ia >= positions.count || ib < 0 || ib >= positions.count || ic < 0 || ic >= positions.count {
+                continue
+            }
+
+            let a = positions[ia]
+            let b = positions[ib]
+            let c = positions[ic]
+            let low = SurfaceProjector.grid(a.min(b).min(c), origin, inverse, resolution)
+            let high = SurfaceProjector.grid(a.max(b).max(c), origin, inverse, resolution)
+            for axis in 0..<3 {
+                lows[triangle * 3 + axis] = low[axis]
+                highs[triangle * 3 + axis] = high[axis]
+            }
+
+            for x in low[0]...high[0] {
+                for y in low[1]...high[1] {
+                    for z in low[2]...high[2] {
+                        starts[(z * resolution + y) * resolution + x + 1] += 1
+                    }
+                }
+            }
+        }
+
+        for index in 0..<total {
+            starts[index + 1] += starts[index]
+        }
+
+        var cells = Int[>..](repeating: 0, count: starts[total])
+        var cursor = Int[>..](repeating: 0, count: total)
+        for triangle in 0..<count {
+            // A left-out triangle's high is below its low: no cell.
+            if highs[triangle * 3] < 0 {
+                continue
+            }
+
+            for x in lows[triangle * 3]...highs[triangle * 3] {
+                for y in lows[triangle * 3 + 1]...highs[triangle * 3 + 1] {
+                    for z in lows[triangle * 3 + 2]...highs[triangle * 3 + 2] {
+                        let index = (z * resolution + y) * resolution + x
+                        cells[starts[index] + cursor[index]] = triangle
+                        cursor[index] += 1
+                    }
+                }
+            }
+        }
+
+        return SurfaceProjector(positions: positions.toArray(), triangles: triangles[0..<count * 3].toArray(), cells: cells, cellStarts: starts, origin: origin, spacing: spacing, resolution: resolution)
+    }
+
+    /// The nearest point of the surface to a query: the query itself when
+    /// the surface is empty or the query is not finite.
+    ///
+    /// **Shells outward from the query's own cell, stopping on a distance
+    /// rather than on a hit.** A triangle found in the shell at radius `r`
+    /// can be further than one in the shell at `r + 1`, as a cell's far
+    /// corner is further than the next cell's near face; but anything in
+    /// the shell at `r` is at least `r − 1` cells away, so once that bound
+    /// passes the best distance found the answer is exact, not nearly so.
+    /// The query's cell is not clamped into the grid, which would break
+    /// that bound for a query outside the box — after a relaxation step,
+    /// every vertex that moved outward.
+    ///
+    /// Cells are visited x outermost, then y, then z, and triangles within
+    /// a cell in index order; a strictly nearer one replaces the best, so
+    /// on a tie the first found stays.
+    package fn project(_ query: Vector3) -> Vector3 {
+        if cells.isEmpty || !query.isFinite {
+            return query
+        }
+
+        let offset = (query - origin) * (1 / spacing)
+        let cx = SurfaceProjector.cell(offset.x)
+        let cy = SurfaceProjector.cell(offset.y)
+        let cz = SurfaceProjector.cell(offset.z)
+        let last = resolution - 1
+
+        // How far the shells must reach to have covered the grid, and the
+        // first shell that touches it: those before it hold no cell.
+        var reach = 0
+        var first = 0
+        for axis in [cx, cy, cz] {
+            reach = reach.max(axis.abs().max((axis - last).abs()))
+            first = first.max((0 - axis).max(axis - last))
+        }
+
+        var best = (distance: F32.infinity, point: query)
+        for radius in first...reach {
+            let bound = F32(radius - 1) * spacing
+            if bound > 0 && bound * bound >= best.distance {
+                break
+            }
+
+            for x in (cx - radius).max(0)...(cx + radius).min(last) {
+                let xOnShell = (x - cx).abs() == radius
+                for y in (cy - radius).max(0)...(cy + radius).min(last) {
+                    if xOnShell || (y - cy).abs() == radius {
+                        // The whole column of the shell's face.
+                        for z in (cz - radius).max(0)...(cz + radius).min(last) {
+                            visit(x, y, z, query, &best)
+                        }
+                    } else {
+                        // Only the two ends of the column, in z order.
+                        if cz - radius >= 0 && cz - radius <= last {
+                            visit(x, y, cz - radius, query, &best)
+                        }
+
+                        if radius > 0 && cz + radius >= 0 && cz + radius <= last {
+                            visit(x, y, cz + radius, query, &best)
+                        }
+                    }
+                }
+            }
+        }
+
+        return best.point
+    }
+
+    /// How far a point is from the surface, in world units: zero for an
+    /// empty surface, NaN for a query that is not finite.
+    package fn distance(_ query: Vector3) -> F32 => query.distance(to: project(query))
+
+    /// The closest point of a triangle to a query, by Ericson's seven-region
+    /// test (*Real-Time Collision Detection* § 5.1.5): on an edge or at a
+    /// corner when the query projects outside the triangle. Not "project
+    /// onto the plane and clamp", which gives the wrong point whenever the
+    /// query projects outside two edges at once — every query near a
+    /// corner. A triangle with no area gives a point on it all the same.
+    ///
+    /// ```sable
+    /// let a = Vector3(0, 0, 0)
+    /// let b = Vector3(2, 0, 0)
+    /// let c = Vector3(0, 2, 0)
+    /// assert(SurfaceProjector.closestOnTriangle(Vector3(-1, -1, 4), a, b, c) == a)
+    /// assert(SurfaceProjector.closestOnTriangle(Vector3(1, -3, 0), a, b, c) == Vector3(1, 0, 0))
+    /// assert(SurfaceProjector.closestOnTriangle(Vector3(0.5, 0.5, -1), a, b, c) == Vector3(0.5, 0.5, 0))
+    /// ```
+    package static fn closestOnTriangle(_ query: Vector3, _ a: Vector3, _ b: Vector3, _ c: Vector3) -> Vector3 {
+        let ab = b - a
+        let ac = c - a
+        let ap = query - a
+        let d1 = ab.dot(ap)
+        let d2 = ac.dot(ap)
+        if d1 <= 0 && d2 <= 0 {
+            return a
+        }
+
+        let bp = query - b
+        let d3 = ab.dot(bp)
+        let d4 = ac.dot(bp)
+        if d3 >= 0 && d4 <= d3 {
+            return b
+        }
+
+        let vc = d1 * d4 - d3 * d2
+        if vc <= 0 && d1 >= 0 && d3 <= 0 {
+            let denominator = d1 - d3
+            return denominator != 0 ? a + ab * (d1 / denominator) : a
+        }
+
+        let cp = query - c
+        let d5 = ab.dot(cp)
+        let d6 = ac.dot(cp)
+        if d6 >= 0 && d5 <= d6 {
+            return c
+        }
+
+        let vb = d5 * d2 - d1 * d6
+        if vb <= 0 && d2 >= 0 && d6 <= 0 {
+            let denominator = d2 - d6
+            return denominator != 0 ? a + ac * (d2 / denominator) : a
+        }
+
+        let va = d3 * d6 - d5 * d4
+        if va <= 0 && d4 - d3 >= 0 && d5 - d6 >= 0 {
+            let denominator = d4 - d3 + (d5 - d6)
+            return denominator != 0 ? b + (c - b) * ((d4 - d3) / denominator) : b
+        }
+
+        let total = va + vb + vc
+        if total <= 0 {
+            return a
+        }
+
+        return a + ab * (vb / total) + ac * (vc / total)
+    }
+
+    // Every triangle of one cell against the best so far.
+    private fn visit(_ x: Int, _ y: Int, _ z: Int, _ query: Vector3, _ best: inout (distance: F32, point: Vector3)) {
+        let index = (z * resolution + y) * resolution + x
+        for at in cellStarts[index]..<cellStarts[index + 1] {
+            let triangle = cells[at]
+            let point = SurfaceProjector.closestOnTriangle(query, positions[triangles[triangle * 3]], positions[triangles[triangle * 3 + 1]], positions[triangles[triangle * 3 + 2]])
+            let distance = point.distanceSquared(to: query)
+            if distance < best.distance {
+                best = (distance: distance, point: point)
+            }
+        }
+    }
+
+    // Which cell a query coordinate falls in, unclamped but for the far
+    // limit; a NaN (of a NaN origin) is cell 0, as .NET's saturating
+    // conversion makes it.
+    private static fn cell(_ offset: F32) -> Int => Int.clamping(offset.floor()).clamped(to: -SurfaceProjector.farthestCell...SurfaceProjector.farthestCell)
+
+    // Which cell a point of the surface is stored in, clamped into the grid.
+    private static fn grid(_ point: Vector3, _ origin: Vector3, _ inverse: F32, _ resolution: Int) -> Int[3] {
+        let offset = (point - origin) * inverse
+        let top = resolution - 1
+        return [Int.clamping(offset.x.floor()).clamped(to: 0...top), Int.clamping(offset.y.floor()).clamped(to: 0...top), Int.clamping(offset.z.floor()).clamped(to: 0...top)]
+    }
+}
