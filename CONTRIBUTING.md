@@ -16,6 +16,8 @@
 | `tools/meshes/` | the script that fetches the large test meshes |
 | `tools/oracle/` | the C# exporter that writes `tests/data` (`export.sh --vixen PATH`), and, git-ignored, the data too large to commit |
 | `benches/` | `@bench` programs and their targets, where `sable bench` finds them |
+| `benches/baseline/` | Vixen's times and allocations on the benchmarks' inputs, a CSV a machine, with the Vixen commit they are of |
+| `tools/bench-vixen/` | the C# BenchmarkDotNet project that times Vixen on the same inputs (`run.sh --vixen PATH`), and `Compare.sb`, which holds a Sable run to it |
 | `examples/` | programs built on the library |
 
 A module's directory name is the part of its name after `Geometry.`, dots and
@@ -67,6 +69,24 @@ and the comparisons with the C# Vixen's output — run nightly
 ```bash
 gh workflow run nightly.yml --ref <branch>
 ```
+
+## The benchmarks against Vixen
+
+Vixen has no benchmarks for its geometry, so both sides are measured here
+(#51), on the same machine, and the port is held to within 1.2× of Vixen's
+median time and of the bytes an operation allocates. Nightly CI runs both and
+compares them; on a machine of your own, with a Vixen checkout:
+
+```bash
+tools/bench-vixen/run.sh --vixen ~/Projects/Vixen --csv target/bench-vixen/vixen.csv
+sable bench --csv target/bench-vixen/sable.csv
+sable run tools/bench-vixen/Compare.sb -- target/bench-vixen/sable.csv target/bench-vixen/vixen.csv tools/bench-vixen/gaps.csv
+```
+
+A miss is a finding: it is listed in `tools/bench-vixen/gaps.csv` with the
+open issue that says why, never tuned away from the port's behaviour. A new
+benchmark lands on both sides with the same name and the same inputs
+(`Geometry.Testing`'s `BenchMeshes`, and `tools/bench-vixen/Inputs.cs`).
 
 ## Adding a module
 
