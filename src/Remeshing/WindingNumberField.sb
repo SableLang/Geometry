@@ -1,0 +1,284 @@
+module Geometry.Remeshing
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The generalised winding number of a triangle set at any point: about one
+/// inside a closed surface wound outward, about zero outside, and something
+/// in between near a hole — an inside for input that has no inside in the
+/// strict sense, which is what the shrinkwrap samples.
+///
+/// **Why a winding number and not a sign from a ray.** A ray's parity is
+/// undefined on an open surface and wrong where two parts interpenetrate,
+/// and those are the inputs the shrinkwrap exists for. The winding number
+/// is the solid angle the surface subtends, over 4π: two interpenetrating
+/// boxes read as their union, and a small hole as a surface with a dent in
+/// its field (Jacobson et al. 2013).
+///
+/// **Fast, after Barill et al. (2018).** A binary tree over the triangles,
+/// each node keeping its area vector (the sum of its triangles' halved
+/// cross products), its area-weighted centroid and its radius: a node
+/// further than `beta` radii from the query adds the dipole
+/// `dot(moment, centre − q) / d³`; a leaf nearer adds each triangle's exact
+/// solid angle (Van Oosterom and Strackee). Leaves hold at most `leafSize`
+/// triangles; a node splits along the longest axis of its triangles'
+/// centroids' box (x before y before z on a tie) by a full sort of its
+/// range, ties by triangle index, into halves.
+///
+/// The sum is in F64 and its order is fixed — a stack from the root,
+/// the left child pushed first so the right is taken first — and the
+/// solid angle's `atan2` is Sable's, so a value may differ from Vixen's in
+/// its last bits; the shrinkwrap thresholds it at a half, which a last bit
+/// moves only on a sample exactly on the surface.
+///
+/// What it does with broken input: no triangle gives zero everywhere; a
+/// query exactly on a corner gets nothing from that triangle (the solid
+/// angle is undefined there and the grid's neighbouring samples answer
+/// for it); a NaN position or query gives NaN, which `isInside` reads as
+/// outside. Expects every index to name a position.
+///
+/// Ported from Vixen's `WindingNumberField` (`WindingNumberField.cs:46`).
+///
+/// ```sable
+/// let box = TriangleSoup.from(Geometry.MeshShapes.create(Geometry.ShapeKind.Box))
+/// let field = WindingNumberField.build(positions: box.positions, triangles: box.triangles)
+/// let centre = Vector3(0, 1, 0)
+/// assert((field.at(centre) - 1).abs() < 1e-4 && field.isInside(centre))
+/// assert(field.at(Vector3(5, 0, 0)).abs() < 1e-3 && !field.isInside(Vector3(5, 0, 0)))
+/// ```
+package final class WindingNumberField {
+    /// How many radii away a node must be before its dipole stands in for
+    /// its triangles.
+    package static let beta: F32 = 3
+
+    /// The most triangles a leaf holds.
+    package static let leafSize: Int = 8
+
+    private let positions: Vector3[>..]
+    private let triangles: Int[>..]
+    private let order: Int[>..]
+    private let first: Int[>..]
+    private let count: Int[>..]
+    private let left: Int[>..]
+    private let right: Int[>..]
+    private let moment: Vector3[>..]
+    private let centre: Vector3[>..]
+    private let radius: F32[>..]
+
+    private init(_ tree: Tree) {
+        self.positions = tree.positions
+        self.triangles = tree.triangles
+        self.order = tree.order
+        self.first = tree.first
+        self.count = tree.count
+        self.left = tree.left
+        self.right = tree.right
+        self.moment = tree.moment
+        self.centre = tree.centre
+        self.radius = tree.radius
+    }
+
+    /// Whether there is no triangle, so the field is zero everywhere.
+    package var isEmpty: Bool => triangles.count < 3
+
+    /// The winding number at a point.
+    package fn at(_ query: Vector3) -> F32 {
+        if triangles.count < 3 {
+            return 0
+        }
+
+        var total: F64 = 0
+        var stack: Int[>..] = [0]
+        while !stack.isEmpty {
+            let node = stack.removeLast()
+            let distance = (query - centre[node]).length
+            if distance > WindingNumberField.beta * radius[node] && distance > 0 {
+                let offset = centre[node] - query
+                total += F64(moment[node].dot(offset) / (distance * distance * distance))
+                continue
+            }
+
+            if left[node] < 0 {
+                for at in first[node]..<first[node] + count[node] {
+                    total += solidAngle(query, order[at])
+                }
+
+                continue
+            }
+
+            stack.append(left[node])
+            stack.append(right[node])
+        }
+
+        return F32(total / (4 * F64.pi))
+    }
+
+    /// Whether a point is inside: a winding number of a half or more.
+    package fn isInside(_ query: Vector3) -> Bool => at(query) >= 0.5
+
+    /// The field of a triangle set, three indices per triangle; a trailing
+    /// index or two are ignored.
+    package static fn build(positions: Vector3[:], triangles: Int[:]) -> WindingNumberField {
+        let total = triangles.count / 3
+        var tree = Tree(positions: positions.toArray(), triangles: triangles[0..<total * 3].toArray())
+        if total > 0 {
+            _ = tree.split(0, total)
+        } else {
+            tree.first.append(0)
+            tree.count.append(0)
+            tree.left.append(-1)
+            tree.right.append(-1)
+            tree.moment.append(Vector3.zero)
+            tree.centre.append(Vector3.zero)
+            tree.radius.append(0)
+        }
+
+        return WindingNumberField(tree)
+    }
+
+    // The signed solid angle a triangle subtends at a point.
+    private fn solidAngle(_ query: Vector3, _ triangle: Int) -> F64 {
+        let a = positions[triangles[triangle * 3]] - query
+        let b = positions[triangles[triangle * 3 + 1]] - query
+        let c = positions[triangles[triangle * 3 + 2]] - query
+        let la = a.length
+        let lb = b.length
+        let lc = c.length
+        if la <= 0 || lb <= 0 || lc <= 0 {
+            return 0
+        }
+
+        // The numerator in F32 and then widened, the denominator in F64, as
+        // Vixen's are.
+        let numerator = F64(a.dot(b.cross(c)))
+        let denominator = F64(la) * F64(lb) * F64(lc) + F64(a.dot(b)) * F64(lc) + F64(b.dot(c)) * F64(la) + F64(c.dot(a)) * F64(lb)
+        return 2 * F64.atan2(y: numerator, x: denominator)
+    }
+}
+
+// The tree as it is built: parallel arrays, node 0 the root.
+private struct Tree {
+    let positions: Vector3[>..]
+    let triangles: Int[>..]
+    var order: Int[>..]
+    var first: Int[>..] = []
+    var count: Int[>..] = []
+    var left: Int[>..] = []
+    var right: Int[>..] = []
+    var moment: Vector3[>..] = []
+    var centre: Vector3[>..] = []
+    var radius: F32[>..] = []
+
+    init(positions: Vector3[>..], triangles: Int[>..]) {
+        self.positions = positions
+        self.triangles = triangles
+        var order = Int[>..](repeating: 0, count: triangles.count / 3)
+        for index in 0..<order.count {
+            order[index] = index
+        }
+
+        self.order = order
+    }
+
+    // The node over order[start..<start + length], and its subtree; gives
+    // its index.
+    mutating fn split(_ start: Int, _ length: Int) -> Int {
+        let node = first.count
+        first.append(start)
+        count.append(length)
+        left.append(-1)
+        right.append(-1)
+        moment.append(Vector3.zero)
+        centre.append(Vector3.zero)
+        radius.append(0)
+
+        var sum = Vector3.zero
+        var weighted = Vector3.zero
+        var area: F32 = 0
+        for at in start..<start + length {
+            let triangle = order[at]
+            let (a, b, c) = corners(triangle)
+            let cross = (b - a).cross(c - a) * 0.5
+            let size = cross.length
+            sum += cross
+            weighted += Tree.third(a + b + c) * size
+            area += size
+        }
+
+        // Vixen's Vector3 / float multiplies by the reciprocal.
+        let middle = area > 0 ? weighted * (1 / area) : centroid(start, length)
+        var extent: F32 = 0
+        for at in start..<start + length {
+            let (a, b, c) = corners(order[at])
+            extent = extent.maximum((a - middle).length)
+            extent = extent.maximum((b - middle).length)
+            extent = extent.maximum((c - middle).length)
+        }
+
+        moment[node] = sum
+        centre[node] = middle
+        radius[node] = extent
+        if length <= WindingNumberField.leafSize {
+            return node
+        }
+
+        var low = centroid(start, 1)
+        var high = low
+        for at in start..<start + length {
+            let point = centroid(at, 1)
+            low = low.min(point)
+            high = high.max(point)
+        }
+
+        let size = high - low
+        let axis = size.x >= size.y && size.x >= size.z ? 0 : (size.y >= size.z ? 1 : 2)
+        let sorted = order[start..<start + length].sorted(by: { one, two in self.before(one, two, axis) })
+        for at in 0..<length {
+            order[start + at] = sorted[at]
+        }
+
+        let half = length / 2
+        let lower = split(start, half)
+        let upper = split(start + half, length - half)
+        left[node] = lower
+        right[node] = upper
+        return node
+    }
+
+    // C#'s CompareTo on the axis, NaN first, then the triangle index: a
+    // total order, so the sort's result is the only one.
+    fn before(_ one: Int, _ two: Int, _ axis: Int) -> Bool {
+        let a = Tree.along(middle(one), axis)
+        let b = Tree.along(middle(two), axis)
+        if a.isNaN || b.isNaN {
+            return a.isNaN && b.isNaN ? one < two : a.isNaN
+        }
+
+        return a != b ? a < b : one < two
+    }
+
+    fn centroid(_ at: Int, _ length: Int) -> Vector3 {
+        if length == 0 {
+            return Vector3.zero
+        }
+
+        var total = Vector3.zero
+        for index in at..<at + length {
+            total += middle(order[index])
+        }
+
+        return total * (1 / F32(length))
+    }
+
+    fn middle(_ triangle: Int) -> Vector3 {
+        let (a, b, c) = corners(triangle)
+        return Tree.third(a + b + c)
+    }
+
+    fn corners(_ triangle: Int) -> (Vector3, Vector3, Vector3) => (positions[triangles[triangle * 3]], positions[triangles[triangle * 3 + 1]], positions[triangles[triangle * 3 + 2]])
+
+    // Vixen's '/ 3f': a multiply by the reciprocal.
+    static fn third(_ value: Vector3) -> Vector3 => value * (F32(1) / 3)
+
+    static fn along(_ value: Vector3, _ axis: Int) -> F32 => axis == 0 ? value.x : (axis == 1 ? value.y : value.z)
+}

@@ -1,0 +1,628 @@
+module MeshConditionerTests
+
+// MeshConditioner (#36): Vixen's ConditioningTests.cs (18 facts and a
+// theory of five), ScaleInvarianceTests.cs (three facts and two theories)
+// and ConditioningPropertyTests.cs (six property tests: a tenth of Vixen's
+// count untagged, Vixen's own count nightly), each named after its C#
+// original; then what the port adds — each step on its own, the input
+// Vixen did not guard against (NaN and infinite positions, settings out
+// of range), the hole fill's order — and the comparison with what Vixen's
+// conditioner made of every corpus mesh (tests/data/conditioning,
+// tools/oracle/Conditioning.cs).
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn bare() -> ConditioningSettings => ConditioningSettings(preRemeshIterations: 0)
+
+fn triangles(_ mesh: EditMesh) -> Int => mesh.triangulate().count / 3
+
+fn condition(_ mesh: EditMesh, _ settings: ConditioningSettings) -> (view: ManifoldMesh, report: ConditioningReport) => MeshConditioner.condition(mesh, settings)
+
+fn describe(_ report: MeshReport) -> String => report.describe() ?? "sound"
+
+// The spread of edge lengths over their mean.
+fn spread(_ view: ManifoldMesh) -> F32 {
+    var lengths: F32[>..] = []
+    for vertex in 0..<view.vertexCount {
+        for neighbour in view.ring(vertex) {
+            if neighbour > vertex {
+                lengths.append((view.positions[vertex] - view.positions[neighbour]).length)
+            }
+        }
+    }
+
+    if lengths.isEmpty {
+        return 0
+    }
+
+    var sum: F32 = 0
+    for length in lengths {
+        sum += length
+    }
+
+    let mean = sum / F32(lengths.count)
+    if mean <= 0 {
+        return 0
+    }
+
+    var variance: F32 = 0
+    for length in lengths {
+        variance += (length - mean) * (length - mean)
+    }
+
+    return (variance / F32(lengths.count)).squareRoot() / mean
+}
+
+fn diagonal(_ mesh: EditMesh) -> F32 {
+    let box = mesh.bounds
+    return (box.maximum - box.minimum).length
+}
+
+// ---- Vixen's ConditioningTests: step 1, weld --------------------------------
+
+@test
+fn weldingCollapsesAFullyUnweldedMeshBackOntoItsSharedPositions() {
+    let source = MeshShapes.create(ShapeKind.Sphere)
+    let torn = BrokenMeshes.unwelded(source)
+    expect(torn.positionCount == triangles(source) * 3)
+    let (view, report) = condition(torn, bare())
+    expect(report.welded > 0)
+    expect(view.vertexCount == source.positionCount)
+    expect(report.triangles == triangles(source))
+    expect(report.mesh.isClosed, describe(report.mesh))
+}
+
+@test
+fn weldingDropsFacesThatCollapsedAndFacesThatWereListedTwice() {
+    let (_, report) = condition(BrokenMeshes.duplicateFaces(), bare())
+    let (_, expected) = condition(MeshShapes.create(ShapeKind.Box), bare())
+    expect(report.triangles == expected.triangles)
+    expect(report.mesh.isSolid, describe(report.mesh))
+}
+
+@test
+fn aZeroLengthEdgeIsWeldedAwayAndItsTrianglesSurvive() {
+    let (view, report) = condition(BrokenMeshes.zeroLengthEdge(), bare())
+    expect(view.vertexCount == 4)
+    expect(report.triangles == 2)
+    expect(report.mesh.degenerate.isEmpty)
+}
+
+// ---- step 2, orient -----------------------------------------------------------
+
+@test
+fn anInsideOutFaceIsFloodFilledBackIntoAgreement() {
+    let (_, report) = condition(BrokenMeshes.inconsistentWinding(), bare())
+    expect(report.reoriented > 0)
+    expect(report.unorientable == 0)
+    expect(report.mesh.isConsistent, describe(report.mesh))
+}
+
+@test
+fn aMobiusBandIsReportedUnorientableRatherThanRepaired() {
+    let before = BrokenMeshes.mobius()
+    let (view, report) = condition(before, bare())
+    expect(report.unorientable == 1)
+
+    // Nothing deleted to make the contradiction go away, and the seam is
+    // still there: one edge its two triangles walk the same way.
+    expect(report.triangles == triangles(before))
+    expect(report.mesh.isManifold, describe(report.mesh))
+    expect(!report.mesh.reversed.isEmpty)
+    expect(view.triangleCount == triangles(before))
+}
+
+@test
+fn aTJunctionIsNotMistakenForAnUnorientableComponent() {
+    let (_, report) = condition(BrokenMeshes.tJunction(), bare())
+    expect(report.unorientable == 0)
+}
+
+// ---- step 3, de-speck ---------------------------------------------------------
+
+@test
+fn aCompanionAtFortyPercentSurvivesAndOneAtAHundredthOfAPercentDoesNot() {
+    let (_, eyeball) = condition(BrokenMeshes.twoComponents(0.4), bare())
+    let (_, debris) = condition(BrokenMeshes.twoComponents(0.0001), bare())
+    expect(eyeball.despecked == 0)
+    expect(debris.despecked == 1)
+}
+
+@test
+fn hallucinatedDebrisGoesAndTheBodyStays() {
+    let (view, report) = condition(BrokenMeshes.specks(), bare())
+    expect(report.despecked == 12)
+    expect(view.triangleCount == triangles(MeshShapes.create(ShapeKind.Sphere)))
+}
+
+@test
+fn theOnlyComponentIsNeverTheSpeck() {
+    let (_, report) = condition(BrokenMeshes.singleTriangle(), bare())
+    expect(report.despecked == 0)
+    expect(report.triangles == 1)
+}
+
+// ---- step 4, repair by cutting ----------------------------------------------
+
+@test
+fn aTJunctionIsCutIntoManifoldSheetsWithoutLosingATriangle() {
+    let source = BrokenMeshes.tJunction()
+    expect(!source.validate().isManifold)
+    let (view, report) = condition(source, bare())
+    expect(report.mesh.isManifold, describe(report.mesh))
+    expect(report.cut > 0)
+    expect(report.triangles == triangles(source))
+    expect(view.triangleCount == triangles(source))
+
+    // The seam cost duplicate positions rather than lost ones.
+    expect(view.vertexCount > source.positionCount)
+}
+
+@test
+fn aRepairedMeshHasNoNonManifoldEdgesLeftAnywhereInTheCorpus() {
+    for entry in BrokenMeshes.corpus() {
+        let (_, report) = condition(entry.mesh, bare())
+        expect(report.mesh.isManifold, "\(entry.name): \(describe(report.mesh))")
+    }
+}
+
+// ---- step 5, fill holes -------------------------------------------------------
+
+@test
+fn holesAreLeftAloneUnlessTheCallerAsksForThem() {
+    let (_, untouched) = condition(BrokenMeshes.openSurface(), bare())
+    expect(untouched.filled == 0)
+    expect(!untouched.mesh.boundary.isEmpty)
+}
+
+@test
+fn aHoleUnderTheThresholdIsClosedWhenAskedAndOneOverItIsNot() {
+    let surface = BrokenMeshes.openSurface()
+    let (_, closed) = condition(surface, ConditioningSettings(fillHoles: true, holeSize: 10, preRemeshIterations: 0))
+    expect(closed.filled == 1)
+    expect(closed.mesh.boundary.isEmpty)
+    expect(closed.mesh.isSolid, describe(closed.mesh))
+    let (_, stillOpen) = condition(surface, ConditioningSettings(fillHoles: true, holeSize: 1e-4, preRemeshIterations: 0))
+    expect(stillOpen.filled == 0)
+}
+
+// ---- step 6, isotropic pre-remesh ---------------------------------------------
+
+@test
+fn thePreRemeshEvensOutAStaircaseAndKeepsTheMeshManifold() {
+    let source = BrokenMeshes.staircaseSphere()
+    let soup = TriangleSoup.from(source)
+    let before = spread(ManifoldMesh.build(points: soup.positions, indices: soup.triangles))
+    let (view, report) = condition(source, ConditioningSettings(preRemeshIterations: 5))
+    expect(report.mesh.isManifold, describe(report.mesh))
+    expect(report.triangles > 0)
+    let after = spread(view)
+    expect(after < before, "edge lengths were \(before) of the mean before and \(after) after, so the isotropic step made the mesh less isotropic")
+}
+
+// ---- step 7, voxel shrinkwrap -------------------------------------------------
+
+@test
+fn theShrinkwrapDoesNotFireUnlessItIsAskedFor() {
+    expect(!ConditioningSettings().shrinkwrap)
+    let (_, report) = condition(BrokenMeshes.selfIntersecting(), bare())
+    expect(!report.shrinkwrapped)
+}
+
+@test
+fn theShrinkwrapTurnsTwoInterpenetratingBoxesIntoOneClosedSurface() {
+    let (view, report) = condition(BrokenMeshes.selfIntersecting(), ConditioningSettings(preRemeshIterations: 0, shrinkwrap: true))
+    expect(report.shrinkwrapped)
+    expect(report.mesh.isManifold, describe(report.mesh))
+    expect(view.triangleCount > 0)
+
+    // One shell, not two: the union of the boxes is the field's inside.
+    let editable = view.toEditMesh()
+    var shells: Int[>..<] = []
+    expect(MeshCollision.shells(editable, into: &shells) == 1)
+
+    // Not watertight, and inherently: one vertex per cell pinches where a
+    // cell's inside corners are diagonally opposite, and the repair opens
+    // each pinch into a seam. A rate, not a zero.
+    expect(report.mesh.boundary.count < editable.edges.count / 100, "\(report.mesh.boundary.count) boundary edges of \(editable.edges.count)")
+}
+
+// ---- the zero-value traps -----------------------------------------------------
+
+@test(arguments: ["empty", "single-vertex", "single-triangle", "zero-area-triangle", "zero-length-edge"])
+fn aDegenerateInputConditionsIntoADefinedAnswer(_ name: String) {
+    let (view, report) = condition(BrokenMeshes.named(name), ConditioningSettings(preRemeshIterations: 3))
+    expect(report.triangles >= 0)
+    expect(report.triangles == view.triangleCount)
+    for position in view.positions {
+        expect(!position.isNaN, "\(name) produced a NaN position")
+    }
+
+    for vertex in 0..<view.vertexCount {
+        let frame = view.frame(vertex)
+        expect(!(frame.normal.x + frame.tangent.x + frame.bitangent.x).isNaN)
+    }
+}
+
+@test
+fn aZeroAreaTriangleIsDroppedRatherThanCarried() {
+    let (_, report) = condition(BrokenMeshes.zeroArea(), bare())
+    expect(report.triangles == 0)
+    expect(report.mesh.degenerate.isEmpty)
+}
+
+// Vixen's caught any exception; here a trap fails the test.
+@test
+fn nothingInTheCorpusThrowsWithEveryStepTurnedOn() {
+    let settings = ConditioningSettings(fillHoles: true, holeSize: 0.2, preRemeshIterations: 2)
+    for entry in BrokenMeshes.corpus() {
+        let (view, report) = condition(entry.mesh, settings)
+        expect(view.triangleCount == report.triangles, entry.name)
+    }
+}
+
+// ---- Vixen's ScaleInvarianceTests ----------------------------------------------
+
+let small: F32 = 1e-3
+let large: F32 = 1e3
+
+enum Agreement {
+    Exact
+    Counts
+    Rate
+}
+
+fn near(_ name: String, _ what: String, _ one: Int, _ two: Int, _ rate: F32) {
+    let span = (one - two).abs()
+    let bound = F32(one.max(two)) * rate
+    expect(F32(span) <= bound, "\(name): \(one) \(what) against \(two), apart by more than \(rate) of the larger")
+}
+
+// The same mesh conditioned at a thousandth and a thousand times:
+// triangulated once and scaled afterwards, as ear clipping is itself
+// scale-sensitive.
+fn compare(_ name: String, _ mesh: EditMesh, _ settings: ConditioningSettings, _ strength: Agreement = Agreement.Exact, rate: F32 = 0) {
+    let flat = BrokenMeshes.triangulated(mesh)
+    let (smallView, one) = condition(BrokenMeshes.scaled(flat, small), settings)
+    let (largeView, two) = condition(BrokenMeshes.scaled(flat, large), settings)
+
+    // Counts of topological facts: nothing about them is a length.
+    expect(one.unorientable == two.unorientable, "\(name): unorientable \(one.unorientable) against \(two.unorientable)")
+    expect(one.shrinkwrapped == two.shrinkwrapped, "\(name): shrinkwrapped \(one.shrinkwrapped) against \(two.shrinkwrapped)")
+    expect(one.mesh.isManifold && two.mesh.isManifold, "\(name): manifold \(describe(one.mesh)) against \(describe(two.mesh))")
+    expect(one.mesh.boundary.isEmpty == two.mesh.boundary.isEmpty, "\(name): one scale came out closed and the other did not")
+    if strength == Agreement.Rate {
+        near(name, "triangles", one.triangles, two.triangles, rate)
+        near(name, "vertices", smallView.vertexCount, largeView.vertexCount, rate)
+        return
+    }
+
+    expect(one.welded == two.welded, "\(name): welded \(one.welded) against \(two.welded)")
+    expect(one.reoriented == two.reoriented, "\(name): reoriented \(one.reoriented) against \(two.reoriented)")
+    expect(one.despecked == two.despecked, "\(name): de-specked \(one.despecked) against \(two.despecked)")
+    expect(one.cut == two.cut, "\(name): cut \(one.cut) against \(two.cut)")
+    expect(one.filled == two.filled, "\(name): filled \(one.filled) against \(two.filled)")
+    expect(one.triangles == two.triangles, "\(name): \(one.triangles) triangles against \(two.triangles)")
+    expect(smallView.vertexCount == largeView.vertexCount, "\(name): \(smallView.vertexCount) vertices against \(largeView.vertexCount)")
+    if strength == Agreement.Counts {
+        return
+    }
+
+    // The same indices in the same order: the same decisions in the same
+    // sequence, not merely as many.
+    expect(smallView.triangles.toArray() == largeView.triangles.toArray(), "\(name): \(Comparisons.firstDifference(smallView.triangles, largeView.triangles) ?? "")")
+
+    // And the geometry, scaled back, within a fraction of the diagonal.
+    let ratio = large / small
+    let slack = largeView.diagonal.maximum(F32.leastNonzeroMagnitude) * 1e-4
+    for index in 0..<smallView.vertexCount.min(largeView.vertexCount) {
+        let expected = smallView.positions[index] * ratio
+        let actual = largeView.positions[index]
+        expect((expected - actual).length <= slack, "\(name): vertex \(index) is \(expected) scaled up against \(actual)")
+    }
+}
+
+@test
+fn theFirstFiveStepsGiveTheSameAnswerAtBothScales() {
+    let settings = ConditioningSettings(fillHoles: true, holeSize: 0.3, preRemeshIterations: 0)
+    for entry in BrokenMeshes.corpus() {
+        compare(entry.name, entry.mesh, settings)
+    }
+}
+
+@test(arguments: ["staircase-sphere", "open-surface", "disconnected-pile", "non-manifold-edge", "two-components-40-percent"])
+fn oneRoundOfThePreRemeshGivesTheSameCountsAtBothScales(_ name: String) {
+    compare(name, BrokenMeshes.named(name), ConditioningSettings(preRemeshIterations: 1), Agreement.Counts)
+}
+
+@test(arguments: ["staircase-sphere", "open-surface", "disconnected-pile"])
+fn fiveRoundsOfThePreRemeshStayWithinARateOfEachOther(_ name: String) {
+    compare(name, BrokenMeshes.named(name), ConditioningSettings(preRemeshIterations: 5), Agreement.Rate, rate: 0.25)
+}
+
+@test
+fn theShrinkwrapGivesTheSameAnswerAtBothScales() {
+    compare("self-intersecting", BrokenMeshes.named("self-intersecting"), ConditioningSettings(preRemeshIterations: 0, shrinkwrap: true), Agreement.Rate, rate: 0.05)
+}
+
+@test
+fn theFixturesReallyAreSixOrdersOfMagnitudeApart() {
+    for entry in BrokenMeshes.corpus() {
+        if entry.mesh.positionCount == 0 {
+            continue
+        }
+
+        let smaller = diagonal(BrokenMeshes.scaled(entry.mesh, small))
+        let larger = diagonal(BrokenMeshes.scaled(entry.mesh, large))
+        if smaller <= 0 {
+            continue
+        }
+
+        expect(larger / smaller > 1e5, "\(entry.name) only grew by \(larger / smaller)")
+    }
+}
+
+// ---- Vixen's ConditioningPropertyTests -----------------------------------------
+//
+// Each at a tenth of Vixen's count untagged and at Vixen's count nightly.
+// Vixen ran each case under a wall-clock guard; here every stage is
+// bounded by its own counts, and the runner's timeout is only a crash
+// guard, never an assertion.
+
+let floor = 64
+
+fn everyBrokenMeshConditions(cases: Int) {
+    let drawn = BrokenMeshSpace.sized.zip(Gen<Int>.number(in: 0...3)).zip(Gen<Bool>.arbitrary(Bool.self)).zip(Gen<Bool>.arbitrary(Bool.self))
+    forAll(drawn, cases: cases) { entry in
+        let recipe = entry.0.0.0
+        let rounds = entry.0.0.1
+        let fill = entry.0.1
+        let shrinkwrap = entry.1
+        let what = "conditioning \(recipe.description) with \(rounds) rounds, fill \(fill), shrinkwrap \(shrinkwrap)"
+        let (view, report) = condition(BrokenMeshSpace.build(recipe), ConditioningSettings(fillHoles: fill, preRemeshIterations: rounds, shrinkwrap: shrinkwrap))
+
+        // The stage's own claim: a manifold view, every count a count of
+        // something that happened, every index in range.
+        expect(report.mesh.isManifold, "\(what): \(describe(report.mesh))")
+        expect(view.triangleCount == report.triangles, what)
+        expect(report.welded >= 0 && report.unorientable >= 0 && report.despecked >= 0 && report.cut >= 0 && report.filled >= 0, what)
+        for corner in view.triangles {
+            expect(corner >= 0 && corner <= (view.vertexCount - 1).max(0), "\(what): corner \(corner)")
+        }
+
+        for position in view.positions {
+            expect(position.isFinite, "\(what): a vertex came out at \(position)")
+        }
+    }
+}
+
+@test
+fn everyBrokenMeshConditionsToAManifoldOrAReportAndNeverToAnException() {
+    everyBrokenMeshConditions(cases: 20)
+}
+
+@test(tags: ["nightly"])
+fn everyBrokenMeshConditionsToAManifoldOrAReportAndNeverToAnExceptionInFull() {
+    everyBrokenMeshConditions(cases: 200)
+}
+
+fn theFirstFourStepsAgree(cases: Int) {
+    forAll(BrokenMeshSpace.recipe, cases: cases) { recipe in
+        compare(recipe.description, BrokenMeshSpace.build(recipe), ConditioningSettings(fillHoles: false, preRemeshIterations: 0), Agreement.Rate, rate: 0.1)
+    }
+}
+
+@test
+fn theFirstFourStepsAgreeOnTheirTopologyAtBothScales() {
+    theFirstFourStepsAgree(cases: 15)
+}
+
+@test(tags: ["nightly"])
+fn theFirstFourStepsAgreeOnTheirTopologyAtBothScalesInFull() {
+    theFirstFourStepsAgree(cases: 150)
+}
+
+fn fillingHolesAgrees(cases: Int) {
+    forAll(BrokenMeshSpace.recipe, cases: cases) { recipe in
+        let mesh = BrokenMeshSpace.build(recipe)
+        let settings = ConditioningSettings(fillHoles: true, holeSize: 0.3, preRemeshIterations: 0)
+        let (smallView, one) = condition(BrokenMeshes.scaled(mesh, 1e-3), settings)
+        let (largeView, two) = condition(BrokenMeshes.scaled(mesh, 1e3), settings)
+        let name = recipe.description
+        expect(one.mesh.isManifold && two.mesh.isManifold, "\(name): \(describe(one.mesh)) against \(describe(two.mesh))")
+        expect(one.unorientable == two.unorientable, "\(name): unorientable \(one.unorientable) against \(two.unorientable)")
+        expect((one.filled - two.filled).abs() <= 1, "\(name): filled \(one.filled) against \(two.filled)")
+        near(name, "triangles", one.triangles, two.triangles, 0.1)
+        near(name, "vertices", smallView.vertexCount, largeView.vertexCount, 0.1)
+    }
+}
+
+@test
+fn fillingHolesDisagreesByAtMostOneHoleAcrossSixOrdersOfMagnitude() {
+    fillingHolesAgrees(cases: 15)
+}
+
+@test(tags: ["nightly"])
+fn fillingHolesDisagreesByAtMostOneHoleAcrossSixOrdersOfMagnitudeInFull() {
+    fillingHolesAgrees(cases: 150)
+}
+
+// How many of the drawn recipes reached `floor` triangles and were compared.
+fn preRemeshAgrees(cases: Int, rounds: Int, rate: F32) -> Int {
+    var measured = 0
+    forAll(BrokenMeshSpace.recipe, cases: cases) { recipe in
+        let mesh = BrokenMeshSpace.build(recipe)
+        let settings = ConditioningSettings(preRemeshIterations: rounds)
+        if condition(mesh, settings).report.triangles < floor {
+            return
+        }
+
+        measured += 1
+        compare(recipe.description, mesh, settings, Agreement.Rate, rate: rate)
+    }
+
+    return measured
+}
+
+// Vixen's floor on how many reach 64 triangles is four deviations under
+// the 36% it measured: 15 of 100. At a tenth of the count the same rule
+// is 1 of 10.
+@test
+fn oneRoundOfThePreRemeshStaysWithinAFifthAtBothScales() {
+    let measured = preRemeshAgrees(cases: 10, rounds: 1, rate: 0.2)
+    expect(measured >= 1, "only \(measured) of the sampled recipes reached \(floor) triangles")
+}
+
+@test(tags: ["nightly"])
+fn oneRoundOfThePreRemeshStaysWithinAFifthAtBothScalesInFull() {
+    let measured = preRemeshAgrees(cases: 100, rounds: 1, rate: 0.2)
+    expect(measured > 15, "only \(measured) of the sampled recipes reached \(floor) triangles")
+}
+
+// A third, not Vixen's first quarter: its remarks name a capsule that
+// moved it.
+@test
+fn fiveRoundsOfThePreRemeshStayWithinARateOfEachOther() {
+    let measured = preRemeshAgrees(cases: 15, rounds: 5, rate: 1.0 / 3.0)
+    expect(measured >= 2, "only \(measured) of the sampled recipes reached \(floor) triangles")
+}
+
+@test(tags: ["nightly"])
+fn fiveRoundsOfThePreRemeshStayWithinARateOfEachOtherInFull() {
+    let measured = preRemeshAgrees(cases: 150, rounds: 5, rate: 1.0 / 3.0)
+    expect(measured > 20, "only \(measured) of the sampled recipes reached \(floor) triangles")
+}
+
+fn sixOrdersApart(cases: Int) {
+    forAll(BrokenMeshSpace.recipe, cases: cases) { recipe in
+        let mesh = BrokenMeshSpace.build(recipe)
+        if mesh.positionCount == 0 {
+            return
+        }
+
+        let smaller = diagonal(BrokenMeshes.scaled(mesh, 1e-3))
+        let larger = diagonal(BrokenMeshes.scaled(mesh, 1e3))
+        expect(smaller > 0, "\(recipe.description) has no extent at all")
+        expect(larger / smaller > 1e5, "\(recipe.description) only grew by \(larger / smaller)")
+    }
+}
+
+@test
+fn everyGeneratedMeshReallyIsSixOrdersOfMagnitudeFromItsOwnSmallCopy() {
+    sixOrdersApart(cases: 10)
+}
+
+@test(tags: ["nightly"])
+fn everyGeneratedMeshReallyIsSixOrdersOfMagnitudeFromItsOwnSmallCopyInFull() {
+    sixOrdersApart(cases: 100)
+}
+
+// ---- What Vixen conditioned -------------------------------------------------------
+//
+// Each corpus mesh and a sphere with two holes, as Vixen recorded them
+// (tests/data/conditioning): conditioned here from Vixen's own source mesh,
+// so that a difference is the conditioner's and not the corpus's. With no
+// pre-remesh round, the positions, the faces, the groups, the validate()
+// report and every count must be Vixen's exactly, with the hole fill off
+// and on; with the default five rounds, which no two languages agree on to
+// the bit (#54), the triangle count within 2% and the same flags.
+
+let oracleNames: String[>..] = ["empty", "single-vertex", "single-triangle", "zero-area-triangle", "zero-length-edge", "staircase-sphere", "specks", "non-manifold-edge", "self-intersecting", "slivers", "duplicate-faces", "open-surface", "disconnected-pile", "mobius", "inconsistent-winding", "unwelded", "two-components-40-percent", "two-components-hundredth-of-a-percent", "two-holes"]
+
+fn vixens(_ name: String, _ label: String) throws -> OracleConditioning {
+    for record in try OracleConditioning.read("tests/data/conditioning/reports.txt") {
+        if record.name == name && record.label == label {
+            return record
+        }
+    }
+
+    return require(none as OracleConditioning?, "no report of \(name) \(label)")
+}
+
+fn vixensSource(_ name: String) throws -> (data: OracleData, source: EditMesh) {
+    let data = try OracleData.read("tests/data/conditioning/\(name).txt")
+    return (data: data, source: require(data.mesh(named: "source")).editMesh())
+}
+
+fn expectSameCounts(_ name: String, _ report: ConditioningReport, _ view: ManifoldMesh, _ expected: OracleConditioning) {
+    let mine = [report.welded, report.reoriented, report.unorientable, report.despecked, report.cut, report.filled, report.triangles, view.vertexCount]
+    let theirs = [expected.welded, expected.reoriented, expected.unorientable, expected.despecked, expected.cut, expected.filled, expected.triangles, expected.vertices]
+    expect(mine == theirs, "\(name) \(expected.label): welded, reoriented, unorientable, despecked, cut, filled, triangles and vertices are \(mine), Vixen's \(theirs)")
+    expect(report.shrinkwrapped == expected.shrinkwrapped, "\(name) \(expected.label): shrinkwrapped")
+    expect(report.mesh.isClosed == expected.isClosed && report.mesh.isConsistent == expected.isConsistent && report.mesh.isSolid == expected.isSolid && report.mesh.isManifold == expected.isManifold, "\(name) \(expected.label): \(describe(report.mesh)) against Vixen's closed \(expected.isClosed), consistent \(expected.isConsistent), solid \(expected.isSolid), manifold \(expected.isManifold)")
+}
+
+@test(arguments: oracleNames)
+fn conditionsAsVixenDidWithNoPreRemeshRound(_ name: String) throws {
+    let (data, source) = try vixensSource(name)
+    for (label, settings) in [("bare", bare()), ("filled", ConditioningSettings(fillHoles: true, holeSize: 0.3, preRemeshIterations: 0))] {
+        let (view, report) = condition(source, settings)
+        let expected = require(data.mesh(named: label))
+        let mesh = view.toEditMesh()
+        Comparisons.expectSameMesh(mesh, expected)
+        Comparisons.expectSameTriangles(mesh.triangulate(), expected.triangles)
+        Comparisons.expectSameReport(report.mesh, expected.report)
+        expectSameCounts(name, report, view, try vixens(name, label))
+    }
+}
+
+@test(arguments: oracleNames)
+fn conditionsAsVixenDidWithFiveRoundsWithinTwoPercent(_ name: String) throws {
+    let (_, source) = try vixensSource(name)
+    let (_, report) = condition(source, ConditioningSettings())
+    let expected = try vixens(name, "default")
+    near(name, "triangles", report.triangles, expected.triangles, 0.02)
+    expect(report.mesh.isSolid == expected.isSolid, "\(name): \(describe(report.mesh)) where Vixen's solid was \(expected.isSolid)")
+    expect(report.mesh.isManifold == expected.isManifold, "\(name): manifold")
+    let mine = [report.welded, report.reoriented, report.unorientable, report.despecked, report.cut]
+    let theirs = [expected.welded, expected.reoriented, expected.unorientable, expected.despecked, expected.cut]
+    expect(mine == theirs, "\(name): the first four steps' counts are \(mine), Vixen's \(theirs)")
+}
+
+// The shrinkwrap sums atan2s Sable and .NET do not agree on to the bit:
+// the same answer, the counts within 2%.
+@test
+fn shrinkwrapsAsVixenDid() throws {
+    let (_, source) = try vixensSource("self-intersecting")
+    let (view, report) = condition(source, ConditioningSettings(preRemeshIterations: 0, shrinkwrap: true))
+    let expected = try vixens("self-intersecting", "shrinkwrap")
+    expect(report.shrinkwrapped && expected.shrinkwrapped)
+    near("self-intersecting", "triangles", report.triangles, expected.triangles, 0.02)
+    near("self-intersecting", "vertices", view.vertexCount, expected.vertices, 0.02)
+    expect(report.unorientable == expected.unorientable)
+    expect(report.mesh.isManifold == expected.isManifold && report.mesh.isClosed == expected.isClosed)
+}
+
+// The fill walks its boundary in the order the edges were first seen, as
+// Vixen's Dictionary did: the hole of face 40 before the hole of face 200,
+// each a hub and a fan of four, the patch's triangles in Vixen's order.
+@test
+fn aTwoHoleMeshClosesItsHolesInVixensOrder() throws {
+    let (data, source) = try vixensSource("two-holes")
+    let sphere = MeshShapes.create(ShapeKind.Sphere)
+    let (view, report) = condition(source, ConditioningSettings(fillHoles: true, holeSize: 0.3, preRemeshIterations: 0))
+    expect(report.filled == 2 && report.mesh.isSolid, describe(report.mesh))
+    let expected = require(data.mesh(named: "filled"))
+    let mesh = view.toEditMesh()
+    let patch = mesh.faceCount - 8
+    for face in patch..<mesh.faceCount {
+        expect(mesh.corners(of: face).toArray() == expected.corners[face * 3..<face * 3 + 3].toArray(), "patch face \(face)")
+    }
+
+    // Each hub is its hole's centre: the first the hole of face 40.
+    for (at, face) in [(0, 40), (1, 200)] {
+        var centre = Vector3.zero
+        for corner in sphere.corners(of: face) {
+            centre += sphere.positions[corner]
+        }
+
+        centre = centre * (1 / F32(sphere.corners(of: face).count))
+        let hub = view.positions[mesh.corners(of: patch + at * 4)[0]]
+        expect((hub - centre).length < 1e-5, "hub \(at) is at \(hub), face \(face)'s centre at \(centre)")
+    }
+}

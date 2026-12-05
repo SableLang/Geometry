@@ -1,0 +1,212 @@
+module Geometry.Remeshing
+
+import Sable.Math.Geometry
+
+/// Conditioning's last resort: sample the winding number on a grid and
+/// extract a fresh surface where it crosses a half, by dual contouring
+/// with one vertex per cell.
+///
+/// **For input nothing else will run on, and never the default.**
+/// Interpenetrating parts, a self-intersecting blockout, a surface with no
+/// consistent inside: the winding number (`WindingNumberField`) still has
+/// an inside for all of them, and the extraction is one closed-ish
+/// surface. It destroys every feature thinner than a cell, which is why it
+/// is off unless asked for and why the report says when it fired.
+///
+/// The grid's cell is the longest side of the soup's box over `steps`, one
+/// cell per target edge length (`round(longest / target)`, ties to even, as
+/// `MathF.Round` is), or 64 cells with no target, clamped to
+/// `minimumResolution…maximumResolution`; two cells of padding all round,
+/// so a surface touching its box still has an outside. Each cell with a
+/// change of side (`inside` is a winding number of a half or more) on any
+/// of its twelve edges gets one vertex, at the mean of the edges'
+/// crossings, each placed linearly toward the half and clamped to the edge
+/// — a mid-edge vertex would be a staircase, the very thing this removes.
+/// Each grid edge with a change of side, among the four cells round it,
+/// becomes a quad of two triangles in group 0, wound from inside to out.
+///
+/// Where a cell's inside corners are diagonally opposite, the one vertex
+/// pinches two sheets together: the extraction is not manifold there, and
+/// conditioning runs its weld, orient, repair and de-speck over it again.
+///
+/// What it does with broken input: no triangle, a box of no extent or one
+/// not finite, a target of NaN, or a field that changes side nowhere leaves
+/// the soup as it was and gives `false`. The grid has at most
+/// `(maximumResolution + 5)³` samples, whatever the input.
+///
+/// Single-threaded, as Vixen's: the sampling (`counts³` field queries) is
+/// the cost, and could be split over z-slices once Sable's parallel loop
+/// lands (#7).
+///
+/// Ported from Vixen's `VoxelShrinkwrap` (`VoxelShrinkwrap.cs:40`).
+///
+/// ```sable
+/// let soup = TriangleSoup.from(Geometry.MeshShapes.create(Geometry.ShapeKind.Box))
+/// assert(VoxelShrinkwrap.run(soup, targetEdgeLength: 0.25))
+/// assert(soup.triangleCount > 12 && soup.groups.allSatisfy { $0 == 0 })
+/// assert(!VoxelShrinkwrap.run(TriangleSoup(), targetEdgeLength: 0))
+/// ```
+package enum VoxelShrinkwrap {
+    /// The fewest cells along the longest side.
+    package static let minimumResolution: Int = 8
+
+    /// The most cells along the longest side.
+    package static let maximumResolution: Int = 96
+
+    /// Replaces the soup with the surface the winding-number field
+    /// extracts at about `targetEdgeLength` (zero or less: 64 cells along
+    /// the longest side), compacted, and gives whether that has a
+    /// triangle; leaves the soup as it was, and gives `false`, when there
+    /// is nothing to extract.
+    package static fn run(_ soup: TriangleSoup, targetEdgeLength: F32) -> Bool {
+        if soup.triangleCount == 0 {
+            return false
+        }
+
+        let box = soup.bounds
+        let size = box.maximum - box.minimum
+        let longest = size.x.maximum(size.y.maximum(size.z))
+        if !(longest > 0) || !longest.isFinite {
+            return false
+        }
+
+        var steps = 64
+        if targetEdgeLength > 0 {
+            steps = Int.clamping((longest / targetEdgeLength).rounded(.ToNearestOrEven))
+        }
+
+        steps = steps.clamped(to: VoxelShrinkwrap.minimumResolution...VoxelShrinkwrap.maximumResolution)
+        let spacing = longest / F32(steps)
+        let origin = box.minimum - Vector3(repeating: spacing * 2)
+        let counts = Counts(x: VoxelShrinkwrap.count(size.x, spacing), y: VoxelShrinkwrap.count(size.y, spacing), z: VoxelShrinkwrap.count(size.z, spacing))
+        let field = WindingNumberField.build(positions: soup.positions, triangles: soup.triangles)
+        var values = F32[>..](repeating: 0, count: counts.x * counts.y * counts.z)
+        for z in 0..<counts.z {
+            for y in 0..<counts.y {
+                for x in 0..<counts.x {
+                    values[counts.index(x, y, z)] = field.at(origin + Vector3(F32(x) * spacing, F32(y) * spacing, F32(z) * spacing))
+                }
+            }
+        }
+
+        let cells = Counts(x: counts.x - 1, y: counts.y - 1, z: counts.z - 1)
+        var vertices = Int[>..](repeating: -1, count: cells.x * cells.y * cells.z)
+        var points: Vector3[>..] = []
+        for z in 0..<cells.z {
+            for y in 0..<cells.y {
+                for x in 0..<cells.x {
+                    if let point = VoxelShrinkwrap.place(values, counts, origin, spacing, x, y, z) {
+                        vertices[cells.index(x, y, z)] = points.count
+                        points.append(point)
+                    }
+                }
+            }
+        }
+
+        if points.isEmpty {
+            return false
+        }
+
+        soup.positions = points
+        soup.triangles = []
+        soup.groups = []
+
+        // One quad per grid edge that changes side, over the four cells
+        // that share it: the same walk on the three axes, the corner order
+        // in each what makes the quad face from inside to out.
+        for z in 0..<counts.z {
+            for y in 0..<counts.y {
+                for x in 0..<counts.x {
+                    let here = VoxelShrinkwrap.inside(values[counts.index(x, y, z)])
+                    if x + 1 < counts.x && here != VoxelShrinkwrap.inside(values[counts.index(x + 1, y, z)]) && y > 0 && z > 0 && y < cells.y && z < cells.z {
+                        VoxelShrinkwrap.quad(soup, vertices, cells, here, (x, y - 1, z - 1), (x, y, z - 1), (x, y, z), (x, y - 1, z))
+                    }
+
+                    if y + 1 < counts.y && here != VoxelShrinkwrap.inside(values[counts.index(x, y + 1, z)]) && x > 0 && z > 0 && x < cells.x && z < cells.z {
+                        VoxelShrinkwrap.quad(soup, vertices, cells, here, (x - 1, y, z - 1), (x - 1, y, z), (x, y, z), (x, y, z - 1))
+                    }
+
+                    if z + 1 < counts.z && here != VoxelShrinkwrap.inside(values[counts.index(x, y, z + 1)]) && x > 0 && y > 0 && x < cells.x && y < cells.y {
+                        VoxelShrinkwrap.quad(soup, vertices, cells, here, (x - 1, y - 1, z), (x, y - 1, z), (x, y, z), (x - 1, y, z))
+                    }
+                }
+            }
+        }
+
+        _ = soup.compact()
+        return soup.triangleCount > 0
+    }
+
+    // The samples along one axis: the side and the padding, in cells, and
+    // one more for the far corner.
+    private static fn count(_ side: F32, _ spacing: F32) -> Int => Int.clamping(((side + spacing * 4) / spacing).rounded(.Up)) + 1
+
+    // A cell's vertex: the mean of the crossings on its twelve edges, or
+    // none when no edge changes side.
+    private static fn place(_ values: F32[:], _ counts: Counts, _ origin: Vector3, _ spacing: F32, _ x: Int, _ y: Int, _ z: Int) -> Vector3? {
+        var total = Vector3.zero
+        var found = 0
+        for corner in 0..<8 {
+            let ax = x + (corner & 1)
+            let ay = y + ((corner >> 1) & 1)
+            let az = z + ((corner >> 2) & 1)
+            for axis in 0..<3 {
+                if (corner & (1 << axis)) != 0 {
+                    continue
+                }
+
+                let bx = ax + (axis == 0 ? 1 : 0)
+                let by = ay + (axis == 1 ? 1 : 0)
+                let bz = az + (axis == 2 ? 1 : 0)
+                let one = values[counts.index(ax, ay, az)]
+                let two = values[counts.index(bx, by, bz)]
+                if VoxelShrinkwrap.inside(one) == VoxelShrinkwrap.inside(two) {
+                    continue
+                }
+
+                // Linear in the winding number toward the half.
+                let span = two - one
+                let amount = (span != 0 ? (0.5 - one) / span : 0.5).clamped(to: 0...1)
+                let from = origin + Vector3(F32(ax) * spacing, F32(ay) * spacing, F32(az) * spacing)
+                let to = origin + Vector3(F32(bx) * spacing, F32(by) * spacing, F32(bz) * spacing)
+
+                // Vixen's Lerp: from + (to − from) · amount.
+                total += from + (to - from) * amount
+                found += 1
+            }
+        }
+
+        // Vixen's Vector3 / float multiplies by the reciprocal.
+        return found == 0 ? none : total * (1 / F32(found))
+    }
+
+    private static fn quad(_ soup: TriangleSoup, _ vertices: Int[:], _ cells: Counts, _ forward: Bool, _ a: (Int, Int, Int), _ b: (Int, Int, Int), _ c: (Int, Int, Int), _ d: (Int, Int, Int)) {
+        let q0 = vertices[cells.index(a.0, a.1, a.2)]
+        let q1 = vertices[cells.index(b.0, b.1, b.2)]
+        let q2 = vertices[cells.index(c.0, c.1, c.2)]
+        let q3 = vertices[cells.index(d.0, d.1, d.2)]
+        if q0 < 0 || q1 < 0 || q2 < 0 || q3 < 0 {
+            return
+        }
+
+        if forward {
+            soup.add(q0, q1, q2, group: 0)
+            soup.add(q0, q2, q3, group: 0)
+        } else {
+            soup.add(q0, q2, q1, group: 0)
+            soup.add(q0, q3, q2, group: 0)
+        }
+    }
+
+    // NaN is outside.
+    private static fn inside(_ winding: F32) -> Bool => winding >= 0.5
+}
+
+// A grid's size along each axis, and its flat index: x fastest, then y.
+private struct Counts {
+    var x: Int
+    var y: Int
+    var z: Int
+
+    fn index(_ x: Int, _ y: Int, _ z: Int) -> Int => (z * self.y + y) * self.x + x
+}
