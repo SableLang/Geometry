@@ -1,0 +1,215 @@
+module Geometry.Testing
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+/// The space of broken meshes the conditioning property tests draw from:
+/// generators of `MeshRecipe`s, and `build`, which makes one.
+///
+/// `recipe` draws a shape of ten (box, sphere, cylinder, cone, torus,
+/// capsule, stairs, ramp, pipe, plane), 3 to 10 sides, 1 to 5 steps, up to
+/// three defects of `MeshDefect.all`, a multiplicity of 1 to 6, a
+/// degeneracy of 0 to 0.35 and a scale of 1; `sized` the same at a scale
+/// of 1e-3, 1e-2, 0.1, 1, 10, 100 or 1000. `build` makes the body, applies
+/// each defect in order, collapses a `degeneracy` of the positions onto
+/// the one before by a multiplicative hash, triangulates, and scales.
+/// Nothing in `build` is random: the same recipe is the same mesh.
+///
+/// Ported from Vixen's `BrokenMeshSpace` (`BrokenMeshSpace.cs:101`), ahead
+/// of #13: CsCheck's `Gen.Select` is a chain of `zip`s, its `Gen.Enum
+/// ().Array[0, 3]` an array of `MeshDefect.all`'s elements. The draws are
+/// Sable's, so a seed does not give CsCheck's case.
+///
+/// ```sable
+/// let recipe = MeshRecipe(shape: ShapeKind.Box, sides: 4, steps: 1, defects: [MeshDefect.DuplicateFaces], multiplicity: 1, degeneracy: 0, scale: 2)
+/// let mesh = BrokenMeshSpace.build(recipe)
+/// assert(mesh.faceCount == 24 && mesh.bounds.maximum == Vector3(2, 4, 2))
+/// ```
+public enum BrokenMeshSpace {
+    /// The shapes a recipe draws from, in Vixen's order.
+    public static let shapes: ShapeKind[] = [ShapeKind.Box, ShapeKind.Sphere, ShapeKind.Cylinder, ShapeKind.Cone, ShapeKind.Torus, ShapeKind.Capsule, ShapeKind.Stairs, ShapeKind.Ramp, ShapeKind.Pipe, ShapeKind.Plane]
+
+    /// The scales `sized` draws from.
+    public static let scales: F32[] = [1e-3, 1e-2, 0.1, 1, 10, 1e2, 1e3]
+
+    /// Recipes at a scale of one.
+    public static var recipe: Gen<MeshRecipe> {
+        get {
+            let shape = Gen<ShapeKind>.element(of: BrokenMeshSpace.shapes.toArray())
+            let sides = Gen<Int>.number(in: 3...10)
+            let steps = Gen<Int>.number(in: 1...5)
+            let defects = Gen<MeshDefect>.element(of: MeshDefect.all.toArray()).array(count: 0...3)
+            let multiplicity = Gen<Int>.number(in: 1...6)
+            let degeneracy = Gen<F32>.float(in: F32(0)...F32(0.35))
+            return shape.zip(sides).zip(steps).zip(defects).zip(multiplicity).zip(degeneracy).map { drawn in
+                MeshRecipe(shape: drawn.0.0.0.0.0, sides: drawn.0.0.0.0.1, steps: drawn.0.0.0.1, defects: drawn.0.0.1.toArray(), multiplicity: drawn.0.1, degeneracy: drawn.1, scale: 1)
+            }
+        }
+    }
+
+    /// Recipes at a scale of `scales`.
+    public static var sized: Gen<MeshRecipe> {
+        get {
+            return BrokenMeshSpace.recipe.zip(Gen<F32>.element(of: BrokenMeshSpace.scales.toArray())).map { drawn in
+                var recipe = drawn.0
+                recipe.scale = drawn.1
+                return recipe
+            }
+        }
+    }
+
+    /// The mesh a recipe makes.
+    public static fn build(_ recipe: MeshRecipe) -> EditMesh {
+        var parameters = ShapeParameters.default(recipe.shape)
+        parameters.sides = recipe.sides.max(3)
+        parameters.steps = recipe.steps.max(1)
+        var mesh = MeshShapes.create(parameters)
+        for defect in recipe.defects {
+            mesh = BrokenMeshSpace.apply(mesh, defect, recipe)
+        }
+
+        mesh = BrokenMeshSpace.degenerate(mesh, recipe.degeneracy)
+        return BrokenMeshes.scaled(BrokenMeshes.triangulated(mesh), recipe.scale)
+    }
+
+    private static fn apply(_ mesh: EditMesh, _ defect: MeshDefect, _ recipe: MeshRecipe) -> EditMesh {
+        return match defect {
+            case .None             => mesh
+            case .Unwelded         => BrokenMeshes.unwelded(mesh)
+            case .ZeroArea         => BrokenMeshSpace.withCollinearFace(mesh)
+            case .ZeroLengthEdge   => BrokenMeshSpace.withDoubledPosition(mesh)
+            case .Staircase        => BrokenMeshSpace.snapped(mesh, 0.12)
+            case .Specks           => BrokenMeshSpace.appended(mesh, BrokenMeshSpace.speck(), recipe.multiplicity, 1.6)
+            case .TJunction        => BrokenMeshSpace.merged(mesh, BrokenMeshes.tJunction(), Vector3.zero)
+            case .SelfIntersection => BrokenMeshSpace.merged(mesh, mesh, Vector3(0.9, 0.9, 0.9))
+            case .Slivers          => BrokenMeshSpace.merged(mesh, BrokenMeshes.slivers(count: 4 * recipe.multiplicity), Vector3.zero)
+            case .DuplicateFaces   => BrokenMeshSpace.doubled(mesh)
+            case .OpenRim          => BrokenMeshSpace.merged(mesh, BrokenMeshes.openSurface(), Vector3.zero)
+            case .Mobius           => BrokenMeshSpace.merged(mesh, BrokenMeshes.mobius(segments: 2 * (2 + recipe.multiplicity)), Vector3.zero)
+            case .FlippedWinding   => BrokenMeshSpace.flipped(mesh, 2 + recipe.multiplicity)
+            case .TinyComponent    => BrokenMeshSpace.appended(mesh, BrokenMeshes.scaled(mesh, 0.01), recipe.multiplicity, 8)
+            case .LargeComponent   => BrokenMeshSpace.appended(mesh, BrokenMeshes.scaled(mesh, F32(0.4).squareRoot()), recipe.multiplicity, 8)
+        }
+    }
+
+    private static fn withCollinearFace(_ source: EditMesh) -> EditMesh {
+        let mesh = BrokenMeshes.scaled(source, 1)
+        let box = source.bounds
+        let extent = F32(1e-6).maximum((box.maximum - box.minimum).x)
+        let a = mesh.addPosition(box.maximum)
+        let b = mesh.addPosition(box.maximum + Vector3(extent, 0, 0))
+        let c = mesh.addPosition(box.maximum + Vector3(2 * extent, 0, 0))
+        _ = try! mesh.addFace([a, b, c])
+        return mesh
+    }
+
+    private static fn withDoubledPosition(_ source: EditMesh) -> EditMesh {
+        let mesh = BrokenMeshes.scaled(source, 1)
+        let box = source.bounds
+        let corner = box.maximum
+        let extent = F32(1e-6).maximum((box.maximum - box.minimum).x)
+        let a = mesh.addPosition(corner)
+        let b = mesh.addPosition(corner + Vector3(extent, 0, 0))
+        let c = mesh.addPosition(corner + Vector3(extent, 0, extent))
+        let d = mesh.addPosition(corner + Vector3(extent, 0, extent))
+        let e = mesh.addPosition(corner + Vector3(0, 0, extent))
+        _ = try! mesh.addFace([a, b, c])
+        _ = try! mesh.addFace([a, d, e])
+        return mesh
+    }
+
+    private static fn snapped(_ source: EditMesh, _ fraction: F32) -> EditMesh {
+        let box = source.bounds
+        let cell = fraction * F32(1e-9).maximum((box.maximum - box.minimum).length)
+        let mesh = EditMesh()
+        for position in source.positions {
+            _ = mesh.addPosition(Vector3((position.x / cell).rounded(.ToNearestOrEven) * cell, (position.y / cell).rounded(.ToNearestOrEven) * cell, (position.z / cell).rounded(.ToNearestOrEven) * cell))
+        }
+
+        BrokenMeshSpace.copyFaces(source, into: mesh)
+        return mesh
+    }
+
+    // Collapses the positions whose index, times Knuth's multiplier, falls
+    // below `rate` of the range onto the position before them.
+    private static fn degenerate(_ source: EditMesh, _ rate: F32) -> EditMesh {
+        if !(rate > 0) || source.positionCount < 2 {
+            return source
+        }
+
+        let threshold = U32.clamping(rate * F32(U32.max))
+        let mesh = EditMesh()
+        for index in 0..<source.positionCount {
+            let collapse = index > 0 && (U32.truncating(index) &* 2654435761) < threshold
+            _ = mesh.addPosition(source.positions[collapse ? index - 1 : index])
+        }
+
+        BrokenMeshSpace.copyFaces(source, into: mesh)
+        return mesh
+    }
+
+    private static fn flipped(_ source: EditMesh, _ every: Int) -> EditMesh {
+        let mesh = EditMesh()
+        for position in source.positions {
+            _ = mesh.addPosition(position)
+        }
+
+        for face in 0..<source.faceCount {
+            let corners = source.corners(of: face)
+            if face % every == 0 {
+                _ = try! mesh.addFace(corners.reversed().toArray(), group: source.faces[face].group)
+            } else {
+                _ = try! mesh.addFace(corners, group: source.faces[face].group)
+            }
+        }
+
+        return mesh
+    }
+
+    private static fn doubled(_ source: EditMesh) -> EditMesh {
+        let mesh = EditMesh()
+        for position in source.positions {
+            _ = mesh.addPosition(position)
+        }
+
+        for _ in 0..<2 {
+            BrokenMeshSpace.copyFaces(source, into: mesh)
+        }
+
+        return mesh
+    }
+
+    private static fn appended(_ source: EditMesh, _ other: EditMesh, _ count: Int, _ reach: F32) -> EditMesh {
+        let mesh = BrokenMeshes.scaled(source, 1)
+        let box = source.bounds
+        let span = reach * F32(1e-9).maximum((box.maximum - box.minimum).length)
+        for index in 0..<count {
+            let angle = F32(index) * 0.7
+            _ = MeshOperations.append(mesh, other, transform: Matrix4x4(translation: Vector3(F32.cos(angle) * span, F32.sin(angle * 1.3) * span, F32.sin(angle) * span)))
+        }
+
+        return mesh
+    }
+
+    private static fn merged(_ source: EditMesh, _ other: EditMesh, _ offset: Vector3) -> EditMesh {
+        let mesh = BrokenMeshes.scaled(source, 1)
+        let box = source.bounds
+        let span = F32(1e-9).maximum((box.maximum - box.minimum).length)
+        _ = MeshOperations.append(mesh, other, transform: Matrix4x4(translation: offset * span))
+        return mesh
+    }
+
+    private static fn speck() -> EditMesh {
+        var parameters = ShapeParameters.default(ShapeKind.Box)
+        parameters.size = Vector3(repeating: 0.02)
+        return MeshShapes.create(parameters)
+    }
+
+    private static fn copyFaces(_ source: EditMesh, into mesh: EditMesh) {
+        for face in 0..<source.faceCount {
+            _ = try! mesh.addFace(source.corners(of: face), group: source.faces[face].group)
+        }
+    }
+}

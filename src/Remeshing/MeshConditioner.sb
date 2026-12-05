@@ -1,0 +1,663 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Stage one of the remesher: whatever arrives — unwelded, inside out,
+/// T-junctioned, full of debris and holes — becomes a manifold,
+/// consistently wound triangle surface with even edge lengths, and a
+/// `ConditioningReport` of what it took.
+///
+/// Seven steps, in order: weld, orient, de-speck, repair, fill holes (off
+/// by default), the isotropic pre-remesh (`IsotropicRemesh`), and the
+/// voxel shrinkwrap (`VoxelShrinkwrap`, off by default). **Every threshold
+/// is a fraction of the bounding box's diagonal, measured once after the
+/// first compaction and before anything moves**, so that the hole
+/// threshold does not depend on whether a speck far away was dropped first.
+///
+/// **Orientation propagates only across manifold edges; connectivity
+/// counts every shared edge.** They are two graphs over the same faces: a
+/// wall standing on a floor shares an edge with three faces, no winding of
+/// three faces is pairwise opposed, and a flood that read that as a
+/// contradiction would call every T-junction blockout unorientable — while
+/// a de-speck that did not count the edge would delete the smaller of the
+/// wall and the floor.
+///
+/// What it does with broken input, none of which throws, traps or loops:
+/// positions within the weld's reach become one; a triangle with two equal
+/// corners, too little area (`crossNoise`), a NaN or infinite corner, or
+/// the same three corners as one before it (either winding) is dropped; an
+/// orphaned position is dropped; a non-manifold edge or a bowtie vertex is
+/// cut; an unorientable component is flood-filled as far as it goes and
+/// counted. The diagonal ignores NaN and infinite positions, so one stray
+/// NaN does not turn every threshold into NaN — a difference from Vixen,
+/// whose diagonal, and every threshold with it, went NaN, and whose triangles
+/// with such a corner survived the weld. On finite input the two agree to
+/// the bit.
+///
+/// Single-threaded, and no hash-map order reaches a result: the edge
+/// incidence is an `OrderedDictionary`, walked in the order its edges were
+/// first seen, as Vixen's `Dictionary` without removals is.
+///
+/// Ported from Vixen's `MeshConditioner` (`MeshConditioner.cs:44`).
+///
+/// ```sable
+/// // Two triangles of a square, each with its own copy of the shared edge.
+/// let mesh = EditMesh()
+/// for position in [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 1, 0), Vector3(0, 0, 0), Vector3(1, 1, 0), Vector3(0, 1, 0)] {
+///     _ = mesh.addPosition(position)
+/// }
+/// _ = try! mesh.addFace([0, 1, 2])
+/// _ = try! mesh.addFace([3, 4, 5])
+/// let (view, report) = MeshConditioner.condition(mesh, ConditioningSettings(preRemeshIterations: 0))
+/// assert(report.welded == 2 && report.triangles == 2 && view.vertexCount == 4)
+/// assert(report.mesh.isManifold && report.mesh.isConsistent)
+/// ```
+package enum MeshConditioner {
+    /// The repair's limit on rounds: each round cuts every non-manifold edge
+    /// there is, so a second finds none unless the first made a bowtie, and
+    /// eight is far past any input seen (`MeshConditioner.cs:50`).
+    package static let repairRounds: Int = 8
+
+    /// The weld's relative floor on a triangle's area: one is dropped when
+    /// its area is no more than `diagonal · reach · crossNoise`, `reach` its
+    /// longer edge from the first corner — a height under `2e-6` of the
+    /// diagonal, a fifth of the default weld reach, thinner than the
+    /// distance at which the weld calls two positions one. A closed surface
+    /// with a sliver no wider than that would otherwise keep a triangle
+    /// whose normal is noise (`MeshConditioner.cs:87`).
+    package static let crossNoise: F32 = 1e-6
+
+    /// Runs the seven steps and builds the view the rest of the pipeline
+    /// works on. `source` is read, never changed. `targetEdgeLength` is the
+    /// length the pre-remesh aims for; zero or less means the welded
+    /// surface's own mean edge length, the scale-free answer for a caller
+    /// conditioning on its own.
+    ///
+    /// The view's triangle count is the report's `triangles`, and the
+    /// report's `mesh` is the view's `toEditMesh().validate()`.
+    package static fn condition(_ source: EditMesh, _ settings: ConditioningSettings, targetEdgeLength: F32 = 0) -> (view: ManifoldMesh, report: ConditioningReport) {
+        let soup = TriangleSoup.from(source)
+        _ = soup.compact()
+
+        // Taken once, before anything moves.
+        let diagonal = MeshConditioner.diagonal(soup)
+        var report = ConditioningReport()
+        report.welded = MeshConditioner.weld(soup, tolerance: settings.weldTolerance, diagonal: diagonal)
+        let first = MeshConditioner.orient(soup)
+        report.reoriented = first.reoriented
+        report.unorientable = first.unorientable
+        report.despecked = MeshConditioner.despeck(soup, fraction: settings.speckArea)
+        report.cut = MeshConditioner.repair(soup)
+        report.filled = settings.fillHoles ? MeshConditioner.fill(soup, size: settings.holeSize * diagonal) : 0
+
+        // Built before the pre-remesh and never rebuilt: reprojecting onto
+        // the previous round compounds the drift instead of correcting it.
+        let reference = SurfaceProjector.build(positions: soup.positions, triangles: soup.triangles)
+        let target = IsotropicRemesh.run(soup, reference: reference, target: targetEdgeLength, iterations: settings.preRemeshIterations)
+        if settings.shrinkwrap && VoxelShrinkwrap.run(soup, targetEdgeLength: target) {
+            // The extraction is a fresh surface with fresh defects, so the
+            // cheap half of conditioning runs over it again, against its own
+            // diagonal. De-specked after the repair here: cutting a pinch
+            // detaches the crumbs hanging off it, which do not exist until
+            // the repair has run.
+            report.shrinkwrapped = true
+            report.welded += MeshConditioner.weld(soup, tolerance: settings.weldTolerance, diagonal: MeshConditioner.diagonal(soup))
+            let again = MeshConditioner.orient(soup)
+            report.reoriented += again.reoriented
+            report.unorientable += again.unorientable
+            report.cut += MeshConditioner.repair(soup)
+            report.despecked += MeshConditioner.despeck(soup, fraction: settings.speckArea)
+        }
+
+        let view = ManifoldMesh.build(points: soup.positions, indices: soup.triangles, groups: soup.groups, source: soup.groupSource)
+        report.triangles = view.triangleCount
+        report.mesh = view.toEditMesh().validate()
+        return (view: view, report: report)
+    }
+
+    /// The length of the diagonal of the box round a soup's finite
+    /// positions, or zero when it has none. On a soup whose positions are
+    /// all finite it is `TriangleSoup.diagonal`, to the bit.
+    package static fn diagonal(_ soup: TriangleSoup) -> F32 {
+        var low = Vector3.zero
+        var high = Vector3.zero
+        var changed = false
+        for position in soup.positions {
+            if !position.isFinite {
+                continue
+            }
+
+            low = changed ? low.min(position) : position
+            high = changed ? high.max(position) : position
+            changed = true
+        }
+
+        return (high - low).length
+    }
+
+    /// Step one: collapses positions within `tolerance · diagonal` of one
+    /// another onto the first of them, drops the triangles that leaves
+    /// without area and the ones listed twice, compacts, and gives how many
+    /// positions went.
+    ///
+    /// The weld is `EditMesh`'s: a grid of cells the size of the reach, the
+    /// twenty-seven round each searched, the first kept position within
+    /// reach joined rather than the nearest; exact equality at zero
+    /// tolerance. A triangle is then dropped when two corners are one, when
+    /// a corner is NaN or infinite, when its area is no more than
+    /// `max(diagonal² · 1e-9, reach · diagonal · crossNoise)` — the first
+    /// term `EditMesh.validate`'s own sliver bound — or when its three
+    /// corners, sorted, are a triangle's already kept: a face and the same
+    /// face wound the other way are one duplicate, and a duplicate would
+    /// make each of its edges non-manifold for the repair to cut into a
+    /// doubled sheet. The report counts none of these; the difference shows
+    /// in `triangles` only.
+    ///
+    /// Expects every index to name a position, as `TriangleSoup.from` and
+    /// every step leave them.
+    package static fn weld(_ soup: TriangleSoup, tolerance: F32, diagonal: F32) -> Int {
+        let before = soup.positions.count
+        let epsilon: F32 = tolerance > 0 ? diagonal * tolerance : 0
+        var kept: Vector3[>..<] = []
+        let remap = EditMesh.weld(soup.positions, reach: epsilon, into: &kept)
+        soup.positions = kept.toArray()
+
+        let triangles = soup.triangles
+        let groups = soup.groups
+        soup.triangles = []
+        soup.groups = []
+        let sliver = diagonal * diagonal * 1e-9
+        let noise = diagonal * MeshConditioner.crossNoise
+        var seen = Set<Corners>()
+        for triangle in 0..<triangles.count / 3 {
+            let a = remap[triangles[triangle * 3]]
+            let b = remap[triangles[triangle * 3 + 1]]
+            let c = remap[triangles[triangle * 3 + 2]]
+            if a == b || b == c || c == a {
+                continue
+            }
+
+            let first = soup.positions[a]
+            let one = soup.positions[b] - first
+            let two = soup.positions[c] - first
+            if !first.isFinite || !soup.positions[b].isFinite || !soup.positions[c].isFinite {
+                continue
+            }
+
+            let area = one.cross(two).length * 0.5
+            let reach = one.length.maximum(two.length)
+
+            // Not 'area <= bound': an area that overflowed to NaN goes too.
+            if !(area > sliver.maximum(reach * noise)) {
+                continue
+            }
+
+            let low = a.min(b.min(c))
+            let high = a.max(b.max(c))
+            if !seen.insert(Corners(low: low, middle: a + b + c - low - high, high: high)) {
+                continue
+            }
+
+            soup.add(a, b, c, group: groups[triangle])
+        }
+
+        _ = soup.compact()
+        return before - soup.positions.count
+    }
+
+    /// Step two: flood-fills a consistent winding over the faces, and gives
+    /// how many faces were flipped and how many components could not be
+    /// made consistent.
+    ///
+    /// From each face not yet reached, in index order, a depth-first flood
+    /// (a stack) crosses only edges with exactly two faces: a boundary
+    /// carries no orientation and neither does a non-manifold edge. A
+    /// neighbour that walks the shared edge the same way has its corners 1
+    /// and 2 swapped; one already reached that does is a contradiction, and
+    /// its component is counted once in `unorientable` — **flagged, not
+    /// fixed**: a Möbius band has no consistent winding, and the flood
+    /// keeps the assignment it reached, wrong across one seam.
+    package static fn orient(_ soup: TriangleSoup) -> (reoriented: Int, unorientable: Int) {
+        let count = soup.triangleCount
+        let faces = Incidence(soup)
+        var visited = Bool[>..](repeating: false, count: count)
+        var reoriented = 0
+        var unorientable = 0
+        var stack: Int[>..] = []
+        for seed in 0..<count {
+            if visited[seed] {
+                continue
+            }
+
+            var broken = false
+            visited[seed] = true
+            stack.append(seed)
+            while !stack.isEmpty {
+                let face = stack.removeLast()
+                for side in 0..<3 {
+                    let from = soup.triangles[face * 3 + side]
+                    let to = soup.triangles[face * 3 + (side + 1) % 3]
+                    let sharing = faces.faces(from, to)
+                    if sharing.count != 2 {
+                        continue
+                    }
+
+                    let other = sharing[0] == face ? sharing[1] : sharing[0]
+                    if other == face {
+                        continue
+                    }
+
+                    let forwards = MeshConditioner.walks(soup, other, from, to)
+                    if visited[other] {
+                        if forwards {
+                            broken = true
+                        }
+
+                        continue
+                    }
+
+                    if forwards {
+                        let second = soup.triangles[other * 3 + 1]
+                        soup.triangles[other * 3 + 1] = soup.triangles[other * 3 + 2]
+                        soup.triangles[other * 3 + 2] = second
+                        reoriented += 1
+                    }
+
+                    visited[other] = true
+                    stack.append(other)
+                }
+            }
+
+            if broken {
+                unorientable += 1
+            }
+        }
+
+        return (reoriented: reoriented, unorientable: unorientable)
+    }
+
+    /// Step three: drops every component whose area is below `fraction`
+    /// of the largest component's, and gives how many it dropped.
+    ///
+    /// **Area, not triangle count**: a reconstruction's debris is a handful
+    /// of triangles covering a millionth of the model, and a character's
+    /// eyeball a well-tessellated sphere that can have fewer triangles than
+    /// the debris and never less area. Components are joined through every
+    /// shared edge, non-manifold ones included, by a union-find that points
+    /// the larger root at the smaller, so a component's root is its first
+    /// face whatever order the edges come in. The largest component is
+    /// never a speck. A `fraction` of zero, less or NaN drops nothing, as
+    /// does a surface of no area.
+    package static fn despeck(_ soup: TriangleSoup, fraction: F32) -> Int {
+        let count = soup.triangleCount
+        if count == 0 || fraction <= 0 {
+            return 0
+        }
+
+        var parent = Int[>..](repeating: 0, count: count)
+        for face in 0..<count {
+            parent[face] = face
+        }
+
+        let faces = Incidence(soup)
+        for slot in 0..<faces.count {
+            let sharing = faces.faces(slot)
+            for index in 1..<sharing.count.max(1) {
+                MeshConditioner.join(&parent, sharing[0], sharing[index])
+            }
+        }
+
+        // Summed per root in face order, as Vixen's dictionary of roots was.
+        var areas = F32[>..](repeating: 0, count: count)
+        var roots = Bool[>..](repeating: false, count: count)
+        for face in 0..<count {
+            let root = MeshConditioner.find(&parent, face)
+            areas[root] += soup.area(face)
+            roots[root] = true
+        }
+
+        var largest: F32 = 0
+        for root in 0..<count {
+            if roots[root] {
+                largest = largest.maximum(areas[root])
+            }
+        }
+
+        if largest <= 0 {
+            return 0
+        }
+
+        let bound = largest * fraction
+        var dropped = 0
+        for root in 0..<count {
+            if roots[root] && areas[root] < bound {
+                dropped += 1
+            }
+        }
+
+        if dropped == 0 {
+            return 0
+        }
+
+        let triangles = soup.triangles
+        let groups = soup.groups
+        soup.triangles = []
+        soup.groups = []
+        for face in 0..<count {
+            if areas[MeshConditioner.find(&parent, face)] >= bound {
+                soup.add(triangles[face * 3], triangles[face * 3 + 1], triangles[face * 3 + 2], group: groups[face])
+            }
+        }
+
+        _ = soup.compact()
+        return dropped
+    }
+
+    /// Step four: cuts every edge with three or more faces, and every
+    /// vertex whose fans do not meet, so that each side is manifold; gives
+    /// how many non-manifold edges it found, summed over its rounds.
+    ///
+    /// **Cut, never merge.** The corners at each vertex are grouped into
+    /// fans by the manifold edges that join them, and every fan after the
+    /// first at a vertex, in half-edge order, gets its own copy of the
+    /// position: a non-manifold edge falls out because a cut edge joins
+    /// nothing, a bowtie vertex because its two cones share no edge. The
+    /// triangle count never changes. Up to `repairRounds` rounds, until a
+    /// round finds no such edge and splits nothing.
+    package static fn repair(_ soup: TriangleSoup) -> Int {
+        var cut = 0
+        for _ in 0..<MeshConditioner.repairRounds {
+            let faces = Incidence(soup)
+            let count = soup.triangleCount
+            var broken = 0
+            for slot in 0..<faces.count {
+                if faces.faces(slot).count > 2 {
+                    broken += 1
+                }
+            }
+
+            // The corners at each vertex, as a union-find over half-edges;
+            // two corners join across the edge to a neighbour when exactly
+            // they use it and the edge has exactly two faces. The fans are
+            // keyed in the order they are first seen and only looked up.
+            var parent = Int[>..](repeating: 0, count: count * 3)
+            for half in 0..<count * 3 {
+                parent[half] = half
+            }
+
+            var fanSlot: [I64: Int] = [:]
+            var fans: Fan[>..] = []
+            for half in 0..<count * 3 {
+                let vertex = soup.triangles[half]
+                for neighbour in [soup.triangles[ManifoldMesh.next(half)], soup.triangles[ManifoldMesh.previous(half)]] {
+                    let key = (I64(vertex) << 32) | I64(neighbour)
+                    if let slot = fanSlot[key] {
+                        if fans[slot].count == 1 {
+                            fans[slot].second = half
+                        }
+
+                        fans[slot].count += 1
+                    } else {
+                        fanSlot[key] = fans.count
+                        fans.append(Fan(vertex: vertex, neighbour: neighbour, first: half, second: -1, count: 1))
+                    }
+                }
+            }
+
+            for fan in fans {
+                if fan.count == 2 && faces.faces(fan.vertex, fan.neighbour).count == 2 {
+                    MeshConditioner.join(&parent, fan.first, fan.second)
+                }
+            }
+
+            // The first fan at a vertex keeps its index; every later one
+            // gets a copy at the same place, which is the seam the cut costs.
+            var copies = Int[>..](repeating: -1, count: count * 3)
+            var claimed = Bool[>..](repeating: false, count: soup.positions.count)
+            var split = false
+            for half in 0..<count * 3 {
+                let root = MeshConditioner.find(&parent, half)
+                if copies[root] < 0 {
+                    let vertex = soup.triangles[half]
+                    if claimed[vertex] {
+                        copies[root] = soup.positions.count
+                        soup.positions.append(soup.positions[vertex])
+                        split = true
+                    } else {
+                        copies[root] = vertex
+                        claimed[vertex] = true
+                    }
+                }
+
+                soup.triangles[half] = copies[root]
+            }
+
+            cut += broken
+            if broken == 0 && !split {
+                break
+            }
+        }
+
+        _ = soup.compact()
+        return cut
+    }
+
+    /// Step five: closes every boundary loop whose own box has a diagonal
+    /// no longer than `size`, and gives how many it closed.
+    ///
+    /// Each boundary edge — one face on it — gives the hole a step from its
+    /// end back to its start, against the face's winding, so the patch is
+    /// wound as what is already there; where two boundary edges leave one
+    /// vertex the first seen wins. The loops are walked from each step's
+    /// vertex in the order the steps were first seen, **an insertion-ordered
+    /// map as Vixen's `Dictionary` was**: which hole a loop starts on, and the
+    /// order of the patch's triangles, depend on it. A walk that comes back
+    /// to a vertex already used is a boundary that branches and is left
+    /// open, as is a loop of fewer than three vertices. A kept loop gets a
+    /// hub at its vertices' mean and a fan of triangles, in group 0; nothing
+    /// is compacted. A `size` of NaN closes nothing (Vixen's closed every
+    /// loop).
+    package static fn fill(_ soup: TriangleSoup, size: F32) -> Int {
+        let faces = Incidence(soup)
+        let next = OrderedDictionary<Int, Int>()
+        for slot in 0..<faces.count {
+            let sharing = faces.faces(slot)
+            if sharing.count != 1 {
+                continue
+            }
+
+            let face = sharing[0]
+            for side in 0..<3 {
+                let from = soup.triangles[face * 3 + side]
+                let to = soup.triangles[face * 3 + (side + 1) % 3]
+                if Incidence.key(from, to) == faces.key(slot) {
+                    if !next.contains(to) {
+                        next.set(to, from)
+                    }
+
+                    break
+                }
+            }
+        }
+
+        var filled = 0
+        var visited = Set<Int>()
+        for position in 0..<next.count {
+            let start = next.key(at: position)
+            if !visited.insert(start) {
+                continue
+            }
+
+            var loop: Int[>..] = [start]
+            var at = start
+            var closed = false
+            while let step = next.get(at) {
+                if step == start {
+                    closed = true
+                    break
+                }
+
+                at = step
+                if !visited.insert(at) {
+                    break
+                }
+
+                loop.append(at)
+            }
+
+            if !closed || loop.count < 3 {
+                continue
+            }
+
+            var low = soup.positions[loop[0]]
+            var high = low
+            for vertex in loop {
+                low = low.min(soup.positions[vertex])
+                high = high.max(soup.positions[vertex])
+            }
+
+            if !((high - low).length <= size) {
+                continue
+            }
+
+            var centre = Vector3.zero
+            for vertex in loop {
+                centre += soup.positions[vertex]
+            }
+
+            // Vixen's Vector3 / float multiplies by the reciprocal.
+            let hub = soup.positions.count
+            soup.positions.append(centre * (1 / F32(loop.count)))
+            for index in 0..<loop.count {
+                soup.add(hub, loop[index], loop[(index + 1) % loop.count], group: 0)
+            }
+
+            filled += 1
+        }
+
+        return filled
+    }
+
+    // Whether a face walks the edge from one named end to the other rather
+    // than back.
+    private static fn walks(_ soup: TriangleSoup, _ face: Int, _ from: Int, _ to: Int) -> Bool {
+        for side in 0..<3 {
+            if soup.triangles[face * 3 + side] == from && soup.triangles[face * 3 + (side + 1) % 3] == to {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private static fn find(_ parent: inout Int[>..], _ index: Int) -> Int {
+        var at = index
+        while parent[at] != at {
+            parent[at] = parent[parent[at]]
+            at = parent[at]
+        }
+
+        return at
+    }
+
+    private static fn join(_ parent: inout Int[>..], _ first: Int, _ second: Int) {
+        let a = MeshConditioner.find(&parent, first)
+        let b = MeshConditioner.find(&parent, second)
+        if a != b {
+            parent[a.max(b)] = a.min(b)
+        }
+    }
+}
+
+// Which faces sit on each undirected edge, in face order, the edges in the
+// order they were first seen ('MeshConditioner.cs:742'): a slot per edge,
+// its faces a run of a flat table. A side from a vertex to itself is no
+// edge.
+private struct Incidence {
+    let slots: OrderedDictionary<I64, Int>
+    let starts: Int[>..]
+    let members: Int[>..]
+
+    init(_ soup: TriangleSoup) {
+        let slots = OrderedDictionary<I64, Int>()
+        var slotOf = Int[>..](repeating: -1, count: soup.triangleCount * 3)
+        var counts: Int[>..] = []
+        for half in 0..<soup.triangleCount * 3 {
+            let from = soup.triangles[half]
+            let to = soup.triangles[ManifoldMesh.next(half)]
+            if from == to {
+                continue
+            }
+
+            let key = Incidence.key(from, to)
+            if let slot = slots.get(key) {
+                slotOf[half] = slot
+                counts[slot] += 1
+            } else {
+                slotOf[half] = counts.count
+                slots.set(key, counts.count)
+                counts.append(1)
+            }
+        }
+
+        var starts = Int[>..](repeating: 0, count: counts.count + 1)
+        for slot in 0..<counts.count {
+            starts[slot + 1] = starts[slot] + counts[slot]
+        }
+
+        var cursor = starts[0..<counts.count].toArray()
+        var members = Int[>..](repeating: 0, count: starts[counts.count])
+        for half in 0..<slotOf.count {
+            let slot = slotOf[half]
+            if slot >= 0 {
+                members[cursor[slot]] = half / 3
+                cursor[slot] += 1
+            }
+        }
+
+        self.slots = slots
+        self.starts = starts
+        self.members = members
+    }
+
+    // How many edges.
+    var count: Int => starts.count - 1
+
+    // The edge of a slot, as its key.
+    fn key(_ slot: Int) -> I64 => slots.key(at: slot)
+
+    // The faces on the edge of a slot, in face order.
+    fn faces(_ slot: Int) -> Int[:] => members[starts[slot]..<starts[slot + 1]]
+
+    // The faces on the edge between two vertices; none when it is no edge.
+    fn faces(_ a: Int, _ b: Int) -> Int[:] {
+        guard let slot = slots.get(Incidence.key(a, b)) else {
+            return members[0..<0]
+        }
+
+        return faces(slot)
+    }
+
+    // An unordered vertex pair as one key.
+    static fn key(_ a: Int, _ b: Int) -> I64 => a < b ? (I64(a) << 32) | I64(b) : (I64(b) << 32) | I64(a)
+}
+
+// A triangle's corners, sorted: the weld's key for a duplicate.
+@derive(Equatable, Hashable)
+private struct Corners {
+    var low: Int
+    var middle: Int
+    var high: Int
+}
+
+// The corners at a vertex that use the edge to one neighbour: the first
+// two, and how many.
+private struct Fan {
+    var vertex: Int
+    var neighbour: Int
+    var first: Int
+    var second: Int
+    var count: Int
+}

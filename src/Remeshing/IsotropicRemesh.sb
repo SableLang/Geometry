@@ -1,0 +1,465 @@
+module Geometry.Remeshing
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Conditioning's sixth step: split, collapse, flip and relax rounds
+/// toward one target edge length, after Botsch and Kobbelt (2004).
+///
+/// **What turns a staircase into a surface the field can read.** A
+/// curvature estimate on marching-cubes output is an estimate of the voxel
+/// steps; a few rounds of evening out the edges, each relaxed vertex
+/// projected back onto the surface as it stood before the first round
+/// (`SurfaceProjector`, built once by the caller), take the steps out
+/// without letting the shape shrink.
+///
+/// Each round, over a fresh `ManifoldMesh` of the soup:
+///
+/// - **split** every edge longer than `target · splitAbove` at its
+///   midpoint, re-emitting each triangle as one, two, three or four;
+/// - **collapse** every interior edge shorter than `target ·
+///   collapseBelow` whose ends are unlocked, share exactly two ring
+///   neighbours, and move to the midpoint without flipping or flattening a
+///   triangle that stays; both rings are then locked for the round;
+/// - **flip** every interior edge whose flip brings the valences nearer
+///   six (four on a boundary) without making an edge that is already there
+///   or a triangle that faces the other way;
+/// - **relax** every interior vertex half way to its ring's centroid,
+///   tangentially only — the normal part of that move *is* the shrink —
+///   and project it back. Boundary vertices never move.
+///
+/// The target is uniform and the rounds are not feature-aware: flips and
+/// collapses cross group boundaries, and each triangle keeps the group it
+/// had, as Vixen's did.
+///
+/// What it does with broken input: a soup that is empty, or whose edges
+/// all have no length, is left as it is; a non-manifold edge or a bowtie is
+/// read as a boundary, so nothing collapses or flips across it; a target
+/// of NaN or infinity is left as it is. A tiny `target` with many rounds
+/// multiplies the triangle count by up to four a round, as asked: the
+/// count of rounds bounds the work, never a convergence test.
+///
+/// Ported from Vixen's `IsotropicRemesh` (`IsotropicRemesh.cs:39`). Not
+/// bit-identical to Vixen across five rounds and not meant to be: the
+/// relaxation's projection and normals amplify a last-bit difference
+/// (#54); one round is.
+///
+/// ```sable
+/// // A square of two triangles, its edges twice the target: each splits.
+/// let soup = TriangleSoup(positions: [Vector3(0, 0, 0), Vector3(2, 0, 0), Vector3(2, 2, 0), Vector3(0, 2, 0)], triangles: [0, 1, 2, 0, 2, 3], groups: [0, 0])
+/// let reference = SurfaceProjector.build(positions: soup.positions, triangles: soup.triangles)
+/// assert(IsotropicRemesh.run(soup, reference: reference, target: 1, iterations: 1) == 1)
+/// assert(soup.triangleCount == 8)
+/// assert(IsotropicRemesh.meanEdgeLength(soup) < 2)
+/// ```
+package enum IsotropicRemesh {
+    /// Edges longer than this many targets are split.
+    package static let splitAbove: F32 = 4.0 / 3.0
+
+    /// Interior edges shorter than this many targets are collapsed.
+    package static let collapseBelow: F32 = 4.0 / 5.0
+
+    /// How far toward its ring's centroid a vertex moves in a round.
+    package static let relaxation: F32 = 0.5
+
+    /// Runs `iterations` rounds toward `target`, and gives the target it
+    /// used: `target` itself when it is positive, otherwise the soup's mean
+    /// edge length (zero when that is zero, and then no round runs). With
+    /// no rounds, or no triangles, the soup is untouched and `target` given
+    /// back as it was. `reproject` is for the tests that show what the
+    /// projection is for.
+    package static fn run(_ soup: TriangleSoup, reference: SurfaceProjector, target: F32, iterations: Int, reproject: Bool = true) -> F32 {
+        if iterations <= 0 || soup.triangleCount == 0 {
+            return target
+        }
+
+        var length = target
+        if length <= 0 {
+            length = IsotropicRemesh.meanEdgeLength(soup)
+        }
+
+        if length <= 0 {
+            return 0
+        }
+
+        if !length.isFinite {
+            return length
+        }
+
+        for _ in 0..<iterations {
+            IsotropicRemesh.split(soup, length * IsotropicRemesh.splitAbove)
+            IsotropicRemesh.collapse(soup, length * IsotropicRemesh.collapseBelow)
+            IsotropicRemesh.flip(soup)
+            IsotropicRemesh.relax(soup, reference, reproject)
+        }
+
+        return length
+    }
+
+    /// The mean length of the soup's edges, each counted once, summed in
+    /// F64 in vertex and ring order; zero for a soup of no edge.
+    package static fn meanEdgeLength(_ soup: TriangleSoup) -> F32 {
+        let view = IsotropicRemesh.view(soup)
+        var total: F64 = 0
+        var count = 0
+        for vertex in 0..<view.vertexCount {
+            for neighbour in view.ring(vertex) {
+                if neighbour > vertex {
+                    total += F64((view.positions[vertex] - view.positions[neighbour]).length)
+                    count += 1
+                }
+            }
+        }
+
+        return count == 0 ? 0 : F32(total / F64(count))
+    }
+
+    private static fn view(_ soup: TriangleSoup) -> ManifoldMesh => ManifoldMesh.build(points: soup.positions, indices: soup.triangles, groups: soup.groups, source: soup.groupSource)
+
+    // Every edge longer than the bound gets a midpoint, in half-edge order;
+    // one side of each edge decides, so both triangles get the same vertex.
+    private static fn split(_ soup: TriangleSoup, _ bound: F32) {
+        let view = IsotropicRemesh.view(soup)
+        let count = view.triangleCount
+        var midpoints = Int[>..](repeating: -1, count: count * 3)
+        var changed = false
+        for half in 0..<count * 3 {
+            let twin = view.twin(half)
+            if twin >= 0 && twin < half {
+                continue
+            }
+
+            let from = view.triangles[half]
+            let to = view.triangles[ManifoldMesh.next(half)]
+            if (soup.positions[from] - soup.positions[to]).length <= bound {
+                continue
+            }
+
+            let index = soup.positions.count
+            soup.positions.append((soup.positions[from] + soup.positions[to]) * 0.5)
+            midpoints[half] = index
+            if twin >= 0 {
+                midpoints[twin] = index
+            }
+
+            changed = true
+        }
+
+        if !changed {
+            return
+        }
+
+        let triangles = soup.triangles
+        let groups = soup.groups
+        soup.triangles = []
+        soup.groups = []
+        for triangle in 0..<count {
+            IsotropicRemesh.emit(soup, triangles[triangle * 3], triangles[triangle * 3 + 1], triangles[triangle * 3 + 2], midpoints[triangle * 3], midpoints[triangle * 3 + 1], midpoints[triangle * 3 + 2], groups[triangle])
+        }
+    }
+
+    // One triangle with its marked sides' midpoints (or -1), as one to four.
+    private static fn emit(_ soup: TriangleSoup, _ a0: Int, _ b0: Int, _ c0: Int, _ ab0: Int, _ bc0: Int, _ ca0: Int, _ group: Int) {
+        var a = a0
+        var b = b0
+        var c = c0
+        var ab = ab0
+        var bc = bc0
+        var ca = ca0
+        let marked = (ab >= 0 ? 1 : 0) + (bc >= 0 ? 1 : 0) + (ca >= 0 ? 1 : 0)
+        if marked == 0 {
+            soup.add(a, b, c, group: group)
+            return
+        }
+
+        if marked == 3 {
+            soup.add(a, ab, ca, group: group)
+            soup.add(ab, b, bc, group: group)
+            soup.add(ca, bc, c, group: group)
+            soup.add(ab, bc, ca, group: group)
+            return
+        }
+
+        if marked == 1 {
+            while ab < 0 {
+                IsotropicRemesh.rotate(&a, &b, &c, &ab, &bc, &ca)
+            }
+
+            soup.add(a, ab, c, group: group)
+            soup.add(ab, b, c, group: group)
+            return
+        }
+
+        while ca >= 0 {
+            IsotropicRemesh.rotate(&a, &b, &c, &ab, &bc, &ca)
+        }
+
+        // Corner b is cut off, leaving the quad (a, ab, bc, c), split along
+        // its shorter diagonal: the longer gives two slivers the very next
+        // collapse would take back out.
+        soup.add(ab, b, bc, group: group)
+        if (soup.positions[a] - soup.positions[bc]).lengthSquared <= (soup.positions[ab] - soup.positions[c]).lengthSquared {
+            soup.add(a, ab, bc, group: group)
+            soup.add(a, bc, c, group: group)
+        } else {
+            soup.add(ab, bc, c, group: group)
+            soup.add(ab, c, a, group: group)
+        }
+    }
+
+    // One step round a triangle: (a, b, c) becomes (b, c, a), and its
+    // sides' midpoints with it.
+    private static fn rotate(_ a: inout Int, _ b: inout Int, _ c: inout Int, _ ab: inout Int, _ bc: inout Int, _ ca: inout Int) {
+        let (oldA, oldAb) = (a, ab)
+        a = b
+        b = c
+        c = oldA
+        ab = bc
+        bc = ca
+        ca = oldAb
+    }
+
+    private static fn collapse(_ soup: TriangleSoup, _ bound: F32) {
+        let view = IsotropicRemesh.view(soup)
+        let count = view.triangleCount
+        var remap = Int[>..](repeating: 0, count: view.vertexCount)
+        var locked = Bool[>..](repeating: false, count: view.vertexCount)
+        for vertex in 0..<remap.count {
+            remap[vertex] = vertex
+        }
+
+        var changed = false
+        var shared = Set<Int>()
+        for half in 0..<count * 3 {
+            let twin = view.twin(half)
+            if twin < 0 || twin < half {
+                continue
+            }
+
+            let a = view.triangles[half]
+            let b = view.triangles[ManifoldMesh.next(half)]
+            if locked[a] || locked[b] || view.isBoundary(a) || view.isBoundary(b) {
+                continue
+            }
+
+            if (soup.positions[a] - soup.positions[b]).length >= bound {
+                continue
+            }
+
+            // Exactly two common neighbours, the edge's two opposite
+            // corners: anything else and the collapse pinches.
+            shared.removeAll()
+            for neighbour in view.ring(a) {
+                _ = shared.insert(neighbour)
+            }
+
+            var common = 0
+            for neighbour in view.ring(b) {
+                if shared.contains(neighbour) {
+                    common += 1
+                }
+            }
+
+            if common != 2 {
+                continue
+            }
+
+            let midpoint = (soup.positions[a] + soup.positions[b]) * 0.5
+            if !IsotropicRemesh.safe(soup, view, a, b, midpoint) || !IsotropicRemesh.safe(soup, view, b, a, midpoint) {
+                continue
+            }
+
+            soup.positions[a] = midpoint
+            remap[b] = a
+            locked[a] = true
+            locked[b] = true
+            for neighbour in view.ring(a) {
+                locked[neighbour] = true
+            }
+
+            for neighbour in view.ring(b) {
+                locked[neighbour] = true
+            }
+
+            changed = true
+        }
+
+        if changed {
+            IsotropicRemesh.rewrite(soup, remap)
+        }
+    }
+
+    // Whether moving one end of an edge to a point leaves every triangle
+    // round it that survives the collapse with area, facing as it did.
+    private static fn safe(_ soup: TriangleSoup, _ view: ManifoldMesh, _ moving: Int, _ other: Int, _ to: Vector3) -> Bool {
+        for half in view.outgoing(moving) {
+            let triangle = half / 3
+            let corners = view.corners(of: triangle)
+            if corners[0] == other || corners[1] == other || corners[2] == other {
+                continue
+            }
+
+            let a = corners[0] == moving ? to : soup.positions[corners[0]]
+            let b = corners[1] == moving ? to : soup.positions[corners[1]]
+            let c = corners[2] == moving ? to : soup.positions[corners[2]]
+            let after = (b - a).cross(c - a)
+            if after.lengthSquared <= 0 || after.dot(view.cross(triangle)) <= 0 {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    private static fn flip(_ soup: TriangleSoup) {
+        let view = IsotropicRemesh.view(soup)
+        let count = view.triangleCount
+        var triangles = soup.triangles
+        var locked = Bool[>..](repeating: false, count: view.vertexCount)
+        var valence = Int[>..](repeating: 0, count: view.vertexCount)
+        for vertex in 0..<valence.count {
+            valence[vertex] = view.valence(vertex)
+        }
+
+        var changed = false
+        var neighbours = Set<Int>()
+        for half in 0..<count * 3 {
+            let twin = view.twin(half)
+            if twin < 0 || twin < half {
+                continue
+            }
+
+            let a = view.triangles[half]
+            let b = view.triangles[ManifoldMesh.next(half)]
+            let c = view.triangles[ManifoldMesh.previous(half)]
+            let d = view.triangles[ManifoldMesh.previous(twin)]
+            if locked[a] || locked[b] || locked[c] || locked[d] {
+                continue
+            }
+
+            if c == d || valence[a] - 1 < 3 || valence[b] - 1 < 3 {
+                continue
+            }
+
+            // An edge between c and d already: flipping onto it would give
+            // it three faces.
+            neighbours.removeAll()
+            for neighbour in view.ring(c) {
+                _ = neighbours.insert(neighbour)
+            }
+
+            if neighbours.contains(d) {
+                continue
+            }
+
+            let before = IsotropicRemesh.deviation(view, valence, a, 0) + IsotropicRemesh.deviation(view, valence, b, 0) + IsotropicRemesh.deviation(view, valence, c, 0) + IsotropicRemesh.deviation(view, valence, d, 0)
+            let after = IsotropicRemesh.deviation(view, valence, a, -1) + IsotropicRemesh.deviation(view, valence, b, -1) + IsotropicRemesh.deviation(view, valence, c, 1) + IsotropicRemesh.deviation(view, valence, d, 1)
+            if after >= before {
+                continue
+            }
+
+            // The quad is (c, a, d, b); both new halves must face the way
+            // the triangles they replace did.
+            let pc = soup.positions[c]
+            let first = (soup.positions[a] - pc).cross(soup.positions[d] - pc)
+            let second = (soup.positions[d] - pc).cross(soup.positions[b] - pc)
+            if first.lengthSquared <= 0 || second.lengthSquared <= 0 {
+                continue
+            }
+
+            if first.dot(view.cross(half / 3)) <= 0 || second.dot(view.cross(twin / 3)) <= 0 {
+                continue
+            }
+
+            let left = half / 3 * 3
+            triangles[left] = c
+            triangles[left + 1] = a
+            triangles[left + 2] = d
+            let right = twin / 3 * 3
+            triangles[right] = c
+            triangles[right + 1] = d
+            triangles[right + 2] = b
+            valence[a] -= 1
+            valence[b] -= 1
+            valence[c] += 1
+            valence[d] += 1
+            locked[a] = true
+            locked[b] = true
+            locked[c] = true
+            locked[d] = true
+            changed = true
+        }
+
+        if changed {
+            soup.triangles = triangles
+        }
+    }
+
+    private static fn deviation(_ view: ManifoldMesh, _ valence: Int[:], _ vertex: Int, _ change: Int) -> Int => (valence[vertex] + change - (view.isBoundary(vertex) ? 4 : 6)).abs()
+
+    // Jacobi: every move reads the view and is written after the loop.
+    private static fn relax(_ soup: TriangleSoup, _ reference: SurfaceProjector, _ reproject: Bool) {
+        let view = IsotropicRemesh.view(soup)
+        var moved = view.positions.toArray()
+        for vertex in 0..<view.vertexCount {
+            if view.isBoundary(vertex) {
+                continue
+            }
+
+            let ring = view.ring(vertex)
+            if ring.isEmpty {
+                continue
+            }
+
+            let point = view.positions[vertex]
+            var centroid = Vector3.zero
+            for neighbour in ring {
+                centroid += view.positions[neighbour]
+            }
+
+            // Vixen's Vector3 / float multiplies by the reciprocal.
+            centroid = centroid * (1 / F32(ring.count))
+            let normal = view.vertexNormal(vertex)
+            var offset = (centroid - point) * IsotropicRemesh.relaxation
+
+            // The tangential part only: the normal part of the move toward
+            // the centroid is the shrink.
+            if normal.lengthSquared > 0 {
+                offset -= normal * offset.dot(normal)
+            }
+
+            let candidate = point + offset
+            moved[vertex] = reproject ? reference.project(candidate) : candidate
+        }
+
+        soup.positions = moved
+    }
+
+    // Applies a collapse's remap, following its chains, and drops the
+    // triangles it folded.
+    private static fn rewrite(_ soup: TriangleSoup, _ remap: Int[:]) {
+        let triangles = soup.triangles
+        let groups = soup.groups
+        soup.triangles = []
+        soup.groups = []
+        for triangle in 0..<triangles.count / 3 {
+            let a = IsotropicRemesh.root(remap, triangles[triangle * 3])
+            let b = IsotropicRemesh.root(remap, triangles[triangle * 3 + 1])
+            let c = IsotropicRemesh.root(remap, triangles[triangle * 3 + 2])
+            if a != b && b != c && c != a {
+                soup.add(a, b, c, group: groups[triangle])
+            }
+        }
+
+        _ = soup.compact()
+    }
+
+    private static fn root(_ remap: Int[:], _ vertex: Int) -> Int {
+        var at = vertex
+        while remap[at] != at {
+            at = remap[at]
+        }
+
+        return at
+    }
+}

@@ -60,6 +60,7 @@ static class Program {
         Surfaces.Export(commit, files, sweep);
         Cleanup.Export(commit, files, sweep);
         Remeshing.Export(commit, files, sweep);
+        Conditioning.Export(commit, files, sweep);
 
         Write(output, files);
         Write(large, sweep);

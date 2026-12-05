@@ -1,0 +1,196 @@
+module IsotropicRemeshTests
+
+// IsotropicRemesh (#36): Vixen's ReprojectionTests.cs, five facts, each
+// named after its C# original; then what the port adds — each step seen
+// on its own, the target it reports, and input it leaves alone.
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.Math.Geometry
+import Sable.Testing
+
+let bound: F32 = 1e-4
+
+fn view(_ soup: TriangleSoup) -> ManifoldMesh => ManifoldMesh.build(points: soup.positions, indices: soup.triangles, groups: soup.groups, source: soup.groupSource)
+
+fn projector(_ soup: TriangleSoup) -> SurfaceProjector => SurfaceProjector.build(positions: soup.positions, triangles: soup.triangles)
+
+// The first four steps of conditioning, then the pre-remesh: the furthest
+// any vertex ended from the surface, over the diagonal, and the mean
+// distance of the vertices from the input's centroid.
+fn deviate(_ source: EditMesh, _ iterations: Int, _ reproject: Bool) -> (deviation: F32, radius: F32) {
+    let soup = TriangleSoup.from(source)
+    _ = soup.compact()
+    let diagonal = soup.diagonal
+    _ = MeshConditioner.weld(soup, tolerance: ConditioningSettings().weldTolerance, diagonal: diagonal)
+    _ = MeshConditioner.orient(soup)
+    _ = MeshConditioner.repair(soup)
+    let positions = soup.positions
+    let reference = projector(soup)
+    _ = IsotropicRemesh.run(soup, reference: reference, target: 0, iterations: iterations, reproject: reproject)
+
+    var centre = Vector3.zero
+    for position in positions {
+        centre += position
+    }
+
+    centre = centre * (1 / F32(positions.count))
+    var furthest: F32 = 0
+    var radius: F64 = 0
+    for position in soup.positions {
+        furthest = furthest.maximum(reference.distance(position))
+        radius += F64((position - centre).length)
+    }
+
+    return (deviation: diagonal > 0 ? furthest / diagonal : furthest, radius: soup.positions.isEmpty ? 0 : F32(radius / F64(soup.positions.count)))
+}
+
+// ---- Vixen's -------------------------------------------------------------------
+
+@test
+fn reprojectingKeepsThePreRemeshOnTheOriginalSurface() {
+    let (deviation, _) = deviate(BrokenMeshes.staircaseSphere(), 5, true)
+    expect(deviation < bound, "the furthest vertex was \(deviation) of the diagonal off the surface")
+}
+
+@test
+fn withoutReprojectionTheSameBoundIsBroken() {
+    let source = BrokenMeshes.staircaseSphere()
+    let (kept, _) = deviate(source, 5, true)
+    let (drifted, _) = deviate(source, 5, false)
+    expect(drifted > bound, "without the reprojection the deviation is \(drifted), under \(bound): the bound does not measure the reprojection")
+    expect(drifted > kept * 100, "reprojected \(kept) against \(drifted), which is no difference")
+}
+
+// Vixen measured 0.49596 reprojected against 0.49306 not over five rounds:
+// a shrink of 0.586% on a sphere nobody asked to be smaller.
+@test
+fn withoutReprojectionTheSurfaceDeflatesRatherThanWandering() {
+    let source = MeshShapes.create(ShapeKind.Sphere)
+    let (_, kept) = deviate(source, 5, true)
+    let (_, drifted) = deviate(source, 5, false)
+    expect(drifted < kept * 0.997, "the mean radius went from \(kept) to \(drifted) without the reprojection, which is not the deflation it exists to prevent")
+}
+
+@test
+fn thePreRemeshLeavesACleanMeshManifoldAndConsistent() {
+    let soup = TriangleSoup.from(MeshShapes.create(ShapeKind.Sphere))
+    _ = IsotropicRemesh.run(soup, reference: projector(soup), target: 0, iterations: 5)
+    let report = view(soup).toEditMesh().validate()
+    expect(report.isClosed, report.describe() ?? "")
+    expect(report.isConsistent, report.describe() ?? "")
+    expect(report.degenerate.isEmpty)
+}
+
+// Vixen's Assert.Equal(expected, actual, 4): within half of 1e-4.
+@test
+fn thePreRemeshLeavesAnOpenRimWhereItWas() {
+    let source = BrokenMeshes.openSurface()
+    let box = source.bounds
+    let soup = TriangleSoup.from(source)
+    _ = IsotropicRemesh.run(soup, reference: projector(soup), target: 0, iterations: 5)
+    let after = view(soup)
+    let moved = after.bounds
+    expectClose(moved.minimum.x, box.minimum.x, within: 5e-5)
+    expectClose(moved.maximum.x, box.maximum.x, within: 5e-5)
+    expectClose(moved.minimum.z, box.minimum.z, within: 5e-5)
+    expectClose(moved.maximum.z, box.maximum.z, within: 5e-5)
+    expect(after.toEditMesh().validate().isManifold)
+}
+
+// ---- New -------------------------------------------------------------------------
+
+@test
+fn noRoundsOrNoTrianglesLeaveTheSoupAndTheTargetAsTheyWere() {
+    let soup = TriangleSoup.from(MeshShapes.create(ShapeKind.Box))
+    let positions = soup.positions.toArray()
+    let triangles = soup.triangles.toArray()
+    expect(IsotropicRemesh.run(soup, reference: projector(soup), target: 0.25, iterations: 0) == 0.25)
+    expect(IsotropicRemesh.run(soup, reference: projector(soup), target: -1, iterations: -3) == -1)
+    expect(soup.positions.toArray() == positions && soup.triangles.toArray() == triangles)
+    let empty = TriangleSoup()
+    expect(IsotropicRemesh.run(empty, reference: projector(empty), target: 0, iterations: 5) == 0)
+}
+
+@test
+fn aZeroTargetIsTheMeanEdgeLengthAndIsReported() {
+    let soup = TriangleSoup.from(MeshShapes.create(ShapeKind.Sphere))
+    let mean = IsotropicRemesh.meanEdgeLength(soup)
+    expect(mean > 0)
+    expect(IsotropicRemesh.run(soup, reference: projector(soup), target: 0, iterations: 1) == mean)
+}
+
+// A unit square's two triangles: four sides of 1 and a diagonal of √2.
+@test
+fn theMeanEdgeLengthCountsEachEdgeOnce() {
+    let soup = TriangleSoup(positions: [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 1, 0), Vector3(0, 1, 0)], triangles: [0, 1, 2, 0, 2, 3])
+    expectClose(IsotropicRemesh.meanEdgeLength(soup), (4 + F32(2).squareRoot()) / 5, within: 1e-6)
+    expect(IsotropicRemesh.meanEdgeLength(TriangleSoup()) == 0)
+}
+
+// Every edge of no length: there is no length to aim for.
+@test
+fn aSoupOfNoEdgeLengthIsLeftAlone() {
+    let soup = TriangleSoup(positions: [Vector3.zero, Vector3.zero, Vector3.zero], triangles: [0, 1, 2], groups: [0])
+    expect(IsotropicRemesh.run(soup, reference: projector(soup), target: 0, iterations: 5) == 0)
+    expect(soup.triangleCount == 1)
+}
+
+@test(arguments: [F32.nan, F32.infinity])
+fn aTargetThatIsNoLengthLeavesTheSoupAlone(_ target: F32) {
+    let soup = TriangleSoup.from(MeshShapes.create(ShapeKind.Box))
+    let triangles = soup.triangles.toArray()
+    let used = IsotropicRemesh.run(soup, reference: projector(soup), target: target, iterations: 5)
+    expect(used.isNaN == target.isNaN)
+    expect(soup.triangles.toArray() == triangles)
+}
+
+// Long edges split, short ones collapse: a fine sphere aimed at a coarse
+// length loses triangles, a coarse one aimed at a fine length gains them —
+// more than three times as many in one round, as each long edge splits once
+// (at most four times, when every edge does).
+@test
+fn theTargetDecidesWhetherTheMeshGrowsOrShrinks() {
+    let fine = TriangleSoup.from(MeshShapes.create(ShapeKind.Sphere))
+    let before = fine.triangleCount
+    let mean = IsotropicRemesh.meanEdgeLength(fine)
+    _ = IsotropicRemesh.run(fine, reference: projector(fine), target: mean * 3, iterations: 3)
+    expect(fine.triangleCount < before, "\(fine.triangleCount) triangles from \(before) at three times the mean")
+    let coarse = TriangleSoup.from(MeshShapes.create(ShapeKind.Sphere))
+    _ = IsotropicRemesh.run(coarse, reference: projector(coarse), target: mean / 3, iterations: 1)
+    expect(coarse.triangleCount > before * 3, "\(coarse.triangleCount) triangles from \(before) at a third of the mean")
+    expect(view(coarse).toEditMesh().validate().isClosed)
+}
+
+// The groups go with the triangles: a split inherits its parent's.
+@test
+fn eachTriangleKeepsTheGroupItHad() {
+    let soup = TriangleSoup(positions: [Vector3(0, 0, 0), Vector3(4, 0, 0), Vector3(4, 4, 0), Vector3(0, 4, 0)], triangles: [0, 1, 2, 0, 2, 3], groups: [5, 9])
+    _ = IsotropicRemesh.run(soup, reference: projector(soup), target: 1, iterations: 1)
+    expect(soup.groups.count == soup.triangleCount)
+    var fives = 0
+    var nines = 0
+    for group in soup.groups {
+        expect(group == 5 || group == 9)
+        fives += group == 5 ? 1 : 0
+        nines += group == 9 ? 1 : 0
+    }
+
+    expect(fives > 0 && nines > 0)
+}
+
+// A T-junction's seam is three faces: read as a boundary, it never moves.
+@test
+fn aNonManifoldEdgeIsABoundaryThatStaysWhereItWas() {
+    let soup = TriangleSoup.from(BrokenMeshes.tJunction())
+    _ = IsotropicRemesh.run(soup, reference: projector(soup), target: 0, iterations: 3)
+    var seam = 0
+    for position in soup.positions {
+        if position.y == 0 && position.z == 0 && (position.x == -1 || position.x == 1) {
+            seam += 1
+        }
+    }
+
+    expect(seam >= 2)
+}
