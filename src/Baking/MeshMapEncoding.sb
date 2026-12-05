@@ -1,0 +1,120 @@
+module Geometry.Baking
+
+/// Turns what a bake measured into eight bits a channel: the quantisation
+/// an editor applies before it writes the maps as image files, and nothing
+/// of the files themselves.
+///
+/// `encode` gives one `EncodedMeshMap` per plane `MeshMapPlanes.of` gives,
+/// in the same order — the normal and the displacement always (`always`),
+/// then every other map the bake measured — each the bake's own
+/// `resolution × rows`, the top row first, as the arrays are: no row is
+/// flipped. Each channel is `level(v)`, `v · 255` rounded half to even and
+/// held in `0...255`, of:
+///
+/// - a direction (the normal, the bent normal, the world normal): `v · ½ + ½`
+///   per channel;
+/// - a signed measurement with a range (the displacement, the curvature):
+///   grey `½ + ½ · v / range`, written with the range as its scale. A range
+///   of zero or less writes a flat half and a scale of zero, rather than
+///   dividing by nothing;
+/// - anything else: the value as it is, grey for one channel; a position is
+///   already in its box, and is not remapped again.
+///
+/// Alpha is 255, and so is every pixel's, blank or not.
+///
+/// **Vixen's encoding, extended to what it did not do** (see
+/// `CHANGELOG.md`). Where the two overlap the bytes are Vixen's, to the bit
+/// (`MeshMapEncodingTests`, against `MeshMapBake.Encode` on Vixen's own
+/// bakes). Its three divergences from the planes are decided so:
+///
+/// 1. A wide bake is encoded at its own shape. Vixen's was square,
+///    `resolution` a side whatever the height, and left the rows past the
+///    bake's blank (opaque black).
+/// 2. The ids are coloured by the bake's palette, or as the packed colours
+///    they are, as `MeshMapPlanes` colours them. Vixen's took every id's
+///    golden-ratio hue whatever the palette. Neither ids nor islands are
+///    encoded until their colours land (#33), as `MeshMapPlanes` leaves
+///    them out.
+/// 3. Every map is encoded: the colour (its red, green and blue), the
+///    opacity, the edges, the borders, the bounds and the density too,
+///    which Vixen's never wrote although its bake produced them.
+///
+/// What it does with odd input: a NaN writes zero, as .NET's conversion
+/// did; a map short of texels leaves the rest at zero, as `MeshMapPlanes`
+/// does.
+///
+/// Ported from the quantisation of the editor's `MeshMapBake.Encode`
+/// (`Editor/Vixen.Editor.Assets/MeshMaps/MeshMapBake.cs:99–282`), without
+/// its PNG and its import settings, which are the engine's.
+///
+/// ```sable
+/// var maps = BakedMaps(resolution: 2, height: 1, normals: [.unitZ, .unitX], displacement: [-0.25, 0.25], coverage: [true, true], space: .Tangent, covered: 2, dilated: 0, missed: 0, displacementRange: 0.25)
+/// maps.position = [.one, .zero]
+/// let made = MeshMapEncoding.encode(maps)
+/// assert(made.map { $0.kind } == [.Normal, .Displacement, .Position])
+/// assert(made[0].pixels == [128, 128, 255, 255, 255, 128, 128, 255] && made[0].tangentSpace)
+/// assert(made[1].pixels == [0, 0, 0, 255, 255, 255, 255, 255] && made[1].scale == 0.25)
+/// assert(made[2].pixels == [255, 255, 255, 255, 0, 0, 0, 255] && made[2].width == 2 && made[2].height == 1)
+/// ```
+public enum MeshMapEncoding {
+    /// The maps every bake encodes, whatever was asked for: the normal and
+    /// the displacement.
+    public static let always: MeshMapKind[>..] = [.Normal, .Displacement]
+
+    /// Every map a bake gave, but the ids and the islands (#33), quantised
+    /// to eight bits a channel.
+    public static fn encode(_ maps: BakedMaps) -> EncodedMeshMap[>..] {
+        var made: EncodedMeshMap[>..] = []
+        for plane in MeshMapPlanes.of(maps) {
+            made.append(encode(plane, tangentSpace: plane.kind == .Normal && maps.space == .Tangent))
+        }
+
+        return made
+    }
+
+    /// A value in `0...1` as a byte: `value · 255` rounded half to even, as
+    /// .NET's `MathF.Round` rounds, held in `0...255`; a NaN is zero.
+    ///
+    /// ```sable
+    /// assert(MeshMapEncoding.level(0.5) == 128 && MeshMapEncoding.level(0.5 / 255) == 0)
+    /// assert(MeshMapEncoding.level(1.5 / 255) == 2 && MeshMapEncoding.level(-1) == 0 && MeshMapEncoding.level(2) == 255)
+    /// assert(MeshMapEncoding.level(F32.nan) == 0)
+    /// ```
+    public static fn level(_ value: F32) -> U8 {
+        let scaled = (value * 255).rounded(.ToNearestOrEven)
+        if scaled.isNaN {
+            return 0
+        }
+
+        return scaled <= 0 ? 0 : scaled >= 255 ? 255 : U8(Int(scaled))
+    }
+
+    // One plane as Vixen's Vector, Signed and Scalar wrote it, the
+    // arithmetic in the same order, so the bytes are the same.
+    private static fn encode(_ plane: MeshMapPlane, tangentSpace: Bool) -> EncodedMeshMap {
+        let texels = plane.resolution * plane.rows
+        var pixels = U8[>..](repeating: 0, count: texels * 4)
+        let ranged = plane.signed && plane.channels == 1
+        let scale: F32 = ranged && plane.scale > 0 ? plane.scale : 0
+        let inverse: F32 = scale > 0 ? 1 / scale : 0
+        for texel in 0..<texels {
+            let at = texel * 4
+            if plane.channels == 1 {
+                let value = plane.samples[texel]
+                let level = level(ranged ? 0.5 + 0.5 * value * inverse : value)
+                pixels[at] = level
+                pixels[at + 1] = level
+                pixels[at + 2] = level
+            } else {
+                for channel in 0..<3 {
+                    let value = plane.samples[texel * 3 + channel]
+                    pixels[at + channel] = level(plane.signed ? value * 0.5 + 0.5 : value)
+                }
+            }
+
+            pixels[at + 3] = 255
+        }
+
+        return EncodedMeshMap(kind: plane.kind, width: plane.resolution, height: plane.rows, pixels: pixels, scale: scale, tangentSpace: tangentSpace)
+    }
+}

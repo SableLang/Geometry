@@ -63,6 +63,7 @@ static class Program {
         Navigation.Export(commit, files, sweep);
         Conditioning.Export(commit, files, sweep);
         Baking.Export(commit, files, sweep);
+        Encoding.Export(commit, files, sweep);
         Features.Export(commit, files, sweep);
         Fields.Export(commit, files, sweep);
 

@@ -1,0 +1,233 @@
+module Geometry.Baking
+
+import Geometry
+
+/// What to bake, at what size, and how far to look for the source.
+///
+/// **`searchRadius` is a fraction of the source's bounding-box diagonal,
+/// never a distance**, unless `units` says `Absolute`: a ray cage measured
+/// in metres is a claim about how big a model is, and a bake tuned on a
+/// character would find nothing on the same character exported in
+/// centimetres. Every distance here is in `units`.
+///
+/// A value out of its range is the bake's to refuse (#31): a resolution or
+/// height below one, a negative gutter, a supersampling outside `1...8`
+/// (`maxSupersampling`), an occlusion minimum at or past the occlusion
+/// radius when occlusion or the bent normal is baked, a cage not laid out
+/// as the target, colours or parts not one per face or corner. Nothing here
+/// checks them, so a caller may build the settings up in any order.
+///
+/// **Not `Sendable`, because `cage` is an `EditMesh`**, a class whose
+/// state is shared. A bake reads what its threads need out of the settings
+/// before it starts them, rather than handing the settings across.
+///
+/// `threads` is how many threads the bake may use, `0` for every worker,
+/// and is the `degree` of each of its parallel loops. It is not a quality
+/// setting: the bake gives the same bytes at any count.
+///
+/// Ported from Vixen's `BakeSettings` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/MapBaker.cs:256`), a record with `init` properties and a
+/// required resolution: a plain struct here, made from its resolution (and
+/// height) and the rest set as fields, its `with` copies plain copies.
+/// Vixen's `Rows` is `rows`.
+///
+/// ```sable
+/// let settings = BakeSettings(resolution: 1024)
+/// assert(settings.resolution == 1024 && settings.height == none && settings.rows == 1024)
+/// assert(settings.gutter == 4 && !settings.diffusion && settings.space == .Tangent)
+/// assert(settings.searchRadius == 0.05 && settings.rearDistance == none && settings.units == .Relative)
+/// assert(settings.maps == .None && settings.occlusionSamples == 64 && settings.occlusionRadius == 0.5)
+/// assert(settings.occlusionSpread == 90 && settings.occlusionFalloff == .None && settings.occlusionDistribution == .Cosine)
+/// assert(settings.idSource == .Automatic && settings.idPalette == .Random && settings.heightRange == .Measured)
+/// assert(settings.positionRange == .Box && settings.curvatureSource == .Mesh && settings.curvatureSampling == 0.01)
+/// assert(settings.curvatureRays == 16 && settings.supersampling == 1 && settings.cage == none)
+/// assert(settings.edgeMapOf == .Source && settings.borderWidth == 0.02 && settings.threads == 0)
+///
+/// // A wide bake of everything Vixen's All names, in object space.
+/// var wide = BakeSettings(resolution: 512, height: 256)
+/// wide.maps = .All
+/// wide.space = .Object
+/// assert(wide.rows == 256 && wide.maps.contains(.Id) && wide.space == .Object)
+/// ```
+public struct BakeSettings {
+    /// The most a texel is divided along each side.
+    public static let maxSupersampling: Int = 8
+
+    /// The atlas's width in texels. A gutter is counted in them.
+    public var resolution: Int
+
+    /// The atlas's height in texels, or `none` for `resolution`: a square
+    /// atlas. The atlas still spans the unit square in UV, stretched to this
+    /// many rows.
+    public var height: Int?
+
+    /// Whether the source's face groups are colours packed as RGB, which an
+    /// id map shows as they are.
+    public var groupsAreColours: Bool = false
+
+    /// How many texels of dilation surround each chart: four, the packer's
+    /// default margin, so the gutter reaches as far as its spacing.
+    public var gutter: Int = 4
+
+    /// Whether every texel past the gutter is filled too, from the charts
+    /// around it, smoothly. The ids, the islands and the borders are left
+    /// as they are.
+    public var diffusion: Bool = false
+
+    /// Which frame the normals come back in.
+    public var space: BakeSpace = .Tangent
+
+    /// How far a ray looks for the source in front of the target, outward
+    /// along its normal; and behind it, unless `rearDistance` says
+    /// otherwise.
+    public var searchRadius: F32 = 0.05
+
+    /// How far a ray looks behind the target, or `none` for
+    /// `searchRadius`.
+    public var rearDistance: F32? = none
+
+    /// What the distances are in.
+    public var units: BakeUnits = .Relative
+
+    /// Whether a ray passes through a source face turned away from the
+    /// target's own facing: the back of something, whose normal would bake
+    /// a dent where there is none.
+    public var ignoreBackfaces: Bool = false
+
+    /// Which maps to measure beyond the normal and the displacement, which
+    /// are always baked. None by default, because three of them cast rays.
+    public var maps: MeshMaps = .None
+
+    /// How many rays the hemisphere is estimated with, per texel.
+    public var occlusionSamples: Int = 64
+
+    /// How far an occlusion ray reaches. Thickness is measured in it.
+    public var occlusionRadius: F32 = 0.5
+
+    /// The half-angle of the cone the occlusion rays fill, in degrees, in
+    /// `(0, 90]`: ninety is the hemisphere.
+    public var occlusionSpread: F32 = 90
+
+    /// How an occluder counts for less the further away it is.
+    public var occlusionFalloff: OcclusionFalloff = .None
+
+    /// How the occlusion rays are spread over the cone.
+    public var occlusionDistribution: OcclusionDistribution = .Cosine
+
+    /// How near an occluder may be and still not count: a ray starts this
+    /// far out. Less than `occlusionRadius` when occlusion or the bent
+    /// normal is baked.
+    public var occlusionMinimum: F32 = 0
+
+    /// Whether an occlusion ray passes through the back of a face rather
+    /// than stopping at it.
+    public var occlusionIgnoresBackfaces: Bool = false
+
+    /// Whether only the texel's own part occludes it, rather than the whole
+    /// source. Needs `parts`; without them it is the whole source.
+    public var occlusionWithinPart: Bool = false
+
+    /// Whether a ground plane under the source occludes as well. Y is up:
+    /// the plane is at the source's lowest Y plus `groundOffset`.
+    public var groundPlane: Bool = false
+
+    /// How far above the source's lowest point the ground plane is.
+    public var groundOffset: F32 = 0
+
+    /// Whether thickness is divided by its largest value, so the thickest
+    /// texel reads one.
+    public var thicknessNormalised: Bool = false
+
+    /// What the id map labels source faces by.
+    public var idSource: BakeIdSource = .Automatic
+
+    /// How the id map colours its labels, when they are not colours already.
+    public var idPalette: IdPalette = .Random
+
+    /// What the height map's stored range is.
+    public var heightRange: HeightRange = .Measured
+
+    /// The height map's range for `HeightRange.Custom`. Zero or less falls
+    /// back to the measured range.
+    public var heightScale: F32 = 0
+
+    /// How the position map turns a point on the source into a value.
+    public var positionRange: PositionRange = .Box
+
+    /// Where the curvature map's bends come from.
+    public var curvatureSource: CurvatureSource = .Mesh
+
+    /// How far from where a ray lands `CurvatureSource.Rays` looks: the
+    /// radius of the bend it reads.
+    public var curvatureSampling: F32 = 0.01
+
+    /// How many secondary rays `CurvatureSource.Rays` casts round each
+    /// sample.
+    public var curvatureRays: Int = 16
+
+    /// Whether curvature by rays reads only the texel's own part. Needs
+    /// `parts`.
+    public var curvatureWithinPart: Bool = false
+
+    /// How many samples a texel is divided into along each side, in
+    /// `1...maxSupersampling`. `occlusionSamples` stays a count per texel,
+    /// dealt out between the samples.
+    public var supersampling: Int = 1
+
+    /// A surface enclosing the target, which the rays start from, or `none`:
+    /// the same faces in the same order as the target, moved rather than
+    /// rebuilt.
+    public var cage: EditMesh? = none
+
+    /// Whether, with no `cage`, the rays start on a cage made of the target
+    /// pushed out by `searchRadius`, the first thing struck winning, rather
+    /// than looking both ways and taking the nearer hit.
+    public var automaticCage: Bool = false
+
+    /// How far rays lean from the smoothed direction towards the target's
+    /// own normal, in `0...1`. Zero follows the direction continuous across
+    /// a hard edge, which stops a seam there and slants rays near it.
+    public var skew: F32 = 0
+
+    /// Where to apply `skew`, over the atlas, or `none` for everywhere.
+    public var skewMap: BakeMask? = none
+
+    /// How far the rays reach at each point of the atlas, as a share of the
+    /// set distances (a half leaves them as set), or `none`.
+    public var distanceMap: BakeMask? = none
+
+    /// Edges to bake round into the normal, or `none`.
+    public var rounding: BakeRounding? = none
+
+    /// Which edges `MeshMaps.Edges` marks, and how wide, or `none` for the
+    /// hard edges a hundredth of `units` wide.
+    public var edgeMap: BakeRounding? = none
+
+    /// Which mesh's edges `MeshMaps.Edges` marks.
+    public var edgeMapOf: BakeMesh = .Source
+
+    /// How far inside its island a texel of `MeshMaps.Borders` reads one,
+    /// as a share of the atlas.
+    public var borderWidth: F32 = 0.02
+
+    /// The source's colours, which `MeshMaps.Colour` carries across, or
+    /// `none`.
+    public var colours: BakeColours? = none
+
+    /// Which target faces may strike which source faces, or `none` for all
+    /// of them. Occlusion ignores it on purpose.
+    public var parts: BakeParts? = none
+
+    /// How many threads the bake may use, or `0` for every worker.
+    public var threads: Int = 0
+
+    /// The settings of a bake `resolution` texels wide and `height` tall
+    /// (`none`: square), everything else its default.
+    public init(resolution: Int, height: Int? = none) {
+        self.resolution = resolution
+        self.height = height
+    }
+
+    /// The atlas's height in texels: `height`, or else `resolution`.
+    public var rows: Int => height ?? resolution
+}
