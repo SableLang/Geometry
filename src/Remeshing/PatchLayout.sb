@@ -1,0 +1,1440 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The remesher's partition: feature polylines and traced separatrices cut
+/// the surface, the cut graph floods into patches, and the patches that are
+/// not four-sided are repaired in a bounded loop. What comes out is a list
+/// of `LayoutArc`s and `LayoutPatch`es, which the quantizer gives integer
+/// counts.
+///
+/// **Before the loop**: every feature edge and open rim is a cut; the
+/// separatrices are traced out of the singularities (`SeparatrixTracer`);
+/// a component that no cut touches — a torus with a perfect field — is cut
+/// by four walks out of its lowest vertex (*seed*), since a patch with no
+/// boundary is not a patch; dangling traced cuts are peeled leaf by leaf
+/// (*prune*), never a feature edge or rim; and a traced curve whose removal
+/// leaves the patch count unchanged divided nothing and is dropped
+/// (*redundant*) — tested by re-flooding, because on a torus cut to a disc
+/// every cut has the same patch on both sides.
+///
+/// **The loop**, at most `repairRounds` repairing rounds and one that only
+/// builds: walk the loose ends of the cut out to structure (`extendRounds`
+/// tries); mark the splits — every cut vertex whose cut degree is not two,
+/// a feature corner, a vertex where feature and non-feature cuts meet, a
+/// turn sharper than `cornerAngle`, a feature polyline key, four even
+/// steps round a closed cut loop with none, and the splits earlier repairs
+/// forced; cut the arcs between splits; split again any arc that closes on
+/// itself; flood the patches. Then each patch: no boundary loop is dropped;
+/// two loops (an annulus) are bridged by the shortest edge path between
+/// them; a boundary that walks an arc twice (a slit) is compacted by a
+/// separatrix; fewer than four arcs is *divided* at the midpoints of its
+/// arcs, else *merged* into a neighbour when it has at most
+/// `mergeTriangles` triangles (dissolving its longest non-feature arc),
+/// else carried as a three-sided *fan*; a patch far longer round than wide
+/// (`P² / 16A > aspectBound`, a ratio, so the same at every scale) is
+/// compacted. Cutting repairs run only in the first half of the rounds, so
+/// a cut and a merge cannot undo each other for ever. The last round
+/// repairs nothing, so the loop always returns.
+///
+/// **The sides of a four-sided patch** (`sides`): the first corner is the
+/// sharpest turn on the loop, ties to the lower vertex; the other three
+/// are chosen from the `maxCandidates` sharpest steps to make opposite
+/// sides' targets agree — never four equal quarters, which turns a 100 × 1
+/// strip into a square — less `cornerBias` times the turn they cost.
+///
+/// **Every failure is a warning, never a trap**, and its wording is part of
+/// the contract. `isUsable` is false only when no patch came out.
+///
+/// **A walk that never terminates** — a separatrix that cycles or runs out
+/// of steps — is discarded by the tracer and counted in `exhausted` (with a
+/// warning); every other loop here is bounded by the mesh's size.
+///
+/// Single-threaded; every walk, seed list and sort ascending with index
+/// tie-breaks, so the same mesh, field and features give the same layout.
+///
+/// Ported from Vixen's `PatchLayout` (`PatchLayout.cs:110`). Its trailing
+/// refusal (`PatchLayout.cs:449`) is unreachable and kept, as a plain
+/// return of an unusable layout.
+///
+/// ```sable
+/// // A box: its twelve creases are the cuts, and each face is a patch of four arcs.
+/// let view = MeshConditioner.condition(MeshShapes.create(ShapeKind.Box), ConditioningSettings(preRemeshIterations: 0)).view
+/// let settings = RemeshSettings()
+/// let features = FeatureDetector.detect(view, settings)
+/// let curvature = CurvatureField.build(view)
+/// let field = CrossFieldSolver.solve(view, settings, features, curvature)
+/// let density = DensityField.build(view, settings, features, curvature)
+/// let layout = PatchLayout.build(view, field, features, density, SingularityPass.extract(view, field))
+/// assert(layout.isUsable && layout.patches.count == 6 && layout.arcs.count == 12)
+/// assert(layout.patches.allSatisfy { $0.sides.count == 4 && $0.triangles.count == 2 })
+/// assert(layout.warnings.isEmpty && layout.exhausted == 0)
+/// ```
+package final class PatchLayout {
+    /// How many times the partition may be rebuilt after a repair: each
+    /// round finishes or adds cuts, and the cap turns a repair that
+    /// oscillates into a warning.
+    package static let repairRounds: Int = 6
+
+    /// The largest patch the merge dissolves into a neighbour: without a
+    /// cap it eats the whole partition.
+    package static let mergeTriangles: Int = 4
+
+    /// The turn, in degrees, at which a run of cut edges is a corner: half
+    /// a quarter turn.
+    package static let cornerAngle: F32 = 45
+
+    /// How many times a round walks dangling cuts out to structure.
+    package static let extendRounds: Int = 4
+
+    /// How much longer round than wide (`P² / 16A`, one for a square) a
+    /// patch may be before it is cut in two.
+    package static let aspectBound: F32 = 4
+
+    /// How much a sharp corner is worth against a mismatch between
+    /// opposite sides.
+    package static let cornerBias: F32 = 0.25
+
+    /// How many steps round a loop the corner search considers.
+    package static let maxCandidates: Int = 24
+
+    /// Every arc, in the order they were cut: by their first half-edge.
+    package let arcs: LayoutArc[>..]
+
+    /// Every patch that came out, in flood order, which is triangle order.
+    package let patches: LayoutPatch[>..]
+
+    /// Per half-edge, whether it is a partition edge.
+    package let cut: Bool[>..]
+
+    /// Per vertex, whether it ends an arc.
+    package let split: Bool[>..]
+
+    /// What went wrong, if anything.
+    package let warnings: String[>..]
+
+    /// How many traced separatrices were exhausted and discarded.
+    package let exhausted: Int
+
+    /// Whether any patch came out.
+    package let isUsable: Bool
+
+    private init(arcs: LayoutArc[>..], patches: LayoutPatch[>..], cut: Bool[>..], split: Bool[>..], warnings: String[>..], exhausted: Int, usable: Bool) {
+        self.arcs = arcs
+        self.patches = patches
+        self.cut = cut
+        self.split = split
+        self.warnings = warnings
+        self.exhausted = exhausted
+        self.isUsable = usable
+    }
+
+    /// Builds the partition of a conditioned surface from its placed cross
+    /// field, its feature graph, its density and the field's singularities.
+    package static fn build(_ mesh: ManifoldMesh, _ field: CrossField, _ features: FeatureGraph, _ density: DensityField, _ singularities: FieldSingularity[:]) -> PatchLayout {
+        let work = Work(mesh, field, features, density)
+        var warnings: String[>..] = []
+        var cut = Bool[>..](repeating: false, count: mesh.triangles.count)
+
+        // Every feature edge and every open rim is a cut before anything is
+        // traced: the polylines are boundaries of the layout, not something
+        // snapped to afterwards.
+        for half in 0..<cut.count {
+            cut[half] = features.isFeatureEdge(half) || mesh.twin(half) < 0
+        }
+
+        let seeds = SeparatrixTracer.seedsOf(mesh, singularities)
+        let (curves, exhausted) = SeparatrixTracer.trace(mesh, field, features, seeds: seeds, cut: &cut)
+        if exhausted > 0 {
+            warnings.append("\(exhausted) separatrices hit the step budget and were discarded.")
+        }
+
+        work.seed(&cut, &warnings)
+        work.prune(&cut)
+        work.redundant(curves, &cut, &warnings)
+        var forced = Bool[>..](repeating: false, count: mesh.vertexCount)
+        for round in 0...PatchLayout.repairRounds {
+            // Every round, because the repairs make loose ends of their own.
+            work.extend(&cut)
+
+            // The last round repairs nothing: a repair changes the cut
+            // after the arcs are built from it, so a repairing round's
+            // layout cannot be the one returned.
+            let repairing = round < PatchLayout.repairRounds
+            let split = work.splits(cut, forced)
+            let (arcs, arcOfHalf, forward) = work.buildArcs(cut, split)
+
+            // An arc that comes back to its own start is no side of
+            // anything: split it and rebuild.
+            if work.reopen(arcs, &forced) && repairing {
+                continue
+            }
+
+            let (patches, patchOf) = work.flood(cut)
+            var built: LayoutPatch[>..] = []
+            var redo = false
+            var degenerate = 0
+            var fanned = 0
+            var slit = 0
+            var snaky = 0
+
+            // Cutting stops half way through the budget, which is what
+            // makes the loop settle: a cut and a merge undo each other for
+            // ever given the chance.
+            let cutting = repairing && round < PatchLayout.repairRounds / 2
+            var seenHalf = Bool[>..](repeating: false, count: cut.count)
+            for index in 0..<patches.count {
+                let triangles = patches[index]
+                let loops = work.loops(cut, triangles, patchOf, index, &seenHalf)
+                if loops.isEmpty {
+                    // A closed component with no cut on it: nothing bounds
+                    // a grid, so it contributes nothing.
+                    degenerate += 1
+                    continue
+                }
+
+                if loops.count > 1 {
+                    if repairing && work.bridge(&cut, patchOf, index, loops) {
+                        redo = true
+                    } else {
+                        degenerate += 1
+                    }
+
+                    continue
+                }
+
+                let uses = PatchLayout.walk(loops[0], arcOfHalf, forward)
+
+                // A boundary that walks an arc twice is a slit, and a slit
+                // is a hole in the extraction: caught here.
+                if work.revisits(uses, arcs.count) {
+                    if cutting && work.compact(&cut, arcs, uses) {
+                        redo = true
+                    } else {
+                        slit += 1
+                    }
+
+                    continue
+                }
+
+                if uses.count < 4 {
+                    // Divide first, merge second, and a fan only when
+                    // neither is available.
+                    if repairing && work.divide(arcs, uses, &forced) {
+                        redo = true
+                    } else if repairing && triangles.count <= PatchLayout.mergeTriangles && work.merge(&cut, arcs, uses) {
+                        redo = true
+                    } else if uses.count == 3 {
+                        fanned += 1
+                        built.append(LayoutPatch(triangles: triangles, sides: PatchLayout.fan(arcs, uses)))
+                    } else {
+                        degenerate += 1
+                    }
+
+                    continue
+                }
+
+                // Compaction is tried on a patch that is already usable,
+                // which is why it is last.
+                if work.roundness(arcs, uses, triangles) > PatchLayout.aspectBound {
+                    if cutting && work.compact(&cut, arcs, uses) {
+                        redo = true
+                        continue
+                    }
+
+                    snaky += 1
+                }
+
+                built.append(LayoutPatch(triangles: triangles, sides: PatchLayout.sides(mesh, arcs, uses)))
+            }
+
+            if !redo {
+                if degenerate > 0 {
+                    warnings.append("\(degenerate) patches could be neither divided nor merged and were dropped.")
+                }
+
+                if fanned > 0 {
+                    warnings.append("\(fanned) patches were bounded by three arcs and are carried as three quads round a centre.")
+                }
+
+                if slit > 0 {
+                    warnings.append("\(slit) patches were bounded by a slit that could not be cut through.")
+                }
+
+                if snaky > 0 {
+                    warnings.append("\(snaky) patches are longer round than they are wide and could not be cut in two.")
+                }
+
+                let dangling = work.loose(cut).count
+                if dangling > 0 {
+                    warnings.append("\(dangling) cuts still dead-end, so their patches are bounded by a slit.")
+                }
+
+                if patches.count > built.count {
+                    warnings.append("\(built.count) of \(patches.count) patches came out usable after \(round) repair round(s).")
+                }
+
+                let usable = built.count > 0
+                return PatchLayout(arcs: arcs, patches: built, cut: cut, split: split, warnings: warnings, exhausted: exhausted, usable: usable)
+            }
+        }
+
+        // Unreachable: the last round repairs nothing, so the block above
+        // answers. A plain unusable layout, never a trap, as Vixen's.
+        return PatchLayout(arcs: [], patches: [], cut: cut, split: Bool[>..](repeating: false, count: mesh.vertexCount), warnings: warnings, exhausted: exhausted, usable: false)
+    }
+
+    /// An arc use's two end vertices, in the direction the patch walks it.
+    ///
+    /// ```sable
+    /// let arcs = [LayoutArc(vertices: [1, 2, 3], isFeature: false, length: 2, target: 2)]
+    /// let forwards = PatchLayout.ends(arcs, ArcUse(arc: 0, reversed: false))
+    /// let backwards = PatchLayout.ends(arcs, ArcUse(arc: 0, reversed: true))
+    /// assert(forwards.from == 1 && forwards.to == 3 && backwards.from == 3 && backwards.to == 1)
+    /// ```
+    package static fn ends(_ arcs: LayoutArc[:], _ use: ArcUse) -> (from: Int, to: Int) {
+        let chain = arcs[use.arc].vertices
+        let first = chain[0]
+        let last = chain[chain.count - 1]
+        return use.reversed ? (from: last, to: first) : (from: first, to: last)
+    }
+
+    /// Whether the edge between two vertices is a feature edge, from either
+    /// side. Both lookups may find nothing: a rim vertex's ring has one more
+    /// neighbour than it has outgoing half-edges.
+    package static fn isFeature(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ from: Int, _ to: Int) -> Bool {
+        let half = SeparatrixTracer.half(mesh, from, to)
+        if half >= 0 && features.isFeatureEdge(half) {
+            return true
+        }
+
+        let twin = SeparatrixTracer.half(mesh, to, from)
+        return twin >= 0 && features.isFeatureEdge(twin)
+    }
+
+    /// Whether the edge between two vertices is a partition edge, from
+    /// either side.
+    package static fn isCut(_ mesh: ManifoldMesh, _ cut: Bool[:], _ from: Int, _ to: Int) -> Bool {
+        let half = SeparatrixTracer.half(mesh, from, to)
+        if half >= 0 && cut[half] {
+            return true
+        }
+
+        let twin = SeparatrixTracer.half(mesh, to, from)
+        return twin >= 0 && cut[twin]
+    }
+
+    // Groups a loop of four or more arcs into four sides, at the corners
+    // that make opposite sides' targets agree, the first at the sharpest
+    // turn ('PatchLayout.cs:1616').
+    package static fn sides(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ uses: ArcUse[:]) -> ArcUse[>..][>..] {
+        let count = uses.count
+        var turn = F32[>..](repeating: 0, count: count)
+        var vertex = Int[>..](repeating: 0, count: count)
+        for at in 0..<count {
+            let previous = uses[(at - 1 + count) % count]
+            let incoming = PatchLayout.direction(mesh, arcs, previous, leaving: false)
+            let outgoing = PatchLayout.direction(mesh, arcs, uses[at], leaving: true)
+
+            // Zero along a straight run, a half at a right angle, one where
+            // the boundary doubles back.
+            turn[at] = incoming.lengthSquared > 0 && outgoing.lengthSquared > 0 ? (1 - incoming.dot(outgoing)) * 0.5 : 0
+            vertex[at] = PatchLayout.ends(arcs, uses[at]).from
+        }
+
+        var first = 0
+        for at in 1..<count {
+            if turn[at] > turn[first] || (turn[at] == turn[first] && vertex[at] < vertex[first]) {
+                first = at
+            }
+        }
+
+        var walked = F32[>..](repeating: 0, count: count + 1)
+        for step in 0..<count {
+            walked[step + 1] = walked[step] + arcs[uses[(first + step) % count].arc].target
+        }
+
+        let total = walked[count].maximum(1e-6)
+        let candidates = PatchLayout.candidates(count, turn, vertex, first)
+        var corners = [first, 0, 0, 0]
+        var best = F32.infinity
+        if candidates.count >= 3 {
+            for one in 0..<candidates.count - 2 {
+                for two in one + 1..<candidates.count - 1 {
+                    for three in two + 1..<candidates.count {
+                        let a = walked[candidates[one]]
+                        let b = walked[candidates[two]]
+                        let c = walked[candidates[three]]
+                        let mismatch = ((a - (c - b)).abs() + (b - a - (total - c)).abs()) / total
+                        let sharp = turn[first] + turn[(first + candidates[one]) % count] + turn[(first + candidates[two]) % count] + turn[(first + candidates[three]) % count]
+                        let score = mismatch - PatchLayout.cornerBias * sharp
+                        if score >= best {
+                            continue
+                        }
+
+                        best = score
+                        corners[1] = (first + candidates[one]) % count
+                        corners[2] = (first + candidates[two]) % count
+                        corners[3] = (first + candidates[three]) % count
+                    }
+                }
+            }
+        }
+
+        if !best.isFinite {
+            for quarter in 1..<4 {
+                corners[quarter] = (first + quarter) % count
+            }
+        }
+
+        var sides: ArcUse[>..][>..] = []
+        for side in 0..<4 {
+            let end = corners[(side + 1) % 4]
+            var run: ArcUse[>..] = []
+            var at = corners[side]
+            while at != end {
+                run.append(uses[at])
+                at = (at + 1) % count
+            }
+
+            sides.append(run)
+        }
+
+        return sides
+    }
+
+    // The steps round the loop the corner search may pick, as offsets from
+    // the first corner: past `maxCandidates`, the sharpest (ties to the
+    // lower vertex, then the earlier step), put back in loop order.
+    private static fn candidates(_ count: Int, _ turn: F32[:], _ vertex: Int[:], _ first: Int) -> Int[>..] {
+        var steps: Int[>..] = []
+        for step in 1..<count {
+            steps.append(step)
+        }
+
+        if steps.count > PatchLayout.maxCandidates {
+            steps.sort(by: { one, two in
+                let a = turn[(first + one) % count]
+                let b = turn[(first + two) % count]
+                if a != b {
+                    return a > b
+                }
+
+                let p = vertex[(first + one) % count]
+                let q = vertex[(first + two) % count]
+                return p < q || (p == q && one < two)
+            })
+
+            steps = steps[0..<PatchLayout.maxCandidates].toArray()
+            steps.sort()
+        }
+
+        return steps
+    }
+
+    // The unit direction an arc use leaves or arrives at.
+    private static fn direction(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ use: ArcUse, leaving: Bool) -> Vector3 {
+        let chain = arcs[use.arc].vertices
+        let n = chain.count
+        if n < 2 {
+            return Vector3.zero
+        }
+
+        var first = 0
+        var second = 0
+        if leaving && !use.reversed {
+            first = chain[0]
+            second = chain[1]
+        } else if leaving {
+            first = chain[n - 1]
+            second = chain[n - 2]
+        } else if !use.reversed {
+            first = chain[n - 2]
+            second = chain[n - 1]
+        } else {
+            first = chain[1]
+            second = chain[0]
+        }
+
+        let positions = mesh.positions
+        return ScaleSafe.unit(positions[second] - positions[first])
+    }
+
+    // The arcs a boundary loop walks, in order: consecutive repeats are one
+    // use, and so is one split across the seam of the list
+    // ('PatchLayout.cs:1215').
+    private static fn walk(_ loop: Int[:], _ arcOfHalf: Int[:], _ forward: Bool[:]) -> ArcUse[>..] {
+        var uses: ArcUse[>..] = []
+        for half in loop {
+            let arc = arcOfHalf[half]
+            if arc < 0 {
+                continue
+            }
+
+            let use = ArcUse(arc: arc, reversed: !forward[half])
+            if uses.isEmpty || uses[uses.count - 1] != use {
+                uses.append(use)
+            }
+        }
+
+        if uses.count > 1 && uses[0] == uses[uses.count - 1] {
+            _ = uses.removeLast()
+        }
+
+        return uses
+    }
+
+    // A three-arc loop as three sides, from the use with the lowest start
+    // vertex: the fan's blocks are not interchangeable, so the rotation is
+    // the input's, not the flood's ('PatchLayout.cs:1580').
+    private static fn fan(_ arcs: LayoutArc[:], _ uses: ArcUse[:]) -> ArcUse[>..][>..] {
+        var first = 0
+        for at in 1..<uses.count {
+            if PatchLayout.ends(arcs, uses[at]).from < PatchLayout.ends(arcs, uses[first]).from {
+                first = at
+            }
+        }
+
+        return [[uses[first]], [uses[(first + 1) % 3]], [uses[(first + 2) % 3]]]
+    }
+}
+
+// The mesh and fields one build reads, and the buffers its floods reuse:
+// every step of 'PatchLayout.cs' that reads more than its arguments.
+private final class Work {
+    let mesh: ManifoldMesh
+    let field: CrossField
+    let features: FeatureGraph
+    let density: DensityField
+
+    // The flood's buffers, reused by every count: the triangle marks and
+    // the stack.
+    var marks: Int[>..]
+    var stack: Int[>..] = []
+    var stamp = 0
+
+    // The view's corners and outgoing half-edges, flattened once:
+    // the cut tests below run for every ring neighbour of every vertex,
+    // several times a round, and read them without going through the view.
+    let corners: Int[>..]
+    let outs: Int[>..]
+    let outStarts: Int[>..]
+
+    init(_ mesh: ManifoldMesh, _ field: CrossField, _ features: FeatureGraph, _ density: DensityField) {
+        self.mesh = mesh
+        self.field = field
+        self.features = features
+        self.density = density
+        self.marks = Int[>..](repeating: 0, count: mesh.triangleCount)
+        self.corners = mesh.triangles.toArray()
+        var outs: Int[>..] = []
+        outs.reserveCapacity(mesh.triangles.count)
+        var outStarts: Int[>..] = [0]
+        outStarts.reserveCapacity(mesh.vertexCount + 1)
+        for vertex in 0..<mesh.vertexCount {
+            outs.append(contentsOf: mesh.outgoing(vertex))
+            outStarts.append(outs.count)
+        }
+
+        self.outs = outs
+        self.outStarts = outStarts
+    }
+
+    fn ring(_ vertex: Int) -> Int[:] => mesh.ring(vertex)
+
+    fn outgoing(_ vertex: Int) -> Int[:] => outs[outStarts[vertex]..<outStarts[vertex + 1]]
+
+    // SeparatrixTracer.half over the flattened arrays.
+    fn half(_ from: Int, _ to: Int) -> Int {
+        if from < 0 || from >= outStarts.count - 1 {
+            return -1
+        }
+
+        for at in outStarts[from]..<outStarts[from + 1] {
+            let half = outs[at]
+            if corners[ManifoldMesh.next(half)] == to {
+                return half
+            }
+        }
+
+        return -1
+    }
+
+    // PatchLayout.isCut over the flattened arrays.
+    fn isCut(_ cut: Bool[:], _ from: Int, _ to: Int) -> Bool {
+        let half = self.half(from, to)
+        if half >= 0 && cut[half] {
+            return true
+        }
+
+        let twin = self.half(to, from)
+        return twin >= 0 && cut[twin]
+    }
+
+    // PatchLayout.isFeature over the flattened arrays.
+    fn isFeature(_ from: Int, _ to: Int) -> Bool {
+        let half = self.half(from, to)
+        if half >= 0 && features.isFeatureEdge(half) {
+            return true
+        }
+
+        let twin = self.half(to, from)
+        return twin >= 0 && features.isFeatureEdge(twin)
+    }
+
+    // Two walks out of the lowest vertex of every component no cut touches
+    // ('PatchLayout.cs:474'): a surface with no cut floods into one patch
+    // with no boundary.
+    fn seed(_ cut: inout Bool[>..], _ warnings: inout String[>..]) {
+        let component = self.components()
+        var groups = 0
+        for group in component {
+            groups = groups.max(group + 1)
+        }
+
+        var touched = Bool[>..](repeating: false, count: groups)
+        for half in 0..<cut.count {
+            if cut[half] {
+                touched[component[half / 3]] = true
+            }
+        }
+
+        var lowest = Int[>..](repeating: 0, count: groups)
+        var has = Bool[>..](repeating: false, count: groups)
+        let triangles = mesh.triangles
+        for triangle in 0..<mesh.triangleCount {
+            let group = component[triangle]
+            if touched[group] {
+                continue
+            }
+
+            for corner in triangles[triangle * 3..<triangle * 3 + 3] {
+                if !has[group] || corner < lowest[group] {
+                    lowest[group] = corner
+                    has[group] = true
+                }
+            }
+        }
+
+        var seeds: Int[>..] = []
+        for group in 0..<groups {
+            if has[group] {
+                seeds.append(lowest[group])
+            }
+        }
+
+        if seeds.isEmpty {
+            return
+        }
+
+        seeds.sort()
+        let (_, exhausted) = SeparatrixTracer.trace(mesh, field, features, seeds: seeds, cut: &cut)
+        warnings.append("\(seeds.count) components had no feature and no singularity on them, so the layout cut them itself.")
+        if exhausted > 0 {
+            warnings.append("\(exhausted) of the seeded walks hit the step budget.")
+        }
+    }
+
+    // Peels dangling cut paths leaf by leaf, never a feature edge or an open
+    // rim, whose loose end is legitimate ('PatchLayout.cs:546').
+    fn prune(_ cut: inout Bool[>..]) {
+        let count = mesh.vertexCount
+        var degree = Int[>..](repeating: 0, count: count)
+        for vertex in 0..<count {
+            for neighbour in self.ring(vertex) {
+                if self.isCut(cut, vertex, neighbour) {
+                    degree[vertex] += 1
+                }
+            }
+        }
+
+        var queue: Int[>..] = []
+        for vertex in 0..<count {
+            if degree[vertex] == 1 {
+                queue.append(vertex)
+            }
+        }
+
+        var cursor = 0
+        while cursor < queue.count {
+            let vertex = queue[cursor]
+            cursor += 1
+            if degree[vertex] != 1 {
+                continue
+            }
+
+            for neighbour in self.ring(vertex) {
+                if !self.isCut(cut, vertex, neighbour) {
+                    continue
+                }
+
+                let half = self.half(vertex, neighbour)
+                let twin = self.half(neighbour, vertex)
+                let kept = (half >= 0 && (features.isFeatureEdge(half) || mesh.twin(half) < 0)) || (twin >= 0 && (features.isFeatureEdge(twin) || mesh.twin(twin) < 0))
+                if kept {
+                    degree[vertex] = 2
+                    break
+                }
+
+                if half >= 0 {
+                    cut[half] = false
+                }
+
+                if twin >= 0 {
+                    cut[twin] = false
+                }
+
+                degree[vertex] -= 1
+                degree[neighbour] -= 1
+                if degree[neighbour] == 1 {
+                    queue.append(neighbour)
+                }
+
+                break
+            }
+        }
+    }
+
+    // Walks every dangling cut out along the field, pruning what stalled,
+    // until none is left or a round makes no progress
+    // ('PatchLayout.cs:638').
+    fn extend(_ cut: inout Bool[>..]) {
+        var before = self.loose(cut)
+        if before.isEmpty {
+            return
+        }
+
+        for _ in 0..<PatchLayout.extendRounds {
+            _ = SeparatrixTracer.trace(mesh, field, features, seeds: before, cut: &cut)
+            self.prune(&cut)
+            let after = self.loose(cut)
+            if after.isEmpty || after.count >= before.count {
+                return
+            }
+
+            before = after
+        }
+    }
+
+    // Every vertex where exactly one cut edge ends, ascending.
+    fn loose(_ cut: Bool[:]) -> Int[>..] {
+        var loose: Int[>..] = []
+        for vertex in 0..<mesh.vertexCount {
+            var degree = 0
+            for neighbour in self.ring(vertex) {
+                if self.isCut(cut, vertex, neighbour) {
+                    degree += 1
+                    if degree > 1 {
+                        break
+                    }
+                }
+            }
+
+            if degree == 1 {
+                loose.append(vertex)
+            }
+        }
+
+        return loose
+    }
+
+    // Drops every traced curve whose removal leaves the patch count as it
+    // was ('PatchLayout.cs:722'): one flood a curve, the stage's hot spot,
+    // kept because the result depends on it (#54); the count needs no
+    // member lists, so none are made.
+    fn redundant(_ curves: TracedCurve[:], _ cut: inout Bool[>..], _ warnings: inout String[>..]) {
+        if curves.isEmpty {
+            return
+        }
+
+        let patches = self.count(cut)
+        var dropped = 0
+        var halves: Int[>..] = []
+        for curve in curves {
+            halves.removeAll(keepingCapacity: true)
+            let chain = curve.vertices
+            for at in 0..<chain.count - 1 {
+                for half in [self.half(chain[at], chain[at + 1]), self.half(chain[at + 1], chain[at])] {
+                    if half >= 0 && cut[half] && !features.isFeatureEdge(half) && mesh.twin(half) >= 0 {
+                        halves.append(half)
+                    }
+                }
+            }
+
+            if halves.isEmpty {
+                continue
+            }
+
+            for half in halves {
+                cut[half] = false
+            }
+
+            if self.count(cut) == patches {
+                dropped += 1
+                continue
+            }
+
+            for half in halves {
+                cut[half] = true
+            }
+        }
+
+        if dropped > 0 {
+            warnings.append("\(dropped) traced separatrices divided nothing and were dropped.")
+        }
+    }
+
+    // The connected components of the triangle graph, numbered in triangle
+    // order.
+    fn components() -> Int[>..] {
+        var component = Int[>..](repeating: -1, count: mesh.triangleCount)
+        var groups = 0
+        var stack: Int[>..] = []
+        for triangle in 0..<component.count {
+            if component[triangle] >= 0 {
+                continue
+            }
+
+            let group = groups
+            groups += 1
+            component[triangle] = group
+            stack.append(triangle)
+            while !stack.isEmpty {
+                let current = stack.removeLast()
+                for side in 0..<3 {
+                    let next = mesh.adjacent(current, side: side)
+                    if next >= 0 && component[next] < 0 {
+                        component[next] = group
+                        stack.append(next)
+                    }
+                }
+            }
+        }
+
+        return component
+    }
+
+    // Which vertices end an arc ('PatchLayout.cs:827'): a global property
+    // of a vertex, since the two patches either side of an arc must agree
+    // where it ends.
+    fn splits(_ cut: Bool[:], _ forced: Bool[:]) -> Bool[>..] {
+        let count = mesh.vertexCount
+        var split = forced.toArray()
+        let turn = F32.cos(PatchLayout.cornerAngle * (F32.pi / 180))
+        let positions = mesh.positions
+        for vertex in 0..<count {
+            var degree = 0
+            var feature = 0
+            var one = -1
+            var two = -1
+            for neighbour in self.ring(vertex) {
+                if !self.isCut(cut, vertex, neighbour) {
+                    continue
+                }
+
+                if degree == 0 {
+                    one = neighbour
+                } else if degree == 1 {
+                    two = neighbour
+                }
+
+                degree += 1
+                if self.isFeature(vertex, neighbour) {
+                    feature += 1
+                }
+            }
+
+            if degree == 0 {
+                continue
+            }
+
+            // An end, a junction, a feature corner, or where a feature meets
+            // a cut that is not one.
+            if degree != 2 || features.isCorner(vertex) || (feature != 0 && feature != degree) {
+                split[vertex] = true
+                continue
+            }
+
+            // Both ends leave the vertex, so a straight run has them
+            // opposed; anything less opposed than the corner angle turns.
+            let first = ScaleSafe.unit(positions[one] - positions[vertex])
+            let second = ScaleSafe.unit(positions[two] - positions[vertex])
+            if first.lengthSquared > 0 && second.lengthSquared > 0 && first.dot(second) > -turn {
+                split[vertex] = true
+            }
+        }
+
+        self.keys(cut, &split)
+        self.closed(cut, &split)
+        return split
+    }
+
+    // Every key of every feature polyline that still carries a cut.
+    fn keys(_ cut: Bool[:], _ split: inout Bool[>..]) {
+        for polyline in features.polylines {
+            for key in polyline.keys {
+                let vertex = polyline.vertices[key]
+                if vertex < 0 || vertex >= split.count {
+                    continue
+                }
+
+                for neighbour in self.ring(vertex) {
+                    if self.isCut(cut, vertex, neighbour) {
+                        split[vertex] = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    // Four splits on every cut loop that carries none, at even arc-length
+    // steps from its lowest vertex ('PatchLayout.cs:920'): a cylinder's rim
+    // is the ordinary case.
+    fn closed(_ cut: Bool[:], _ split: inout Bool[>..]) {
+        var seen = Bool[>..](repeating: false, count: mesh.vertexCount)
+        let positions = mesh.positions
+        for vertex in 0..<split.count {
+            if seen[vertex] || split[vertex] || !self.anyCut(cut, vertex) {
+                continue
+            }
+
+            let loop = self.follow(cut, split, &seen, vertex)
+            if loop.count < 4 {
+                continue
+            }
+
+            var total: F32 = 0
+            for at in 0..<loop.count - 1 {
+                total += (positions[loop[at]] - positions[loop[at + 1]]).length
+            }
+
+            var walked: F32 = 0
+            var quarter = 1
+            split[loop[0]] = true
+            var at = 0
+            while at + 1 < loop.count && quarter < 4 {
+                walked += (positions[loop[at]] - positions[loop[at + 1]]).length
+                if walked * 4 >= total * F32(quarter) {
+                    split[loop[at + 1]] = true
+                    quarter += 1
+                }
+
+                at += 1
+            }
+        }
+    }
+
+    // A cut loop with no split on it, from a vertex back to itself; empty
+    // when the cut does not close that way.
+    fn follow(_ cut: Bool[:], _ split: Bool[:], _ seen: inout Bool[>..], _ start: Int) -> Int[>..] {
+        var loop: Int[>..] = [start]
+        var previous = -1
+        var current = start
+        seen[start] = true
+        for _ in 0...mesh.vertexCount {
+            var next = -1
+            for neighbour in self.ring(current) {
+                if neighbour != previous && self.isCut(cut, current, neighbour) {
+                    next = neighbour
+                    break
+                }
+            }
+
+            if next < 0 {
+                return []
+            }
+
+            loop.append(next)
+            if next == start {
+                return loop
+            }
+
+            if split[next] || seen[next] {
+                return []
+            }
+
+            seen[next] = true
+            previous = current
+            current = next
+        }
+
+        return []
+    }
+
+    fn anyCut(_ cut: Bool[:], _ vertex: Int) -> Bool {
+        for neighbour in self.ring(vertex) {
+            if self.isCut(cut, vertex, neighbour) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // The arcs of the cut, from each cut half-edge (ascending) that starts
+    // at a split and is not yet in an arc; with each half-edge's arc and
+    // whether it runs the arc's way ('PatchLayout.cs:998').
+    fn buildArcs(_ cut: Bool[:], _ split: Bool[:]) -> (LayoutArc[>..], Int[>..], Bool[>..]) {
+        var arcs: LayoutArc[>..] = []
+        var arcOfHalf = Int[>..](repeating: -1, count: cut.count)
+        var forward = Bool[>..](repeating: false, count: cut.count)
+        let triangles = mesh.triangles
+        for half in 0..<cut.count {
+            if !cut[half] || arcOfHalf[half] >= 0 {
+                continue
+            }
+
+            let from = triangles[half]
+            if !split[from] {
+                continue
+            }
+
+            var chain: Int[>..] = [from]
+            var previous = -1
+            var current = from
+            var next = triangles[ManifoldMesh.next(half)]
+            for _ in 0...mesh.vertexCount {
+                chain.append(next)
+                self.assign(&arcOfHalf, &forward, arcs.count, current, next)
+                if split[next] {
+                    break
+                }
+
+                previous = current
+                current = next
+                next = -1
+                for neighbour in self.ring(current) {
+                    if neighbour != previous && self.isCut(cut, current, neighbour) {
+                        next = neighbour
+                        break
+                    }
+                }
+
+                if next < 0 {
+                    break
+                }
+            }
+
+            arcs.append(self.arc(chain))
+        }
+
+        return (arcs, arcOfHalf, forward)
+    }
+
+    fn assign(_ arcOfHalf: inout Int[>..], _ forward: inout Bool[>..], _ arc: Int, _ from: Int, _ to: Int) {
+        let ahead = self.half(from, to)
+        let back = self.half(to, from)
+        if ahead >= 0 {
+            arcOfHalf[ahead] = arc
+            forward[ahead] = true
+        }
+
+        if back >= 0 {
+            arcOfHalf[back] = arc
+            forward[back] = false
+        }
+    }
+
+    // One arc, with its length and the quads the density asks of it
+    // ('PatchLayout.cs:1074').
+    fn arc(_ chain: Int[:]) -> LayoutArc {
+        var length: F32 = 0
+        var target: F32 = 0
+        var feature = chain.count > 1
+        let positions = mesh.positions
+        for at in 0..<chain.count - 1 {
+            let step = (positions[chain[at]] - positions[chain[at + 1]]).length
+            let wanted = (density.target(chain[at]) + density.target(chain[at + 1])) * 0.5
+            length += step
+            target += wanted > 0 ? step / wanted : 0
+            feature = feature && self.isFeature(chain[at], chain[at + 1])
+        }
+
+        return LayoutArc(vertices: chain, isFeature: feature, length: length, target: target)
+    }
+
+    // The patches: triangles flooded across every half-edge that is not
+    // cut, each patch's members ascending; and each triangle's patch
+    // ('PatchLayout.cs:1101').
+    fn flood(_ cut: Bool[:]) -> (Int[>..][>..], Int[>..]) {
+        var patchOf = Int[>..](repeating: -1, count: mesh.triangleCount)
+        var patches: Int[>..][>..] = []
+        var members: Int[>..] = []
+        stack.removeAll(keepingCapacity: true)
+        for triangle in 0..<patchOf.count {
+            if patchOf[triangle] >= 0 {
+                continue
+            }
+
+            members.removeAll(keepingCapacity: true)
+            let index = patches.count
+            patchOf[triangle] = index
+            stack.append(triangle)
+            while !stack.isEmpty {
+                let current = stack.removeLast()
+                members.append(current)
+                for side in 0..<3 {
+                    if cut[current * 3 + side] {
+                        continue
+                    }
+
+                    let next = mesh.adjacent(current, side: side)
+                    if next >= 0 && patchOf[next] < 0 {
+                        patchOf[next] = index
+                        stack.append(next)
+                    }
+                }
+            }
+
+            members.sort()
+            patches.append(members)
+        }
+
+        return (patches, patchOf)
+    }
+
+    // How many patches the flood would make: the same walk, with no member
+    // lists, its marks stamped so they need no clearing.
+    fn count(_ cut: Bool[:]) -> Int {
+        stamp += 1
+        let mark = stamp
+        var patches = 0
+        stack.removeAll(keepingCapacity: true)
+        for triangle in 0..<marks.count {
+            if marks[triangle] == mark {
+                continue
+            }
+
+            patches += 1
+            marks[triangle] = mark
+            stack.append(triangle)
+            while !stack.isEmpty {
+                let current = stack.removeLast()
+                for side in 0..<3 {
+                    if cut[current * 3 + side] {
+                        continue
+                    }
+
+                    let next = mesh.adjacent(current, side: side)
+                    if next >= 0 && marks[next] != mark {
+                        marks[next] = mark
+                        stack.append(next)
+                    }
+                }
+            }
+        }
+
+        return patches
+    }
+
+    // The boundary loops of one patch, as cycles of cut half-edges with the
+    // patch on their left ('PatchLayout.cs:1146'). A half-edge belongs to
+    // one patch, so `seen` is shared by the round's patches.
+    fn loops(_ cut: Bool[:], _ triangles: Int[:], _ patchOf: Int[:], _ index: Int, _ seen: inout Bool[>..]) -> Int[>..][>..] {
+        var loops: Int[>..][>..] = []
+        let limit = cut.count
+        for triangle in triangles {
+            for side in 0..<3 {
+                let start = triangle * 3 + side
+                if !cut[start] || seen[start] {
+                    continue
+                }
+
+                seen[start] = true
+                var loop: Int[>..] = [start]
+                var half = start
+                for _ in 0...limit {
+                    half = self.nextOnLoop(cut, half)
+                    if half < 0 || patchOf[half / 3] != index {
+                        loop.removeAll()
+                        break
+                    }
+
+                    if half == start {
+                        break
+                    }
+
+                    if seen[half] {
+                        loop.removeAll()
+                        break
+                    }
+
+                    seen[half] = true
+                    loop.append(half)
+                }
+
+                if !loop.isEmpty {
+                    loops.append(loop)
+                }
+            }
+        }
+
+        return loops
+    }
+
+    // The next boundary half-edge round the patch, turning through the fan
+    // at the far end.
+    fn nextOnLoop(_ cut: Bool[:], _ half: Int) -> Int {
+        var next = ManifoldMesh.next(half)
+        for _ in 0...cut.count {
+            if cut[next] {
+                return next
+            }
+
+            let twin = mesh.twin(next)
+            if twin < 0 {
+                return -1
+            }
+
+            next = ManifoldMesh.next(twin)
+        }
+
+        return -1
+    }
+
+    // Cuts an annulus to a disc along the shortest edge path between its
+    // first two loops, inside the patch, sources in ascending order
+    // ('PatchLayout.cs:1251').
+    fn bridge(_ cut: inout Bool[>..], _ patchOf: Int[:], _ index: Int, _ loops: Int[>..][:]) -> Bool {
+        let count = mesh.vertexCount
+        let triangles = mesh.triangles
+        var source = Bool[>..](repeating: false, count: count)
+        var target = Bool[>..](repeating: false, count: count)
+        for half in loops[0] {
+            source[triangles[half]] = true
+        }
+
+        for half in loops[1] {
+            target[triangles[half]] = true
+        }
+
+        // -2 unreached, -1 a source, else the vertex it was reached from.
+        var from = Int[>..](repeating: -2, count: count)
+        var queue: Int[>..] = []
+        for vertex in 0..<count {
+            if source[vertex] {
+                from[vertex] = -1
+                queue.append(vertex)
+            }
+        }
+
+        var cursor = 0
+        while cursor < queue.count {
+            let vertex = queue[cursor]
+            cursor += 1
+            if target[vertex] && from[vertex] >= 0 {
+                var at = vertex
+                while from[at] >= 0 {
+                    let half = self.half(at, from[at])
+                    let twin = self.half(from[at], at)
+                    if half >= 0 {
+                        cut[half] = true
+                    }
+
+                    if twin >= 0 {
+                        cut[twin] = true
+                    }
+
+                    at = from[at]
+                }
+
+                return true
+            }
+
+            for neighbour in self.ring(vertex) {
+                if from[neighbour] != -2 || !self.touches(patchOf, index, neighbour) {
+                    continue
+                }
+
+                from[neighbour] = vertex
+                queue.append(neighbour)
+            }
+        }
+
+        return false
+    }
+
+    fn touches(_ patchOf: Int[:], _ index: Int, _ vertex: Int) -> Bool {
+        for half in self.outgoing(vertex) {
+            if patchOf[half / 3] == index {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // Two more splits, at its thirds, on every arc of four or more vertices
+    // that closed back onto its own start: whether any was new.
+    fn reopen(_ arcs: LayoutArc[:], _ forced: inout Bool[>..]) -> Bool {
+        var added = false
+        let positions = mesh.positions
+        for arc in arcs {
+            let chain = arc.vertices
+            if chain[0] != chain[chain.count - 1] || chain.count < 4 {
+                continue
+            }
+
+            var walked: F32 = 0
+            var third = 1
+            var at = 0
+            while at + 1 < chain.count && third < 3 {
+                walked += (positions[chain[at]] - positions[chain[at + 1]]).length
+                if walked * 3 >= arc.length * F32(third) {
+                    added = Work.force(&forced, chain[at + 1]) || added
+                    third += 1
+                }
+
+                at += 1
+            }
+        }
+
+        return added
+    }
+
+    static fn force(_ forced: inout Bool[>..], _ vertex: Int) -> Bool {
+        if forced[vertex] {
+            return false
+        }
+
+        forced[vertex] = true
+        return true
+    }
+
+    // Whether a boundary walk uses any arc more than once: an arc used
+    // twice is precisely what a slit makes.
+    fn revisits(_ uses: ArcUse[:], _ arcCount: Int) -> Bool {
+        if uses.count < 2 {
+            return false
+        }
+
+        var seen = Bool[>..](repeating: false, count: arcCount)
+        for use in uses {
+            if seen[use.arc] {
+                return true
+            }
+
+            seen[use.arc] = true
+        }
+
+        return false
+    }
+
+    // P² / 16A: one for a square, no units at all ('PatchLayout.cs:1372').
+    fn roundness(_ arcs: LayoutArc[:], _ uses: ArcUse[:], _ triangles: Int[:]) -> F32 {
+        var perimeter: F32 = 0
+        for use in uses {
+            perimeter += arcs[use.arc].length
+        }
+
+        var area: F32 = 0
+        for triangle in triangles {
+            area += mesh.cross(triangle).length * 0.5
+        }
+
+        return area > 0 ? perimeter * perimeter / (16 * area) : 0
+    }
+
+    // Cuts a patch across its long axis by a separatrix from the arc end
+    // half a perimeter round from the lowest one; progress only if the
+    // patch count went up ('PatchLayout.cs:1413').
+    fn compact(_ cut: inout Bool[>..], _ arcs: LayoutArc[:], _ uses: ArcUse[:]) -> Bool {
+        if uses.isEmpty {
+            return false
+        }
+
+        var start = 0
+        for at in 1..<uses.count {
+            if PatchLayout.ends(arcs, uses[at]).from < PatchLayout.ends(arcs, uses[start]).from {
+                start = at
+            }
+        }
+
+        var perimeter: F32 = 0
+        for use in uses {
+            perimeter += arcs[use.arc].length
+        }
+
+        var walked: F32 = 0
+        var seed = -1
+        for step in 0..<uses.count {
+            let use = uses[(start + step) % uses.count]
+            walked += arcs[use.arc].length
+            if walked * 2 >= perimeter {
+                seed = PatchLayout.ends(arcs, use).to
+                break
+            }
+        }
+
+        if seed < 0 || seed >= mesh.vertexCount {
+            return false
+        }
+
+        let before = self.count(cut)
+        _ = SeparatrixTracer.trace(mesh, field, features, seeds: [seed], cut: &cut)
+        self.prune(&cut)
+        return self.count(cut) > before
+    }
+
+    // Forces a split at the arc-length midpoint of every use of three or
+    // more vertices, so a patch of fewer than four arcs gets four.
+    fn divide(_ arcs: LayoutArc[:], _ uses: ArcUse[:], _ forced: inout Bool[>..]) -> Bool {
+        var added = false
+        let positions = mesh.positions
+        for use in uses {
+            let chain = arcs[use.arc].vertices
+            if chain.count < 3 {
+                continue
+            }
+
+            let total = arcs[use.arc].length
+            var walked: F32 = 0
+            for at in 0..<chain.count - 1 {
+                walked += (positions[chain[at]] - positions[chain[at + 1]]).length
+                if walked * 2 >= total {
+                    added = Work.force(&forced, chain[at + 1]) || added
+                    break
+                }
+            }
+        }
+
+        return added
+    }
+
+    // Dissolves the patch's longest non-feature arc, never a feature edge or
+    // a rim, so it joins its neighbour ('PatchLayout.cs:1520').
+    fn merge(_ cut: inout Bool[>..], _ arcs: LayoutArc[:], _ uses: ArcUse[:]) -> Bool {
+        var best = -1
+        var score = -F32.infinity
+        for use in uses {
+            if arcs[use.arc].isFeature || arcs[use.arc].length <= score {
+                continue
+            }
+
+            score = arcs[use.arc].length
+            best = use.arc
+        }
+
+        if best < 0 {
+            return false
+        }
+
+        let chain = arcs[best].vertices
+        var dissolved = false
+        for at in 0..<chain.count - 1 {
+            for half in [self.half(chain[at], chain[at + 1]), self.half(chain[at + 1], chain[at])] {
+                if half < 0 || !cut[half] || features.isFeatureEdge(half) || mesh.twin(half) < 0 {
+                    continue
+                }
+
+                cut[half] = false
+                dissolved = true
+            }
+        }
+
+        return dissolved
+    }
+}

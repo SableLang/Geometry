@@ -66,6 +66,7 @@ static class Program {
         Encoding.Export(commit, files, sweep);
         Features.Export(commit, files, sweep);
         Fields.Export(commit, files, sweep);
+        Layouts.Export(commit, files, sweep);
 
         Write(output, files);
         Write(large, sweep);

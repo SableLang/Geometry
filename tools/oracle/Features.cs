@@ -112,6 +112,14 @@ static class Features {
             cases.Add(($"broken-{name}", MeshConditioner.Condition(mesh, new(), out _), new(), []));
         }
 
+        // RemesherTests.Fixture's seven at the 400-quad budget, conditioned as RemesherTests.Layout does: the patch
+        // layout's own fixtures (#39, Layouts.cs).
+        foreach (var (name, fixture) in Layouts.Fixtures()) {
+            var budget = new RemeshSettings { TargetQuads = 400 };
+
+            cases.Add(($"remesher-{name}", Layouts.Condition(fixture, budget), budget, FeatureCurves.All(fixture, budget)));
+        }
+
         return cases;
     }
 

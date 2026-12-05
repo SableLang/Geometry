@@ -1,0 +1,226 @@
+module Geometry.Testing
+
+import Geometry
+import Geometry.Remeshing
+import Sable.IO
+
+/// What the C# Vixen's separatrix tracer and patch layout (#39) made of one
+/// of its conditioned meshes, as `tools/oracle/Layouts.cs` recorded it under
+/// `tests/data/layout/`: the tracer's first pass, and the layout.
+///
+/// The inputs are Vixen's own and are not repeated: the view and the
+/// graph are the features record named by `input` (`OracleFeatures`), the
+/// placed field, its singularities and the density targets the fields
+/// record of the same name (`OracleField`).
+///
+/// One record per line, a keyword and its values separated by single
+/// spaces: `input NAME`; `seeds` a whole list on one line; `curve STOP v
+/// ...` per traced curve, the stop by its name; `traced-exhausted N`; `cut`
+/// and `split` each one word of `0`s and `1`s; `arc FEATURE LENGTH TARGET v
+/// ...` per arc; `patch t ...` per patch, then a `side` per side, each use
+/// its arc with `~` before it when reversed; `warning TEXT` per warning;
+/// `exhausted N`; `usable 0|1`. Floats are C#'s `"R"`, so each reads back
+/// as the bits Vixen had. A blank line or one starting with `#` is skipped.
+///
+/// ```sable
+/// let text = "# Vixen\ninput box\nseeds 3\ncurve Feature 3 4\ntraced-exhausted 1\ncut 0110\nsplit 101\narc 1 2 0.5 0 1 2\npatch 0 1\nside 0 ~1\nside 2\nwarning 1 of 2 patches came out usable.\nexhausted 1\nusable 1\n"
+/// let oracle = try! OracleLayout.parse(text)
+/// assert(oracle.input == "box" && oracle.seeds == [3] && oracle.tracedExhausted == 1)
+/// assert(oracle.curves == [TracedCurve(vertices: [3, 4], stop: TraceStop.Feature)])
+/// assert(oracle.cut == [false, true, true, false] && oracle.split == [true, false, true])
+/// assert(oracle.arcs == [LayoutArc(vertices: [0, 1, 2], isFeature: true, length: 2, target: 0.5)])
+/// assert(oracle.patches[0].triangles == [0, 1] && oracle.patches[0].sides[0] == [ArcUse(arc: 0, reversed: false), ArcUse(arc: 1, reversed: true)])
+/// assert(oracle.warnings == ["1 of 2 patches came out usable."] && oracle.exhausted == 1 && oracle.isUsable)
+/// ```
+package struct OracleLayout {
+    /// The features and fields records of the inputs, by name.
+    package var input: String = ""
+
+    /// The tracer's seeds, its kept curves and how many walks it discarded,
+    /// on the feature edges and open rims alone.
+    package var seeds: Int[>..] = []
+    package var curves: TracedCurve[>..] = []
+    package var tracedExhausted: Int = 0
+
+    /// The layout's cut per half-edge and split per vertex.
+    package var cut: Bool[>..] = []
+    package var split: Bool[>..] = []
+
+    /// Its arcs and patches, in order.
+    package var arcs: LayoutArc[>..] = []
+    package var patches: LayoutPatch[>..] = []
+
+    /// Its warnings, in order; its exhausted count; whether it is usable.
+    package var warnings: String[>..] = []
+    package var exhausted: Int = 0
+    package var isUsable: Bool = false
+
+    /// An empty record.
+    package init() { }
+
+    /// The file at the path, relative to where the tests run (the
+    /// repository root).
+    package static fn read(_ path: some PathLike) throws -> OracleLayout {
+        return try parse(try File.read(path))
+    }
+
+    /// The records of the text.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try OracleLayout.parse("side 1\n")
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error == OracleDataError.Malformed(line: 1, reason: "side comes before any patch"))
+    /// }
+    /// ```
+    package static fn parse(_ text: String) throws(OracleDataError) -> OracleLayout {
+        var oracle = OracleLayout()
+        var patchTriangles: Int[>..] = []
+        var patchSides: ArcUse[>..][>..] = []
+        var inPatch = false
+        var number = 0
+        for line in text.lines() {
+            number += 1
+            if line.isEmpty || line.hasPrefix("#") {
+                continue
+            }
+
+            if line.hasPrefix("warning ") {
+                oracle.warnings.append(String(line.dropFirst(8)))
+                continue
+            }
+
+            let fields = line.split(separator: ' ')
+            let keyword = fields[0]
+            if keyword == "side" {
+                if !inPatch {
+                    throw .Malformed(line: number, reason: "side comes before any patch")
+                }
+
+                var side: ArcUse[>..] = []
+                for field in fields[1..<fields.count] {
+                    let reversed = field.hasPrefix("~")
+                    guard let arc = try? Int.parse(reversed ? String(field.dropFirst(1)) : field) else {
+                        throw .Malformed(line: number, reason: "\(field) is not an arc use")
+                    }
+
+                    side.append(ArcUse(arc: arc, reversed: reversed))
+                }
+
+                patchSides.append(side)
+                continue
+            }
+
+            if inPatch {
+                oracle.patches.append(LayoutPatch(triangles: patchTriangles, sides: patchSides))
+                inPatch = false
+            }
+
+            if keyword == "input" && fields.count == 2 {
+                oracle.input = fields[1]
+            } else if keyword == "seeds" {
+                oracle.seeds = try ints(fields, 1, number)
+            } else if keyword == "curve" {
+                if fields.count < 2 {
+                    throw .Malformed(line: number, reason: "curve wants a stop")
+                }
+
+                guard let stop = stopNamed(fields[1]) else {
+                    throw .Malformed(line: number, reason: "no stop is \(fields[1])")
+                }
+
+                oracle.curves.append(TracedCurve(vertices: try ints(fields, 2, number), stop: stop))
+            } else if keyword == "traced-exhausted" || keyword == "exhausted" {
+                let values = try ints(fields, 1, number)
+                if values.count != 1 {
+                    throw .Malformed(line: number, reason: "\(keyword) wants one value and has \(values.count)")
+                }
+
+                if keyword == "exhausted" {
+                    oracle.exhausted = values[0]
+                } else {
+                    oracle.tracedExhausted = values[0]
+                }
+            } else if keyword == "cut" || keyword == "split" || keyword == "usable" {
+                var bits: Bool[>..] = []
+                for field in fields[1..<fields.count] {
+                    for character in field {
+                        if character == '0' {
+                            bits.append(false)
+                        } else if character == '1' {
+                            bits.append(true)
+                        } else {
+                            throw .Malformed(line: number, reason: "\(field) is not bits")
+                        }
+                    }
+                }
+
+                if keyword == "cut" {
+                    oracle.cut = bits
+                } else if keyword == "split" {
+                    oracle.split = bits
+                } else if bits.count == 1 {
+                    oracle.isUsable = bits[0]
+                } else {
+                    throw .Malformed(line: number, reason: "usable wants one bit")
+                }
+            } else if keyword == "arc" {
+                if fields.count < 4 {
+                    throw .Malformed(line: number, reason: "arc wants a flag, a length and a target")
+                }
+
+                guard let length = try? F32.parse(fields[2]), let target = try? F32.parse(fields[3]) else {
+                    throw .Malformed(line: number, reason: "\(fields[2]) \(fields[3]) are not numbers")
+                }
+
+                oracle.arcs.append(LayoutArc(vertices: try ints(fields, 4, number), isFeature: fields[1] == "1", length: length, target: target))
+            } else if keyword == "patch" {
+                patchTriangles = try ints(fields, 1, number)
+                patchSides = []
+                inPatch = true
+            } else {
+                throw .Malformed(line: number, reason: "no record is \(line)")
+            }
+        }
+
+        if inPatch {
+            oracle.patches.append(LayoutPatch(triangles: patchTriangles, sides: patchSides))
+        }
+
+        return oracle
+    }
+
+    // A stop by the name C# prints it with.
+    private static fn stopNamed(_ name: String) -> TraceStop? {
+        for stop in [TraceStop.Singularity, TraceStop.Feature, TraceStop.Boundary, TraceStop.Traced, TraceStop.Closed, TraceStop.Stalled, TraceStop.Exhausted] {
+            if "\(stop)" == name {
+                return stop
+            }
+        }
+
+        return none
+    }
+
+    // The values from field `from` on, as integers.
+    private static fn ints(_ fields: String[:], _ from: Int, _ line: Int) throws(OracleDataError) -> Int[>..] {
+        var values: Int[>..] = []
+        if from >= fields.count {
+            return values
+        }
+
+        for field in fields[from..<fields.count] {
+            if field.isEmpty {
+                continue
+            }
+
+            guard let value = try? Int.parse(field) else {
+                throw .Malformed(line: line, reason: "\(field) is not an integer")
+            }
+
+            values.append(value)
+        }
+
+        return values
+    }
+}
