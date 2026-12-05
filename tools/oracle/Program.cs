@@ -57,6 +57,7 @@ static class Program {
         Boolean.Export(commit, files, sweep);
         Operations.Export(commit, files, sweep);
         Surfaces.Export(commit, files, sweep);
+        Cleanup.Export(commit, files, sweep);
 
         Write(output, files);
         Write(large, sweep);

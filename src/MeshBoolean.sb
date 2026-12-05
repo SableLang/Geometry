@@ -59,9 +59,6 @@ public enum MeshBoolean {
     package static let behind: Int = 3
     package static let spanning: Int = 4
 
-    // The weld tolerance of `stitch`: Vixen's `DefaultStitchTolerance`.
-    private static let stitchTolerance: F32 = 1e-5
-
     /// Combines two solids. `transform` places `right` in `left`'s space.
     ///
     /// Gives `none` when nothing is left — a solid subtracted from itself, or
@@ -401,17 +398,13 @@ public enum MeshBoolean {
     }
 
     // A copy of a mesh, moved, its groups shifted, its group source kept
-    // (Vixen's `Copy` over `MeshOperations.Append`).
+    // (Vixen's `Copy`, over `MeshOperations.append`): the shift is not an
+    // assignment, so a coplanarity guess stays one.
     private static fn copy(_ mesh: EditMesh, _ transform: Matrix4x4?, _ shift: Int) -> EditMesh {
         let made = EditMesh()
-        let matrix = transform ?? Matrix4x4.identity
-        for position in mesh.positions {
-            _ = made.addPosition(matrix.transformPosition(position))
-        }
-
-        for face in 0..<mesh.faceCount {
-            let entry = mesh.faces[face]
-            _ = try? made.addFace(mesh.corners(of: face), group: entry.group + shift, smoothing: entry.smoothing)
+        _ = MeshOperations.append(made, mesh, transform: transform ?? Matrix4x4.identity)
+        for face in 0..<made.faceCount {
+            made.setGroup(face, made.faces[face].group + shift)
         }
 
         made.groupSource = mesh.groupSource
@@ -483,7 +476,7 @@ public enum MeshBoolean {
         // Each edge in pieces at the ends that lie on it, in order along it.
         var pieces: (BooleanVertex, BooleanVertex)[>..] = []
         var found: (at: F32, end: BooleanVertex)[>..] = []
-        let tolerance = MeshBoolean.stitchTolerance
+        let tolerance = MeshOperations.defaultStitchTolerance
         for (from, to) in edges {
             let start = from.position
             let along = to.position - start
@@ -640,27 +633,15 @@ public enum MeshBoolean {
 
         // A face of no area is what is left of a cut that grazed a corner:
         // it has no normal, so it faces no way.
-        var degenerate = false
+        var degenerate: Int[>..] = []
         for face in 0..<mesh.faceCount {
             if mesh.area(face) <= 0 {
-                degenerate = true
-                break
+                degenerate.append(face)
             }
         }
 
-        if degenerate {
-            var table: (loop: Int[>..], group: Int, smoothing: Int)[>..] = []
-            for face in 0..<mesh.faceCount {
-                if mesh.area(face) > 0 {
-                    let entry = mesh.faces[face]
-                    table.append((loop: mesh.corners(of: face).toArray(), group: entry.group, smoothing: entry.smoothing))
-                }
-            }
-
-            MeshBoolean.replace(mesh, table)
-        }
-
-        MeshBoolean.stitch(mesh)
+        _ = MeshOperations.delete(mesh, faces: degenerate)
+        _ = MeshOperations.stitch(mesh)
         MeshBoolean.unfold(mesh)
         return mesh.isEmpty ? none : mesh
     }
@@ -671,9 +652,12 @@ public enum MeshBoolean {
     // its new edge back over an edge of its own in the plane (a stair's
     // cheek cut at a tread), which the stitch turns into a spike; a convex
     // face never makes one, so this changes nothing Vixen did right (#20).
+    // Here and not in `MeshOperations.stitch`, which keeps Vixen's
+    // behaviour (#18): a stitch only adds corners, and the fold it exposes
+    // is one the boolean's split made, so the boolean takes it out.
     private static fn unfold(_ mesh: EditMesh) {
         var changed = false
-        var table: (loop: Int[>..], group: Int, smoothing: Int)[>..] = []
+        var table: MeshLoop[>..] = []
         for face in 0..<mesh.faceCount {
             let entry = mesh.faces[face]
             var loop = mesh.corners(of: face).toArray()
@@ -701,103 +685,11 @@ public enum MeshBoolean {
                 at += 1
             }
 
-            table.append((loop: loop, group: entry.group, smoothing: entry.smoothing))
+            table.append(MeshLoop(loop as Int[], group: entry.group, smooth: entry.smoothing))
         }
 
         if changed {
-            MeshBoolean.replace(mesh, table)
-        }
-    }
-
-    // Inserts every position that lies on an edge, within `stitchTolerance`
-    // of it and strictly between its ends, into the face that owns the edge,
-    // in order along it: the T-junctions a cut makes beside every face it
-    // splits. Vixen's `MeshOperations.Stitch` (`MeshOperations.cs:1119`),
-    // here until #18 brings `stitch`.
-    private static fn stitch(_ mesh: EditMesh) {
-        let positions = mesh.positions
-        let tolerance = MeshBoolean.stitchTolerance
-        var inserted = 0
-        var table: (loop: Int[>..], group: Int, smoothing: Int)[>..] = []
-        var found: (at: F32, position: Int)[>..] = []
-        for face in 0..<mesh.faceCount {
-            let entry = mesh.faces[face]
-            let corners = mesh.corners(of: face)
-            var loop: Int[>..] = []
-            for corner in 0..<entry.count {
-                let from = corners[corner]
-                let to = corners[(corner + 1) % entry.count]
-                loop.append(from)
-                found.clear()
-                let start = positions[from]
-                let end = positions[to]
-                let along = end - start
-                let length = along.lengthSquared
-                if length <= 0 {
-                    continue
-                }
-
-                let low = start.min(end) - Vector3(repeating: tolerance)
-                let high = start.max(end) + Vector3(repeating: tolerance)
-                for position in 0..<positions.count {
-                    if position == from || position == to {
-                        continue
-                    }
-
-                    let point = positions[position]
-                    if point.x < low.x || point.y < low.y || point.z < low.z || point.x > high.x || point.y > high.y || point.z > high.z {
-                        continue
-                    }
-
-                    let at = (point - start).dot(along) / length
-                    if at <= 0 || at >= 1 {
-                        continue
-                    }
-
-                    if (point - (start + along * at)).lengthSquared <= tolerance * tolerance {
-                        found.append((at: at, position: position))
-                    }
-                }
-
-                if found.isEmpty {
-                    continue
-                }
-
-                found.sort(by: { $0.at < $1.at })
-                for (_, position) in found {
-                    if loop[loop.count - 1] == position {
-                        continue
-                    }
-
-                    loop.append(position)
-                    inserted += 1
-                }
-            }
-
-            table.append((loop: loop, group: entry.group, smoothing: entry.smoothing))
-        }
-
-        if inserted > 0 {
-            MeshBoolean.replace(mesh, table)
-        }
-    }
-
-    // Replaces the faces wholesale, keeping the positions, and drops a face
-    // of fewer than three distinct positions (Vixen's
-    // `MeshOperations.Replace`, `MeshOperations.cs:1377`).
-    private static fn replace(_ mesh: EditMesh, _ table: (loop: Int[>..], group: Int, smoothing: Int)[:]) {
-        mesh.clear(keepPositions: true)
-        for entry in table {
-            var distinct: Int[>..] = []
-            for index in entry.loop {
-                if !distinct.contains(index) {
-                    distinct.append(index)
-                }
-            }
-
-            if distinct.count >= 3 {
-                _ = try? mesh.addFace(entry.loop, group: entry.group, smoothing: entry.smoothing)
-            }
+            _ = MeshOperations.replace(mesh, table)
         }
     }
 }

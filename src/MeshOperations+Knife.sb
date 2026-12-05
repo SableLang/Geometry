@@ -1,0 +1,286 @@
+module Geometry
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// The knife: faces cut in two along strokes across them, the new corners
+/// put into the faces beside them by `stitch`.
+///
+/// Ported from Vixen's `Knife` and its private `Chord`, `Anchor`, `Insert`,
+/// `Between`, `Walk` and `KnifeAnchor` (`MeshOperations.cs:487–707`). A
+/// refused cut adds no position here, where Vixen's could leave one behind
+/// (#18).
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// for (x, y) in [(0, 0), (2, 0), (2, 2), (0, 2)] {
+///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+/// }
+/// _ = try! mesh.addFace([0, 1, 2, 3])
+/// // From the middle of the bottom edge to the middle of the top one.
+/// let made = MeshOperations.knife(mesh, cuts: [KnifeCut(face: 0, from: Vector3(1, 0, 0), to: Vector3(1, 2, 0))])
+/// assert(made == [0, 1] && mesh.positionCount == 6)
+/// assert(mesh.corners(of: 0).toArray() == [4, 1, 2, 5] && mesh.corners(of: 1).toArray() == [5, 3, 0, 4])
+/// ```
+extension MeshOperations {
+    /// Cuts faces along strokes, and gives the halves, two per face cut, in
+    /// face order as the mesh numbers them afterwards.
+    ///
+    /// Each end of a cut is put on the nearest point of its face's boundary,
+    /// and the cut is refused when that is further than `tolerance` (an
+    /// absolute distance) from it. An end within `tolerance` of a corner,
+    /// measured along the edge, is that corner: a cut landed a rounding from
+    /// a corner means the corner, and a position there would be an edge of
+    /// no length. Any other end splits its edge with a new position, which
+    /// the next face of a stroke shares when its end is within `tolerance`
+    /// of it. A cut that separates nothing — both ends on one edge, at one
+    /// corner, or at two corners side by side — is refused and leaves the
+    /// face as it was; so is one with an end that is not finite.
+    ///
+    /// A face is cut by the first of its cuts that cuts it; later ones are
+    /// ignored. A cut naming a face the mesh does not have is skipped.
+    /// Nothing changes until every cut is resolved, so a stroke whose last
+    /// face refuses does not leave the ones before it half cut. The halves
+    /// keep their face's group and smoothing group. Then `stitch` puts the
+    /// new positions into the faces beside the cut ones, so a cut leaves no
+    /// T-junction — and, as `stitch` does, splices in any other position
+    /// lying on an edge. The per-corner layers are discarded, as by every
+    /// verb that rebuilds.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for (x, y) in [(0, 0), (2, 0), (2, 2), (0, 2)] {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2, 3])
+    /// // Corner to corner: the diagonal, and no new position.
+    /// let made = MeshOperations.knife(mesh, cuts: [KnifeCut(face: 0, from: Vector3(0, 0, 0), to: Vector3(2, 2, 0))])
+    /// assert(made.count == 2 && mesh.positionCount == 4 && mesh.faces[0].count == 3)
+    /// // Along an edge, which separates nothing.
+    /// assert(MeshOperations.knife(mesh, cuts: [KnifeCut(face: 0, from: Vector3(0.5, 0, 0), to: Vector3(1.5, 0, 0))]).isEmpty)
+    /// ```
+    public static fn knife(_ mesh: EditMesh, cuts: KnifeCut[:], tolerance: F32 = MeshOperations.defaultStitchTolerance) -> Int[] {
+        // Every position this call inserts, so that two faces meeting at one
+        // point get one position: a position apiece would put two coincident
+        // corners on the shared edge, which no stitch repairs.
+        var inserted: Int[>..] = []
+        var planned: [Int: (first: Int[], second: Int[])] = [:]
+        for cut in cuts {
+            if cut.face < 0 || cut.face >= mesh.faceCount || planned[cut.face] != none {
+                continue
+            }
+
+            if let halves = MeshOperations.chord(mesh, cut, tolerance, &inserted) {
+                planned[cut.face] = halves
+            }
+        }
+
+        if planned.isEmpty {
+            return []
+        }
+
+        var table: MeshLoop[>..] = []
+        table.reserveCapacity(mesh.faceCount + planned.count)
+        var made: Int[>..] = []
+        for face in 0..<mesh.faceCount {
+            if let halves = planned[face] {
+                let record = mesh.faces[face]
+                made.append(table.count)
+                table.append(MeshLoop(halves.first, group: record.group, smooth: record.smoothing))
+                made.append(table.count)
+                table.append(MeshLoop(halves.second, group: record.group, smooth: record.smoothing))
+            } else {
+                table.append(MeshOperations.entry(mesh, face))
+            }
+        }
+
+        let placed = MeshOperations.replace(mesh, table)
+        // The stitch only adds corners, so it keeps every face where the
+        // rebuild put it.
+        _ = MeshOperations.stitch(mesh, tolerance: tolerance)
+        return MeshOperations.placed(made, placed)
+    }
+
+    // The two halves a cut makes of its face, or none when it makes none.
+    // The positions an end needs are added only once both halves are known
+    // to be faces: Vixen added them first, so a refused cut could leave one
+    // behind, which the stitch then spliced into the face it did not cut.
+    private static fn chord(_ mesh: EditMesh, _ cut: KnifeCut, _ tolerance: F32, _ inserted: inout Int[>..]) -> (first: Int[], second: Int[])? {
+        let loop = mesh.corners(of: cut.face).toArray()
+        if loop.count < 3 {
+            return none
+        }
+
+        guard let from = MeshOperations.anchor(mesh, loop, cut.from, tolerance) else {
+            return none
+        }
+
+        guard let to = MeshOperations.anchor(mesh, loop, cut.to, tolerance) else {
+            return none
+        }
+
+        // The same corner, or the same edge: a chord that separates nothing.
+        if from.corner == to.corner && from.isCorner == to.isCorner {
+            return none
+        }
+
+        // The loop with each end that splits an edge put after the corner
+        // the edge starts at, as a stand-in (-1 for `from`, -2 for `to`)
+        // until it is known to be wanted.
+        var expanded: Int[>..] = []
+        expanded.reserveCapacity(loop.count + 2)
+        var first = -1
+        var second = -1
+        for corner in 0..<loop.count {
+            if from.isCorner && from.corner == corner {
+                first = expanded.count
+            }
+
+            if to.isCorner && to.corner == corner {
+                second = expanded.count
+            }
+
+            expanded.append(loop[corner])
+            if !from.isCorner && from.corner == corner {
+                first = expanded.count
+                expanded.append(-1)
+            }
+
+            if !to.isCorner && to.corner == corner {
+                second = expanded.count
+                expanded.append(-2)
+            }
+        }
+
+        var one = MeshOperations.walk(expanded, first, second)
+        var other = MeshOperations.walk(expanded, second, first)
+        // Two corners side by side: one half is the chord and the corner
+        // between them, a face that is a line.
+        if one.count < 3 || other.count < 3 {
+            return none
+        }
+
+        // In the loop's order, as Vixen added them, so the new positions are
+        // numbered as Vixen's were.
+        var made: (from: Int, to: Int) = (from: -1, to: -1)
+        let fromFirst = from.isCorner || (!to.isCorner && from.corner < to.corner)
+        for end in fromFirst ? [0, 1] : [1, 0] {
+            let anchor = end == 0 ? from : to
+            if !anchor.isCorner {
+                let point = mesh.positions[loop[anchor.corner]].lerp(to: mesh.positions[loop[(anchor.corner + 1) % loop.count]], by: anchor.along)
+                let position = MeshOperations.insert(mesh, &inserted, point, tolerance)
+                if end == 0 {
+                    made.from = position
+                } else {
+                    made.to = position
+                }
+            }
+        }
+
+        for half in [0, 1] {
+            var corners = half == 0 ? one : other
+            for corner in 0..<corners.count {
+                if corners[corner] == -1 {
+                    corners[corner] = made.from
+                } else if corners[corner] == -2 {
+                    corners[corner] = made.to
+                }
+            }
+
+            if half == 0 {
+                one = corners
+            } else {
+                other = corners
+            }
+        }
+
+        return (first: one as Int[], second: other as Int[])
+    }
+
+    // Where a point sits on a loop's boundary: on the nearest edge (the
+    // first, on a tie), or none when that is further than the tolerance.
+    // The corner test is relative to the edge, so an end a rounding from a
+    // corner is the corner whatever the model's scale; the distance test is
+    // absolute. An edge of no length, or of a length that is not a number,
+    // is passed over, and a point that is not finite is on no edge.
+    private static fn anchor(_ mesh: EditMesh, _ loop: Int[:], _ point: Vector3, _ tolerance: F32) -> KnifeAnchor? {
+        if !point.x.isFinite || !point.y.isFinite || !point.z.isFinite {
+            return none
+        }
+
+        var best = F32.greatestFiniteMagnitude
+        var found: KnifeAnchor? = none
+        for corner in 0..<loop.count {
+            let a = mesh.positions[loop[corner]]
+            let b = mesh.positions[loop[(corner + 1) % loop.count]]
+            let along = b - a
+            let length = along.lengthSquared
+            if !(length > 0) {
+                continue
+            }
+
+            var t = (point - a).dot(along) / length
+            if t < 0 {
+                t = 0
+            } else if t > 1 {
+                t = 1
+            }
+
+            let distance = (a + along * t).distanceSquared(to: point)
+            if !(distance < best) {
+                continue
+            }
+
+            let edge = tolerance / length.squareRoot()
+            best = distance
+            if t <= edge {
+                found = KnifeAnchor(corner: corner, along: 0, isCorner: true)
+            } else if t >= 1 - edge {
+                found = KnifeAnchor(corner: (corner + 1) % loop.count, along: 0, isCorner: true)
+            } else {
+                found = KnifeAnchor(corner: corner, along: t, isCorner: false)
+            }
+        }
+
+        return best <= tolerance * tolerance ? found : none
+    }
+
+    // A position for a point this call cuts at: one it has already made
+    // within the tolerance (the first), or a new one. A linear scan, as a
+    // stroke makes tens of positions and the comparison is a distance.
+    private static fn insert(_ mesh: EditMesh, _ inserted: inout Int[>..], _ point: Vector3, _ tolerance: F32) -> Int {
+        for position in inserted {
+            if mesh.positions[position].distanceSquared(to: point) <= tolerance * tolerance {
+                return position
+            }
+        }
+
+        let made = mesh.addPosition(point)
+        inserted.append(made)
+        return made
+    }
+
+    // One half of a cut face: the expanded loop from one end round to the other.
+    private static fn walk(_ expanded: Int[:], _ from: Int, _ to: Int) -> Int[>..] {
+        var half: Int[>..] = []
+        var step = from
+        while true {
+            half.append(expanded[step])
+            if step == to {
+                break
+            }
+
+            step = (step + 1) % expanded.count
+        }
+
+        return half
+    }
+}
+
+// Where in a face's loop a cut's end sits: at a corner, or along the edge
+// from `corner` to the next, `along` of the way.
+private struct KnifeAnchor {
+    let corner: Int
+    let along: F32
+    let isCorner: Bool
+}
