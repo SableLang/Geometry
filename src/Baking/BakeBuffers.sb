@@ -1,0 +1,181 @@
+module Geometry.Baking
+
+import Sable.Math.Geometry
+
+/// The atlas a bake writes into: one array per channel, `resolution × rows`
+/// texels, row-major, and the totals it keeps.
+///
+/// **One object rather than fifteen parameters.** The texel bake and the
+/// gutter each touch every channel, and threading them through as
+/// arguments is how a channel gets added to one and forgotten in the
+/// other — which for the gutter is no compile error but a map with an
+/// undilated border.
+///
+/// **A channel not asked for is `none`, not empty.** Ambient occlusion and
+/// thickness cast more rays than the normal map does, so a bake that wants
+/// a normal map must not pay for them, and `none` says "not asked for"
+/// where an array of zeros would say "asked for, and fully occluded". The
+/// normals, the displacement and the coverage are always there.
+///
+/// The islands and the ids start at -1, the background, rather than 0:
+/// island 0 and group 0 are real, and a background texel left at 0 would
+/// read as one of them. The tangent-space normals exist only for a
+/// curvature measured from the normal map of an object-space bake, whose
+/// own normals are not in the tangent frame the curvature reads.
+///
+/// **The totals are sums and maximums**, which do not remember the order
+/// they were given things in. Vixen let any thread add its row under a
+/// lock; here the bake's rows come back in row order (#7) and are merged
+/// in that order, on one thread, so even a NaN goes where it went before.
+///
+/// Ported from Vixen's `BakeBuffers` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/BakeBuffers.cs`), allocated from the resolution and the maps
+/// rather than from the settings (#30), which are not here yet.
+///
+/// ```sable
+/// let buffers = BakeBuffers(resolution: 4, rows: 2, maps: [.AmbientOcclusion, .Islands])
+/// assert(buffers.normals.count == 8 && buffers.coverage.count == 8)
+/// assert(buffers.occlusion!.count == 8 && buffers.bent == none)
+/// assert(buffers.islands! == [-1, -1, -1, -1, -1, -1, -1, -1] && buffers.ids == none)
+/// buffers.merge(missed: 2, displacement: 0.5, curvature: 3)
+/// buffers.merge(missed: 1, displacement: 0.25, curvature: 4)
+/// assert(buffers.missed == 3 && buffers.displacementRange == 0.5 && buffers.sharpestCurvature == 4)
+/// ```
+package final class BakeBuffers {
+    /// The struck source normal per texel, in the asked-for space.
+    package var normals: Vector3[>..]
+
+    /// The signed distance to the source per texel.
+    package var displacement: F32[>..]
+
+    /// Whether a texel is chart content rather than gutter or background.
+    package var coverage: Bool[>..]
+
+    /// The unoccluded fraction of the hemisphere.
+    package var occlusion: F32[>..]?
+
+    /// The average unoccluded direction.
+    package var bent: Vector3[>..]?
+
+    /// The interpolated mean curvature.
+    package var curvature: F32[>..]?
+
+    /// The occluded fraction of the inverted hemisphere.
+    package var thickness: F32[>..]?
+
+    /// The surface point, normalised into the source's box.
+    package var position: Vector3[>..]?
+
+    /// The struck normal in the target's tangent frame, for a curvature
+    /// from the normal map of an object-space bake.
+    package var tangentNormals: Vector3[>..]?
+
+    /// The source normal, unrotated.
+    package var worldNormal: Vector3[>..]?
+
+    /// The source's colour per texel, carried as given.
+    package var colour: Vector4[>..]?
+
+    /// The share of samples that struck the source.
+    package var opacity: F32[>..]?
+
+    /// How near the source point is to a marked edge.
+    package var edges: F32[>..]?
+
+    /// The target's UV island per texel, or -1, for the islands, the
+    /// borders or the bounds.
+    package var islands: Int[>..]?
+
+    /// How far each texel is from its island's border, over the width.
+    package var borders: F32[>..]?
+
+    /// Where each texel lies in its island's bounding square.
+    package var bounds: Vector3[>..]?
+
+    /// The texel density of each texel's triangle, then against the mean.
+    package var density: F32[>..]?
+
+    /// The source's face group per texel, or -1.
+    package var ids: Int[>..]?
+
+    /// Which id each source face bakes as, when an id map was asked for:
+    /// resolved once for the source, because it is not always the face's
+    /// group.
+    package var labels: Int[>..]? = none
+
+    /// Whether `labels` are packed colours, which only groups ever are.
+    package var labelsAreColours: Bool = false
+
+    /// How many texels the charts claimed.
+    package var covered: Int = 0
+
+    /// How many of those found no source along the normal.
+    package var missed: Int = 0
+
+    /// The largest absolute displacement seen.
+    package var displacementRange: F32 = 0
+
+    /// The largest absolute curvature seen: the floor under what the
+    /// curvature map is scaled by, not the scale itself (one sharp corner
+    /// would flatten every rounded edge).
+    package var sharpestCurvature: F32 = 0
+
+    /// What the curvature map is quantised with.
+    package var curvatureRange: F32 = 0
+
+    /// The layout's texel density, which `density` is measured against.
+    package var meanDensity: F32 = 0
+
+    /// Allocates exactly the channels asked for, `resolution × rows` texels
+    /// each.
+    package init(resolution: Int, rows: Int, maps: MeshMaps, curvatureSource: CurvatureSource = .Mesh, space: BakeSpace = .Tangent) {
+        precondition(resolution >= 0 && rows >= 0, "an atlas of \(resolution) × \(rows) texels")
+        let texels = resolution * rows
+        normals = Vector3[>..](repeating: Vector3.zero, count: texels)
+        displacement = F32[>..](repeating: 0, count: texels)
+        coverage = Bool[>..](repeating: false, count: texels)
+        occlusion = maps.contains(.AmbientOcclusion) ? F32[>..](repeating: 0, count: texels) : none
+        bent = maps.contains(.BentNormal) ? Vector3[>..](repeating: Vector3.zero, count: texels) : none
+        curvature = maps.contains(.Curvature) ? F32[>..](repeating: 0, count: texels) : none
+        thickness = maps.contains(.Thickness) ? F32[>..](repeating: 0, count: texels) : none
+        position = maps.contains(.Position) ? Vector3[>..](repeating: Vector3.zero, count: texels) : none
+        worldNormal = maps.contains(.WorldNormal) ? Vector3[>..](repeating: Vector3.zero, count: texels) : none
+        tangentNormals = maps.contains(.Curvature) && curvatureSource == .NormalMap && space == .Object ? Vector3[>..](repeating: Vector3.zero, count: texels) : none
+        colour = maps.contains(.Colour) ? Vector4[>..](repeating: Vector4.zero, count: texels) : none
+        opacity = maps.contains(.Opacity) ? F32[>..](repeating: 0, count: texels) : none
+        edges = maps.contains(.Edges) ? F32[>..](repeating: 0, count: texels) : none
+        borders = maps.contains(.Borders) ? F32[>..](repeating: 0, count: texels) : none
+        bounds = maps.contains(.Bounds) ? Vector3[>..](repeating: Vector3.zero, count: texels) : none
+        density = maps.contains(.Density) ? F32[>..](repeating: 0, count: texels) : none
+        islands = BakeBuffers.wantsIslands(maps) ? Int[>..](repeating: -1, count: texels) : none
+        ids = maps.contains(.Id) ? Int[>..](repeating: -1, count: texels) : none
+    }
+
+    /// Adds what one row found to the totals: its misses to the count, and
+    /// the largest absolute displacement and curvature to the maximums (a
+    /// NaN in either makes the maximum NaN, as Vixen's `MathF.Max` did).
+    package fn merge(missed: Int, displacement: F32, curvature: F32) {
+        self.missed += missed
+        displacementRange = displacementRange.maximum(displacement)
+        sharpestCurvature = sharpestCurvature.maximum(curvature)
+    }
+
+    /// Whether the target's islands are needed: for their own map, or to
+    /// measure the borders or the bounds from.
+    ///
+    /// ```sable
+    /// assert(BakeBuffers.wantsIslands(.Bounds) && !BakeBuffers.wantsIslands(.All))
+    /// ```
+    package static fn wantsIslands(_ maps: MeshMaps) -> Bool {
+        return maps.contains(.Islands) || maps.contains(.Borders) || maps.contains(.Bounds)
+    }
+
+    /// Whether any measurement needs the hemisphere cast at all.
+    ///
+    /// ```sable
+    /// assert(BakeBuffers.needsRays(.Thickness) && !BakeBuffers.needsRays([.Curvature, .Id]))
+    /// ```
+    package static fn needsRays(_ maps: MeshMaps) -> Bool {
+        return maps.contains(.AmbientOcclusion) || maps.contains(.BentNormal) || maps.contains(.Thickness)
+    }
+}
