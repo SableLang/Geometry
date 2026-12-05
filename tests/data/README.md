@@ -32,6 +32,7 @@ Two runs write the same bytes. The format is `Geometry.Testing`'s
 | `operations/{name}.txt`, `operations/{name}-meshes.txt` | The modelling verbs (#17, `tools/oracle/Operations.cs`) on the three `TestShapes` and every shape but the four large ones: extrude, inset, bevel, loop cut, subdivide, bridge, fill and flip, twenty-one cases each: the manifest of cases and what each verb gave (`case`, `made`, `unresolved`), and the meshes, the input with face 0 deleted (`holed`) and each result, without triangles | `MeshOperationsTests` |
 | `surfaces/{name}.txt` | `MeshSurfaces` (#19, `tools/oracle/Surfaces.cs`) on every shape but the four large ones, as built and as welded, and the three `TestShapes`: the coordinates of each projection, the transform and the fit (`soup` of `texcoord`s), and the faces and corner normals as built and after auto-smooth at four angles (`mesh` of `face`s and `normal`s) | `MeshSurfacesTests` |
 | `cleanup/{name}.txt`, `cleanup/{name}-meshes.txt` | The rest of `MeshOperations` (#18, `tools/oracle/Cleanup.cs`) on the same inputs as `operations/`: knife (five strokes, two of them refused), weld (three), merge by distance (fine and coarse), dissolve (one edge, several), delete, stitch (as it is, and with positions added on edges, two coincident), compact (as it is, and after a delete), detach (moved, copied) and append (onto itself, into an empty mesh), twenty-one cases each: the manifest (`case`, `cut`, `add`, `made`) and the meshes, each result and a detach's taken mesh (`NAME-taken`), without triangles | `MeshOperationsTests` |
+| `remeshing/{kind}.txt` | The remesher's foundation (#35, `tools/oracle/Remeshing.cs`, Vixen's `ManifoldMesh.cs`, `TriangleSoup.cs`, `ScaleSafe.cs` and `SurfaceProjector.cs` compiled into the exporter) on every shape but the four large ones: `TriangleSoup.From`'s soup, `ManifoldMesh.Build`'s twins, rings, outgoing half-edges, boundary flags, vertex normals, tangents, triangle normals, defects, area and diagonal, and what `SurfaceProjector.Project` gave for 100 seeded queries, in `OracleView`'s format | `ManifoldMeshTests`, `TriangleSoupTests`, `SurfaceProjectorTests`, `OracleViewTests` |
 
 Not committed: the clamp sweep for #16 (every kind at its default size
 times 1e-3 and 1e3, and at 3, 16 and 256 sides; 1.7 MB) is written by the
@@ -42,4 +43,8 @@ and the two 256-sided cylinders' union, difference and intersection
 sphere, capsule, torus and pipe's `operations/` files (1.1 MB) and their
 `cleanup/` files (1.1 MB), read by `MeshOperationsTests`' nightly tests;
 and their `surfaces/` files, as built and as welded, with the welded Awkward
-soup of seed 7's (3.6 MB), read by `MeshSurfacesTests`' nightly test.
+soup of seed 7's (3.6 MB), read by `MeshSurfacesTests`' nightly test;
+and the sphere, capsule, torus and pipe's `remeshing/` files with every
+shape's 10 000 projected queries, `remeshing/{kind}-queries.txt` (7 MB),
+read by the nightly tests of `ManifoldMeshTests`, `TriangleSoupTests` and
+`SurfaceProjectorTests`.
