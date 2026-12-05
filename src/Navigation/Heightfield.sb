@@ -1,0 +1,626 @@
+module Geometry.Navigation
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The level's geometry as columns of solid voxels: the first thing a bake
+/// builds, and the thing that makes everything after it a grid problem
+/// instead of a mesh problem.
+///
+/// **Why voxels at all.** Level geometry is an arbitrary triangle soup:
+/// overlapping, open-edged, self-intersecting, with a hundred thousand
+/// triangles describing a room an agent sees as a floor. Rasterising it
+/// into columns throws all of that away and keeps the one thing navigation
+/// needs (for each column, which vertical runs are solid) after which
+/// "where can something stand" is a question about neighbouring cells
+/// rather than about triangles.
+///
+/// The algorithms are Recast's (Mikko Mononen's `rcRasterizeTriangles`,
+/// `rcFilterLowHangingWalkableObstacles`, `rcFilterLedgeSpans`,
+/// `rcFilterWalkableLowHeightSpans`), re-derived rather than copied, as
+/// Vixen's were. Where Vixen departs from Recast, this follows Vixen:
+///
+/// | Vixen, and here | Recast |
+/// |---|---|
+/// | a sub-voxel `drop` on every span (`HeightfieldSpan`) | integer voxel heights |
+/// | `min` and `max` 16-bit, `maxHeight` `0xffff` | 13-bit |
+/// | the grid `ceil(size / cellSize)` columns across | `(int)(size / cellSize + 0.5)` |
+/// | a triangle's first row and column clamped to 0 | clamped to -1, the part outside dropped (1.6) |
+///
+/// The last means a triangle reaching past `bounds.minimum` in X or Z has
+/// the part outside folded into row or column 0's height range: harmless
+/// for a single-tile bake, whose volume pads the mesh by a cell, and inside
+/// a tiled bake's discarded border.
+///
+/// Spans are held in one array and chained by index, with a free list for
+/// the ones merging removes, columns sorted by `min` ascending. A bake of a
+/// large level makes millions of them, and an object per span would be
+/// millions of allocations. Indices are not observable: the compact field
+/// reads each column in order.
+///
+/// **Untrusted input.** A triangle naming a vertex that is not there, or
+/// with a coordinate that is not finite, is marked `NavArea.null` and not
+/// rasterised; Vixen threw for the first and rasterised whatever its NaN
+/// arithmetic made of the second. Degenerate and duplicate triangles are
+/// rasterised as they are (a triangle with no area in XZ makes no span).
+/// The field allocates `width · depth` columns, so its bounds are the
+/// caller's to keep sane.
+///
+/// Ported from Vixen's `Heightfield` (`Heightfield.cs:76`). Single-threaded,
+/// as Vixen's is.
+///
+/// ```sable
+/// let vertices = [Vector3(0, 0, 0), Vector3(0, 0, 3), Vector3(3, 0, 3), Vector3(3, 0, 0)]
+/// let indices = [0, 1, 2, 0, 2, 3]
+/// let field = Heightfield(bounds: BoundingBox(Vector3(0, -1, 0), Vector3(3, 1, 3)), cellSize: 0.3, cellHeight: 0.2)
+/// let areas = Heightfield.markWalkableTriangles(maxSlopeDegrees: 45, vertices: vertices, indices: indices, walkableArea: NavArea.walkable)
+/// field.rasterizeTriangles(vertices: vertices, indices: indices, areas: areas, mergeThreshold: 4)
+/// assert(field.width == 10 && field.depth == 10 && field.spanCount == 100)
+/// assert(field.span(field.first(x: 5, z: 5)) == HeightfieldSpan(min: 5, max: 6, drop: 16, area: NavArea.walkable))
+/// ```
+package final class Heightfield {
+    /// The tallest a span can reach, in voxels. Also the sentinel for
+    /// "open sky".
+    package static let maxHeight = 0xffff
+
+    /// How many columns across X.
+    package let width: Int
+
+    /// How many columns across Z.
+    package let depth: Int
+
+    /// The volume being voxelised.
+    package let bounds: BoundingBox
+
+    /// The width and depth of a column.
+    package let cellSize: F32
+
+    /// The height of a voxel.
+    package let cellHeight: F32
+
+    // The bottom span of each column, x + z · width, or -1.
+    private var columns: I32[>..]
+
+    // Every span, live or on the free list.
+    private var spans: HeightfieldSpan[>..] = []
+
+    // The first span on the free list, chained through `next`, or -1.
+    private var freeSpan: I32 = -1
+
+    /// An empty field over a volume: `max(1, ceil(size / cellSize))`
+    /// columns across X and across Z, every one empty.
+    ///
+    /// ```sable
+    /// let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(1, 1, 0.61)), cellSize: 0.3, cellHeight: 0.2)
+    /// assert(field.width == 4 && field.depth == 3 && field.first(x: 3, z: 2) == -1)
+    /// ```
+    package init(bounds: BoundingBox, cellSize: F32, cellHeight: F32) {
+        self.bounds = bounds
+        self.cellSize = cellSize
+        self.cellHeight = cellHeight
+        self.width = Heightfield.truncate(((bounds.maximum.x - bounds.minimum.x) / cellSize).ceiling()).max(1)
+        self.depth = Heightfield.truncate(((bounds.maximum.z - bounds.minimum.z) / cellSize).ceiling()).max(1)
+        self.columns = I32[>..](repeating: -1, count: width * depth)
+    }
+
+    /// C#'s `(int)` of a float: toward zero, saturating at `I32`'s bounds,
+    /// NaN to 0. Every float-to-integer step of the bake goes through it,
+    /// so that the edges round as Vixen's did.
+    ///
+    /// ```sable
+    /// assert(Heightfield.truncate(-1.5) == -1 && Heightfield.truncate(F32.nan) == 0 && Heightfield.truncate(1e20) == 2147483647)
+    /// ```
+    package static fn truncate(_ value: F32) -> Int => (value unchecked as I32) as Int
+
+    /// The bottom span of a column, or -1 if it is empty.
+    package fn first(x: Int, z: Int) -> Int => columns[x + z * width] as Int
+
+    /// A span, by index.
+    package fn span(_ index: Int) -> HeightfieldSpan => spans[index]
+
+    /// How many spans are in the columns, counted by walking them.
+    package var spanCount: Int {
+        get {
+            var total = 0
+            for column in 0..<columns.count {
+                var index = columns[column] as Int
+                while index >= 0 {
+                    total += 1
+                    index = spans[index].next as Int
+                }
+            }
+
+            return total
+        }
+    }
+
+    /// Adds a solid run to a column, merging it with every span it
+    /// overlaps.
+    ///
+    /// Spans wholly below (`max < min`) are passed, and the first wholly
+    /// above (`min > max`) ends the walk. A merged span takes the lower
+    /// `min` and the higher `max`, and the `drop` of whichever had the
+    /// higher `max`, a tie going to the smaller drop (the higher surface
+    /// again): decided before `max` is overwritten, as afterwards there is
+    /// no telling which it came from. Its area becomes the larger id when
+    /// the two tops are within `mergeThreshold` voxels, compared against
+    /// the `max` already raised, as Recast does: two surfaces that close
+    /// are one to an agent standing on it, and the more specific area wins.
+    ///
+    /// Merging is what makes the field independent of how the geometry
+    /// was tessellated: a floor of two triangles and the same floor of two
+    /// hundred give the same spans.
+    ///
+    /// Ported from `Heightfield.cs:158`.
+    ///
+    /// ```sable
+    /// let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(1, 10, 1)), cellSize: 1, cellHeight: 0.1)
+    /// field.addSpan(x: 0, z: 0, min: 2, max: 5, area: 1, mergeThreshold: 1, drop: 3)
+    /// field.addSpan(x: 0, z: 0, min: 4, max: 6, area: 9, mergeThreshold: 1, drop: 8)
+    /// assert(field.spanCount == 1 && field.span(field.first(x: 0, z: 0)) == HeightfieldSpan(min: 2, max: 6, drop: 8, area: 9))
+    /// ```
+    package fn addSpan(x: Int, z: Int, min: U16, max: U16, area: U8, mergeThreshold: Int, drop: U8 = 0) {
+        let column = x + z * width
+        var added = HeightfieldSpan(min: min, max: max, drop: drop, area: area)
+        var previous = -1
+        var current = columns[column] as Int
+        while current >= 0 {
+            let span = spans[current]
+            if span.min > added.max {
+                break
+            }
+
+            if span.max < added.min {
+                previous = current
+                current = span.next as Int
+                continue
+            }
+
+            if span.min < added.min {
+                added.min = span.min
+            }
+
+            if span.max > added.max || (span.max == added.max && span.drop < added.drop) {
+                added.drop = span.drop
+            }
+
+            if span.max > added.max {
+                added.max = span.max
+            }
+
+            if ((added.max as Int) - (span.max as Int)).abs() <= mergeThreshold && span.area > added.area {
+                added.area = span.area
+            }
+
+            let next = span.next
+            release(current)
+            if previous >= 0 {
+                spans[previous].next = next
+            } else {
+                columns[column] = next
+            }
+
+            current = next as Int
+        }
+
+        let index = allocate(added)
+        if previous >= 0 {
+            spans[index].next = spans[previous].next
+            spans[previous].next = index as I32
+        } else {
+            spans[index].next = columns[column]
+            columns[column] = index as I32
+        }
+    }
+
+    /// The area of each triangle by its slope: `walkableArea` where the
+    /// unit normal of `(b - a) × (c - a)` has a Y above
+    /// `cos(maxSlopeDegrees)`, else `NavArea.null`. One per whole triangle
+    /// of `indices`.
+    ///
+    /// Only the upward-facing side counts. A wall's inner face is not
+    /// ground at any slope, and the ceiling above a walkable floor would
+    /// otherwise be walkable from underneath. The normal is divided by its
+    /// length as .NET's `Vector3.Normalize` does, so a triangle of no area
+    /// has a NaN normal and is never walkable. A triangle naming a vertex
+    /// that is not there, or with a coordinate that is not finite, is
+    /// `NavArea.null`.
+    ///
+    /// Ported from `Heightfield.cs:240`; the areas are returned rather than
+    /// written into a span.
+    ///
+    /// ```sable
+    /// // A floor facing up, and a wall.
+    /// let vertices = [Vector3(0, 0, 0), Vector3(0, 0, 1), Vector3(1, 0, 1), Vector3(1, 0, 0), Vector3(1, 1, 0)]
+    /// let areas = Heightfield.markWalkableTriangles(maxSlopeDegrees: 45, vertices: vertices, indices: [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1], walkableArea: 5)
+    /// assert(areas.toArray() == [5, 5, NavArea.null, NavArea.null])
+    /// ```
+    package static fn markWalkableTriangles(maxSlopeDegrees: F32, vertices: Vector3[:], indices: Int[:], walkableArea: U8) -> U8[>..] {
+        let threshold = cos(maxSlopeDegrees * F32.pi / 180)
+        let count = indices.count / 3
+        var areas = U8[>..](repeating: NavArea.null, count: count)
+        for triangle in 0..<count {
+            if let corners = Heightfield.corners(vertices, indices, triangle) {
+                let cross = (corners.b - corners.a).cross(corners.c - corners.a)
+                areas[triangle] = cross.y / cross.length > threshold ? walkableArea : NavArea.null
+            }
+        }
+
+        return areas
+    }
+
+    /// Rasterises a triangle soup into the field: each whole triangle of
+    /// `indices` with its area from `areas` (as many as there are of
+    /// both), through `rasterizeTriangle`. A triangle naming a vertex that
+    /// is not there, or with a coordinate that is not finite, is skipped.
+    ///
+    /// Ported from `Heightfield.cs:268`.
+    ///
+    /// ```sable
+    /// let wall = [Vector3(0.5, 0, 0), Vector3(0.5, 0, 1), Vector3(0.5, 1, 1), Vector3(0.5, 1, 0)]
+    /// let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(1, 1, 1)), cellSize: 1, cellHeight: 0.25)
+    /// field.rasterizeTriangles(vertices: wall, indices: [0, 1, 2, 0, 2, 3], areas: [NavArea.null, NavArea.null], mergeThreshold: 1)
+    /// assert(field.span(field.first(x: 0, z: 0)) == HeightfieldSpan(min: 0, max: 4, drop: 0, area: NavArea.null))
+    /// ```
+    package fn rasterizeTriangles(vertices: Vector3[:], indices: Int[:], areas: U8[:], mergeThreshold: Int) {
+        var clip = Clip()
+        for triangle in 0..<(indices.count / 3).min(areas.count) {
+            if let corners = Heightfield.corners(vertices, indices, triangle) {
+                rasterize(corners.a, corners.b, corners.c, area: areas[triangle], mergeThreshold: mergeThreshold, clip: &clip)
+            }
+        }
+    }
+
+    /// Rasterises one triangle.
+    ///
+    /// The triangle is clipped to one row of columns, then that row's piece
+    /// to one column, and the piece left over from each clip is what the
+    /// next row and the next column start from. Sampling the triangle at
+    /// cell centres instead would miss a thin diagonal wall entirely: the
+    /// hole in the navmesh that lets an agent walk through it. A triangle
+    /// whose box is outside the field in X or Z, or wholly below it, is
+    /// skipped; the rows run from `Int((minZ - bounds.minimum.z) /
+    /// cellSize)` to the same of `maxZ`, clamped into the field (so the
+    /// part of a triangle past `bounds.minimum` folds into row 0), and the
+    /// columns of each row likewise.
+    ///
+    /// Each cell's piece spans from its lowest to its highest corner,
+    /// measured from `bounds.minimum.y`: skipped if wholly below 0 or above
+    /// the field's height, clamped into it, then `min = floor(low /
+    /// cellHeight)` and `max = ceil(high / cellHeight)`, at least one voxel
+    /// apart, and `drop` the sixteenths between `max` and `high`, rounded
+    /// to nearest with ties to even as .NET's `MathF.Round` does. A flat
+    /// floor rounds up to the voxel above it and then drops a whole voxel
+    /// back down to itself, which is the one cell of height every navmesh
+    /// over a flat floor used to be reported at.
+    ///
+    /// Ported from `Heightfield.cs:301`.
+    ///
+    /// ```sable
+    /// let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(2, 4, 1)), cellSize: 1, cellHeight: 1)
+    /// field.rasterizeTriangle(Vector3(0, 0.5, 0), Vector3(0, 0.5, 1), Vector3(2, 2.5, 0), area: 7, mergeThreshold: 0)
+    /// assert(field.span(field.first(x: 0, z: 0)) == HeightfieldSpan(min: 0, max: 2, drop: 8, area: 7))
+    /// assert(field.span(field.first(x: 1, z: 0)) == HeightfieldSpan(min: 1, max: 3, drop: 8, area: 7))
+    /// ```
+    package fn rasterizeTriangle(_ a: Vector3, _ b: Vector3, _ c: Vector3, area: U8, mergeThreshold: Int) {
+        var clip = Clip()
+        if Heightfield.isFinite(a) && Heightfield.isFinite(b) && Heightfield.isFinite(c) {
+            rasterize(a, b, c, area: area, mergeThreshold: mergeThreshold, clip: &clip)
+        }
+    }
+
+    /// Makes a small step onto an obstacle walkable, so an agent can climb
+    /// onto it: per column, bottom up, a span that is not walkable, directly
+    /// above one that is and with its top within `walkableClimb` voxels of
+    /// that one's, takes that one's area.
+    ///
+    /// The obstacle's own top is not walkable (it is a crate, and nothing
+    /// marked it as ground) but if it is within a step of the walkable
+    /// floor beneath it then an agent can be on it, and leaving it out puts
+    /// a hole in the mesh in the shape of every kerb in the level. Whether
+    /// the span below was walkable is read before it was updated, so a stack
+    /// of obstacles does not chain upwards, while the area carried is the
+    /// one after, as in Recast.
+    ///
+    /// Ported from `Heightfield.cs:405`.
+    ///
+    /// ```sable
+    /// let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(1, 10, 1)), cellSize: 1, cellHeight: 0.1)
+    /// field.addSpan(x: 0, z: 0, min: 0, max: 2, area: 5, mergeThreshold: 0)
+    /// field.addSpan(x: 0, z: 0, min: 3, max: 4, area: NavArea.null, mergeThreshold: 0)
+    /// field.filterLowHangingWalkableObstacles(walkableClimb: 2)
+    /// assert(field.span(field.span(field.first(x: 0, z: 0)).next as Int).area == 5)
+    /// ```
+    package fn filterLowHangingWalkableObstacles(walkableClimb: Int) {
+        for column in 0..<columns.count {
+            var previousWalkable = false
+            var previousArea = NavArea.null
+            var previousMax = 0
+            var index = columns[column] as Int
+            while index >= 0 {
+                let walkable = spans[index].area != NavArea.null
+                if !walkable && previousWalkable && ((spans[index].max as Int) - previousMax).abs() <= walkableClimb {
+                    spans[index].area = previousArea
+                }
+
+                previousWalkable = walkable
+                previousArea = spans[index].area
+                previousMax = spans[index].max as Int
+                index = spans[index].next as Int
+            }
+        }
+    }
+
+    /// Unmarks the surface at the top of a drop, so an agent does not walk
+    /// off it.
+    ///
+    /// A walkable span is a ledge when a neighbour with room for the agent
+    /// over it (more than `walkableHeight` voxels between the two floors and
+    /// the two ceilings) is more than `walkableClimb` below it: the edge of
+    /// a roof, the lip of a pit. The gap under a neighbour column's first
+    /// span counts as such a floor at `-walkableClimb`, so an empty column
+    /// is a hole, not an absence of information, and the field's edge is a
+    /// drop. The second test catches the other shape: a span whose
+    /// neighbours within a step disagree by more than a step is the top of
+    /// a staircase seen sideways, and standing on it is not the same as
+    /// being able to leave it in every direction. Neighbours are -X, +Z, +X,
+    /// -Z (`CompactHeightfield.offsetX`), and areas are changed in place as
+    /// the walk goes, as Vixen and Recast do.
+    ///
+    /// Ported from `Heightfield.cs:442`.
+    ///
+    /// ```sable
+    /// let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(3, 10, 3)), cellSize: 1, cellHeight: 0.1)
+    /// for z in 0..<3 {
+    ///     for x in 0..<3 {
+    ///         field.addSpan(x: x, z: z, min: 0, max: 5, area: 1, mergeThreshold: 0)
+    ///     }
+    /// }
+    /// field.filterLedgeSpans(walkableHeight: 10, walkableClimb: 2)
+    /// assert(field.span(field.first(x: 1, z: 1)).area == 1 && field.span(field.first(x: 0, z: 1)).area == NavArea.null)
+    /// ```
+    package fn filterLedgeSpans(walkableHeight: Int, walkableClimb: Int) {
+        for z in 0..<depth {
+            for x in 0..<width {
+                var index = first(x: x, z: z)
+                while index >= 0 {
+                    let span = spans[index]
+                    if span.area == NavArea.null {
+                        index = span.next as Int
+                        continue
+                    }
+
+                    let bottom = span.max as Int
+                    let top = span.next >= 0 ? spans[span.next as Int].min as Int : Heightfield.maxHeight
+                    var lowestNeighbour = Heightfield.maxHeight
+                    var lowestReachable = bottom
+                    var highestReachable = bottom
+                    for direction in 0..<4 {
+                        let neighbourX = x + CompactHeightfield.offsetX[direction]
+                        let neighbourZ = z + CompactHeightfield.offsetZ[direction]
+                        if neighbourX < 0 || neighbourZ < 0 || neighbourX >= width || neighbourZ >= depth {
+                            lowestNeighbour = lowestNeighbour.min(-walkableClimb - bottom)
+                            continue
+                        }
+
+                        var neighbourBottom = -walkableClimb
+                        var other = first(x: neighbourX, z: neighbourZ)
+                        var neighbourTop = other >= 0 ? spans[other].min as Int : Heightfield.maxHeight
+                        if top.min(neighbourTop) - bottom.max(neighbourBottom) > walkableHeight {
+                            lowestNeighbour = lowestNeighbour.min(neighbourBottom - bottom)
+                        }
+
+                        while other >= 0 {
+                            let neighbour = spans[other]
+                            neighbourBottom = neighbour.max as Int
+                            neighbourTop = neighbour.next >= 0 ? spans[neighbour.next as Int].min as Int : Heightfield.maxHeight
+                            other = neighbour.next as Int
+                            if top.min(neighbourTop) - bottom.max(neighbourBottom) <= walkableHeight {
+                                continue
+                            }
+
+                            let step = neighbourBottom - bottom
+                            lowestNeighbour = lowestNeighbour.min(step)
+                            if step.abs() <= walkableClimb {
+                                lowestReachable = lowestReachable.min(neighbourBottom)
+                                highestReachable = highestReachable.max(neighbourBottom)
+                            }
+                        }
+                    }
+
+                    if lowestNeighbour < -walkableClimb || highestReachable - lowestReachable > walkableClimb {
+                        spans[index].area = NavArea.null
+                    }
+
+                    index = span.next as Int
+                }
+            }
+        }
+    }
+
+    /// Unmarks surfaces an agent cannot stand up on: a span whose gap to the
+    /// next span up is less than `walkableHeight` voxels becomes
+    /// `NavArea.null`.
+    ///
+    /// Ported from `Heightfield.cs:509`.
+    ///
+    /// ```sable
+    /// let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(1, 10, 1)), cellSize: 1, cellHeight: 0.1)
+    /// field.addSpan(x: 0, z: 0, min: 0, max: 2, area: 5, mergeThreshold: 0)
+    /// field.addSpan(x: 0, z: 0, min: 8, max: 9, area: 5, mergeThreshold: 0)
+    /// field.filterWalkableLowHeightSpans(walkableHeight: 7)
+    /// assert(field.span(field.first(x: 0, z: 0)).area == NavArea.null)
+    /// ```
+    package fn filterWalkableLowHeightSpans(walkableHeight: Int) {
+        for column in 0..<columns.count {
+            var index = columns[column] as Int
+            while index >= 0 {
+                let span = spans[index]
+                let top = span.next >= 0 ? spans[span.next as Int].min as Int : Heightfield.maxHeight
+                if top - (span.max as Int) < walkableHeight {
+                    spans[index].area = NavArea.null
+                }
+
+                index = span.next as Int
+            }
+        }
+    }
+
+    // One triangle, its corners already known to be finite, clipped row by
+    // row and column by column (Heightfield.cs:301-396).
+    private fn rasterize(_ a: Vector3, _ b: Vector3, _ c: Vector3, area: U8, mergeThreshold: Int, clip: inout Clip) {
+        let minimum = a.min(b.min(c))
+        let maximum = a.max(b.max(c))
+        if minimum.x > bounds.maximum.x || maximum.x < bounds.minimum.x || minimum.z > bounds.maximum.z || maximum.z < bounds.minimum.z || maximum.y < bounds.minimum.y {
+            return
+        }
+
+        let height = bounds.maximum.y - bounds.minimum.y
+        let inverseCellSize = 1 / cellSize
+        let inverseCellHeight = 1 / cellHeight
+        let firstRow = Heightfield.truncate((minimum.z - bounds.minimum.z) * inverseCellSize).clamped(to: 0...(depth - 1))
+        let lastRow = Heightfield.truncate((maximum.z - bounds.minimum.z) * inverseCellSize).clamped(to: 0...(depth - 1))
+        clip.remaining.removeAll(keepingCapacity: true)
+        clip.remaining.append(contentsOf: [a, b, c])
+        var z = firstRow
+        while z <= lastRow && clip.remaining.count >= 3 {
+            let rowMaximum = bounds.minimum.z + F32(z + 1) * cellSize
+            Heightfield.divide(clip.remaining, below: &clip.row, above: &clip.scratch, value: rowMaximum, axis: 2)
+            Memory.swap(&clip.remaining, &clip.scratch)
+            z += 1
+            if clip.row.count < 3 {
+                continue
+            }
+
+            var rowMinX = clip.row[0].x
+            var rowMaxX = clip.row[0].x
+            for index in 1..<clip.row.count {
+                rowMinX = rowMinX.minimum(clip.row[index].x)
+                rowMaxX = rowMaxX.maximum(clip.row[index].x)
+            }
+
+            let firstColumn = Heightfield.truncate((rowMinX - bounds.minimum.x) * inverseCellSize).clamped(to: 0...(width - 1))
+            let lastColumn = Heightfield.truncate((rowMaxX - bounds.minimum.x) * inverseCellSize).clamped(to: 0...(width - 1))
+            var x = firstColumn
+            while x <= lastColumn && clip.row.count >= 3 {
+                let columnMaximum = bounds.minimum.x + F32(x + 1) * cellSize
+                Heightfield.divide(clip.row, below: &clip.cell, above: &clip.scratch, value: columnMaximum, axis: 0)
+                Memory.swap(&clip.row, &clip.scratch)
+                x += 1
+                if clip.cell.count < 3 {
+                    continue
+                }
+
+                var low = clip.cell[0].y
+                var high = clip.cell[0].y
+                for index in 1..<clip.cell.count {
+                    low = low.minimum(clip.cell[index].y)
+                    high = high.maximum(clip.cell[index].y)
+                }
+
+                low -= bounds.minimum.y
+                high -= bounds.minimum.y
+                if high < 0 || low > height {
+                    continue
+                }
+
+                low = low.maximum(0)
+                high = high.minimum(height)
+                let spanMin = Heightfield.truncate((low * inverseCellHeight).floor()).clamped(to: 0...(Heightfield.maxHeight - 1))
+                let spanMax = Heightfield.truncate((high * inverseCellHeight).ceiling()).clamped(to: (spanMin + 1)...Heightfield.maxHeight)
+                let drop = Heightfield.truncate(((F32(spanMax) - high * inverseCellHeight) * F32(HeightfieldSpan.dropScale)).roundedToNearestOrEven()).clamped(to: 0...HeightfieldSpan.dropScale)
+                addSpan(x: x - 1, z: z - 1, min: spanMin as U16, max: spanMax as U16, area: area, mergeThreshold: mergeThreshold, drop: drop as U8)
+            }
+        }
+    }
+
+    // Splits a convex polygon by the plane `p[axis] = value` (axis 0 for X,
+    // 2 for Z), Sutherland–Hodgman: with d = value - p[axis], a vertex with
+    // d >= 0 is below. Where the sign changes, the crossing
+    // p_prev + (p - p_prev) · d_prev / (d_prev - d) goes to both sides and
+    // the vertex to its own (d > 0 below, d < 0 above, d == 0 neither
+    // again); a vertex on the plane with no sign change goes to both
+    // (Heightfield.cs:552-600). The outputs are appended to, cleared first,
+    // so a polygon of any size fits.
+    private static fn divide(_ input: Vector3[:], below: inout Vector3[>..], above: inout Vector3[>..], value: F32, axis: Int) {
+        below.removeAll(keepingCapacity: true)
+        above.removeAll(keepingCapacity: true)
+        var previous = input.count - 1
+        for index in 0..<input.count {
+            let previousDistance = value - (axis == 0 ? input[previous].x : input[previous].z)
+            let distance = value - (axis == 0 ? input[index].x : input[index].z)
+            if (previousDistance >= 0) != (distance >= 0) {
+                let fraction = previousDistance / (previousDistance - distance)
+                let crossing = input[previous] + (input[index] - input[previous]) * fraction
+                below.append(crossing)
+                above.append(crossing)
+                if distance > 0 {
+                    below.append(input[index])
+                } else if distance < 0 {
+                    above.append(input[index])
+                }
+            } else if distance >= 0 {
+                below.append(input[index])
+                if distance == 0 {
+                    above.append(input[index])
+                }
+            } else {
+                above.append(input[index])
+            }
+
+            previous = index
+        }
+    }
+
+    // The corners of a whole triangle of `indices`, or none when one names
+    // a vertex that is not there or has a coordinate that is not finite.
+    private static fn corners(_ vertices: Vector3[:], _ indices: Int[:], _ triangle: Int) -> (a: Vector3, b: Vector3, c: Vector3)? {
+        let first = indices[triangle * 3]
+        let second = indices[triangle * 3 + 1]
+        let third = indices[triangle * 3 + 2]
+        if first < 0 || second < 0 || third < 0 || first >= vertices.count || second >= vertices.count || third >= vertices.count {
+            return none
+        }
+
+        let a = vertices[first]
+        let b = vertices[second]
+        let c = vertices[third]
+        if !isFinite(a) || !isFinite(b) || !isFinite(c) {
+            return none
+        }
+
+        return (a: a, b: b, c: c)
+    }
+
+    private static fn isFinite(_ point: Vector3) -> Bool => point.x.isFinite && point.y.isFinite && point.z.isFinite
+
+    private fn allocate(_ span: HeightfieldSpan) -> Int {
+        if freeSpan < 0 {
+            spans.append(span)
+            return spans.count - 1
+        }
+
+        let index = freeSpan as Int
+        freeSpan = spans[index].next
+        spans[index] = span
+        return index
+    }
+
+    private fn release(_ index: Int) {
+        spans[index].next = freeSpan
+        freeSpan = index as I32
+    }
+}
+
+// The polygons a triangle is clipped through: what is left of the triangle
+// for the rows after this one, the row being cut into cells, the cell, and
+// the other side of the cut being made. Vixen's are four stackalloc'd
+// buffers of seven; these grow, kept for a whole soup.
+private struct Clip {
+    var remaining: Vector3[>..] = []
+    var row: Vector3[>..] = []
+    var cell: Vector3[>..] = []
+    var scratch: Vector3[>..] = []
+
+    init() { }
+}

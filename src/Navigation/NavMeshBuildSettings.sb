@@ -1,0 +1,225 @@
+module Geometry.Navigation
+
+import Sable.Serialize
+
+/// What the bake is being asked for: how finely to voxelise, and what the
+/// agent that will walk the result can do.
+///
+/// **A navmesh is baked for one agent.** Radius, height and step height are
+/// not properties of the level, they are properties of who is walking it,
+/// and they are baked in: the surface is eroded by the radius so that a
+/// path never passes closer to a wall than the agent's body, and anything
+/// with less headroom than the height is not surface at all. Two agent
+/// sizes are two navmeshes, which is what every engine that does this does.
+///
+/// **Cell size is the quality dial and the cost dial at once.** Halving it
+/// quadruples the voxel count and the bake time, and buys a surface that
+/// follows the geometry twice as closely. A third of the agent radius is
+/// the usual starting point.
+///
+/// Ported from Vixen's `NavMeshBuildSettings`
+/// (`NavMeshBuildSettings.cs:51`): a plain struct here, whose fresh value
+/// is the defaults, and `validate()` throws `InvalidSettings` with Vixen's
+/// messages where the C# threw `ArgumentException`. A NaN fails every
+/// check, as it did in the C#.
+///
+/// ```sable
+/// let settings = NavMeshBuildSettings(cellSize: 0.2, cellHeight: 0.1)
+/// assert(settings.walkableHeightInCells == 20 && settings.walkableClimbInCells == 9 && settings.walkableRadiusInCells == 3)
+/// try! settings.validate()
+/// ```
+@derive(Equatable, Hashable, Debug, Serializable)
+public struct NavMeshBuildSettings: Sendable {
+    /// The width and depth of one voxel column, in world units; positive.
+    public var cellSize: F32
+
+    /// The height of one voxel, in world units; positive. Usually finer
+    /// than `cellSize`, because it is what decides whether a step is a step
+    /// or a wall, and half the cell size is the convention.
+    public var cellHeight: F32
+
+    /// How tall the agent is; positive. Anything with less headroom is not
+    /// walkable.
+    public var agentHeight: F32
+
+    /// How wide the agent is; 0 or more. The walkable surface is eroded by
+    /// this.
+    public var agentRadius: F32
+
+    /// The tallest step the agent can walk up without jumping; 0 or more.
+    public var agentMaxClimb: F32
+
+    /// The steepest ground the agent can stand on, in degrees; in (0, 90].
+    public var agentMaxSlope: F32
+
+    /// The smallest region to keep, in voxel columns; 0 or more. Anything
+    /// smaller is discarded rather than turned into polygons.
+    ///
+    /// This is what removes the navigable island on top of a crate and the
+    /// sliver of floor behind a pillar. Both are surfaces an agent could
+    /// stand on and neither is one it can reach, and a path that ends on one
+    /// is a path that ends in an agent standing still.
+    public var minRegionArea: Int
+
+    /// The size below which a region is absorbed into a neighbour, in voxel
+    /// columns; 0 or more.
+    ///
+    /// A different question from `minRegionArea`: that one is "not worth
+    /// keeping at all", this one is "not worth keeping *apart*". A region
+    /// under this size is merged into the smallest neighbour that will take
+    /// it, which produces fewer and larger polygons without moving the
+    /// walkable surface at all.
+    ///
+    /// Twenty is Recast's default and it does almost nothing here, which is
+    /// worth knowing rather than quietly changing: the monotone sweep
+    /// produces regions that are long rather than small, so few of them are
+    /// under any modest threshold. Turning it up to 2 000 on a pillared
+    /// eighty-metre level takes 109 regions to 20 and 401 polygons to 310
+    /// (23 % fewer) with the path across it identical to the centimetre and
+    /// no measured improvement in search time.
+    public var mergeRegionArea: Int
+
+    /// How the walkable surface is cut into regions.
+    public var partitioning: NavMeshPartitioning
+
+    /// How far a simplified contour may stray from the voxel outline, in
+    /// voxels; 0 or more.
+    public var maxSimplificationError: F32
+
+    /// The longest edge a contour may have along a wall, in world units; 0
+    /// or more, and 0 disables the split.
+    ///
+    /// Long edges are cheaper but make worse polygons: a fifty-metre wall
+    /// becomes one enormous triangle whose interior is nowhere near it, and
+    /// every path that crosses it is pulled to its ends.
+    public var maxEdgeLength: F32
+
+    /// How many vertices a polygon may have; from 3 to
+    /// `NavMeshTileData.maxVerticesPerPoly`.
+    public var maxVerticesPerPoly: Int
+
+    /// How far apart to sample the ground inside a polygon, in world units;
+    /// 0 or more, and 0 builds no detail.
+    ///
+    /// A polygon is flat and sits at the height of its corners; the detail
+    /// mesh is what puts the surface back on the ground in between. Six
+    /// cells is Recast's default: sampling finer than the voxels the heights
+    /// came from measures the same voxel repeatedly. Zero is the right
+    /// answer for a level made of flat floors, where every polygon is
+    /// already exactly its own plane.
+    public var detailSampleDistance: F32
+
+    /// How far the flat polygon may be from the ground before a vertex is
+    /// added, in world units; 0 or more. One cell height is Recast's
+    /// default, and the floor of what is worth asking for: the heights
+    /// sampled are themselves quantised to the cell height.
+    public var detailSampleMaxError: F32
+
+    /// The area id given to every triangle the slope test accepted; never
+    /// `NavArea.null`, which is what unwalkable means.
+    public var walkableArea: U8
+
+    /// The flags given to every polygon produced.
+    public var walkableFlags: NavPolyFlags
+
+    /// The settings, each its default unless given: a human-sized agent
+    /// (2 m tall, 0.6 m across, climbing 0.9 m and slopes to 45°) on a
+    /// 0.3 m grid of 0.2 m voxels, Recast's region areas (8 and 20),
+    /// watershed partitioning, contours within 1.3 voxels and edges of at
+    /// most 12 m, hexagons, detail sampled every 1.8 m to 0.2 m, and
+    /// walkable ground `NavArea.walkable` with `NavPolyFlags.Walk`.
+    public init(
+        cellSize: F32 = 0.3,
+        cellHeight: F32 = 0.2,
+        agentHeight: F32 = 2,
+        agentRadius: F32 = 0.6,
+        agentMaxClimb: F32 = 0.9,
+        agentMaxSlope: F32 = 45,
+        minRegionArea: Int = 8,
+        mergeRegionArea: Int = 20,
+        partitioning: NavMeshPartitioning = NavMeshPartitioning.Watershed,
+        maxSimplificationError: F32 = 1.3,
+        maxEdgeLength: F32 = 12,
+        maxVerticesPerPoly: Int = 6,
+        detailSampleDistance: F32 = 1.8,
+        detailSampleMaxError: F32 = 0.2,
+        walkableArea: U8 = NavArea.walkable,
+        walkableFlags: NavPolyFlags = NavPolyFlags.Walk,
+    ) {
+        self.cellSize = cellSize
+        self.cellHeight = cellHeight
+        self.agentHeight = agentHeight
+        self.agentRadius = agentRadius
+        self.agentMaxClimb = agentMaxClimb
+        self.agentMaxSlope = agentMaxSlope
+        self.minRegionArea = minRegionArea
+        self.mergeRegionArea = mergeRegionArea
+        self.partitioning = partitioning
+        self.maxSimplificationError = maxSimplificationError
+        self.maxEdgeLength = maxEdgeLength
+        self.maxVerticesPerPoly = maxVerticesPerPoly
+        self.detailSampleDistance = detailSampleDistance
+        self.detailSampleMaxError = detailSampleMaxError
+        self.walkableArea = walkableArea
+        self.walkableFlags = walkableFlags
+    }
+
+    /// The agent's height in voxels, rounded up: `ceil(agentHeight /
+    /// cellHeight)`, converted as C#'s `(int)` does (toward zero, saturating
+    /// at `I32`'s bounds, NaN to 0).
+    ///
+    /// ```sable
+    /// assert(NavMeshBuildSettings().walkableHeightInCells == 10)
+    /// ```
+    public var walkableHeightInCells: Int => ((agentHeight / cellHeight).ceiling() unchecked as I32) as Int
+
+    /// The agent's step height in voxels, rounded down:
+    /// `floor(agentMaxClimb / cellHeight)`.
+    ///
+    /// ```sable
+    /// assert(NavMeshBuildSettings().walkableClimbInCells == 4)
+    /// ```
+    public var walkableClimbInCells: Int => ((agentMaxClimb / cellHeight).floor() unchecked as I32) as Int
+
+    /// The agent's radius in voxels, rounded up: `ceil(agentRadius /
+    /// cellSize)`.
+    ///
+    /// ```sable
+    /// assert(NavMeshBuildSettings().walkableRadiusInCells == 2)
+    /// ```
+    public var walkableRadiusInCells: Int => ((agentRadius / cellSize).ceiling() unchecked as I32) as Int
+
+    /// Throws `InvalidSettings` for the first setting, in the order they
+    /// are declared, that cannot produce a mesh.
+    ///
+    /// ```sable
+    /// do {
+    ///     try NavMeshBuildSettings(agentMaxSlope: 90.5).validate()
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error == NavMeshBuildError.InvalidSettings(message: "agentMaxSlope has to be between 0 and 90 degrees."))
+    /// }
+    /// ```
+    public fn validate() throws(NavMeshBuildError) {
+        try require(cellSize > 0, "cellSize has to be positive.")
+        try require(cellHeight > 0, "cellHeight has to be positive.")
+        try require(agentHeight > 0, "agentHeight has to be positive.")
+        try require(agentRadius >= 0, "agentRadius cannot be negative.")
+        try require(agentMaxClimb >= 0, "agentMaxClimb cannot be negative.")
+        try require(agentMaxSlope > 0 && agentMaxSlope <= 90, "agentMaxSlope has to be between 0 and 90 degrees.")
+        try require(minRegionArea >= 0, "minRegionArea cannot be negative.")
+        try require(mergeRegionArea >= 0, "mergeRegionArea cannot be negative.")
+        try require(maxSimplificationError >= 0, "maxSimplificationError cannot be negative.")
+        try require(maxEdgeLength >= 0, "maxEdgeLength cannot be negative.")
+        try require(maxVerticesPerPoly >= 3 && maxVerticesPerPoly <= NavMeshTileData.maxVerticesPerPoly, "maxVerticesPerPoly has to be between 3 and \(NavMeshTileData.maxVerticesPerPoly).")
+        try require(detailSampleDistance >= 0, "detailSampleDistance cannot be negative.")
+        try require(detailSampleMaxError >= 0, "detailSampleMaxError cannot be negative.")
+        try require(walkableArea != NavArea.null, "walkableArea cannot be the null area, which is what unwalkable means.")
+    }
+
+    private fn require(_ condition: Bool, _ message: String) throws(NavMeshBuildError) {
+        if !condition {
+            throw .InvalidSettings(message: message)
+        }
+    }
+}

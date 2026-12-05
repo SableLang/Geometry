@@ -1,0 +1,306 @@
+module CompactHeightfieldTests
+
+// CompactHeightfield (#46): Vixen's WatershedTests.TheDistanceFieldPeaksAwayFromTheWalls
+// (the one of its six that is about the distance field; the rest partition
+// and are #47's and #50's), the connections and their 63-surface limit,
+// erosion, markArea at a column boundary, the distance field and its blur,
+// and the oracle: the C# compact field after it is built, after the carving
+// volumes, after erosion, after the painting volumes, and its distance
+// field, compared exactly.
+
+import Geometry.Navigation
+import Geometry.Testing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+// NavMeshBaker.BuildSurface (#50), then erosion: the slope test, the
+// rasteriser, the three filters, the compact field.
+fn surface(_ geometry: NavTestGeometry, _ settings: NavMeshBuildSettings) -> CompactHeightfield {
+    let box = BoundingBox(containing: geometry.vertices)
+    let padding = Vector3(settings.cellSize, settings.cellHeight, settings.cellSize)
+    let field = Heightfield(bounds: BoundingBox(box.minimum - padding, box.maximum + padding), cellSize: settings.cellSize, cellHeight: settings.cellHeight)
+    let areas = Heightfield.markWalkableTriangles(maxSlopeDegrees: settings.agentMaxSlope, vertices: geometry.vertices, indices: geometry.indices, walkableArea: settings.walkableArea)
+    field.rasterizeTriangles(vertices: geometry.vertices, indices: geometry.indices, areas: areas, mergeThreshold: settings.walkableClimbInCells)
+    field.filterLowHangingWalkableObstacles(walkableClimb: settings.walkableClimbInCells)
+    field.filterLedgeSpans(walkableHeight: settings.walkableHeightInCells, walkableClimb: settings.walkableClimbInCells)
+    field.filterWalkableLowHeightSpans(walkableHeight: settings.walkableHeightInCells)
+    return CompactHeightfield.build(field, walkableHeight: settings.walkableHeightInCells, walkableClimb: settings.walkableClimbInCells)
+}
+
+// A field of 1 m columns, 0.1 m voxels, a span from 0 to `heights[x + z ·
+// width]` in each column (none for a negative height).
+fn grid(width: Int, depth: Int, _ heights: Int[:]) -> Heightfield {
+    let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(F32(width), 100, F32(depth))), cellSize: 1, cellHeight: 0.1)
+    for z in 0..<depth {
+        for x in 0..<width {
+            if heights[x + z * width] >= 0 {
+                field.addSpan(x: x, z: z, min: 0, max: heights[x + z * width] as U16, area: 5, mergeThreshold: 0)
+            }
+        }
+    }
+
+    return field
+}
+
+// Vixen: WatershedTests.TheDistanceFieldPeaksAwayFromTheWalls.
+@test
+fn theDistanceFieldPeaksAwayFromTheWalls() {
+    let field = surface(NavTestGeometry().floor(minX: 0, minZ: 0, maxX: 20, maxZ: 20), NavMeshBuildSettings(agentRadius: 0.6, partitioning: NavMeshPartitioning.Watershed))
+    field.erodeWalkableArea(radius: NavMeshBuildSettings(agentRadius: 0.6).walkableRadiusInCells)
+    field.buildDistanceField()
+    let middle = field.cells[field.width / 2 + field.depth / 2 * field.width]
+    let edge = field.cells[2 + 2 * field.width]
+    require(middle.count > 0 && edge.count > 0)
+    expect(field.distances[middle.index as Int] > field.distances[edge.index as Int], "The middle of a room is further from a wall than the corner of it is, which is the whole reason the flood starts there.")
+    // Taken before the blur, so it is an upper bound on what is in the field
+    // rather than a value in it.
+    var largest: U16 = 0
+    for distance in field.distances {
+        largest = distance > largest ? distance : largest
+    }
+
+    expect(field.maximumDistance >= largest)
+}
+
+@test
+fn onlyWalkableSpansAreKeptColumnByColumn() {
+    let field = grid(width: 3, depth: 1, [5, -1, 7])
+    field.addSpan(x: 0, z: 0, min: 50, max: 60, area: NavArea.null, mergeThreshold: 0)
+    field.addSpan(x: 2, z: 0, min: 40, max: 42, area: 8, mergeThreshold: 0)
+    let compact = CompactHeightfield.build(field, walkableHeight: 10, walkableClimb: 2)
+    expect(compact.cells.toArray() == [CompactCell(index: 0, count: 1), CompactCell(index: 1, count: 0), CompactCell(index: 1, count: 2)])
+    expect(compact.spans.map { $0.y as Int }.toArray() == [5, 7, 42])
+    expect(compact.spans.map { $0.height as Int }.toArray() == [45, 33, 255])
+    expect(compact.areas.toArray() == [5, 5, 8])
+    expect(compact.width == 3 && compact.depth == 1 && compact.cellSize == 1 && compact.cellHeight == 0.1 && compact.regionCount == 0)
+    expect(compact.distances.isEmpty && compact.maximumDistance == 0)
+}
+
+@test
+fn neighboursAreTheFirstSpanWithinAStepWithRoomOverhead() {
+    // Column 1 has a floor two up from column 0's, and a shelf above it too
+    // low under the ceiling of column 0 to fit through.
+    let field = grid(width: 2, depth: 1, [10, 12])
+    field.addSpan(x: 0, z: 0, min: 25, max: 26, area: 5, mergeThreshold: 0)
+    let compact = CompactHeightfield.build(field, walkableHeight: 10, walkableClimb: 2)
+    expect(compact.spans[0].connection(2) == 0 && compact.spans[2].connection(0) == 0)
+    expect(compact.neighbour(index: 0, x: 0, z: 0, direction: 2) == 2)
+    expect(compact.neighbour(index: 0, x: 0, z: 0, direction: 0) == -1 && compact.neighbour(index: 0, x: 0, z: 0, direction: 1) == -1)
+    // Column 0's upper span is 14 above column 1's floor: no step.
+    expect(compact.spans[1].connection(2) == CompactSpan.notConnected)
+    // Three up is not a step.
+    let steep = CompactHeightfield.build(grid(width: 2, depth: 1, [10, 13]), walkableHeight: 10, walkableClimb: 2)
+    expect(steep.spans[0].connection(2) == CompactSpan.notConnected)
+    // A gap overhead of nine is not room for ten.
+    let low = grid(width: 2, depth: 1, [10, 10])
+    low.addSpan(x: 1, z: 0, min: 19, max: 30, area: 5, mergeThreshold: 0)
+    let cramped = CompactHeightfield.build(low, walkableHeight: 10, walkableClimb: 2)
+    expect(cramped.spans[0].connection(2) == CompactSpan.notConnected)
+}
+
+// Six bits per direction: the 64th surface of a column cannot be named, and
+// is left unconnected rather than wrapped into another's offset.
+@test
+fn aSixtyFourthSurfaceIsNotConnected() {
+    let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(2, 100, 1)), cellSize: 1, cellHeight: 0.1)
+    for floor in 0..<70 {
+        for x in 0..<2 {
+            field.addSpan(x: x, z: 0, min: (floor * 3) as U16, max: (floor * 3 + 1) as U16, area: 5, mergeThreshold: 0)
+        }
+    }
+
+    let compact = CompactHeightfield.build(field, walkableHeight: 2, walkableClimb: 0)
+    require(compact.spans.count == 140)
+    for floor in 0..<70 {
+        let expected = floor < 63 ? floor : CompactSpan.notConnected
+        expect(compact.spans[floor].connection(2) == expected, "floor \(floor) of column 0")
+        expect(compact.spans[70 + floor].connection(0) == expected, "floor \(floor) of column 1")
+    }
+}
+
+@test
+fn erosionTakesTheRadiusOffEveryEdge() {
+    let heights = Int[>..](repeating: 5, count: 81)
+    let compact = CompactHeightfield.build(grid(width: 9, depth: 9, heights), walkableHeight: 10, walkableClimb: 2)
+    compact.erodeWalkableArea(radius: 0)
+    expect(compact.areas.toArray() == U8[>..](repeating: 5, count: 81).toArray())
+    compact.erodeWalkableArea(radius: 2)
+    // Border 0, then 2, then 4: under 4 is eroded, which leaves the middle
+    // five by five.
+    for z in 0..<9 {
+        for x in 0..<9 {
+            let kept = x >= 2 && x <= 6 && z >= 2 && z <= 6
+            expect(compact.areas[x + z * 9] == (kept ? 5 : NavArea.null), "(\(x), \(z))")
+        }
+    }
+}
+
+// A null span is a border, as a missing one is, and erosion runs from it.
+@test
+fn aNullSpanErodesItsSurroundings() {
+    let heights = Int[>..](repeating: 5, count: 81)
+    let compact = CompactHeightfield.build(grid(width: 9, depth: 9, heights), walkableHeight: 10, walkableClimb: 2)
+    compact.markArea(try! NavAreaVolume.cylinder(centre: Vector3(4.5, 0, 4.5), radius: 0.1, height: 1, area: NavArea.null))
+    expect(compact.areas[4 + 4 * 9] == NavArea.null)
+    compact.erodeWalkableArea(radius: 1)
+    expect(compact.areas[3 + 4 * 9] == NavArea.null && compact.areas[3 + 3 * 9] == 5 && compact.areas[2 + 4 * 9] == 5)
+}
+
+// A volume whose edge is a column's centre: the test is the even–odd
+// crossing test, so the centre on the footprint's low edge is inside and on
+// its high edge outside.
+@test
+fn aVolumeEdgedOnAColumnCentreTakesTheColumnOnItsLowSide() {
+    let compact = CompactHeightfield.build(grid(width: 4, depth: 1, [5, 5, 5, 5]), walkableHeight: 10, walkableClimb: 2)
+    compact.markArea(NavAreaVolume.box(BoundingBox(Vector3(1.5, 0, -1), Vector3(2.5, 1, 2)), area: 9))
+    expect(compact.areas.toArray() == [5, 9, 5, 5])
+}
+
+@test
+fn aVolumeOnAColumnBoundaryTakesTheColumnsWhoseCentresItHolds() {
+    let compact = CompactHeightfield.build(grid(width: 4, depth: 1, [5, 5, 5, 5]), walkableHeight: 10, walkableClimb: 2)
+    compact.markArea(NavAreaVolume.box(BoundingBox(Vector3(1, 0, -1), Vector3(3, 1, 2)), area: 9))
+    expect(compact.areas.toArray() == [5, 9, 9, 5])
+}
+
+@test
+fn aVolumeStampsOnlyWalkableSpansAtItsHeight() {
+    let field = grid(width: 2, depth: 1, [5, 5])
+    field.addSpan(x: 0, z: 0, min: 40, max: 50, area: 5, mergeThreshold: 0)
+    let compact = CompactHeightfield.build(field, walkableHeight: 10, walkableClimb: 2)
+    compact.areas[2] = NavArea.null
+    // y 0.5 (voxel 5) is inside 0…1; y 5 (voxel 50) is not.
+    compact.markArea(NavAreaVolume.box(BoundingBox(Vector3(-5, 0, -5), Vector3(5, 1, 5)), area: 9))
+    expect(compact.areas.toArray() == [9, 5, 0])
+    // Outside the field altogether, nothing is looked at.
+    compact.markArea(NavAreaVolume.box(BoundingBox(Vector3(-9, 0, -9), Vector3(-5, 1, -5)), area: 3))
+    compact.markArea(NavAreaVolume.box(BoundingBox(Vector3(5, 0, 5), Vector3(9, 1, 9)), area: 3))
+    expect(compact.areas.toArray() == [9, 5, 0])
+}
+
+// The chamfer, worked by hand on a 7 × 7 room: 0 at the border, then 2, 4,
+// and 6 in the middle; diagonals cost 3.
+@test
+fn theBorderDistanceIsAChamfer() {
+    let compact = CompactHeightfield.build(grid(width: 7, depth: 7, Int[>..](repeating: 5, count: 49)), walkableHeight: 10, walkableClimb: 2)
+    compact.buildDistanceField()
+    expect(compact.maximumDistance == 6)
+    // Blurred: the middle is (6 + 4 · 4 + 4 · 4 + 5) / 9 = 4. A span beside
+    // the border at 2 sums itself, each neighbour and the diagonal past it:
+    // 2 + (0 + 0) + (2 + 4) + (4 + 4) + (2 + 0) = 18, and (18 + 5) / 9 = 2.
+    expect(compact.distances[3 + 3 * 7] == 4)
+    expect(compact.distances[1 + 3 * 7] == 2)
+    expect(compact.distances[0] == 0 && compact.distances[3] == 0)
+}
+
+// Without a connection a neighbour counts twice the centre and a diagonal
+// once, so the blur of an isolated plateau is the plateau.
+@test
+fn aMissingNeighbourBlursAsTheCentre() {
+    let compact = CompactHeightfield.build(grid(width: 1, depth: 1, [5]), walkableHeight: 10, walkableClimb: 2)
+    compact.buildDistanceField()
+    expect(compact.maximumDistance == 0 && compact.distances.toArray() == [0])
+    let empty = CompactHeightfield.build(grid(width: 2, depth: 2, [-1, -1, -1, -1]), walkableHeight: 10, walkableClimb: 2)
+    empty.buildDistanceField()
+    empty.erodeWalkableArea(radius: 3)
+    expect(empty.spans.isEmpty && empty.distances.isEmpty && empty.maximumDistance == 0)
+}
+
+// The oracle (#12): the C# compact field of every committed fixture after
+// each stage, compared exactly.
+@test(arguments: ["floor-3", "steep-wall", "floor-10", "floor-20", "floor-box", "floor-box-fine", "doughnut", "step-0.4", "step-2.5", "volume-small", "pillars-tile-1-1", "pillars-tile-0-0"])
+fn theCompactFieldIsVixens(_ name: String) throws {
+    try compareWithVixen("tests/data/navigation/\(name).txt")
+}
+
+@test(tags: ["nightly"], arguments: ["divided-room", "terrain-hill", "island", "zipline", "volume-water", "volume-water-short", "volume-above", "volume-triangle", "volume-obstacles", "pillars", "ring-48", "asset-level", "corridor", "level-40-0.3", "level-40-0.2", "level-80-0.3", "level-80-0.2"])
+fn theLargeCompactFieldIsVixens(_ name: String) throws {
+    let path = "tools/oracle/data/navigation/\(name).txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    try compareWithVixen(path)
+}
+
+fn compareWithVixen(_ path: String) throws {
+    let oracle = try NavStageOracle.read(path)
+    let settings = oracle.settings
+    let field = Heightfield(bounds: oracle.bounds, cellSize: settings.cellSize, cellHeight: settings.cellHeight)
+    let areas = Heightfield.markWalkableTriangles(maxSlopeDegrees: settings.agentMaxSlope, vertices: oracle.vertices, indices: oracle.indices, walkableArea: settings.walkableArea)
+    field.rasterizeTriangles(vertices: oracle.vertices, indices: oracle.indices, areas: areas, mergeThreshold: settings.walkableClimbInCells)
+    field.filterLowHangingWalkableObstacles(walkableClimb: settings.walkableClimbInCells)
+    field.filterLedgeSpans(walkableHeight: settings.walkableHeightInCells, walkableClimb: settings.walkableClimbInCells)
+    field.filterWalkableLowHeightSpans(walkableHeight: settings.walkableHeightInCells)
+    let compact = CompactHeightfield.build(field, walkableHeight: settings.walkableHeightInCells, walkableClimb: settings.walkableClimbInCells)
+    var cells: Int[>..] = []
+    for cell in compact.cells {
+        cells.append(contentsOf: [cell.index as Int, cell.count as Int])
+    }
+
+    var spans: Int[>..] = []
+    for span in compact.spans {
+        spans.append(contentsOf: [span.y as Int, span.drop as Int, span.height as Int, span.connections as Int])
+    }
+
+    expectSame(cells, oracle.cells, "\(path): cells")
+    expectSame(spans, oracle.compactSpans, "\(path): spans")
+    expectSame(compact.areas.map { $0 as Int }, oracle.compactAreas("built") ?? [], "\(path): built")
+    let volumes = try made(oracle, path)
+    for volume in volumes {
+        if volume.area == NavArea.null {
+            compact.markArea(volume)
+        }
+    }
+
+    expectSame(compact.areas.map { $0 as Int }, oracle.compactAreas("carved") ?? [], "\(path): carved")
+    compact.erodeWalkableArea(radius: settings.walkableRadiusInCells)
+    expectSame(compact.areas.map { $0 as Int }, oracle.compactAreas("eroded") ?? [], "\(path): eroded")
+    for volume in volumes {
+        if volume.area != NavArea.null {
+            compact.markArea(volume)
+        }
+    }
+
+    expectSame(compact.areas.map { $0 as Int }, oracle.compactAreas("painted") ?? [], "\(path): painted")
+    compact.buildDistanceField()
+    expectSame(compact.distances.map { $0 as Int }, oracle.distances, "\(path): distances")
+    expect(compact.maximumDistance as Int == oracle.maximumDistance, "\(path): the largest distance is \(compact.maximumDistance), the C#'s \(oracle.maximumDistance)")
+}
+
+// The volumes, each made by the Sable factory of its kind from what the
+// C#'s was made from, and its footprint checked against the C#'s, bit for
+// bit.
+fn made(_ oracle: NavStageOracle, _ path: String) throws -> NavAreaVolume[>..] {
+    var volumes: NavAreaVolume[>..] = []
+    for volume in oracle.volumes {
+        var made: NavAreaVolume
+        if let cylinder = volume.cylinder {
+            made = try NavAreaVolume.cylinder(centre: cylinder.centre, radius: cylinder.radius, height: cylinder.height, area: volume.area, segments: cylinder.segments)
+        } else if volume.kind == "box" {
+            made = NavAreaVolume.box(BoundingBox(Vector3(volume.footprint[0].x, volume.minimumY, volume.footprint[0].z), Vector3(volume.footprint[2].x, volume.maximumY, volume.footprint[2].z)), area: volume.area)
+        } else {
+            made = try NavAreaVolume.convex(footprint: volume.footprint, minimumY: volume.minimumY, maximumY: volume.maximumY, area: volume.area)
+        }
+
+        expect(made.shape.map { $0.x.bits }.toArray() == volume.footprint.map { $0.x.bits }.toArray(), "\(path): a \(volume.kind)'s footprint in X")
+        expect(made.shape.map { $0.z.bits }.toArray() == volume.footprint.map { $0.z.bits }.toArray(), "\(path): a \(volume.kind)'s footprint in Z")
+        expect(made.minimumY == volume.minimumY && made.maximumY == volume.maximumY && made.area == volume.area, "\(path): a \(volume.kind)'s range and area")
+        volumes.append(made)
+    }
+
+    return volumes
+}
+
+// Equal, or the first place they are not.
+fn expectSame(_ ours: Int[:], _ theirs: Int[:], _ what: String) {
+    if ours.count != theirs.count {
+        expect(false, "\(what): \(ours.count) values, the C# \(theirs.count)")
+        return
+    }
+
+    for at in 0..<ours.count {
+        if ours[at] != theirs[at] {
+            expect(false, "\(what): value \(at) is \(ours[at]), the C#'s \(theirs[at])")
+            return
+        }
+    }
+}

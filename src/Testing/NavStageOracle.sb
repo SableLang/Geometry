@@ -1,0 +1,247 @@
+module Geometry.Testing
+
+import Geometry.Navigation
+import Sable.IO
+import Sable.Math.Geometry
+
+/// What the C# Vixen made of a navigation fixture in the first stages of
+/// its bake (#46), as `tools/oracle/Navigation.cs` recorded them under
+/// `tests/data/navigation/`: the inputs (settings, the field's volume, the
+/// soup, the area volumes), then the solid heightfield after rasterising
+/// and after each filter, and the compact heightfield after it is built,
+/// after the carving volumes, after erosion, after the painting volumes and
+/// its distance field.
+///
+/// One record per line, a keyword and its values separated by single
+/// spaces: `settings` (cell size, cell height, agent height, radius,
+/// climb, slope, walkable area); `derived` (the walkable height, climb and
+/// radius in cells); `bounds` (minimum, maximum); `position x y z` and
+/// `triangle a b c`; `cylinder cx cy cz radius height segments`, what the
+/// `volume` after it was made from; `volume KIND AREA MINY MAXY x y z ...`;
+/// `areas`, whose stage is the `heightfield STAGE WIDTH DEPTH` or
+/// `compact STAGE` before it (before either, the slope test's area per
+/// triangle); `counts` and `spans` (`min max drop` each) of a heightfield
+/// stage; `cells` (`index count` each) and `spans` (`y drop height
+/// connections` each) of a compact one; `distances`; `maximum-distance`.
+/// Floats are C#'s `"R"`. A blank line or one starting with `#` is
+/// skipped.
+///
+/// ```sable
+/// let text = "settings 0.3 0.2 2 0.6 0.9 45 63\nderived 10 4 2\nbounds 0 0 0 1 1 1\nareas 63\nheightfield rasterized 1 1\ncounts 1\nspans 0 1 16\nareas 63\ncompact built\ncells 0 1\nspans 1 16 255 4294967295\nareas 63\n"
+/// let oracle = try! NavStageOracle.parse(text)
+/// assert(oracle.settings == NavMeshBuildSettings() && oracle.derived == [10, 4, 2])
+/// assert(oracle.triangleAreas == [63] && oracle.heightfieldAreas("rasterized") == [63] && oracle.compactAreas("built") == [63])
+/// assert(oracle.width == 1 && oracle.counts == [1] && oracle.compactSpans == [1, 16, 255, 4294967295])
+/// ```
+public struct NavStageOracle {
+    /// The settings the stages ran with.
+    public var settings = NavMeshBuildSettings()
+
+    /// What the C# made of them: the walkable height, climb and radius in
+    /// cells.
+    public var derived: Int[>..] = []
+
+    /// The field's volume.
+    public var bounds = BoundingBox(Vector3.zero, Vector3.zero)
+
+    /// The soup's vertices.
+    public var vertices: Vector3[>..] = []
+
+    /// The soup's triangles, three indices each.
+    public var indices: Int[>..] = []
+
+    /// The area volumes, in the order they were given: what kind of
+    /// factory made each (`box`, `convex` or `cylinder`), its area, height
+    /// range and footprint, and for a cylinder what it was made from.
+    public var volumes: (kind: String, area: U8, minimumY: F32, maximumY: F32, footprint: Vector3[>..], cylinder: (centre: Vector3, radius: F32, height: F32, segments: Int)?)[>..] = []
+
+    /// The slope test's area per triangle.
+    public var triangleAreas: Int[>..] = []
+
+    /// The heightfield's columns across X.
+    public var width = 0
+
+    /// The heightfield's columns across Z.
+    public var depth = 0
+
+    /// The rasterised heightfield's spans per column, `x + z · width`.
+    public var counts: Int[>..] = []
+
+    /// The rasterised heightfield's spans, `min max drop` each, column by
+    /// column, bottom up.
+    public var heightfieldSpans: Int[>..] = []
+
+    /// Each heightfield stage's areas, span by span.
+    public var heightfieldStages: (stage: String, areas: Int[>..])[>..] = []
+
+    /// The compact field's cells, `index count` each.
+    public var cells: Int[>..] = []
+
+    /// The compact field's spans, `y drop height connections` each.
+    public var compactSpans: Int[>..] = []
+
+    /// Each compact stage's areas, span by span.
+    public var compactStages: (stage: String, areas: Int[>..])[>..] = []
+
+    /// The blurred distance field.
+    public var distances: Int[>..] = []
+
+    /// The largest border distance.
+    public var maximumDistance = 0
+
+    /// Nothing recorded.
+    public init() { }
+
+    /// The areas a heightfield stage recorded, or none.
+    public fn heightfieldAreas(_ stage: String) -> Int[>..]? {
+        for entry in heightfieldStages {
+            if entry.stage == stage {
+                return entry.areas
+            }
+        }
+
+        return none
+    }
+
+    /// The areas a compact stage recorded, or none.
+    public fn compactAreas(_ stage: String) -> Int[>..]? {
+        for entry in compactStages {
+            if entry.stage == stage {
+                return entry.areas
+            }
+        }
+
+        return none
+    }
+
+    /// The file at the path, relative to where the tests run (the
+    /// repository root).
+    public static fn read(_ path: some PathLike) throws -> NavStageOracle {
+        return try parse(try File.read(path))
+    }
+
+    /// The records of the text.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try NavStageOracle.parse("cells 0 x\n")
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error == OracleDataError.Malformed(line: 1, reason: "x is not an integer"))
+    /// }
+    /// ```
+    public static fn parse(_ text: String) throws(OracleDataError) -> NavStageOracle {
+        var oracle = NavStageOracle()
+        var section = ""
+        var stage = ""
+        var cylinder: (centre: Vector3, radius: F32, height: F32, segments: Int)? = none
+        var number = 0
+        for line in text.lines() {
+            number += 1
+            if line.isEmpty || line.hasPrefix("#") {
+                continue
+            }
+
+            let fields = line.split(separator: ' ')
+            let keyword = fields[0]
+            if keyword == "settings" && fields.count == 8 {
+                oracle.settings = NavMeshBuildSettings(cellSize: try float(fields, 1, number), cellHeight: try float(fields, 2, number), agentHeight: try float(fields, 3, number), agentRadius: try float(fields, 4, number), agentMaxClimb: try float(fields, 5, number), agentMaxSlope: try float(fields, 6, number), walkableArea: try byte(fields[7], number))
+            } else if keyword == "derived" {
+                oracle.derived = try ints(fields, number)
+            } else if keyword == "bounds" {
+                oracle.bounds = BoundingBox(try vector3(fields, 1, number), try vector3(fields, 4, number))
+            } else if keyword == "position" {
+                oracle.vertices.append(try vector3(fields, 1, number))
+            } else if keyword == "triangle" {
+                oracle.indices.append(contentsOf: try ints(fields, number))
+            } else if keyword == "cylinder" && fields.count == 7 {
+                cylinder = (centre: try vector3(fields, 1, number), radius: try float(fields, 4, number), height: try float(fields, 5, number), segments: try int(fields[6], number))
+            } else if keyword == "volume" && fields.count >= 5 && (fields.count - 5) % 3 == 0 {
+                var footprint: Vector3[>..] = []
+                var at = 5
+                while at < fields.count {
+                    footprint.append(try vector3(fields, at, number))
+                    at += 3
+                }
+
+                oracle.volumes.append((kind: fields[1], area: try byte(fields[2], number), minimumY: try float(fields, 3, number), maximumY: try float(fields, 4, number), footprint: footprint, cylinder: fields[1] == "cylinder" ? cylinder : none))
+                cylinder = none
+            } else if keyword == "heightfield" && fields.count == 4 {
+                section = "heightfield"
+                stage = fields[1]
+                oracle.width = try int(fields[2], number)
+                oracle.depth = try int(fields[3], number)
+            } else if keyword == "compact" && fields.count == 2 {
+                section = "compact"
+                stage = fields[1]
+            } else if keyword == "areas" {
+                let areas = try ints(fields, number)
+                if section == "heightfield" {
+                    oracle.heightfieldStages.append((stage: stage, areas: areas))
+                } else if section == "compact" {
+                    oracle.compactStages.append((stage: stage, areas: areas))
+                } else {
+                    oracle.triangleAreas = areas
+                }
+            } else if keyword == "counts" {
+                oracle.counts = try ints(fields, number)
+            } else if keyword == "spans" && section == "heightfield" {
+                oracle.heightfieldSpans = try ints(fields, number)
+            } else if keyword == "spans" && section == "compact" {
+                oracle.compactSpans = try ints(fields, number)
+            } else if keyword == "cells" {
+                oracle.cells = try ints(fields, number)
+            } else if keyword == "distances" {
+                oracle.distances = try ints(fields, number)
+            } else if keyword == "maximum-distance" {
+                oracle.maximumDistance = (try ints(fields, number)).first ?? 0
+            } else {
+                throw .Malformed(line: number, reason: "no record is \(line)")
+            }
+        }
+
+        return oracle
+    }
+
+    private static fn ints(_ fields: String[:], _ line: Int) throws(OracleDataError) -> Int[>..] {
+        var values: Int[>..] = []
+        values.reserveCapacity(fields.count - 1)
+        for field in fields[1..<fields.count] {
+            values.append(try int(field, line))
+        }
+
+        return values
+    }
+
+    private static fn int(_ field: String, _ line: Int) throws(OracleDataError) -> Int {
+        guard let value = try? Int.parse(field) else {
+            throw .Malformed(line: line, reason: "\(field) is not an integer")
+        }
+
+        return value
+    }
+
+    private static fn byte(_ field: String, _ line: Int) throws(OracleDataError) -> U8 {
+        guard let value = try? U8.parse(field) else {
+            throw .Malformed(line: line, reason: "\(field) is not a byte")
+        }
+
+        return value
+    }
+
+    private static fn float(_ fields: String[:], _ at: Int, _ line: Int) throws(OracleDataError) -> F32 {
+        if at >= fields.count {
+            throw .Malformed(line: line, reason: "\(fields[0]) has too few values")
+        }
+
+        guard let value = try? F32.parse(fields[at]) else {
+            throw .Malformed(line: line, reason: "\(fields[at]) is not a number")
+        }
+
+        return value
+    }
+
+    private static fn vector3(_ fields: String[:], _ at: Int, _ line: Int) throws(OracleDataError) -> Vector3 {
+        return Vector3(try float(fields, at, line), try float(fields, at + 1, line), try float(fields, at + 2, line))
+    }
+}

@@ -1,0 +1,171 @@
+module Geometry.Navigation
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A piece of the world that stamps an area id onto whatever walkable
+/// surface is inside it: a vertical prism, a footprint in XZ between two
+/// heights.
+///
+/// Areas are how a navmesh knows that this ground is water, that one is a
+/// road, and the other is somewhere the guards would rather not walk.
+/// Nothing about the geometry says so (a puddle and a paving stone are both
+/// a floor), so it is authored, and this is the authoring shape. An area of
+/// `NavArea.null` carves the surface away, which is how an obstacle is
+/// authored; any other id paints a cost.
+///
+/// **It is applied before the surface is partitioned,** which is what makes
+/// the area boundary a polygon boundary: a region never continues across
+/// cells of different areas, so a polygon is never half road. Stamping the
+/// finished polygons instead would put the boundary wherever the polygons
+/// happened to fall. A carving volume is applied *before* the surface is
+/// eroded by the agent's radius, so an obstacle is walked round at that
+/// distance, and a painting one after, so it cannot bring back ground the
+/// erosion took (`NavMeshBaker.cs:295-307`, Vixen's order; Recast's sample
+/// marks every volume after erosion).
+///
+/// **`convex` does not check convexity.** Vixen says convex, because a
+/// concave test is several times the work for a shape that can be two
+/// volumes, but its containment test is the even–odd crossing test
+/// (`NavGeometry.containsPoint2D`), which is right for any simple polygon;
+/// so a concave footprint is accepted and stamps its own shape. The name is
+/// kept.
+///
+/// Ported from Vixen's `NavAreaVolume` (`NavAreaVolume.cs:30`). The C#'s
+/// `ArgumentException`s are `NavMeshBuildError.InvalidVolume` here, and
+/// `cylinder` also refuses a NaN radius or height, which the C#'s
+/// `ThrowIfNegativeOrZero` let through.
+///
+/// ```sable
+/// let water: U8 = 9
+/// let pond = NavAreaVolume.box(BoundingBox(Vector3(8, -1, 0), Vector3(12, 3, 20)), area: water)
+/// assert(pond.area == water && pond.minimumY == -1 && pond.maximumY == 3 && pond.shape.count == 4)
+/// assert(pond.contains(Vector3(10, 0, 10)) && !pond.contains(Vector3(10, 5, 10)))
+/// ```
+public final class NavAreaVolume {
+    /// The area id stamped onto everything inside.
+    public let area: U8
+
+    /// The lowest surface height it affects.
+    public let minimumY: F32
+
+    /// The highest.
+    public let maximumY: F32
+
+    /// The footprint, for a caller that wants to draw it. Only X and Z are
+    /// read.
+    public let shape: Vector3[>..]
+
+    /// What the footprint spans. Its Y is the footprint's, not
+    /// `minimumY...maximumY`.
+    public let bounds: BoundingBox
+
+    private init(shape: Vector3[>..], minimumY: F32, maximumY: F32, area: U8) {
+        self.shape = shape
+        self.minimumY = minimumY
+        self.maximumY = maximumY
+        self.area = area
+        self.bounds = BoundingBox(containing: shape)
+    }
+
+    /// A volume shaped like a box: the footprint `(minX, minZ)`,
+    /// `(minX, maxZ)`, `(maxX, maxZ)`, `(maxX, minZ)` at the box's bottom,
+    /// over the box's height range. Nothing is checked, as in the C#: an
+    /// inverted box contains nothing.
+    ///
+    /// Ported from `NavAreaVolume.cs:60`.
+    ///
+    /// ```sable
+    /// let volume = NavAreaVolume.box(BoundingBox(Vector3(0, 1, 0), Vector3(2, 3, 4)), area: 5)
+    /// assert(volume.shape.toArray() == [Vector3(0, 1, 0), Vector3(0, 1, 4), Vector3(2, 1, 4), Vector3(2, 1, 0)])
+    /// assert(volume.bounds == BoundingBox(Vector3(0, 1, 0), Vector3(2, 1, 4)))
+    /// ```
+    public static fn box(_ bounds: BoundingBox, area: U8) -> NavAreaVolume {
+        let low = bounds.minimum
+        let high = bounds.maximum
+        return NavAreaVolume(shape: [Vector3(low.x, low.y, low.z), Vector3(low.x, low.y, high.z), Vector3(high.x, low.y, high.z), Vector3(high.x, low.y, low.z)], minimumY: low.y, maximumY: high.y, area: area)
+    }
+
+    /// A volume shaped like a prism over a footprint in XZ, in either
+    /// winding; Y is ignored. Throws `InvalidVolume` for fewer than three
+    /// points, or a height range that runs backwards (or is NaN).
+    ///
+    /// Convexity is not checked, and need not be: see the type's comment.
+    ///
+    /// Ported from `NavAreaVolume.cs:80`.
+    ///
+    /// ```sable
+    /// let notch = [Vector3(0, 0, 0), Vector3(4, 0, 0), Vector3(4, 0, 4), Vector3(2, 0, 1), Vector3(0, 0, 4)]
+    /// let volume = try! NavAreaVolume.convex(footprint: notch, minimumY: -1, maximumY: 1, area: 7)
+    /// assert(volume.contains(Vector3(1, 0, 1)) && !volume.contains(Vector3(2, 0, 3)))
+    /// ```
+    public static fn convex(footprint: Vector3[:], minimumY: F32, maximumY: F32, area: U8) throws(NavMeshBuildError) -> NavAreaVolume {
+        if footprint.count < 3 {
+            throw .InvalidVolume(message: "A footprint needs at least three points and has \(footprint.count).")
+        }
+
+        if !(maximumY >= minimumY) {
+            throw .InvalidVolume(message: "The height range runs from \(minimumY) to \(maximumY), which is backwards.")
+        }
+
+        return NavAreaVolume(shape: footprint.toArray(), minimumY: minimumY, maximumY: maximumY, area: area)
+    }
+
+    /// A volume shaped like an upright cylinder standing on `centre`,
+    /// `height` tall: a polygon of `segments` sides *outside* the circle,
+    /// its corners at `radius / cos(π / segments)` from the centre, corner
+    /// `i` at the angle `i / segments · τ` from +X towards +Z, so the
+    /// circle touches the middle of every side. Throws `InvalidVolume` for
+    /// a radius or height that is not positive, or fewer than three
+    /// segments.
+    ///
+    /// A polygon rather than a circle, so that there is one containment
+    /// test rather than two; twelve sides is within 3.5 % of the circle,
+    /// a long way inside any cell size. Outside rather than inside, so a
+    /// crate of a given radius is never narrower than asked for:
+    /// under-covering an obstacle is a hole in the wall, over-covering it
+    /// is a few centimetres of floor nobody stands on.
+    ///
+    /// Ported from `NavAreaVolume.cs:122`.
+    ///
+    /// ```sable
+    /// let post = try! NavAreaVolume.cylinder(centre: Vector3(5, 0, 5), radius: 1, height: 2, area: NavArea.null, segments: 4)
+    /// assert(post.minimumY == 0 && post.maximumY == 2 && post.shape.count == 4)
+    /// assert(post.contains(Vector3(5.99, 1, 5)) && post.contains(Vector3(5.7, 1, 5.7)))
+    /// ```
+    public static fn cylinder(centre: Vector3, radius: F32, height: F32, area: U8, segments: Int = 12) throws(NavMeshBuildError) -> NavAreaVolume {
+        if !(radius > 0) {
+            throw .InvalidVolume(message: "radius has to be positive, and is \(radius).")
+        }
+
+        if !(height > 0) {
+            throw .InvalidVolume(message: "height has to be positive, and is \(height).")
+        }
+
+        if segments < 3 {
+            throw .InvalidVolume(message: "segments has to be at least 3, and is \(segments).")
+        }
+
+        let outer = radius / cos(F32.pi / F32(segments))
+        var footprint: Vector3[>..] = []
+        footprint.reserveCapacity(segments)
+        for index in 0..<segments {
+            let angle = F32(index) / F32(segments) * (2 * F32.pi)
+            footprint.append(Vector3(centre.x + outer * cos(angle), centre.y, centre.z + outer * sin(angle)))
+        }
+
+        return NavAreaVolume(shape: footprint, minimumY: centre.y, maximumY: centre.y + height, area: area)
+    }
+
+    /// Whether a point on the surface is inside the volume: its height in
+    /// `minimumY...maximumY` and its XZ inside the footprint by the
+    /// even–odd test.
+    ///
+    /// Ported from `NavAreaVolume.cs:144`.
+    ///
+    /// ```sable
+    /// let volume = NavAreaVolume.box(BoundingBox(Vector3(0, 0, 0), Vector3(1, 1, 1)), area: 3)
+    /// assert(volume.contains(Vector3(0.5, 1, 0.5)) && !volume.contains(Vector3(1.5, 0.5, 0.5)))
+    /// ```
+    package fn contains(_ point: Vector3) -> Bool => point.y >= minimumY && point.y <= maximumY && NavGeometry.containsPoint2D(point, shape)
+}

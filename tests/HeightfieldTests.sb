@@ -1,0 +1,471 @@
+module HeightfieldTests
+
+// Heightfield (#46): Vixen's two rasterisation tests (HeightfieldTests.cs;
+// its other three bake whole tiles and are #50's), addSpan's merges, the
+// clip at a cell boundary, the fold of a triangle past the field's minimum
+// into row and column 0, the filters, untrusted input, and the oracle: the
+// C# field after rasterising and after each filter, compared exactly.
+
+import Geometry.Navigation
+import Geometry.Testing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+// The bounds NavMeshBaker.Volume gives (#50): the soup's box padded by a
+// cell, and a voxel up and down.
+fn volume(_ geometry: NavTestGeometry, _ settings: NavMeshBuildSettings) -> BoundingBox {
+    let box = BoundingBox(containing: geometry.vertices)
+    let padding = Vector3(settings.cellSize, settings.cellHeight, settings.cellSize)
+    return BoundingBox(box.minimum - padding, box.maximum + padding)
+}
+
+fn rasterize(_ geometry: NavTestGeometry, slope: F32 = 45) -> Heightfield {
+    let settings = NavMeshBuildSettings(agentRadius: 0.6)
+    let field = Heightfield(bounds: volume(geometry, settings), cellSize: settings.cellSize, cellHeight: settings.cellHeight)
+    let areas = Heightfield.markWalkableTriangles(maxSlopeDegrees: slope, vertices: geometry.vertices, indices: geometry.indices, walkableArea: NavArea.walkable)
+    field.rasterizeTriangles(vertices: geometry.vertices, indices: geometry.indices, areas: areas, mergeThreshold: settings.walkableClimbInCells)
+    return field
+}
+
+fn column(_ field: Heightfield, x: Int, z: Int) -> HeightfieldSpan[>..] {
+    var spans: HeightfieldSpan[>..] = []
+    var index = field.first(x: x, z: z)
+    while index >= 0 {
+        spans.append(field.span(index))
+        index = field.span(index).next as Int
+    }
+
+    return spans
+}
+
+// Each span's min and max, in order.
+fn bounds(_ spans: HeightfieldSpan[:]) -> Int[>..] {
+    var values: Int[>..] = []
+    for span in spans {
+        values.append(span.min as Int)
+        values.append(span.max as Int)
+    }
+
+    return values
+}
+
+// One column of 0.1 m voxels on a 1 m cell.
+fn tall() -> Heightfield {
+    return Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(1, 100, 1)), cellSize: 1, cellHeight: 0.1)
+}
+
+// Vixen: HeightfieldTests.AFlatFloorRasterizesIntoOneSpanPerColumn.
+@test
+fn aFlatFloorRasterizesIntoOneSpanPerColumn() {
+    let field = rasterize(NavTestGeometry().floor(minX: 0, minZ: 0, maxX: 3, maxZ: 3))
+    expect(field.spanCount > 0, "A three-metre floor rasterized into nothing.")
+    expect(field.spanCount <= field.width * field.depth, "There are more spans than columns to hold one each.")
+    for z in 0..<field.depth {
+        for x in 0..<field.width {
+            let spans = column(field, x: x, z: z).count
+            expect(spans <= 1, "Column (\(x), \(z)) holds \(spans) spans, and a flat floor is one surface.")
+        }
+    }
+}
+
+// Vixen: HeightfieldTests.GroundSteeperThanTheAgentCanStandOnIsNotWalkable.
+// A ramp climbing 10 metres over 4, about 68 degrees.
+@test
+fn groundSteeperThanTheAgentCanStandOnIsNotWalkable() {
+    let field = rasterize(NavTestGeometry().wall(from: Vector3(0, 0, 0), to: Vector3(4, 10, 4)))
+    var walkable = 0
+    for z in 0..<field.depth {
+        for x in 0..<field.width {
+            for span in column(field, x: x, z: z) {
+                if span.area != NavArea.null {
+                    walkable += 1
+                }
+            }
+        }
+    }
+
+    expect(field.spanCount > 0)
+    expect(walkable == 0)
+}
+
+@test
+fn theGridIsCeiledAndNeverEmpty() {
+    let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(0.61, 1, 0)), cellSize: 0.3, cellHeight: 0.2)
+    expect(field.width == 3 && field.depth == 1 && field.spanCount == 0)
+    let nothing = Heightfield(bounds: BoundingBox(Vector3(F32.nan, 0, 0), Vector3(1, 1, 1)), cellSize: 0.3, cellHeight: 0.2)
+    expect(nothing.width == 1 && nothing.depth == 4)
+}
+
+@test
+fn truncationIsCSharps() {
+    expect(Heightfield.truncate(2.9) == 2 && Heightfield.truncate(-2.9) == -2)
+    expect(Heightfield.truncate(F32.infinity) == 2147483647 && Heightfield.truncate(-F32.infinity) == -2147483648)
+    expect(Heightfield.truncate(F32.nan) == 0)
+}
+
+// addSpan's merges, case by case.
+
+@test
+fn spansThatDoNotTouchStayApartInOrder() {
+    let field = tall()
+    field.addSpan(x: 0, z: 0, min: 10, max: 12, area: 1, mergeThreshold: 1)
+    field.addSpan(x: 0, z: 0, min: 0, max: 2, area: 2, mergeThreshold: 1)
+    field.addSpan(x: 0, z: 0, min: 20, max: 22, area: 3, mergeThreshold: 1)
+    field.addSpan(x: 0, z: 0, min: 5, max: 7, area: 4, mergeThreshold: 1)
+    expect(column(field, x: 0, z: 0).map { $0.min }.toArray() == [0, 5, 10, 20])
+    expect(column(field, x: 0, z: 0).map { $0.area }.toArray() == [2, 4, 1, 3])
+}
+
+@test
+fn aSpanOverlappingFromBelowMerges() {
+    let field = tall()
+    field.addSpan(x: 0, z: 0, min: 10, max: 20, area: 1, mergeThreshold: 1, drop: 5)
+    field.addSpan(x: 0, z: 0, min: 5, max: 12, area: 2, mergeThreshold: 1, drop: 3)
+    // The higher top keeps its drop. The area is compared against the top
+    // already raised to the existing span's, so it is always within the
+    // threshold here and the larger id wins, as in Recast.
+    expect(column(field, x: 0, z: 0).toArray() == [HeightfieldSpan(min: 5, max: 20, drop: 5, area: 2)])
+}
+
+@test
+fn aSpanOverlappingFromAboveMerges() {
+    let field = tall()
+    field.addSpan(x: 0, z: 0, min: 10, max: 20, area: 1, mergeThreshold: 1, drop: 5)
+    field.addSpan(x: 0, z: 0, min: 18, max: 30, area: 2, mergeThreshold: 1, drop: 3)
+    expect(column(field, x: 0, z: 0).toArray() == [HeightfieldSpan(min: 10, max: 30, drop: 3, area: 2)])
+}
+
+@test
+fn aSpanInsideAnotherIsAbsorbed() {
+    let field = tall()
+    field.addSpan(x: 0, z: 0, min: 10, max: 20, area: 1, mergeThreshold: 1, drop: 5)
+    field.addSpan(x: 0, z: 0, min: 12, max: 15, area: 9, mergeThreshold: 1, drop: 0)
+    // Its top is five voxels under the merged one's, so its drop is not the
+    // surface; but the area test is of the raised top against the existing
+    // span's, equal, so the larger id wins (Recast's rule, ported as it is).
+    expect(column(field, x: 0, z: 0).toArray() == [HeightfieldSpan(min: 10, max: 20, drop: 5, area: 9)])
+}
+
+@test
+fn aSpanBridgingSeveralMergesThemAll() {
+    let field = tall()
+    field.addSpan(x: 0, z: 0, min: 0, max: 2, area: 1, mergeThreshold: 0)
+    field.addSpan(x: 0, z: 0, min: 4, max: 6, area: 1, mergeThreshold: 0)
+    field.addSpan(x: 0, z: 0, min: 8, max: 10, area: 1, mergeThreshold: 0)
+    field.addSpan(x: 0, z: 0, min: 30, max: 31, area: 1, mergeThreshold: 0)
+    field.addSpan(x: 0, z: 0, min: 1, max: 9, area: 7, mergeThreshold: 0)
+    expect(bounds(column(field, x: 0, z: 0)) == [0, 10, 30, 31])
+    expect(field.spanCount == 2)
+    // What merging freed is taken again from the free list.
+    field.addSpan(x: 0, z: 0, min: 50, max: 51, area: 1, mergeThreshold: 0)
+    field.addSpan(x: 0, z: 0, min: 60, max: 61, area: 1, mergeThreshold: 0)
+    field.addSpan(x: 0, z: 0, min: 70, max: 71, area: 1, mergeThreshold: 0)
+    expect(bounds(column(field, x: 0, z: 0)) == [0, 10, 30, 31, 50, 51, 60, 61, 70, 71])
+}
+
+@test
+fn touchingSpansMerge() {
+    let field = tall()
+    field.addSpan(x: 0, z: 0, min: 0, max: 5, area: 1, mergeThreshold: 0)
+    field.addSpan(x: 0, z: 0, min: 5, max: 9, area: 1, mergeThreshold: 0)
+    expect(bounds(column(field, x: 0, z: 0)) == [0, 9])
+}
+
+@test
+fn equalTopsTakeTheSmallerDrop() {
+    let field = tall()
+    field.addSpan(x: 0, z: 0, min: 0, max: 10, area: 1, mergeThreshold: 0, drop: 9)
+    field.addSpan(x: 0, z: 0, min: 3, max: 10, area: 1, mergeThreshold: 0, drop: 4)
+    field.addSpan(x: 0, z: 0, min: 5, max: 10, area: 1, mergeThreshold: 0, drop: 12)
+    expect(column(field, x: 0, z: 0).toArray() == [HeightfieldSpan(min: 0, max: 10, drop: 4, area: 1)])
+}
+
+@test(arguments: [(10, 11, 9), (10, 12, 9), (10, 13, 2), (13, 10, 9)])
+fn theLargerAreaWinsOnlyWithinTheThreshold(_ existing: Int, _ added: Int, _ area: Int) {
+    // The existing span has area 9 and the new one 2; the threshold is 2.
+    let field = tall()
+    field.addSpan(x: 0, z: 0, min: 0, max: existing as U16, area: 9, mergeThreshold: 2)
+    field.addSpan(x: 0, z: 0, min: 0, max: added as U16, area: 2, mergeThreshold: 2)
+    expect(column(field, x: 0, z: 0).map { $0.area as Int }.toArray() == [area])
+}
+
+// Areas are compared against the max already raised, as Recast does: an
+// existing span well under the new one cannot pass its area on, even if
+// another span merged first raised nothing.
+@test
+fn theAreaIsComparedWithTheRaisedTop() {
+    let field = tall()
+    field.addSpan(x: 0, z: 0, min: 0, max: 5, area: 40, mergeThreshold: 3)
+    field.addSpan(x: 0, z: 0, min: 6, max: 8, area: 30, mergeThreshold: 3)
+    field.addSpan(x: 0, z: 0, min: 4, max: 7, area: 10, mergeThreshold: 3)
+    // The first merge (with 0…5) sees max 7 against 5: within 3, so 40.
+    // The second (with 6…8) raises max to 8 and sees 8 against 8: 40 vs 30.
+    expect(column(field, x: 0, z: 0).toArray() == [HeightfieldSpan(min: 0, max: 8, drop: 0, area: 40)])
+}
+
+// The slope test.
+
+@test
+fn onlyTheUpwardFaceOfGentleGroundIsWalkable() {
+    let up = NavTestGeometry().floor(minX: 0, minZ: 0, maxX: 1, maxZ: 1)
+    expect(Heightfield.markWalkableTriangles(maxSlopeDegrees: 45, vertices: up.vertices, indices: up.indices, walkableArea: 7).toArray() == [7, 7])
+    // The same quad wound the other way faces down: a ceiling.
+    expect(Heightfield.markWalkableTriangles(maxSlopeDegrees: 45, vertices: up.vertices, indices: [0, 2, 1, 0, 3, 2], walkableArea: 7).toArray() == [0, 0])
+    // A 30° ramp: walkable at 45, not at 20.
+    let ramp = [Vector3(0, 0, 0), Vector3(0, 0, 1), Vector3(1, 0.57735, 1)]
+    expect(Heightfield.markWalkableTriangles(maxSlopeDegrees: 45, vertices: ramp, indices: [0, 1, 2], walkableArea: 7).toArray() == [7])
+    expect(Heightfield.markWalkableTriangles(maxSlopeDegrees: 20, vertices: ramp, indices: [0, 1, 2], walkableArea: 7).toArray() == [0])
+}
+
+// Untrusted input: a triangle of no area, one naming a vertex that is not
+// there and one with a NaN are null and are not rasterised; indices that
+// are not whole triangles are ignored past the last whole one.
+@test
+fn brokenTrianglesAreNeitherWalkableNorRasterised() {
+    let vertices = [Vector3(0, 0, 0), Vector3(0, 0, 1), Vector3(1, 0, 1), Vector3(F32.nan, 0, 0), Vector3(0.5, 0, 0.5)]
+    let indices = [0, 1, 2, 0, 1, 9, 0, 1, 3, 4, 4, 4, -1, 0, 1, 0, 1]
+    let areas = Heightfield.markWalkableTriangles(maxSlopeDegrees: 90, vertices: vertices, indices: indices, walkableArea: 7)
+    expect(areas.toArray() == [7, 0, 0, 0, 0])
+    let field = Heightfield(bounds: BoundingBox(Vector3(0, -1, 0), Vector3(1, 1, 1)), cellSize: 1, cellHeight: 0.5)
+    field.rasterizeTriangles(vertices: vertices, indices: indices, areas: [7, 7, 7, 7, 7], mergeThreshold: 1)
+    expect(field.spanCount == 1 && field.span(field.first(x: 0, z: 0)).area == 7)
+    field.rasterizeTriangle(Vector3(0, F32.infinity, 0), Vector3(0, 0, 1), Vector3(1, 0, 1), area: 9, mergeThreshold: 1)
+    expect(field.spanCount == 1)
+    // Fewer areas than triangles: the triangles past them are not drawn.
+    let short = Heightfield(bounds: BoundingBox(Vector3(0, -1, 0), Vector3(1, 1, 1)), cellSize: 1, cellHeight: 0.5)
+    short.rasterizeTriangles(vertices: vertices, indices: indices, areas: [], mergeThreshold: 1)
+    expect(short.spanCount == 0)
+}
+
+// The clip: a cell boundary through a vertex. The corner on the plane goes
+// to both sides, so the triangle's two halves each make a span and neither
+// spills into a third column.
+@test
+fn aVertexOnACellBoundaryGoesToBothSides() {
+    let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(3, 4, 1)), cellSize: 1, cellHeight: 1)
+    field.rasterizeTriangle(Vector3(0, 0, 0), Vector3(1, 2, 1), Vector3(2, 0, 0), area: 5, mergeThreshold: 0)
+    expect(column(field, x: 0, z: 0).toArray() == [HeightfieldSpan(min: 0, max: 2, drop: 0, area: 5)])
+    expect(column(field, x: 1, z: 0).toArray() == [HeightfieldSpan(min: 0, max: 2, drop: 0, area: 5)])
+    expect(column(field, x: 2, z: 0).isEmpty && field.spanCount == 2)
+}
+
+// A triangle lying wholly on a cell boundary is a line, and lands in the
+// cell on its high side: the columns start where its lowest X truncates to,
+// and there the whole of it is below the far plane.
+@test
+fn aWallAlongACellBoundaryIsInTheCellAboveIt() {
+    let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(3, 4, 1)), cellSize: 1, cellHeight: 1)
+    field.rasterizeTriangle(Vector3(1, 0, 0), Vector3(1, 0, 1), Vector3(1, 3, 1), area: 5, mergeThreshold: 0)
+    expect(column(field, x: 0, z: 0).isEmpty && column(field, x: 2, z: 0).isEmpty)
+    expect(column(field, x: 1, z: 0).toArray() == [HeightfieldSpan(min: 0, max: 3, drop: 0, area: 5)])
+}
+
+// The fold of §6: a triangle reaching past the field's minimum in X or Z
+// has the part outside folded into row and column 0, so column 0 spans the
+// height the triangle has outside the field. Recast 1.6 would drop it.
+@test
+fn aTrianglePastTheMinimumFoldsIntoTheFirstColumn() {
+    let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(2, 10, 1)), cellSize: 1, cellHeight: 1)
+    // A ramp from y = 8 at x = -3 down to y = 0 at x = 2.
+    field.rasterizeTriangle(Vector3(-3, 8, 0), Vector3(-3, 8, 1), Vector3(2, 0, 0.5), area: 5, mergeThreshold: 0)
+    let first = column(field, x: 0, z: 0)
+    require(first.count == 1)
+    expect(first[0].max == 8, "column 0 reaches the height the ramp has at x = -3, outside the field")
+    expect(column(field, x: 1, z: 0)[0].max < 4)
+}
+
+// Recast's other clamps: wholly outside in X or Z, or wholly below, is
+// skipped; above the field is skipped cell by cell; a span reaching past the
+// top is clamped to it.
+@test
+fn whatIsOutsideTheFieldIsSkippedOrClamped() {
+    let field = Heightfield(bounds: BoundingBox(Vector3(0, 0, 0), Vector3(1, 1, 1)), cellSize: 1, cellHeight: 0.25)
+    field.rasterizeTriangle(Vector3(2, 0.5, 0), Vector3(2, 0.5, 1), Vector3(3, 0.5, 0), area: 5, mergeThreshold: 0)
+    field.rasterizeTriangle(Vector3(0, 0.5, 2), Vector3(0, 0.5, 3), Vector3(1, 0.5, 2), area: 5, mergeThreshold: 0)
+    field.rasterizeTriangle(Vector3(0, -2, 0), Vector3(0, -2, 1), Vector3(1, -2, 0), area: 5, mergeThreshold: 0)
+    field.rasterizeTriangle(Vector3(0, 5, 0), Vector3(0, 5, 1), Vector3(1, 5, 0), area: 5, mergeThreshold: 0)
+    expect(field.spanCount == 0)
+    field.rasterizeTriangle(Vector3(0, -2, 0), Vector3(0, 5, 1), Vector3(1, 5, 0), area: 5, mergeThreshold: 0)
+    expect(column(field, x: 0, z: 0).toArray() == [HeightfieldSpan(min: 0, max: 4, drop: 0, area: 5)])
+}
+
+@test
+fn aFlatFloorDropsAWholeVoxelBackToItself() {
+    let field = Heightfield(bounds: BoundingBox(Vector3(0, 0, 0), Vector3(1, 1, 1)), cellSize: 1, cellHeight: 0.25)
+    field.rasterizeTriangle(Vector3(0, 0.5, 0), Vector3(0, 0.5, 1), Vector3(1, 0.5, 1), area: 5, mergeThreshold: 0)
+    let span = field.span(field.first(x: 0, z: 0))
+    expect(span.min == 2 && span.max == 3 && span.drop == 16 && span.surface == 32)
+}
+
+// A step a quarter of a voxel into the voxel: rounded to nearest, ties to
+// even, as MathF.Round. 0.40625 voxels below the top is 6.5 sixteenths: 6.
+@test
+fn theDropRoundsTiesToEven() {
+    let field = Heightfield(bounds: BoundingBox(Vector3(0, 0, 0), Vector3(1, 4, 1)), cellSize: 1, cellHeight: 1)
+    field.rasterizeTriangle(Vector3(0, 1.59375, 0), Vector3(0, 1.59375, 1), Vector3(1, 1.59375, 1), area: 5, mergeThreshold: 0)
+    expect(field.span(field.first(x: 0, z: 0)).drop == 6)
+    let other = Heightfield(bounds: BoundingBox(Vector3(0, 0, 0), Vector3(1, 4, 1)), cellSize: 1, cellHeight: 1)
+    other.rasterizeTriangle(Vector3(0, 1.53125, 0), Vector3(0, 1.53125, 1), Vector3(1, 1.53125, 1), area: 5, mergeThreshold: 0)
+    expect(other.span(other.first(x: 0, z: 0)).drop == 8)
+}
+
+// The filters.
+
+@test
+fn aKerbWithinAStepIsClimbedOntoButAStackIsNot() {
+    let field = tall()
+    field.addSpan(x: 0, z: 0, min: 0, max: 10, area: 5, mergeThreshold: 0)
+    field.addSpan(x: 0, z: 0, min: 11, max: 12, area: NavArea.null, mergeThreshold: 0)
+    field.addSpan(x: 0, z: 0, min: 13, max: 14, area: NavArea.null, mergeThreshold: 0)
+    field.addSpan(x: 0, z: 0, min: 30, max: 40, area: NavArea.null, mergeThreshold: 0)
+    field.filterLowHangingWalkableObstacles(walkableClimb: 2)
+    // The first obstacle is within a step of the floor and takes its area;
+    // the second is within a step of the first, but the first was not
+    // walkable when it was read; the last is far above.
+    expect(column(field, x: 0, z: 0).map { $0.area as Int }.toArray() == [5, 5, 0, 0])
+}
+
+@test
+fn aLowCeilingIsNotStoodUnder() {
+    let field = tall()
+    field.addSpan(x: 0, z: 0, min: 0, max: 10, area: 5, mergeThreshold: 0)
+    field.addSpan(x: 0, z: 0, min: 19, max: 20, area: 5, mergeThreshold: 0)
+    field.addSpan(x: 0, z: 0, min: 30, max: 31, area: 5, mergeThreshold: 0)
+    field.filterWalkableLowHeightSpans(walkableHeight: 10)
+    expect(column(field, x: 0, z: 0).map { $0.area as Int }.toArray() == [0, 5, 5])
+}
+
+fn plateau(_ heights: Int[:]) -> Heightfield {
+    // A 3 × 3 field of 1 m columns, each one span from 0 to its height.
+    let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(3, 100, 3)), cellSize: 1, cellHeight: 0.1)
+    for z in 0..<3 {
+        for x in 0..<3 {
+            field.addSpan(x: x, z: z, min: 0, max: heights[x + z * 3] as U16, area: 5, mergeThreshold: 0)
+        }
+    }
+
+    return field
+}
+
+@test
+fn aDropOfMoreThanAStepIsALedge() {
+    let low = plateau([10, 10, 10, 10, 10, 10, 10, 10, 10])
+    low.filterLedgeSpans(walkableHeight: 10, walkableClimb: 2)
+    expect(column(low, x: 1, z: 1)[0].area == 5)
+    // The middle's +X neighbour three voxels down is a ledge; two is a step.
+    let ledge = plateau([10, 10, 10, 10, 10, 7, 10, 10, 10])
+    ledge.filterLedgeSpans(walkableHeight: 10, walkableClimb: 2)
+    expect(column(ledge, x: 1, z: 1)[0].area == NavArea.null)
+    let step = plateau([10, 10, 10, 10, 10, 8, 10, 10, 10])
+    step.filterLedgeSpans(walkableHeight: 10, walkableClimb: 2)
+    expect(column(step, x: 1, z: 1)[0].area == 5)
+}
+
+@test
+fn neighboursThatDisagreeByMoreThanAStepAreALedge() {
+    // Each neighbour within a step of the middle, but -X and +X three apart.
+    let field = plateau([10, 10, 10, 12, 10, 8, 10, 10, 10])
+    field.filterLedgeSpans(walkableHeight: 10, walkableClimb: 2)
+    expect(column(field, x: 1, z: 1)[0].area == NavArea.null)
+}
+
+@test
+fn anEmptyColumnBesideIsAHole() {
+    let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(3, 100, 3)), cellSize: 1, cellHeight: 0.1)
+    for z in 0..<3 {
+        for x in 0..<3 {
+            if x != 2 || z != 1 {
+                field.addSpan(x: x, z: z, min: 0, max: 1, area: 5, mergeThreshold: 0)
+            }
+        }
+    }
+
+    field.filterLedgeSpans(walkableHeight: 10, walkableClimb: 2)
+    // A floor one voxel up beside nothing: the gap under the empty column
+    // is a floor at -climb, a drop of three.
+    expect(column(field, x: 1, z: 1)[0].area == NavArea.null)
+}
+
+// A neighbour with no room for the agent over it does not count either way.
+@test
+fn aNeighbourUnderACeilingIsNoNeighbour() {
+    let field = plateau([10, 10, 10, 10, 10, 2, 10, 10, 10])
+    field.addSpan(x: 2, z: 1, min: 12, max: 90, area: 5, mergeThreshold: 0)
+    field.filterLedgeSpans(walkableHeight: 20, walkableClimb: 2)
+    expect(column(field, x: 1, z: 1)[0].area == 5)
+}
+
+// The oracle (#12): the C# field of every committed fixture, after
+// rasterising and after each filter, compared exactly.
+@test(arguments: ["floor-3", "steep-wall", "floor-10", "floor-20", "floor-box", "floor-box-fine", "doughnut", "step-0.4", "step-2.5", "volume-small", "pillars-tile-1-1", "pillars-tile-0-0"])
+fn theFieldIsVixens(_ name: String) throws {
+    try compareWithVixen("tests/data/navigation/\(name).txt")
+}
+
+@test(tags: ["nightly"], arguments: ["divided-room", "terrain-hill", "island", "zipline", "volume-water", "volume-water-short", "volume-above", "volume-triangle", "volume-obstacles", "pillars", "ring-48", "asset-level", "corridor", "level-40-0.3", "level-40-0.2", "level-80-0.3", "level-80-0.2"])
+fn theLargeFieldIsVixens(_ name: String) throws {
+    let path = "tools/oracle/data/navigation/\(name).txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    try compareWithVixen(path)
+}
+
+fn compareWithVixen(_ path: String) throws {
+    let oracle = try NavStageOracle.read(path)
+    let settings = oracle.settings
+    expect([settings.walkableHeightInCells, settings.walkableClimbInCells, settings.walkableRadiusInCells] == oracle.derived, "\(path): the cells the settings come to")
+    let areas = Heightfield.markWalkableTriangles(maxSlopeDegrees: settings.agentMaxSlope, vertices: oracle.vertices, indices: oracle.indices, walkableArea: settings.walkableArea)
+    expectSame(areas.map { $0 as Int }, oracle.triangleAreas, "\(path): the slope test")
+    let field = Heightfield(bounds: oracle.bounds, cellSize: settings.cellSize, cellHeight: settings.cellHeight)
+    field.rasterizeTriangles(vertices: oracle.vertices, indices: oracle.indices, areas: areas, mergeThreshold: settings.walkableClimbInCells)
+    require(field.width == oracle.width && field.depth == oracle.depth, "\(path): \(field.width) × \(field.depth) columns, the C# \(oracle.width) × \(oracle.depth)")
+    var counts: Int[>..] = []
+    var spans: Int[>..] = []
+    for z in 0..<field.depth {
+        for x in 0..<field.width {
+            let here = column(field, x: x, z: z)
+            counts.append(here.count)
+            for span in here {
+                spans.append(contentsOf: [span.min as Int, span.max as Int, span.drop as Int])
+            }
+        }
+    }
+
+    expectSame(counts, oracle.counts, "\(path): spans per column")
+    expectSame(spans, oracle.heightfieldSpans, "\(path): the spans")
+    expectSame(fieldAreas(field), oracle.heightfieldAreas("rasterized") ?? [], "\(path): rasterized")
+    field.filterLowHangingWalkableObstacles(walkableClimb: settings.walkableClimbInCells)
+    expectSame(fieldAreas(field), oracle.heightfieldAreas("low-hanging") ?? [], "\(path): low-hanging")
+    field.filterLedgeSpans(walkableHeight: settings.walkableHeightInCells, walkableClimb: settings.walkableClimbInCells)
+    expectSame(fieldAreas(field), oracle.heightfieldAreas("ledges") ?? [], "\(path): ledges")
+    field.filterWalkableLowHeightSpans(walkableHeight: settings.walkableHeightInCells)
+    expectSame(fieldAreas(field), oracle.heightfieldAreas("low-height") ?? [], "\(path): low-height")
+}
+
+fn fieldAreas(_ field: Heightfield) -> Int[>..] {
+    var areas: Int[>..] = []
+    for z in 0..<field.depth {
+        for x in 0..<field.width {
+            for span in column(field, x: x, z: z) {
+                areas.append(span.area as Int)
+            }
+        }
+    }
+
+    return areas
+}
+
+// Equal, or the first place they are not.
+fn expectSame(_ ours: Int[:], _ theirs: Int[:], _ what: String) {
+    if ours.count != theirs.count {
+        expect(false, "\(what): \(ours.count) values, the C# \(theirs.count)")
+        return
+    }
+
+    for at in 0..<ours.count {
+        if ours[at] != theirs[at] {
+            expect(false, "\(what): value \(at) is \(ours[at]), the C#'s \(theirs[at])")
+            return
+        }
+    }
+}

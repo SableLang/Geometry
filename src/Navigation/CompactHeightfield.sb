@@ -1,0 +1,465 @@
+module Geometry.Navigation
+
+import Sable.Math.Geometry
+
+/// The walkable surface, one span per place something can stand, with its
+/// neighbours already worked out.
+///
+/// The solid `Heightfield` answers "what is solid"; this answers "where can
+/// an agent be, and where can it go from there". Everything after it
+/// (erosion by the agent radius, partitioning into regions, tracing their
+/// outlines) is a graph walk over these spans, and none of it looks at a
+/// triangle or a voxel again.
+///
+/// Connections are stored rather than searched because they are asked for
+/// constantly and the answer is not obvious: two columns are neighbours
+/// when their surfaces are within a step of each other *and* the agent fits
+/// in the overlap of the space above them. A doorway an agent cannot fit
+/// through is not a connection, and this is where that is decided once.
+///
+/// Recast's structure and algorithms (`rcBuildCompactHeightfield`,
+/// `rcErodeWalkableArea`, `rcMarkConvexPolyArea`, `rcBuildDistanceField`),
+/// re-derived as Vixen's were; where Vixen departs, this follows Vixen:
+///
+/// | Vixen, and here | Recast |
+/// |---|---|
+/// | erosion and the watershed's distance field share one border distance: a span is on the border if a neighbour is missing or **null** | `calcDistanceField` puts a span on the border when a neighbour has a **different area**, so painted areas split the distance field there and not here |
+/// | carving volumes (`NavArea.null`) applied before erosion, painting ones after (`NavMeshBaker.cs:295-307`) | the sample marks every volume after erosion |
+/// | a volume stamps a span whose *top voxel* (`y`, not `surface`) at its column's centre is inside | the same point test, on its own polygon walk |
+///
+/// Ported from Vixen's `CompactHeightfield` (`CompactHeightfield.cs:66`),
+/// but for the region builders and `SweepSpan` (#47). Single-threaded, as
+/// Vixen's is; every step is integer but the volume test.
+///
+/// ```sable
+/// let vertices = [Vector3(0, 0, 0), Vector3(0, 0, 6), Vector3(6, 0, 6), Vector3(6, 0, 0)]
+/// let indices = [0, 1, 2, 0, 2, 3]
+/// let field = Heightfield(bounds: BoundingBox(Vector3(-0.3, -0.2, -0.3), Vector3(6.3, 0.2, 6.3)), cellSize: 0.3, cellHeight: 0.2)
+/// let areas = Heightfield.markWalkableTriangles(maxSlopeDegrees: 45, vertices: vertices, indices: indices, walkableArea: NavArea.walkable)
+/// field.rasterizeTriangles(vertices: vertices, indices: indices, areas: areas, mergeThreshold: 4)
+/// let compact = CompactHeightfield.build(field, walkableHeight: 10, walkableClimb: 4)
+/// compact.erodeWalkableArea(radius: 2)
+/// compact.buildDistanceField()
+/// let middle = compact.width / 2 + compact.depth / 2 * compact.width
+/// assert(compact.areas[0] == NavArea.null && compact.areas[middle] == NavArea.walkable)
+/// assert(compact.distances[middle] > compact.distances[3 + 3 * compact.width] && compact.maximumDistance >= compact.distances[middle])
+/// ```
+package final class CompactHeightfield {
+    /// The X step of each direction: 0 is -X, 1 is +Z, 2 is +X, 3 is -Z.
+    /// Every walk in the bake uses this order.
+    package static let offsetX: Int[>..] = [-1, 0, 1, 0]
+
+    /// The Z step of each direction, beside `offsetX`.
+    package static let offsetZ: Int[>..] = [0, 1, 0, -1]
+
+    /// How many columns across X.
+    package let width: Int
+
+    /// How many columns across Z.
+    package let depth: Int
+
+    /// The volume the field covers.
+    package let bounds: BoundingBox
+
+    /// The width and depth of a column.
+    package let cellSize: F32
+
+    /// The height of a voxel.
+    package let cellHeight: F32
+
+    /// Where each column's spans are, `x + z · width`.
+    package var cells: CompactCell[>..]
+
+    /// Every walkable span in the field, grouped by column, each column's
+    /// bottom up.
+    package var spans: CompactSpan[>..]
+
+    /// One area id per span, beside `spans`.
+    package var areas: U8[>..]
+
+    /// How many regions the partition produced, counting the unassigned
+    /// zero; 0 until a region builder (#47) has run.
+    package var regionCount: Int = 0
+
+    /// How far every span is from the edge of the walkable surface, in
+    /// half-voxels and blurred, once `buildDistanceField` has run; empty
+    /// before.
+    package var distances: U16[>..] = []
+
+    /// The largest border distance before the blur: an upper bound on
+    /// `distances`, which is what the flood wants, a water level to start
+    /// above.
+    package var maximumDistance: U16 = 0
+
+    private init(width: Int, depth: Int, bounds: BoundingBox, cellSize: F32, cellHeight: F32, spanCount: Int) {
+        self.width = width
+        self.depth = depth
+        self.bounds = bounds
+        self.cellSize = cellSize
+        self.cellHeight = cellHeight
+        self.cells = CompactCell[>..](repeating: CompactCell(), count: width * depth)
+        self.spans = []
+        self.spans.reserveCapacity(spanCount)
+        self.areas = []
+        self.areas.reserveCapacity(spanCount)
+    }
+
+    /// The index of a span's neighbour in a direction, or -1; `x` and `z`
+    /// are the span's column.
+    package fn neighbour(index: Int, x: Int, z: Int, direction: Int) -> Int {
+        let connection = spans[index].connection(direction)
+        if connection == CompactSpan.notConnected {
+            return -1
+        }
+
+        return (cells[x + CompactHeightfield.offsetX[direction] + (z + CompactHeightfield.offsetZ[direction]) * width].index as Int) + connection
+    }
+
+    /// The walkable surface of a solid heightfield, already filtered: one
+    /// span per span whose area is not `NavArea.null`, columns in
+    /// `x + z · width` order, its `y` the solid span's `max` and its
+    /// `height` the gap to the next span up (or to `Heightfield.maxHeight`),
+    /// saturating at 255.
+    ///
+    /// Then each span is connected, in each direction, to the **first**
+    /// span of the neighbouring column where the agent fits in the overlap
+    /// of the two gaps (`walkableHeight` voxels or more) and the step
+    /// between them is at most `walkableClimb`. Six bits is Recast's budget
+    /// and it is generous: it is the number of surfaces in one column, not
+    /// in the level. A neighbour 63 or more spans up its column is not
+    /// connected, rather than wrapping into another's offset.
+    ///
+    /// Ported from `CompactHeightfield.cs:164` and `:465`.
+    ///
+    /// ```sable
+    /// let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(2, 10, 1)), cellSize: 1, cellHeight: 0.1)
+    /// field.addSpan(x: 0, z: 0, min: 0, max: 5, area: 1, mergeThreshold: 0)
+    /// field.addSpan(x: 1, z: 0, min: 0, max: 7, area: 1, mergeThreshold: 0)
+    /// let compact = CompactHeightfield.build(field, walkableHeight: 10, walkableClimb: 2)
+    /// assert(compact.spans[0].connection(2) == 0 && compact.spans[1].connection(0) == 0 && compact.spans[0].height == 255)
+    /// ```
+    package static fn build(_ field: Heightfield, walkableHeight: Int, walkableClimb: Int) -> CompactHeightfield {
+        var count = 0
+        for z in 0..<field.depth {
+            for x in 0..<field.width {
+                var index = field.first(x: x, z: z)
+                while index >= 0 {
+                    let span = field.span(index)
+                    if span.area != NavArea.null {
+                        count += 1
+                    }
+
+                    index = span.next as Int
+                }
+            }
+        }
+
+        let compact = CompactHeightfield(width: field.width, depth: field.depth, bounds: field.bounds, cellSize: field.cellSize, cellHeight: field.cellHeight, spanCount: count)
+        for z in 0..<field.depth {
+            for x in 0..<field.width {
+                let column = x + z * field.width
+                compact.cells[column].index = compact.spans.count as I32
+                var index = field.first(x: x, z: z)
+                while index >= 0 {
+                    let span = field.span(index)
+                    index = span.next as Int
+                    if span.area == NavArea.null {
+                        continue
+                    }
+
+                    let top = span.next >= 0 ? field.span(span.next as Int).min as Int : Heightfield.maxHeight
+                    compact.spans.append(CompactSpan(y: span.max, drop: span.drop, height: (top - (span.max as Int)).clamped(to: 0...255) as U8))
+                    compact.areas.append(span.area)
+                    compact.cells[column].count += 1
+                }
+            }
+        }
+
+        compact.connect(walkableHeight: walkableHeight, walkableClimb: walkableClimb)
+        return compact
+    }
+
+    /// Shrinks the walkable surface by the agent's radius, in voxels:
+    /// every span less than `2 · radius` half-voxels from the border is made
+    /// `NavArea.null`; a radius of 0 or less does nothing.
+    ///
+    /// This is why an agent can be treated as a point for the rest of its
+    /// life. Every polygon the bake produces is at least a radius away from
+    /// anything solid, so a path that stays on the mesh is a path a body of
+    /// that width fits along. The distance is a two-pass chamfer with
+    /// weights 2 and 3 for orthogonal and diagonal steps, an integer
+    /// approximation of Euclidean distance, which is why the threshold is
+    /// twice the radius.
+    ///
+    /// Ported from `CompactHeightfield.cs:235`.
+    ///
+    /// ```sable
+    /// let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(5, 10, 1)), cellSize: 1, cellHeight: 0.1)
+    /// for x in 0..<5 {
+    ///     field.addSpan(x: x, z: 0, min: 0, max: 5, area: 1, mergeThreshold: 0)
+    /// }
+    /// let compact = CompactHeightfield.build(field, walkableHeight: 10, walkableClimb: 2)
+    /// compact.erodeWalkableArea(radius: 1)
+    /// assert(compact.areas.toArray() == [0, 0, 0, 0, 0])
+    /// ```
+    package fn erodeWalkableArea(radius: Int) {
+        if radius <= 0 {
+            return
+        }
+
+        let distance = borderDistance()
+        let threshold = radius * 2
+        for index in 0..<spans.count {
+            if (distance[index] as Int) < threshold {
+                areas[index] = NavArea.null
+            }
+        }
+    }
+
+    /// Stamps a volume's area onto the walkable surface inside it.
+    ///
+    /// The columns looked at run from `floor((volume.bounds.minimum.x -
+    /// bounds.minimum.x) / cellSize)` to the `ceil` of the same of the
+    /// maximum, clamped into the field, and likewise in Z. A span that is
+    /// not `NavArea.null` takes the volume's area when the point at its
+    /// column's centre, at the top of voxel `y` (not its `surface`), is
+    /// inside the volume. The column's centre rather than its corner, so a
+    /// volume drawn along a cell boundary does not depend on which side of
+    /// it the arithmetic lands.
+    ///
+    /// Ported from `CompactHeightfield.cs:257`.
+    ///
+    /// ```sable
+    /// let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(4, 10, 1)), cellSize: 1, cellHeight: 0.1)
+    /// for x in 0..<4 {
+    ///     field.addSpan(x: x, z: 0, min: 0, max: 5, area: 1, mergeThreshold: 0)
+    /// }
+    /// let compact = CompactHeightfield.build(field, walkableHeight: 10, walkableClimb: 2)
+    /// compact.markArea(NavAreaVolume.box(BoundingBox(Vector3(0, 0, 0), Vector3(2, 1, 1)), area: 9))
+    /// assert(compact.areas.toArray() == [9, 9, 1, 1])
+    /// ```
+    package fn markArea(_ volume: NavAreaVolume) {
+        let minimumX = Heightfield.truncate(((volume.bounds.minimum.x - bounds.minimum.x) / cellSize).floor()).max(0)
+        let maximumX = Heightfield.truncate(((volume.bounds.maximum.x - bounds.minimum.x) / cellSize).ceiling()).min(width - 1)
+        let minimumZ = Heightfield.truncate(((volume.bounds.minimum.z - bounds.minimum.z) / cellSize).floor()).max(0)
+        let maximumZ = Heightfield.truncate(((volume.bounds.maximum.z - bounds.minimum.z) / cellSize).ceiling()).min(depth - 1)
+        var z = minimumZ
+        while z <= maximumZ {
+            var x = minimumX
+            while x <= maximumX {
+                let cell = cells[x + z * width]
+                for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
+                    if areas[index] == NavArea.null {
+                        continue
+                    }
+
+                    let point = Vector3(bounds.minimum.x + (F32(x) + 0.5) * cellSize, bounds.minimum.y + F32(spans[index].y) * cellHeight, bounds.minimum.z + (F32(z) + 0.5) * cellSize)
+                    if volume.contains(point) {
+                        areas[index] = volume.area
+                    }
+                }
+
+                x += 1
+            }
+
+            z += 1
+        }
+    }
+
+    /// Works out how far every span is from the edge of the walkable
+    /// surface: `maximumDistance` the largest border distance, and
+    /// `distances` the border distances blurred.
+    ///
+    /// The same chamfer transform erosion uses, kept rather than
+    /// thresholded away, and then blurred. Watershed partitioning reads it
+    /// as a terrain: the ridges down the middle of a corridor are where
+    /// regions are seeded, and the water runs downhill from there to the
+    /// walls. That is the whole reason the regions come out round instead
+    /// of striped.
+    ///
+    /// **The blur is not cosmetic.** An unsmoothed chamfer field has
+    /// one-voxel local maxima scattered along every corridor, and each of
+    /// them seeds a region of its own. A three-by-three box blur over the
+    /// connections removes the noise while leaving the ridges, which is
+    /// Recast's answer too: a span at 1 or less is kept as it is (the
+    /// boundary is not noise); otherwise it is `(d + Σ neighbours +
+    /// Σ diagonals + 5) / 9`, each diagonal reached through its direction
+    /// then the next, a missing neighbour counting `2d` and a missing
+    /// diagonal `d`, so the blur never pulls a value towards a place there
+    /// is no surface.
+    ///
+    /// Ported from `CompactHeightfield.cs:306` and `:602`.
+    ///
+    /// ```sable
+    /// let field = Heightfield(bounds: BoundingBox(Vector3.zero, Vector3(5, 10, 5)), cellSize: 1, cellHeight: 0.1)
+    /// for z in 0..<5 {
+    ///     for x in 0..<5 {
+    ///         field.addSpan(x: x, z: z, min: 0, max: 5, area: 1, mergeThreshold: 0)
+    ///     }
+    /// }
+    /// let compact = CompactHeightfield.build(field, walkableHeight: 10, walkableClimb: 2)
+    /// compact.buildDistanceField()
+    /// assert(compact.maximumDistance == 4 && compact.distances[12] == 2 && compact.distances[6] == 1 && compact.distances[0] == 0)
+    /// ```
+    package fn buildDistanceField() {
+        let distance = borderDistance()
+        var maximum: U16 = 0
+        for value in distance {
+            if value > maximum {
+                maximum = value
+            }
+        }
+
+        maximumDistance = maximum
+        distances = blur(distance)
+    }
+
+    // Each span's neighbour in each direction: the first span of the
+    // neighbouring column the agent fits across to (CompactHeightfield.cs:465).
+    private fn connect(walkableHeight: Int, walkableClimb: Int) {
+        for z in 0..<depth {
+            for x in 0..<width {
+                let cell = cells[x + z * width]
+                for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
+                    let y = spans[index].y as Int
+                    let height = spans[index].height as Int
+                    for direction in 0..<4 {
+                        spans[index].setConnection(direction, CompactSpan.notConnected)
+                        let neighbourX = x + CompactHeightfield.offsetX[direction]
+                        let neighbourZ = z + CompactHeightfield.offsetZ[direction]
+                        if neighbourX < 0 || neighbourZ < 0 || neighbourX >= width || neighbourZ >= depth {
+                            continue
+                        }
+
+                        let neighbourCell = cells[neighbourX + neighbourZ * width]
+                        for other in (neighbourCell.index as Int)..<((neighbourCell.index + neighbourCell.count) as Int) {
+                            let neighbourY = spans[other].y as Int
+                            let bottom = y.max(neighbourY)
+                            let top = (y + height).min(neighbourY + (spans[other].height as Int))
+                            if top - bottom < walkableHeight || (neighbourY - y).abs() > walkableClimb {
+                                continue
+                            }
+
+                            let offset = other - (neighbourCell.index as Int)
+                            if offset >= 0 && offset < CompactSpan.notConnected {
+                                spans[index].setConnection(direction, offset)
+                            }
+
+                            break
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // The chamfer distance from every span to the border, in half-voxels: 0
+    // for a null span and for one with fewer than four walkable connected
+    // neighbours, then a forward and a backward sweep (CompactHeightfield.cs:515).
+    private fn borderDistance() -> U16[>..] {
+        var distance = U16[>..](repeating: 0xffff, count: spans.count)
+        for z in 0..<depth {
+            for x in 0..<width {
+                let cell = cells[x + z * width]
+                for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
+                    if areas[index] == NavArea.null {
+                        distance[index] = 0
+                        continue
+                    }
+
+                    var walkable = 0
+                    for direction in 0..<4 {
+                        let neighbour = neighbour(index: index, x: x, z: z, direction: direction)
+                        if neighbour >= 0 && areas[neighbour] != NavArea.null {
+                            walkable += 1
+                        }
+                    }
+
+                    if walkable != 4 {
+                        distance[index] = 0
+                    }
+                }
+            }
+        }
+
+        sweep(&distance, forward: true)
+        sweep(&distance, forward: false)
+        return distance
+    }
+
+    // One pass of the chamfer transform: forward over the columns relaxing
+    // against -X then its diagonal through -Z, and -Z then its diagonal
+    // through +X; backward against +X then +Z, and +Z then -X. Each pass
+    // relaxes against the two directions it has already visited, plus the
+    // diagonal reached through each, which is what makes two passes enough
+    // (CompactHeightfield.cs:554).
+    private fn sweep(_ distance: inout U16[>..], forward: Bool) {
+        let first = forward ? 0 : 2
+        let firstDiagonal = forward ? 3 : 1
+        let second = forward ? 3 : 1
+        let secondDiagonal = forward ? 2 : 0
+        let columns = width * depth
+        for step in 0..<columns {
+            let column = forward ? step : columns - 1 - step
+            let x = column % width
+            let z = column / width
+            let cell = cells[column]
+            for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
+                relax(&distance, index: index, x: x, z: z, direction: first, diagonal: firstDiagonal)
+                relax(&distance, index: index, x: x, z: z, direction: second, diagonal: secondDiagonal)
+            }
+        }
+    }
+
+    // Widened to Int before adding, as C# promotes: 0xffff + 2 would trap
+    // in U16.
+    private fn relax(_ distance: inout U16[>..], index: Int, x: Int, z: Int, direction: Int, diagonal: Int) {
+        let neighbour = neighbour(index: index, x: x, z: z, direction: direction)
+        if neighbour < 0 {
+            return
+        }
+
+        if (distance[neighbour] as Int) + 2 < (distance[index] as Int) {
+            distance[index] = ((distance[neighbour] as Int) + 2) as U16
+        }
+
+        let corner = self.neighbour(index: neighbour, x: x + CompactHeightfield.offsetX[direction], z: z + CompactHeightfield.offsetZ[direction], direction: diagonal)
+        if corner >= 0 && (distance[corner] as Int) + 3 < (distance[index] as Int) {
+            distance[index] = ((distance[corner] as Int) + 3) as U16
+        }
+    }
+
+    // The three-by-three box blur over the connections (CompactHeightfield.cs:602).
+    private fn blur(_ distance: U16[>..]) -> U16[>..] {
+        var blurred = U16[>..](repeating: 0, count: distance.count)
+        for z in 0..<depth {
+            for x in 0..<width {
+                let cell = cells[x + z * width]
+                for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
+                    let centre = distance[index] as Int
+                    if centre <= 1 {
+                        blurred[index] = distance[index]
+                        continue
+                    }
+
+                    var total = centre
+                    for direction in 0..<4 {
+                        let neighbour = neighbour(index: index, x: x, z: z, direction: direction)
+                        if neighbour < 0 {
+                            total += centre * 2
+                            continue
+                        }
+
+                        total += distance[neighbour] as Int
+                        let diagonal = self.neighbour(index: neighbour, x: x + CompactHeightfield.offsetX[direction], z: z + CompactHeightfield.offsetZ[direction], direction: (direction + 1) & 3)
+                        total += diagonal >= 0 ? distance[diagonal] as Int : centre
+                    }
+
+                    blurred[index] = ((total + 5) / 9) as U16
+                }
+            }
+        }
+
+        return blurred
+    }
+}
