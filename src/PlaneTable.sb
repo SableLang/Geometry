@@ -1,0 +1,208 @@
+module Geometry
+
+import Sable.Math.Geometry
+
+/// Every plane a boolean's faces lie in, each stored as the three points
+/// that defined it, never as a normal and an offset.
+///
+/// Two identities per plane. An *oriented* plane is which way a face looks,
+/// and is the index `add` gives; a *geometric* plane, `geometry(of:)`, is
+/// where the surface is, shared by the two oriented planes of one surface
+/// facing opposite ways. A face's front is a statement about the first, a
+/// vertex's membership (`BooleanVertex.planes`) about the second.
+///
+/// Planes are told apart exactly: two are the same surface when each of
+/// three points is coplanar with the other's three by `orient3D`. The float
+/// normal only buckets the candidates — rounded on a grid of 1/64 per axis
+/// — so the comparison is not quadratic. **Only the one bucket is
+/// searched**, as in Vixen: two exactly coplanar planes whose float normals
+/// round into neighbouring buckets are recorded as two surfaces, and lose
+/// the exact "on it" record between them. Classification still falls back
+/// to `orient3D`, exact for an original vertex; a vertex a split made on
+/// one of the two is then classified against the other in floating point.
+///
+/// Ported from Vixen's `PlaneTable` (`MeshBoolean.cs:730`).
+///
+/// ```sable
+/// let table = PlaneTable()
+/// let floor = table.add(Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, -1))
+/// let again = table.add(Vector3(5, 0, 5), Vector3(6, 0, 5), Vector3(5, 0, 4))
+/// let ceiling = table.opposite(floor)
+/// assert(again == floor && ceiling != floor)
+/// assert(table.geometry(of: ceiling) == table.geometry(of: floor))
+/// assert(table.side(floor, BooleanVertex(position: Vector3(3, 2, 1), planes: [])) == 1)
+/// ```
+package final class PlaneTable {
+    private var a: Vector3[>..] = []
+    private var b: Vector3[>..] = []
+    private var c: Vector3[>..] = []
+    private var exactA: Vector3D[>..] = []
+    private var exactB: Vector3D[>..] = []
+    private var exactC: Vector3D[>..] = []
+    private var normals: Vector3[>..] = []
+    private var offsets: F32[>..] = []
+    private var geometries: Int[>..] = []
+    private var opposites: Int[>..] = []
+    private var buckets: [I64: Int[>..]] = [:]
+
+    package init() { }
+
+    /// How many oriented planes there are.
+    package var count: Int => normals.count
+
+    /// The plane through three points not in a line, whose front is the way
+    /// `(second − first) × (third − first)` points: the one already recorded
+    /// if it is the same surface facing the same way, or a new one, which
+    /// shares its geometric plane with the same surface facing the other way
+    /// if that is recorded.
+    ///
+    /// Three points in a line are a caller's bug (Vixen gave −1, which no
+    /// caller could reach): every caller has checked for them.
+    package fn add(_ first: Vector3, _ second: Vector3, _ third: Vector3) -> Int {
+        let cross = (second - first).cross(third - first)
+        assert(!cross.isZero, "PlaneTable.add: three points in a line")
+        let normal = PlaneTable.direction(cross)
+        let key = PlaneTable.bucket(normal)
+        if let candidates = buckets[key] {
+            for plane in candidates {
+                if same(plane, first, second, third) && normals[plane].dot(normal) > 0 {
+                    return plane
+                }
+            }
+        }
+
+        let made = normals.count
+        a.append(first)
+        b.append(second)
+        c.append(third)
+        exactA.append(Vector3D(first))
+        exactB.append(Vector3D(second))
+        exactC.append(Vector3D(third))
+        normals.append(normal)
+        offsets.append(-normal.dot(first))
+        opposites.append(-1)
+
+        // The geometric identity is shared with whatever plane is already on
+        // this surface facing the other way, and minted otherwise.
+        var shared = -1
+        if let others = buckets[PlaneTable.bucket(-normal)] {
+            for plane in others {
+                if same(plane, first, second, third) {
+                    shared = geometries[plane]
+                    opposites[plane] = made
+                    opposites[made] = plane
+                    break
+                }
+            }
+        }
+
+        geometries.append(shared >= 0 ? shared : made)
+        buckets[key, default: []].append(made)
+        return made
+    }
+
+    /// The same surface, facing the other way: recorded the first time it is
+    /// asked for.
+    package fn opposite(_ plane: Int) -> Int {
+        if opposites[plane] >= 0 {
+            return opposites[plane]
+        }
+
+        let made = add(a[plane], c[plane], b[plane])
+        opposites[plane] = made
+        opposites[made] = plane
+        return made
+    }
+
+    /// The geometric plane an oriented one is on, whichever way it faces.
+    package fn geometry(of plane: Int) -> Int => geometries[plane]
+
+    /// The plane's unit normal, in floating point: for bucketing and for
+    /// telling which way two planes on one surface face, never for a side.
+    package fn normal(of plane: Int) -> Vector3 => normals[plane]
+
+    /// Whether two oriented planes are the same, or on the same surface
+    /// facing the same way.
+    package fn agree(_ left: Int, _ right: Int) -> Bool {
+        return left == right || (geometries[left] == geometries[right] && normals[left].dot(normals[right]) > 0)
+    }
+
+    /// Which side of a plane a vertex is on: 1 in front, −1 behind, 0 on it.
+    /// The vertex's record first, so a vertex made on this surface answers 0
+    /// with no arithmetic; otherwise `orient3D` over the plane's own three
+    /// points, exactly, its sign turned round because `orient3D` is positive
+    /// on the side the normal points away from.
+    package fn side(_ plane: Int, _ vertex: BooleanVertex) -> Int {
+        if vertex.lies(on: geometries[plane]) {
+            return 0
+        }
+
+        let orientation = orient3D(exactA[plane], exactB[plane], exactC[plane], Vector3D(vertex.position))
+        return orientation > 0 ? -1 : orientation < 0 ? 1 : 0
+    }
+
+    /// The vertex where the segment between two crosses a plane: its position
+    /// from the float offsets, a fraction along clamped to [0, 1] (a half for
+    /// a segment along the plane), and its record the plane's geometry and
+    /// every plane both ends lie on — a plane is flat, so every point of a
+    /// segment on it is on it.
+    package fn between(_ plane: Int, _ from: BooleanVertex, _ to: BooleanVertex) -> BooleanVertex {
+        let normal = normals[plane]
+        let offset = offsets[plane]
+        let above = normal.dot(from.position) + offset
+        let below = normal.dot(to.position) + offset
+        let span = above - below
+        var at: F32 = 0.5
+        if span.abs() > 1e-20 {
+            let fraction = above / span
+            at = fraction < 0 ? 0 : fraction > 1 ? 1 : fraction
+        }
+
+        let geometry = geometries[plane]
+        var shared: Int[>..] = [geometry]
+        for carried in from.planes {
+            if carried != geometry && to.lies(on: carried) {
+                shared.append(carried)
+            }
+        }
+
+        return BooleanVertex(position: from.position.lerp(to: to.position, by: at), planes: shared)
+    }
+
+    // Whether a recorded plane is the same surface as three points, exactly.
+    private fn same(_ plane: Int, _ first: Vector3, _ second: Vector3, _ third: Vector3) -> Bool {
+        let p = exactA[plane]
+        let q = exactB[plane]
+        let r = exactC[plane]
+        return orient3D(p, q, r, Vector3D(first)) == 0 && orient3D(p, q, r, Vector3D(second)) == 0 && orient3D(p, q, r, Vector3D(third)) == 0
+    }
+
+    // The unit vector along `vector`, as `normalized()` gives it, except
+    // where its squared length overflows or underflows F32 (a face of a
+    // mesh some 1e10 across, or a sliver): there it is scaled by its
+    // largest component first, where `normalized()` would give zero and
+    // every plane would fall in one bucket facing no way (#20; Vixen's
+    // Vector3.Normalize overflows the same way, read but not run).
+    package static fn direction(_ vector: Vector3) -> Vector3 {
+        let squared = vector.lengthSquared
+        if squared.isFinite && squared >= 1e-30 {
+            return vector.normalized()
+        }
+
+        let largest = vector.x.abs().max(vector.y.abs()).max(vector.z.abs())
+        if largest == 0 || !largest.isFinite {
+            return Vector3.zero
+        }
+
+        return (vector / largest).normalized()
+    }
+
+    // A coarse key for a direction: each component rounded on a grid of
+    // 1/64, half to even as .NET's MathF.Round.
+    package static fn bucket(_ normal: Vector3) -> I64 {
+        let x = I64((normal.x * 64).rounded(.ToNearestOrEven))
+        let y = I64((normal.y * 64).rounded(.ToNearestOrEven))
+        let z = I64((normal.z * 64).rounded(.ToNearestOrEven))
+        return (x + 128) * 1_000_000 + (y + 128) * 1_000 + z + 128
+    }
+}

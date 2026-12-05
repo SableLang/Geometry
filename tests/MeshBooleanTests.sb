@@ -1,0 +1,675 @@
+module MeshBooleanTests
+
+// MeshBoolean (#20): Vixen's twenty MeshBooleanTests.cs and the boolean one
+// of MeshGroupSourceTests.cs, each named after its C# original; the four
+// properties of MeshBooleanPropertyTests.cs; then what the port adds: the
+// findings the issue asks about (the annular cap, a non-unit normal, the
+// bucket boundary), untrusted input, the deep tree, and the comparison with
+// what the C# boolean made of the same inputs (tests/data/boolean,
+// tools/oracle/Boolean.cs).
+//
+// Vixen's `Assert.Equal(expected, actual, precision)` rounds both to that
+// many places; here it is a tolerance of half a unit in the last place.
+
+import Geometry
+import Geometry.Testing
+import Sable.Collections
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn box(_ size: Vector3, _ at: Vector3 = Vector3.zero) -> EditMesh => TestShapes.box(size: size, at: at)
+
+fn expectVolume(_ mesh: EditMesh?, _ expected: F32, places: Int, file: String = #file, line: Int = #line) {
+    guard let made = mesh else {
+        recordFailure("there is no mesh, expected a volume of \(expected)", file: file, line: line)
+        return
+    }
+
+    let tolerance: F32 = places == 3 ? 0.5e-3 : 0.5e-2
+    let volume = Invariants.volume(made)
+    expect((volume - expected).abs() <= tolerance, "volume \(volume), expected \(expected)", file: file, line: line)
+}
+
+// Vixen's AssertSolid (MeshBooleanTests.cs:29): there is a mesh, and it is
+// closed, consistent, has no face of no area and is not inside out.
+fn expectSolid(_ mesh: EditMesh?, _ what: String, file: String = #file, line: Int = #line) {
+    guard let made = mesh else {
+        recordFailure("\(what): there is no mesh", file: file, line: line)
+        return
+    }
+
+    let report = made.validate()
+    expect(report.isClosed && report.isConsistent && report.degenerate.isEmpty, "\(what): \(report.describe() ?? "solid")", file: file, line: line)
+    expect(Invariants.volume(made) > 0, "\(what) is inside out", file: file, line: line)
+    Invariants.expectSound(made, file: file, line: line)
+}
+
+// ---- Vixen's ----------------------------------------------------------------
+
+@test
+fn twoBoxesSideBySideUnionIntoOneSolidOfBothTheirVolumes() {
+    let made = MeshBoolean.apply(box(Vector3(2, 2, 2), Vector3(-3, 0, 0)), box(Vector3(2, 2, 2), Vector3(3, 0, 0)), BooleanOperation.Union)
+    expectSolid(made, "union")
+    expectVolume(made, 16, places: 3)
+}
+
+@test
+fn twoOverlappingBoxesUnionIntoTheirUnionAndNotTheirSum() {
+    let made = MeshBoolean.apply(box(Vector3(4, 4, 4)), box(Vector3(4, 4, 4), Vector3(2, 0, 0)), BooleanOperation.Union)
+    expectSolid(made, "union")
+
+    // Two four-metre cubes two metres apart: six by four by four.
+    expectVolume(made, 6 * 4 * 4, places: 2)
+}
+
+@test
+fn subtractingAColumnFromASlabLeavesAHoleThroughIt() {
+    let made = MeshBoolean.apply(box(Vector3(6, 1, 6)), box(Vector3(2, 5, 2), Vector3(0, -2, 0)), BooleanOperation.Difference)
+    expectSolid(made, "difference")
+    expectVolume(made, 6 * 1 * 6 - 2 * 1 * 2, places: 2)
+
+    // The reveal is the cutter's faces, in groups of their own.
+    var groups = Set<Int>()
+    for face in made!.faces {
+        _ = groups.insert(face.group)
+    }
+
+    expect(groups.count > 6, "the cut brought its own groups")
+}
+
+@test
+fn intersectingTwoBoxesGivesTheLensTheyShare() {
+    let made = MeshBoolean.apply(box(Vector3(4, 4, 4)), box(Vector3(4, 4, 4), Vector3(3, 0, 0)), BooleanOperation.Intersection)
+    expectSolid(made, "intersection")
+    expectVolume(made, 1 * 4 * 4, places: 2)
+}
+
+@test
+fn twoBoxesThatDoNotTouchIntersectToNothingRatherThanToAnEmptyMesh() {
+    let made = MeshBoolean.apply(box(Vector3(2, 2, 2), Vector3(-10, 0, 0)), box(Vector3(2, 2, 2), Vector3(10, 0, 0)), BooleanOperation.Intersection)
+    expect(made == none)
+}
+
+@test
+fn subtractingASolidFromItselfLeavesNothing() {
+    expect(MeshBoolean.apply(box(Vector3(3, 3, 3)), box(Vector3(3, 3, 3)), BooleanOperation.Difference) == none)
+}
+
+@test
+fn identicalOperandsUnionAndIntersectToThemselves() {
+    // Every classification is exactly zero: six coplanar pairs, decided by
+    // which way they face.
+    let united = MeshBoolean.apply(box(Vector3(3, 3, 3)), box(Vector3(3, 3, 3)), BooleanOperation.Union)
+    let shared = MeshBoolean.apply(box(Vector3(3, 3, 3)), box(Vector3(3, 3, 3)), BooleanOperation.Intersection)
+    expectSolid(united, "union of identical operands")
+    expectSolid(shared, "intersection of identical operands")
+    expectVolume(united, 27, places: 3)
+    expectVolume(shared, 27, places: 3)
+}
+
+@test
+fn twoBoxesMeetingExactlyFaceToFaceUnionWithoutASeam() {
+    // A wall standing flush on a floor.
+    let made = MeshBoolean.apply(box(Vector3(6, 1, 6)), box(Vector3(6, 3, 0.5), Vector3(0, 1, 0)), BooleanOperation.Union)
+    expectSolid(made, "flush union")
+    expectVolume(made, 6 * 1 * 6 + 6 * 3 * 0.5, places: 2)
+}
+
+@test
+fn anOperandEntirelyInsideAnotherDisappearsFromAUnionAndIsTheIntersection() {
+    let outer = box(Vector3(6, 6, 6))
+    let inner = box(Vector3(2, 2, 2), Vector3(0, 2, 0))
+    let united = MeshBoolean.apply(outer, inner, BooleanOperation.Union)
+    let shared = MeshBoolean.apply(outer, inner, BooleanOperation.Intersection)
+    expectSolid(united, "union with a contained operand")
+    expectSolid(shared, "intersection with a contained operand")
+    expectVolume(united, 216, places: 2)
+    expectVolume(shared, 8, places: 2)
+}
+
+@test
+fn subtractingAContainingSolidLeavesNothingAndTheOtherWayLeavesACavity() {
+    let outer = box(Vector3(6, 6, 6))
+    let inner = box(Vector3(2, 2, 2), Vector3(0, 2, 0))
+    expect(MeshBoolean.apply(inner, outer, BooleanOperation.Difference) == none)
+
+    // Closed and consistent, with two shells, the inner one facing in.
+    let hollow = require(MeshBoolean.apply(outer, inner, BooleanOperation.Difference))
+    let report = hollow.validate()
+    expect(report.isClosed, report.describe() ?? "closed")
+    expect(report.isConsistent, report.describe() ?? "consistent")
+    expectVolume(hollow, 216 - 8, places: 2)
+}
+
+@test
+fn aBooleanOverATransformPutsTheSecondOperandWhereTheTransformSays() {
+    let moved = MeshBoolean.apply(box(Vector3(6, 1, 6)), box(Vector3(2, 5, 2)), BooleanOperation.Difference, transform: Matrix4x4(translation: Vector3(0, -2, 0)))
+    expectSolid(moved, "difference through a transform")
+    expectVolume(moved, 6 * 1 * 6 - 2 * 1 * 2, places: 2)
+}
+
+@test
+fn aPlaneCutHalvesABoxAndCapsTheOpening() {
+    let made = MeshBoolean.planeCut(box(Vector3(4, 4, 4)), plane: Plane(Vector3.unitY, -2))
+    expectSolid(made, "plane cut")
+    expectVolume(made, 4 * 2 * 4, places: 2)
+
+    // The lower half, which a volume cannot tell from the upper.
+    let bounds = made!.bounds
+    expect(bounds.minimum.y.abs() < 0.5e-3 && (bounds.maximum.y - 2).abs() < 0.5e-3)
+
+    // The cap is one face, in its own group.
+    expect(made!.faces.count(where: { $0.group == MeshBoolean.capGroup }) == 1)
+}
+
+@test
+fn aPlaneCutCanKeepTheOtherHalfInstead() {
+    let lower = MeshBoolean.planeCut(box(Vector3(4, 4, 4)), plane: Plane(Vector3.unitY, -2))
+    let upper = MeshBoolean.planeCut(box(Vector3(4, 4, 4)), plane: Plane(Vector3.unitY, -2), keepFront: true)
+    expectSolid(lower, "lower half")
+    expectSolid(upper, "upper half")
+
+    // Together the box: a cap wound the wrong way, or a half from the wrong
+    // side, would not add up.
+    expect((Invariants.volume(lower!) + Invariants.volume(upper!) - 64).abs() <= 0.5e-2)
+    expect((lower!.bounds.maximum.y - 2).abs() < 0.5e-3)
+    expect((upper!.bounds.minimum.y - 2).abs() < 0.5e-3)
+}
+
+@test
+fn anUncappedCutIsASurfaceRatherThanASolid() {
+    let made = require(MeshBoolean.planeCut(box(Vector3(4, 4, 4)), plane: Plane(Vector3.unitY, -2), cap: false))
+    expect(!made.validate().isClosed, "an uncapped cut has an opening")
+}
+
+@test
+fn aCutThatMissesLeavesTheSolidAlone() {
+    let made = MeshBoolean.planeCut(box(Vector3(4, 4, 4)), plane: Plane(Vector3.unitY, -100))
+    expectSolid(made, "a cut above everything")
+    expectVolume(made, 64, places: 2)
+}
+
+@test
+fn aCutExactlyAlongAFaceKeepsTheWholeSolid() {
+    // Every classification is zero on the floor; keeping the front keeps
+    // all of it, the floor too.
+    let made = MeshBoolean.planeCut(box(Vector3(4, 4, 4)), plane: Plane(Vector3.unitY, 0), keepFront: true)
+    expectSolid(made, "a cut along the floor")
+    expectVolume(made, 64, places: 2)
+
+    // And the other half is nothing, not a floor with no volume.
+    expect(MeshBoolean.planeCut(box(Vector3(4, 4, 4)), plane: Plane(Vector3.unitY, 0)) == none)
+}
+
+@test
+fn aTrimTakesTheMaterialAwayAndLeavesTheOpeningBare() {
+    let wall = box(Vector3(6, 4, 0.5))
+    let cutter = box(Vector3(2, 2, 4), Vector3(0, 0, 0))
+    let trimmed = require(MeshBoolean.trim(wall, cutter: cutter))
+    let subtracted = require(MeshBoolean.apply(wall, cutter, BooleanOperation.Difference))
+    expect(subtracted.faceCount > trimmed.faceCount, "a subtract lines the hole and a trim does not")
+    expect(!trimmed.validate().isClosed, "a trim leaves the opening bare")
+    expect(subtracted.validate().isClosed, "a subtract does not")
+}
+
+@test
+fn faceGroupsAndSmoothingGroupsSurviveABoolean() {
+    let cylinder = MeshShapes.create(ShapeParameters(kind: ShapeKind.Cylinder, size: Vector3(4, 6, 4), sides: 24))
+
+    // Vixen runs MeshSurfaces.AutoSmooth here (#19, not yet ported), which
+    // at its default angle puts the 24 walls, 15° apart, in one smoothing
+    // group and leaves each cap alone: set that by hand.
+    for face in 0..<cylinder.faceCount {
+        if cylinder.faces[face].group == MeshShapes.groupSide {
+            cylinder.setSmoothing(face, 1)
+        }
+    }
+
+    let made = require(MeshBoolean.apply(cylinder, box(Vector3(2, 2, 10), Vector3(0, 2, 0)), BooleanOperation.Difference))
+    expect(made.faces.contains(where: { $0.smoothing != 0 }), "the smoothing survived")
+    expect(made.faces.contains(where: { $0.group == MeshShapes.groupSide }), "the groups survived")
+}
+
+@test
+fn aBooleanWithAnEmptyOperandIsTheOtherOne() {
+    let solid = box(Vector3(2, 2, 2))
+    let nothing = EditMesh()
+    expectVolume(MeshBoolean.apply(solid, nothing, BooleanOperation.Union), 8, places: 3)
+    expectVolume(MeshBoolean.apply(solid, nothing, BooleanOperation.Difference), 8, places: 3)
+    expect(MeshBoolean.apply(solid, nothing, BooleanOperation.Intersection) == none)
+    expectVolume(MeshBoolean.apply(nothing, solid, BooleanOperation.Union), 8, places: 3)
+}
+
+@test
+fn booleansChainWithoutTheResultDegrading() {
+    // Every cut after the first classifies vertices an earlier one made.
+    // Spaced so the holes do not touch: two voids meeting along an edge is
+    // a non-manifold result, and a correct one.
+    var mesh = box(Vector3(8, 4, 8))
+    for step in 0..<6 {
+        let hole = box(Vector3(0.6, 6, 0.6), Vector3(-2.5 + F32(step), 0, -2.5 + F32(step)))
+        mesh = require(MeshBoolean.apply(mesh, hole, BooleanOperation.Difference))
+        expectSolid(mesh, "cut \(step)")
+    }
+
+    expectVolume(mesh, 8 * 4 * 8 - 6 * 0.6 * 4 * 0.6, places: 2)
+}
+
+// MeshGroupSourceTests.cs:110.
+@test
+fn aBooleanCarriesTheWiderOfItsOperandsReadings() {
+    let shapes = require(MeshBoolean.apply(MeshShapes.create(ShapeKind.Box), MeshShapes.create(ShapeKind.Box), BooleanOperation.Union, transform: Matrix4x4(translation: Vector3(0.6, 0.4, 0.3))))
+    expect(shapes.groupSource == MeshGroupSource.Assigned)
+}
+
+// ---- Vixen's properties (MeshBooleanPropertyTests.cs) -----------------------
+
+// Vixen's tolerance for every volume of the properties.
+let tolerance: F32 = 1e-3
+
+fn noHole(cases: Int) {
+    var tried = 0
+    forAll(Generators.operand(span: 4), Generators.operand(span: 4), cases: cases) { (left: (size: Vector3, at: Vector3), right: (size: Vector3, at: Vector3)) in
+        let what = "\(left.size)@\(left.at) vs \(right.size)@\(right.at)"
+        Invariants.expectNoHole(MeshBoolean.apply(box(left.size, left.at), box(right.size, right.at), BooleanOperation.Union), "union \(what)")
+        Invariants.expectNoHole(MeshBoolean.apply(box(left.size, left.at), box(right.size, right.at), BooleanOperation.Difference), "difference \(what)")
+        Invariants.expectNoHole(MeshBoolean.apply(box(left.size, left.at), box(right.size, right.at), BooleanOperation.Intersection), "intersection \(what)")
+        tried += 1
+    }
+
+    // Sable draws exactly `cases`: the floor Vixen asserts is the count.
+    expect(tried >= cases, "only \(tried) pairs were tried")
+}
+
+@test
+fn tenThousandRandomisedOperandPairsProduceNoHole() {
+    noHole(cases: 500)
+}
+
+@test(tags: ["nightly"])
+fn tenThousandRandomisedOperandPairsProduceNoHoleInFull() {
+    noHole(cases: 10_000)
+}
+
+@test
+fn aUnionNeverLosesVolumeAndAnIntersectionNeverGainsAny() {
+    forAll(Generators.operand(span: 3), Generators.operand(span: 3), cases: 2_000) { (left: (size: Vector3, at: Vector3), right: (size: Vector3, at: Vector3)) in
+        let one = left.size.x * left.size.y * left.size.z
+        let other = right.size.x * right.size.y * right.size.z
+        if let united = MeshBoolean.apply(box(left.size, left.at), box(right.size, right.at), BooleanOperation.Union) {
+            let volume = Invariants.volume(united)
+            expect(volume >= one.max(other) - tolerance, "union shrank: \(volume)")
+            expect(volume <= one + other + tolerance, "union grew: \(volume)")
+        }
+
+        if let shared = MeshBoolean.apply(box(left.size, left.at), box(right.size, right.at), BooleanOperation.Intersection) {
+            let volume = Invariants.volume(shared)
+            expect(volume >= -tolerance, "intersection is inside out: \(volume)")
+            expect(volume <= one.min(other) + tolerance, "intersection grew: \(volume)")
+        }
+    }
+}
+
+@test
+fn aDifferenceAndAnIntersectionTogetherAreTheOriginal() {
+    forAll(Generators.operand(span: 3), Generators.operand(span: 3), cases: 2_000) { (left: (size: Vector3, at: Vector3), right: (size: Vector3, at: Vector3)) in
+        // A = (A − B) ∪ (A ∩ B): a sliver sent to the wrong side is in both
+        // halves or neither.
+        let without = MeshBoolean.apply(box(left.size, left.at), box(right.size, right.at), BooleanOperation.Difference)
+        let shared = MeshBoolean.apply(box(left.size, left.at), box(right.size, right.at), BooleanOperation.Intersection)
+        var total: F32 = 0
+        if let made = without {
+            total += Invariants.volume(made)
+        }
+
+        if let made = shared {
+            total += Invariants.volume(made)
+        }
+
+        let expected = left.size.x * left.size.y * left.size.z
+        expect((total - expected).abs() <= tolerance, "\(total), expected \(expected)")
+    }
+}
+
+@test
+fn cuttingASolidInTwoAndWeighingBothHalvesGivesTheWhole() {
+    let offsets = Gen<Int>.number(in: -4...4)
+    let axes = Gen<Int>.number(in: 0...2)
+    forAll(Generators.operand(span: 1), offsets, axes, cases: 2_000) { (operand: (size: Vector3, at: Vector3), offset: Int, axis: Int) in
+        let normal = axis == 0 ? Vector3.unitX : axis == 1 ? Vector3.unitY : Vector3.unitZ
+        let plane = Plane(normal, -F32(offset) * 0.5)
+        let behind = MeshBoolean.planeCut(box(operand.size, operand.at), plane: plane)
+        let ahead = MeshBoolean.planeCut(box(operand.size, operand.at), plane: plane, keepFront: true)
+        Invariants.expectNoHole(behind, "back half")
+        Invariants.expectNoHole(ahead, "front half")
+
+        // A cap wound the wrong way, or missing, does not add up.
+        var total: F32 = 0
+        if let made = behind {
+            total += Invariants.volume(made)
+        }
+
+        if let made = ahead {
+            total += Invariants.volume(made)
+        }
+
+        let expected = operand.size.x * operand.size.y * operand.size.z
+        expect((total - expected).abs() <= tolerance, "\(total), expected \(expected)")
+    }
+}
+
+// ---- What the port adds -----------------------------------------------------
+
+// The 16-sided polygon of radius r: what a default pipe's ring encloses.
+fn ring(_ radius: F32) -> F32 => 8 * radius * radius * F32.sin(F32.pi / 8)
+
+@test
+fn anAnnulusIsCappedWithTwoDiscs() {
+    // A pipe of radius 1 bored to 0.5, cut across its axis halfway up: the
+    // rim is two loops, and each is capped as a face of its own, the bore's
+    // wound the other way (as in Vixen; MeshBoolean.planeCut's comment).
+    let pipe = MeshShapes.create(ShapeParameters(kind: ShapeKind.Pipe, size: Vector3(2, 2, 2), sides: 16, steps: 1, inner: 0.5))
+    let made = require(MeshBoolean.planeCut(pipe, plane: Plane(Vector3.unitY, -1)))
+    var caps: Int[>..] = []
+    for face in 0..<made.faceCount {
+        if made.faces[face].group == MeshBoolean.capGroup {
+            caps.append(face)
+        }
+    }
+
+    expect(caps.count == 2)
+    var area: F32 = 0
+    for face in caps {
+        area += made.area(face)
+    }
+
+    // The two discs' area, not the annulus' ring(1) − ring(0.5).
+    expect((area - (ring(1) + ring(0.5))).abs() < 1e-4, "cap area \(area)")
+    expect(made.validate().isClosed && made.validate().isConsistent)
+    expect((Invariants.volume(made) - (ring(1) - ring(0.5))).abs() < 1e-4)
+}
+
+@test
+fn aPlaneWhoseNormalIsNotUnitLengthCutsWhereItsUnitPlaneDoes() {
+    // Plane(2·ŷ, −2) is y = 1 as an equation; the cut is at y = 2, where
+    // Plane(ŷ, −2) is (MeshBoolean.planeCut's comment). The box stands on
+    // y = 0.
+    let tall = box(Vector3(2, 6, 2))
+    let doubled = require(MeshBoolean.planeCut(tall, plane: Plane(Vector3.unitY * 2, -2)))
+    let unit = require(MeshBoolean.planeCut(tall, plane: Plane(Vector3.unitY, -2)))
+    expect(doubled.bounds.maximum.y == 2 && unit.bounds.maximum.y == 2)
+    expectVolume(doubled, 2 * 2 * 2, places: 3)
+}
+
+@test
+fn aPlaneThroughVerticesOfTheMeshIsCappedWhole() {
+    // Vixen left these open: the plane passes through vertices of the mesh,
+    // not only across its edges.
+    let cylinder = MeshShapes.create(ShapeParameters(kind: ShapeKind.Cylinder, size: Vector3(2, 2, 2), sides: 16, steps: 1))
+    let sphere = MeshShapes.create(ShapeParameters(kind: ShapeKind.Sphere, size: Vector3(2, 2, 2), sides: 24, steps: 12))
+    for (shape, what) in [(cylinder, "cylinder"), (sphere, "sphere")] {
+        let whole = Invariants.volume(shape)
+        let behind = MeshBoolean.planeCut(shape, plane: Plane(Vector3.unitZ, 0))
+        let ahead = MeshBoolean.planeCut(shape, plane: Plane(Vector3.unitZ, 0), keepFront: true)
+        expectSolid(behind, "\(what) behind")
+        expectSolid(ahead, "\(what) in front")
+        if let one = behind, let other = ahead {
+            expect((Invariants.volume(one) + Invariants.volume(other) - whole).abs() < 1e-4)
+        }
+    }
+}
+
+@test
+fn aStaircaseCutAtATreadLeavesNoSheetOnEitherHalf() {
+    // Vixen kept the tread in both halves.
+    let stairs = MeshShapes.create(ShapeKind.Stairs)
+    let whole = Invariants.volume(stairs)
+    let tread = stairs.bounds.minimum.y + (stairs.bounds.maximum.y - stairs.bounds.minimum.y) / 12 * 6
+    let behind = MeshBoolean.planeCut(stairs, plane: Plane(Vector3.unitY, -tread))
+    let ahead = MeshBoolean.planeCut(stairs, plane: Plane(Vector3.unitY, -tread), keepFront: true)
+    expectSolid(behind, "below")
+    expectSolid(ahead, "above")
+    if let one = behind, let other = ahead {
+        expect((Invariants.volume(one) + Invariants.volume(other) - whole).abs() < 1e-3)
+    }
+}
+
+@test
+fn aFaceWithACornerThatIsNotFiniteIsLeftOut() {
+    let broken = box(Vector3(2, 2, 2))
+    broken.movePosition(0, to: Vector3(F32.nan, 0, 0))
+
+    // The three faces at the corner are dropped; the rest is cut as it is.
+    let made = require(MeshBoolean.apply(broken, box(Vector3(1, 1, 1), Vector3(3, 0, 0)), BooleanOperation.Union))
+    expect(made.faceCount == 3 + 6)
+    for position in made.positions {
+        expect(position.isFinite)
+    }
+}
+
+@test
+fn aPlaneThatIsNotFiniteCutsNothing() {
+    expect(MeshBoolean.planeCut(box(Vector3(2, 2, 2)), plane: Plane(Vector3(F32.nan, 1, 0), 0)) == none)
+    expect(MeshBoolean.planeCut(box(Vector3(2, 2, 2)), plane: Plane(Vector3.unitY, F32.infinity)) == none)
+    expect(MeshBoolean.planeCut(box(Vector3(2, 2, 2)), plane: Plane(Vector3.zero, 0)) == none)
+}
+
+// A box of the extent round the centre, built by hand: MeshShapes clamps a
+// box to 1e6.
+fn block(_ centre: Vector3, _ extent: F32) -> EditMesh {
+    let soup = TestShapes.boxSoup(centre: centre, extent: Vector3(extent, extent, extent))
+    return EditMesh.fromTriangles(soup.positions, soup.indices)
+}
+
+@test(arguments: [1e12 as F32, 1e18])
+fn hugeOperandsAreCombinedWithoutOverflow(_ extent: F32) {
+    // Past 1e10 a face's cross product overflows F32 when squared, and past
+    // 9e13 the weld grid overflows I64: both lost faces before (#20).
+    let made = require(MeshBoolean.apply(block(Vector3.zero, extent), block(Vector3(extent, 0, 0), extent), BooleanOperation.Union))
+    let report = made.validate()
+    expect(report.isSolid, report.describe() ?? "solid")
+    expect(made.bounds.minimum == Vector3(-extent, -extent, -extent) && made.bounds.maximum == Vector3(extent * 2, extent, extent))
+}
+
+@test
+fn twoTwoHundredFiftySixSidedCylindersAreCombinedWhole() {
+    // A convex 256-sided solid's tree is a chain 258 nodes deep: walked
+    // without recursion (BspTree; Rikarin/Sable#510), in every mode.
+    let cylinder = MeshShapes.create(ShapeParameters(kind: ShapeKind.Cylinder, size: Vector3(2, 2, 2), sides: 256, steps: 1))
+    let moved = Matrix4x4(translation: Vector3(0.5, 0.5, 0.25))
+    let one = Invariants.volume(cylinder)
+    let united = MeshBoolean.apply(cylinder, cylinder, BooleanOperation.Union, transform: moved)
+    let without = MeshBoolean.apply(cylinder, cylinder, BooleanOperation.Difference, transform: moved)
+    let shared = MeshBoolean.apply(cylinder, cylinder, BooleanOperation.Intersection, transform: moved)
+    expectSolid(united, "union")
+    expectSolid(without, "difference")
+    expectSolid(shared, "intersection")
+    let both = Invariants.volume(without!) + Invariants.volume(shared!)
+    expect((both - one).abs() < 1e-3, "\(both), expected \(one)")
+    expect((Invariants.volume(united!) - (2 * one - Invariants.volume(shared!))).abs() < 1e-3)
+}
+
+// ---- The oracle (tests/data/boolean, tools/oracle/Boolean.cs) ---------------
+
+// How each case differs from what Vixen gave: none against none; or the
+// mesh — group source, faces, corners and groups exactly, positions within
+// 1e-5 of the bounds' diagonal, validate() list for list — and the volume
+// within 1e-4 of Vixen's, relative.
+fn differences(_ cases: BooleanCase[:], _ data: OracleData) -> String[>..] {
+    var found: String[>..] = []
+    for item in cases {
+        let made = item.run()
+        guard let volume = item.volume else {
+            if made != none {
+                found.append("\(item.name): a mesh, where Vixen gave none")
+            }
+
+            continue
+        }
+
+        guard let mesh = made else {
+            found.append("\(item.name): none, where Vixen gave a mesh of volume \(volume)")
+            continue
+        }
+
+        guard let expected = data.mesh(named: item.name) else {
+            found.append("\(item.name): no mesh recorded")
+            continue
+        }
+
+        found.append(contentsOf: Comparisons.differences(mesh, expected, tolerance: 1e-5))
+        for difference in Comparisons.differences(mesh.validate(), expected.report) {
+            found.append("\(item.name): \(difference)")
+        }
+
+        let mine = Invariants.volume(mesh)
+        if (mine - volume).abs() > 1e-4 * volume.abs().max(1e-6) {
+            found.append("\(item.name): volume \(mine), expected \(volume)")
+        }
+    }
+
+    return found
+}
+
+fn pairs(in file: String, from root: String) throws -> String[>..] {
+    let all = try BooleanCase.read("tests/data/boolean/cases.txt")
+    var cases: BooleanCase[>..] = []
+    for item in all {
+        if item.operation != none && item.file == file {
+            cases.append(item)
+        }
+    }
+
+    return differences(cases, try OracleData.read("\(root)/\(file)"))
+}
+
+@test
+fn theFirstHundredPairsAreVixens() throws {
+    let found = try pairs(in: "boolean/pairs-0.txt", from: "tests/data")
+    expect(found.isEmpty, found.joined(separator: "\n"))
+}
+
+// The other nine hundred pairs, from the oracle's large output, which is not
+// committed: tools/oracle/export.sh writes it to tools/oracle/data.
+@test(tags: ["nightly"], arguments: [1, 2, 3, 4, 5, 6, 7, 8, 9])
+fn theOtherPairsAreVixens(_ part: Int) throws {
+    let file = "boolean/pairs-\(part).txt"
+    try skip(if: !File.exists("tools/oracle/data/\(file)"), "tools/oracle/data/\(file) is not there: run tools/oracle/export.sh")
+    let found = try pairs(in: file, from: "tools/oracle/data")
+    expect(found.isEmpty, found.joined(separator: "\n"))
+}
+
+// Vixen's mesh with every spike — a corner its loop runs out to and straight
+// back from, `a, b, a` — taken out, as `MeshBoolean.unfold` does (#20).
+fn unspiked(_ mesh: OracleMesh) -> OracleMesh {
+    var made = mesh
+    made.corners = []
+    made.faces = []
+    for face in mesh.faces {
+        var loop: Int[>..] = []
+        for corner in face.start..<face.start + face.count {
+            loop.append(mesh.corners[corner])
+        }
+
+        var at = 0
+        while loop.count >= 3 && at < loop.count {
+            let second = (at + 1) % loop.count
+            if loop[(at + loop.count - 1) % loop.count] == loop[second] {
+                _ = loop.remove(at: second.max(at))
+                _ = loop.remove(at: second.min(at))
+                at = at > 0 ? at - 1 : 0
+                continue
+            }
+
+            at += 1
+        }
+
+        if loop.count >= 3 {
+            made.faces.append(MeshFace(start: made.corners.count, count: loop.count, group: face.group, smoothing: face.smoothing))
+            made.corners.append(contentsOf: loop)
+        }
+    }
+
+    return made
+}
+
+// The deep tree's three operations, from the oracle's large output. Vixen's
+// union and difference each have a face with a spike, non-manifold edges
+// where this mesh is solid; without the spikes they are this mesh.
+@test(tags: ["nightly"])
+fn twoTwoHundredFiftySixSidedCylindersAreVixens() throws {
+    let path = "tools/oracle/data/boolean/deep.txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    let data = try OracleData.read(path)
+    let cylinder = MeshShapes.create(ShapeParameters(kind: ShapeKind.Cylinder, size: Vector3(2, 2, 2), sides: 256, steps: 1))
+    var found: String[>..] = []
+    for (name, operation) in [("union", BooleanOperation.Union), ("difference", BooleanOperation.Difference), ("intersection", BooleanOperation.Intersection)] {
+        let made = require(MeshBoolean.apply(cylinder, cylinder, operation, transform: Matrix4x4(translation: Vector3(0.5, 0.5, 0.25))))
+        let expected = require(data.mesh(named: "\(name)-deep"))
+        expect(made.validate().isSolid, "\(name): \(made.validate().describe() ?? "solid")")
+        expect(expected.report.nonManifold.isEmpty == (operation == BooleanOperation.Intersection), "\(name): Vixen's \(expected.report.describe() ?? "solid")")
+        found.append(contentsOf: Comparisons.differences(made, unspiked(expected), tolerance: 1e-5))
+    }
+
+    expect(found.isEmpty, found.joined(separator: "\n"))
+}
+
+// Vixen left a hole in these 26 capped cuts (MeshBoolean.planeCut's
+// comment): each is a solid here, and its halves weigh the whole; the other
+// 82 are Vixen's mesh.
+let unlikeVixen: String[] = [
+    "capsule-x-back", "capsule-x-front", "capsule-z-back", "capsule-z-front",
+    "cone-x-back", "cone-x-front", "cone-z-back", "cone-z-front",
+    "cylinder-z-back", "cylinder-z-front", "pipe-z-back", "pipe-z-front",
+    "sphere-x-back", "sphere-x-front", "sphere-z-back", "sphere-z-front",
+    "stairs-y-back", "stairs-y-front", "stairs-z-back", "stairs-z-front",
+    "torus-tilted-back", "torus-tilted-front", "torus-y-back", "torus-y-front",
+    "torus-z-back", "torus-z-front",
+]
+
+@test
+fn everyPlaneCutOfEveryShapeIsVixens() throws {
+    let data = try OracleData.read("tests/data/boolean/cuts.txt")
+    var same: BooleanCase[>..] = []
+    var opened: String[>..] = []
+    var weights: [String: F32] = [:]
+    var cuts = 0
+    for item in try BooleanCase.read("tests/data/boolean/cases.txt") {
+        if item.operation != none {
+            continue
+        }
+
+        cuts += 1
+        if let expected = data.mesh(named: item.name) {
+            // A plane is a sheet, open before it is cut.
+            if item.cap && item.shape != ShapeKind.Plane && !expected.report.isClosed {
+                opened.append(item.name)
+            }
+        }
+
+        if !unlikeVixen.contains(item.name) {
+            same.append(item)
+            continue
+        }
+
+        let made = item.run()
+        expectSolid(made, item.name)
+        let whole = item.name.hasSuffix("-back") ? String(item.name.dropLast(5)) : String(item.name.dropLast(6))
+        var weight: F32 = 0
+        if let mesh = made {
+            weight = Invariants.volume(mesh)
+        }
+
+        weights[whole, default: -Invariants.volume(MeshShapes.create(item.shape))] += weight
+    }
+
+    expect(cuts == 12 * 9)
+    expect(opened.count == unlikeVixen.count && opened.allSatisfy({ unlikeVixen.contains($0) }), "Vixen's open cuts: \(opened)")
+    for (whole, difference) in weights {
+        expect(difference.abs() < 1e-3, "\(whole): the halves weigh \(difference) more than the whole")
+    }
+
+    let found = differences(same, data)
+    expect(found.isEmpty, found.joined(separator: "\n"))
+}
