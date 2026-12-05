@@ -1,0 +1,624 @@
+module FeatureDetectorTests
+
+// FeatureDetector (#37): Vixen's FeatureDetectionTests.cs (seven facts and
+// three theories) and the two FacetedSurfaceTests.cs tests about the group
+// source, each named after its C# original; then what the port adds — the
+// input Vixen did not guard against (curves with non-finite points, NaN
+// strengths and angles, a view with no diagonal, a curve far from the
+// mesh), the tangents and the simplification on their own — and the
+// comparison with what Vixen's detector made of Vixen's own conditioned
+// meshes (tests/data/features, tools/oracle/Features.cs).
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+// FieldFixtures.Condition: conditioned with `rounds` pre-remesh rounds
+// aimed at `target`.
+fn condition(_ source: EditMesh, _ rounds: Int = 0, _ target: F32 = 0) -> ManifoldMesh => MeshConditioner.condition(source, ConditioningSettings(preRemeshIterations: rounds), targetEdgeLength: target).view
+
+// FeatureDetectionTests.Fixture.
+fn fixture(_ name: String) -> ManifoldMesh {
+    if name == "box" {
+        return condition(MeshShapes.create(ShapeKind.Box))
+    } else if name == "two-boxes" {
+        return condition(BrokenMeshes.selfIntersecting())
+    } else if name == "stairs" {
+        return condition(MeshShapes.create(ShapeKind.Stairs), 5, 0.15)
+    }
+
+    return condition(BrokenMeshes.staircaseSphere(), 5, 0.06)
+}
+
+// FieldFixtures.Scaled: the view's positions times a factor, its groups
+// kept and their source the default, as Vixen's Build was called.
+fn scaled(_ mesh: ManifoldMesh, _ factor: F32) -> ManifoldMesh {
+    let positions = mesh.positions.map { $0 * factor }
+    var groups: Int[>..] = []
+    for triangle in 0..<mesh.triangleCount {
+        groups.append(mesh.group(of: triangle))
+    }
+
+    return ManifoldMesh.build(points: positions, indices: mesh.triangles, groups: groups)
+}
+
+fn plane(_ divisions: Int) -> EditMesh {
+    var parameters = ShapeParameters.default(ShapeKind.Plane)
+    parameters.sides = divisions
+    parameters.steps = divisions
+    return MeshShapes.create(parameters)
+}
+
+fn joined(_ mesh: ManifoldMesh, _ from: Int, _ to: Int) -> Bool {
+    for half in mesh.outgoing(from) {
+        if mesh.triangles[ManifoldMesh.next(half)] == to {
+            return true
+        }
+    }
+
+    for half in mesh.outgoing(to) {
+        if mesh.triangles[ManifoldMesh.next(half)] == from {
+            return true
+        }
+    }
+
+    return false
+}
+
+fn longest(_ features: FeatureGraph) -> FeaturePolyline {
+    var best = features.polylines[0]
+    for chain in features.polylines {
+        if chain.edgeCount > best.edgeCount {
+            best = chain
+        }
+    }
+
+    return best
+}
+
+// FacetedSurfaceTests.Dome with no roughness, its faces grouped by side of
+// x = 0 (3 and 7): FacetedSurfaceTests.Halved.
+fn halved(around: Int, up: Int) -> EditMesh {
+    var positions: Vector3[>..] = []
+    var indices: Int[>..] = []
+    for ring in 0...up {
+        let phi = F32.pi * 0.5 * F32(ring) / F32(up)
+        for step in 0..<around {
+            let theta = F32.pi * 2 * F32(step) / F32(around)
+            positions.append(Vector3(F32.cos(theta) * F32.cos(phi), F32.sin(phi), F32.sin(theta) * F32.cos(phi)))
+        }
+    }
+
+    for ring in 0..<up {
+        for step in 0..<around {
+            let next = (step + 1) % around
+            let low = ring * around
+            let high = (ring + 1) * around
+            indices.append(contentsOf: [low + step, high + step, high + next])
+            indices.append(contentsOf: [low + step, high + next, low + next])
+        }
+    }
+
+    let mesh = EditMesh.fromTriangles(positions, indices)
+    for face in 0..<mesh.faceCount {
+        var middle = Vector3.zero
+        for corner in mesh.corners(of: face) {
+            middle = middle + mesh.positions[corner]
+        }
+
+        mesh.setGroup(face, middle.x < 0 ? 3 : 7)
+    }
+
+    return mesh
+}
+
+// --- FeatureDetectionTests.cs ---
+
+@test
+fn aCubeIsTwelveChainsAndEightCorners() {
+    let mesh = condition(MeshShapes.create(ShapeKind.Box))
+    let features = FeatureDetector.detect(mesh, RemeshSettings())
+    expect(features.polylines.count == 12)
+    expect(features.corners.count == 8)
+    for chain in features.polylines {
+        expect(chain.edgeCount == 1)
+        expect(chain.isHard, "A dihedral angle is a hard constraint.")
+        expect((chain.sources & FeatureSource.Dihedral) == FeatureSource.Dihedral)
+    }
+
+    for corner in features.corners {
+        expect(features.degree(corner) == 3)
+        expect(features.isCorner(corner))
+    }
+}
+
+@test(arguments: ["box", "two-boxes", "stairs", "staircase"])
+fn everyChainIsARunOfMeshEdges(_ name: String) {
+    let mesh = fixture(name)
+    let features = FeatureDetector.detect(mesh, RemeshSettings())
+    for chain in features.polylines {
+        expect(chain.vertices.count >= 2, "A chain with one vertex is not a chain.")
+        for at in 0..<chain.vertices.count - 1 {
+            expect(joined(mesh, chain.vertices[at], chain.vertices[at + 1]), "\(name): \(chain.vertices[at]) to \(chain.vertices[at + 1]) is not an edge.")
+        }
+
+        expect(chain.isClosed == (chain.vertices[0] == chain.vertices[chain.vertices.count - 1]))
+
+        // The keys index into the chain and include both ends, so a consumer
+        // can walk key to key and still know every vertex in between.
+        expect(chain.keys[0] == 0)
+        expect(chain.keys[chain.keys.count - 1] == chain.vertices.count - 1)
+        for at in 1..<chain.keys.count {
+            expect(chain.keys[at] > chain.keys[at - 1], "The keys must ascend.")
+        }
+    }
+}
+
+@test
+fn pruningIsWhatMakesGeneratedInputTractable() {
+    let mesh = condition(BrokenMeshes.staircaseSphere())
+    let features = FeatureDetector.detect(mesh, RemeshSettings())
+    expect(features.prunedChains > 200, "Only \(features.prunedChains) chains were pruned, so there was no noise to remove.")
+    expect(features.polylines.count < 20, "\(features.polylines.count) chains survived, which is a field aligned to the voxel grid.")
+    expect(features.polylines.count + features.prunedChains > 200, "The raw detection found too little for the prune to be the thing being measured.")
+}
+
+@test(arguments: [("box", 12), ("two-boxes", 24)])
+fn aRealFeatureSurvivesThePrune(_ name: String, _ expected: Int) {
+    let features = FeatureDetector.detect(fixture(name), RemeshSettings())
+    expect(features.polylines.count == expected)
+    expect(features.prunedChains == 0)
+}
+
+@test
+fn eachSourceIsItsOwnSwitch() {
+    let mesh = condition(MeshShapes.create(ShapeKind.Box))
+    expect(FeatureDetector.detect(mesh, RemeshSettings(featureAngle: 180, keepGroups: false)).polylines.isEmpty)
+
+    // A box carries one group per face, so its group boundaries are the
+    // twelve edges the dihedral test finds: either alone is enough.
+    expect(FeatureDetector.detect(mesh, RemeshSettings(featureAngle: 180)).polylines.count == 12)
+    expect(FeatureDetector.detect(mesh, RemeshSettings(keepGroups: false)).polylines.count == 12)
+}
+
+@test
+fn aCurveClaimsTheEdgesItRunsAlong() {
+    let mesh = condition(plane(8))
+
+    // Straight across the middle of the grid, from one rim to the other.
+    let box = mesh.bounds
+    let middle = (box.minimum.z + box.maximum.z) * 0.5
+    let guide = FeatureCurve(points: [Vector3(box.minimum.x, 0, middle), Vector3(box.maximum.x, 0, middle)], source: .Guide, strength: 0.5)
+    let plain = FeatureDetector.detect(mesh, RemeshSettings(freezeBorder: false))
+    let guided = FeatureDetector.detect(mesh, RemeshSettings(freezeBorder: false), curves: [guide])
+    expect(plain.polylines.isEmpty)
+    require(!guided.polylines.isEmpty)
+    let chain = longest(guided)
+    expect(chain.edgeCount >= 6, "The guide only claimed \(chain.edgeCount) edges of eight.")
+    expect(!chain.isHard, "A guide alone is a soft constraint.")
+    expect(chain.strength == 0.5)
+    for vertex in chain.vertices {
+        expect(guided.isFeatureVertex(vertex))
+        expect(!guided.isHardVertex(vertex), "A guide must not pin the cross.")
+    }
+
+    // The same curve as a crease is hard: the whole difference between them.
+    var crease = guide
+    crease.source = .Crease
+    let creased = FeatureDetector.detect(mesh, RemeshSettings(freezeBorder: false), curves: [crease])
+    expect(creased.polylines.allSatisfy { $0.isHard })
+}
+
+// The source of aCreaseAndASeamComeOffTheSourceAndSurviveConditioning: an
+// 8 × 8 plane whose faces past the middle in x are in smoothing group 1,
+// with a coordinate layer whose u jumps across the same line.
+fn creasedAndSeamed() -> EditMesh {
+    let source = plane(8)
+    let box = source.bounds
+    let middle = (box.minimum.x + box.maximum.x) * 0.5
+    for face in 0..<source.faceCount {
+        var centre = Vector3.zero
+        for corner in source.corners(of: face) {
+            centre = centre + source.positions[corner]
+        }
+
+        if centre.x / F32(source.corners(of: face).count) > middle {
+            source.setSmoothing(face, 1)
+        }
+    }
+
+    // Per face, not per position, which is what a seam is.
+    var coordinates = Vector2[>..](repeating: Vector2.zero, count: source.cornerCount)
+    for face in 0..<source.faceCount {
+        let entry = source.faces[face]
+        let corners = source.corners(of: face)
+        let side: F32 = entry.smoothing == 1 ? 1 : 0
+        for corner in 0..<corners.count {
+            coordinates[entry.start + corner] = Vector2(side, source.positions[corners[corner]].z)
+        }
+    }
+
+    try! source.setTexCoords(coordinates)
+    return source
+}
+
+@test
+fn aCreaseAndASeamComeOffTheSourceAndSurviveConditioning() {
+    let source = creasedAndSeamed()
+    expect(!FeatureCurves.fromCreases(source).isEmpty)
+    expect(!FeatureCurves.fromUvSeams(source).isEmpty)
+    let settings = RemeshSettings(featureAngle: 180, keepUvSeams: true, freezeBorder: false)
+    let mesh = condition(source, 2)
+    let features = FeatureDetector.detect(mesh, settings, curves: FeatureCurves.all(source, settings))
+    require(!features.polylines.isEmpty)
+    let chain = longest(features)
+    expect(chain.isHard, "A crease and a seam are both hard.")
+    expect((chain.sources & (FeatureSource.Crease | FeatureSource.UvSeam)) == (FeatureSource.Crease | FeatureSource.UvSeam))
+
+    // Off, and off means absent.
+    let ignored = RemeshSettings(featureAngle: 180, keepCreases: false, keepUvSeams: false, freezeBorder: false)
+    expect(FeatureDetector.detect(mesh, ignored, curves: FeatureCurves.all(source, ignored)).polylines.isEmpty)
+
+    // No coordinate layer, no seams: empty means absent.
+    expect(FeatureCurves.fromUvSeams(MeshShapes.create(ShapeKind.Box)).isEmpty)
+}
+
+@test
+fn anOpenRimIsOneClosedChainWithNoCorners() {
+    let mesh = condition(plane(6))
+    expect(FeatureDetector.detect(mesh, RemeshSettings(freezeBorder: false)).polylines.isEmpty)
+    let features = FeatureDetector.detect(mesh, RemeshSettings(freezeBorder: true))
+    require(features.polylines.count == 1)
+    let chain = features.polylines[0]
+    expect(chain.isClosed, "The rim of a rectangle is a loop.")
+    expect(features.corners.isEmpty)
+    var rim = 0
+    for vertex in 0..<mesh.vertexCount {
+        if !mesh.isBoundary(vertex) {
+            continue
+        }
+
+        rim += 1
+        expect(features.isFeatureVertex(vertex), "Rim vertex \(vertex) is not on the chain.")
+        expect(features.degree(vertex) == 2)
+    }
+
+    expect(chain.vertices.count == rim + 1)
+}
+
+@test
+fn theZerosAreAnswersRatherThanCrashes() {
+    for (name, mesh) in BrokenMeshes.corpus() {
+        let view = MeshConditioner.condition(mesh, ConditioningSettings()).view
+        let features = FeatureDetector.detect(view, RemeshSettings(), curves: [])
+        expect(features.prunedChains >= 0, name)
+        for chain in features.polylines {
+            expect(chain.vertices.count >= 2, "\(name): a chain of \(chain.vertices.count).")
+            expect(!chain.keys.isEmpty)
+        }
+
+        for vertex in 0..<view.vertexCount {
+            if !features.isFeatureVertex(vertex) {
+                expect(features.tangent(vertex) == Vector3.zero)
+            }
+        }
+    }
+}
+
+@test(arguments: ["box", "two-boxes", "stairs", "staircase"])
+fn detectionIsTheSameSixOrdersOfMagnitudeApart(_ name: String) {
+    let mesh = fixture(name)
+    let small = FeatureDetector.detect(scaled(mesh, 1e-3), RemeshSettings())
+    let large = FeatureDetector.detect(scaled(mesh, 1e+3), RemeshSettings())
+    expect(small.polylines.count == large.polylines.count)
+    expect(small.prunedChains == large.prunedChains)
+    expect(small.prunedEdges == large.prunedEdges)
+    expect(small.corners == large.corners)
+    if small.polylines.count != large.polylines.count {
+        return
+    }
+
+    for at in 0..<small.polylines.count {
+        expect(small.polylines[at].vertices == large.polylines[at].vertices)
+        expect(small.polylines[at].keys == large.polylines[at].keys)
+        expect(small.polylines[at].sources == large.polylines[at].sources)
+    }
+}
+
+// --- FacetedSurfaceTests.cs ---
+
+@test(arguments: [(MeshGroupSource.Assigned, true), (MeshGroupSource.Coplanarity, false)])
+fn aGroupBoundaryIsACreaseOnlyWhereSomebodyAssignedIt(_ source: MeshGroupSource, _ crease: Bool) {
+    let mesh = halved(around: 24, up: 16)
+    mesh.groupSource = source
+    let features = FeatureDetector.detect(condition(mesh), RemeshSettings())
+    let found = features.polylines.contains { ($0.sources & FeatureSource.Group) != FeatureSource.None }
+    expect(found == crease)
+}
+
+@test
+fn aFacetedSurfaceHasNoCreasesOnIt() {
+    let mesh = TestShapes.faceted(around: 24, up: 16)
+    expect(mesh.groupSource == MeshGroupSource.Coplanarity)
+    let features = FeatureDetector.detect(condition(mesh), RemeshSettings())
+    for chain in features.polylines {
+        expect((chain.sources & FeatureSource.Group) == FeatureSource.None)
+    }
+}
+
+// --- Against Vixen ---
+
+// Every case tools/oracle/Features.cs recorded under tests/data/features:
+// Vixen's conditioned view, the settings and curves, and its graph.
+let oracleNames: String[>..] = ["box", "box-angle-180", "box-no-groups", "box-nothing", "two-boxes", "staircase", "staircase-bare", "sphere", "sphere-guides", "sphere-crease", "cylinder", "plane-guide", "plane-crease", "plane-rim", "crease-seam", "halved-assigned", "halved-coplanarity", "faceted", "broken-empty", "broken-single-vertex", "broken-single-triangle", "broken-zero-area-triangle", "broken-zero-length-edge", "broken-staircase-sphere", "broken-specks", "broken-non-manifold-edge", "broken-self-intersecting", "broken-slivers", "broken-duplicate-faces", "broken-open-surface", "broken-disconnected-pile", "broken-mobius", "broken-inconsistent-winding", "broken-unwelded", "broken-two-components-40-percent", "broken-two-components-hundredth-of-a-percent"]
+
+fn expectSameGraph(_ name: String, _ oracle: OracleFeatures) {
+    let view = oracle.view()
+    let features = FeatureDetector.detect(view, oracle.settings, curves: oracle.curves)
+    require(oracle.halfSources.count == view.triangles.count && oracle.tangents.count == view.vertexCount, "\(name): the record does not fit its view")
+    var halves = 0
+    for half in 0..<view.triangles.count {
+        if features.edgeSource(half) != oracle.halfSources[half] || features.edgeStrength(half).bits != oracle.halfStrength[half].bits {
+            halves += 1
+        }
+    }
+
+    expect(halves == 0, "\(name): \(halves) half-edges' sources or strengths differ from Vixen's")
+    var vertices = 0
+    var tangents = 0
+    for vertex in 0..<view.vertexCount {
+        let flags = oracle.vertexSources[vertex]
+        if features.isFeatureVertex(vertex) != (flags != FeatureSource.None) || features.isHardVertex(vertex) != flags.isHard || features.degree(vertex) != oracle.degree[vertex] || features.isCorner(vertex) != (oracle.degree[vertex] != 0 && oracle.degree[vertex] != 2) {
+            vertices += 1
+        }
+
+        let mine = features.tangent(vertex)
+        let theirs = oracle.tangents[vertex]
+        if !((mine.x - theirs.x).abs() <= 1e-6 && (mine.y - theirs.y).abs() <= 1e-6 && (mine.z - theirs.z).abs() <= 1e-6) {
+            tangents += 1
+        }
+    }
+
+    expect(vertices == 0, "\(name): \(vertices) vertices' flags, degree or corner differ from Vixen's")
+    expect(tangents == 0, "\(name): \(tangents) tangents are further than 1e-6 from Vixen's")
+    expect(features.corners == oracle.corners, "\(name): corners \(features.corners) where Vixen's were \(oracle.corners)")
+    expect(features.prunedChains == oracle.prunedChains && features.prunedEdges == oracle.prunedEdges, "\(name): pruned \(features.prunedChains) chains of \(features.prunedEdges) edges where Vixen pruned \(oracle.prunedChains) of \(oracle.prunedEdges)")
+    expect(features.polylines.count == oracle.polylines.count, "\(name): \(features.polylines.count) polylines where Vixen had \(oracle.polylines.count)")
+    if features.polylines.count == oracle.polylines.count {
+        for at in 0..<features.polylines.count {
+            let mine = features.polylines[at]
+            let theirs = oracle.polylines[at]
+            expect(mine.vertices == theirs.vertices && mine.keys == theirs.keys, "\(name): polyline \(at) is \(mine.vertices) keyed \(mine.keys) where Vixen's was \(theirs.vertices) keyed \(theirs.keys)")
+            expect(mine.sources == theirs.sources && mine.strength.bits == theirs.strength.bits && mine.isClosed == theirs.isClosed, "\(name): polyline \(at) is \(mine.sources), \(mine.strength), closed \(mine.isClosed) where Vixen's was \(theirs.sources), \(theirs.strength), closed \(theirs.isClosed)")
+        }
+    }
+}
+
+@test(arguments: oracleNames)
+fn detectsAsVixenDidOnItsConditionedMesh(_ name: String) throws {
+    expectSameGraph(name, try OracleFeatures.read("tests/data/features/\(name).txt"))
+}
+
+// The stairs, at five rounds, are over 3,000 triangles: their record is in
+// the sweep.
+@test(tags: ["nightly"])
+fn detectsAsVixenDidOnTheStairs() throws {
+    let path = "tools/oracle/data/features/stairs.txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    expectSameGraph("stairs", try OracleFeatures.read(path))
+}
+
+// The curves FeatureCurves reads off the crease-and-seam source are
+// Vixen's, point for point and in order.
+@test
+fn readsTheSameCurvesOffTheSourceAsVixen() throws {
+    let oracle = try OracleFeatures.read("tests/data/features/crease-seam.txt")
+    let curves = FeatureCurves.all(creasedAndSeamed(), oracle.settings)
+    expect(curves.count == oracle.curves.count, "\(curves.count) curves where Vixen read \(oracle.curves.count)")
+    expect(curves == oracle.curves)
+}
+
+// --- What the port adds ---
+
+fn guideAcross(_ mesh: ManifoldMesh, from: F32, to: F32, strength: F32 = 0.5) -> FeatureCurve {
+    let box = mesh.bounds
+    let middle = (box.minimum.z + box.maximum.z) * 0.5
+    return FeatureCurve(points: [Vector3(from, 0, middle), Vector3(to, 0, middle)], source: .Guide, strength: strength)
+}
+
+fn halfSources(_ mesh: ManifoldMesh, _ features: FeatureGraph) -> FeatureSource[>..] {
+    var sources: FeatureSource[>..] = []
+    for half in 0..<mesh.triangles.count {
+        sources.append(features.edgeSource(half))
+    }
+
+    return sources
+}
+
+// Vixen read a curve with a NaN or infinite point as near every vertex
+// round the origin; here it claims nothing, and the curves beside it are
+// read as they would be alone.
+@test
+fn aCurveWithANonFinitePointClaimsNothing() {
+    let mesh = condition(plane(8))
+    let settings = RemeshSettings(freezeBorder: false)
+    let guide = guideAcross(mesh, from: mesh.bounds.minimum.x, to: mesh.bounds.maximum.x)
+    let alone = FeatureDetector.detect(mesh, settings, curves: [guide])
+    for bad in [F32.nan, F32.infinity, -F32.infinity] {
+        let broken = FeatureCurve(points: [Vector3(bad, 0, 0), Vector3(0, 0, 0)], source: .Crease, strength: 1)
+        expect(FeatureDetector.detect(mesh, settings, curves: [broken]).polylines.isEmpty)
+        expect(halfSources(mesh, FeatureDetector.detect(mesh, settings, curves: [broken, guide])) == halfSources(mesh, alone))
+    }
+
+    // Fewer than two points is nothing either.
+    let single = FeatureCurve(points: [Vector3.zero], source: .Crease, strength: 1)
+    expect(FeatureDetector.detect(mesh, settings, curves: [single]).polylines.isEmpty)
+}
+
+// A guide of NaN strength is a guide that pulls at nothing; one past one
+// pulls at one; Vixen's made every edge it claimed NaN.
+@test
+fn aGuideOfNaNStrengthPullsAtNothing() {
+    let mesh = condition(plane(8))
+    let settings = RemeshSettings(freezeBorder: false)
+    for (strength, expected) in [(F32.nan, F32(0)), (F32(-2), F32(0)), (F32(7), F32(1)), (F32(0.25), F32(0.25))] {
+        let features = FeatureDetector.detect(mesh, settings, curves: [guideAcross(mesh, from: mesh.bounds.minimum.x, to: mesh.bounds.maximum.x, strength: strength)])
+        require(!features.polylines.isEmpty)
+        expect(longest(features).strength == expected, "strength \(strength) pulled at \(longest(features).strength)")
+        expect(!longest(features).isHard)
+    }
+}
+
+// Out of [0, 180] the angle is clamped: below, every bend is a feature
+// and a flat diagonal is not; above, none is; NaN makes none.
+@test
+fn anAngleOutOfRangeIsClampedAndNaNIsNoFeature() {
+    let mesh = condition(MeshShapes.create(ShapeKind.Box))
+    expect(FeatureDetector.detect(mesh, RemeshSettings(featureAngle: -10, keepGroups: false)).polylines.count == 12)
+    expect(FeatureDetector.detect(mesh, RemeshSettings(featureAngle: 500, keepGroups: false)).polylines.isEmpty)
+    expect(FeatureDetector.detect(mesh, RemeshSettings(featureAngle: F32.nan, keepGroups: false)).polylines.isEmpty)
+}
+
+@test
+fn anEmptyViewIsAnEmptyGraph() {
+    let mesh = ManifoldMesh.build(points: [], indices: [])
+    let curve = FeatureCurve(points: [Vector3.zero, Vector3.unitX], source: .Crease, strength: 1)
+    let features = FeatureDetector.detect(mesh, RemeshSettings(), curves: [curve])
+    expect(features.polylines.isEmpty && features.corners.isEmpty)
+    expect(features.prunedChains == 0 && features.prunedEdges == 0)
+}
+
+// With no diagonal — every vertex in one place, or one of them NaN — no
+// curve is near anything, rather than near everything; the rim is still
+// the rim, and a triangle of no area makes no dihedral feature.
+@test
+fn aViewWithNoDiagonalReadsNoCurves() {
+    let curve = FeatureCurve(points: [Vector3(-1, 0, 0), Vector3(1, 0, 0)], source: .Crease, strength: 1)
+    let point = ManifoldMesh.build(points: [Vector3.zero, Vector3.zero, Vector3.zero], indices: [0, 1, 2])
+    let features = FeatureDetector.detect(point, RemeshSettings(freezeBorder: false), curves: [curve])
+    expect(features.polylines.isEmpty)
+    let nan = ManifoldMesh.build(points: [Vector3.zero, Vector3.unitX, Vector3(F32.nan, 0, 0), Vector3.unitZ], indices: [0, 1, 3, 1, 2, 3])
+    expect(nan.diagonal.isNaN)
+    let blank = FeatureDetector.detect(nan, RemeshSettings(freezeBorder: false), curves: [curve])
+    expect(blank.polylines.isEmpty)
+    for vertex in 0..<nan.vertexCount {
+        expect(!blank.isFeatureVertex(vertex) && blank.tangent(vertex) == Vector3.zero)
+    }
+}
+
+// A segment is sampled only where it passes the mesh's grid: a guide
+// running a thousand times past the plane each way claims what the guide
+// across it claims, and one of 1e30 ends at once.
+@test
+fn aLongCurveClaimsWhatAShortOneDoes() {
+    let mesh = condition(plane(8))
+    let settings = RemeshSettings(freezeBorder: false)
+    let short = FeatureDetector.detect(mesh, settings, curves: [guideAcross(mesh, from: mesh.bounds.minimum.x, to: mesh.bounds.maximum.x)])
+    let long = FeatureDetector.detect(mesh, settings, curves: [guideAcross(mesh, from: -1000, to: 1000)])
+    expect(halfSources(mesh, long) == halfSources(mesh, short))
+    expect(long.polylines == short.polylines)
+
+    // Its samples, saturated at two billion steps, are 1e21 apart: they
+    // miss the plane, as Vixen's would have after walking all of them.
+    let huge = FeatureDetector.detect(mesh, settings, curves: [guideAcross(mesh, from: -1e30, to: 1e30)])
+    expect(huge.polylines.isEmpty)
+
+    // A curve standing still in one axis outside the grid finds nothing.
+    let away = FeatureCurve(points: [Vector3(-1, 5, 0), Vector3(1, 5, 0)], source: .Crease, strength: 1)
+    expect(FeatureDetector.detect(mesh, settings, curves: [away]).polylines.isEmpty)
+}
+
+// A flat grid at a height of 1e30 has its height's cells saturated, as
+// .NET's conversion saturates them: it is in one cell there, and a guide
+// across it claims what it claims at the origin.
+@test
+fn aGridFarFromTheOriginIsInItsSaturatedCell() {
+    let mesh = condition(plane(8))
+    let lifted = ManifoldMesh.build(points: mesh.positions.map { $0 + Vector3(0, 1e30, 0) }, indices: mesh.triangles)
+    let settings = RemeshSettings(freezeBorder: false)
+    let box = mesh.bounds
+    let middle = (box.minimum.z + box.maximum.z) * 0.5
+    let low = FeatureCurve(points: [Vector3(box.minimum.x, 0, middle), Vector3(box.maximum.x, 0, middle)], source: .Guide, strength: 0.5)
+    let high = FeatureCurve(points: [Vector3(box.minimum.x, 1e30, middle), Vector3(box.maximum.x, 1e30, middle)], source: .Guide, strength: 0.5)
+    let here = FeatureDetector.detect(mesh, settings, curves: [low])
+    let there = FeatureDetector.detect(lifted, settings, curves: [high])
+    expect(!there.polylines.isEmpty)
+    expect(halfSources(lifted, there) == halfSources(mesh, here))
+}
+
+// Along a guide across a flat grid the tangent is the guide's direction,
+// in the plane; at the rim's corners it is one of the two sides.
+@test
+fn aTangentRunsAlongItsChainInTheTangentPlane() {
+    let mesh = condition(plane(8))
+    let features = FeatureDetector.detect(mesh, RemeshSettings(freezeBorder: false), curves: [guideAcross(mesh, from: mesh.bounds.minimum.x, to: mesh.bounds.maximum.x)])
+    for vertex in longest(features).vertices {
+        let tangent = features.tangent(vertex)
+        expect((tangent.x.abs() - 1).abs() < 1e-6 && tangent.y.abs() < 1e-6 && tangent.z.abs() < 1e-6, "\(tangent) at \(vertex)")
+    }
+
+    let rim = FeatureDetector.detect(mesh, RemeshSettings())
+    for vertex in 0..<mesh.vertexCount {
+        let tangent = rim.tangent(vertex)
+        if mesh.isBoundary(vertex) {
+            expect((tangent.length - 1).abs() < 1e-6 && tangent.y.abs() < 1e-6)
+        } else {
+            expect(tangent == Vector3.zero)
+        }
+    }
+}
+
+// The rim of a square is one loop, keyed at its four corners and its
+// start: the straight runs between them are simplified away.
+@test
+fn aSquareRimIsKeyedAtItsCorners() {
+    let mesh = condition(plane(6))
+    let features = FeatureDetector.detect(mesh, RemeshSettings())
+    require(features.polylines.count == 1)
+    let chain = features.polylines[0]
+    let box = mesh.bounds
+    var corners = 0
+    for key in chain.keys {
+        let point = mesh.positions[chain.vertices[key]]
+        let x = point.x == box.minimum.x || point.x == box.maximum.x
+        let z = point.z == box.minimum.z || point.z == box.maximum.z
+        corners += x && z && key < chain.vertices.count - 1 ? 1 : 0
+    }
+
+    expect(corners == 4, "keys \(chain.keys) of \(chain.vertices.count)")
+    expect(chain.keys.count <= 6)
+}
+
+// Two triangles walking their shared edge the same way leave it unpaired
+// twice: a rim twice over, and two chains between the same two corners.
+@test
+fn anUnpairedEdgeIsTwoRims() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, -1, 0)]
+    let mesh = ManifoldMesh.build(points: points, indices: [0, 1, 2, 0, 1, 3])
+    let features = FeatureDetector.detect(mesh, RemeshSettings())
+    expect(features.degree(0) == 4 && features.degree(1) == 4)
+    expect(features.corners == [0, 1])
+    var direct = 0
+    for chain in features.polylines {
+        direct += chain.vertices == [0, 1] ? 1 : 0
+        expect(chain.sources == FeatureSource.Boundary)
+    }
+
+    expect(direct == 2)
+}
+
+// The same mesh and settings give the same graph, field for field.
+@test
+fn detectionIsDeterministic() {
+    let mesh = fixture("staircase")
+    let one = FeatureDetector.detect(mesh, RemeshSettings())
+    let two = FeatureDetector.detect(mesh, RemeshSettings())
+    expect(one.polylines == two.polylines && one.corners == two.corners)
+    expect(halfSources(mesh, one) == halfSources(mesh, two))
+    for vertex in 0..<mesh.vertexCount {
+        expect(one.tangent(vertex) == two.tangent(vertex))
+    }
+}

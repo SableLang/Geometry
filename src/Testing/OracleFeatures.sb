@@ -1,0 +1,227 @@
+module Geometry.Testing
+
+import Geometry
+import Geometry.Remeshing
+import Sable.IO
+import Sable.Math.Geometry
+
+/// What the C# Vixen's `FeatureDetector.Detect` made of one of its own
+/// conditioned meshes (#37), as `tools/oracle/Features.cs` recorded it
+/// under `tests/data/features/`: the input — the settings, the view's
+/// arrays and the curves — and the graph.
+///
+/// One record per line, a keyword and its values separated by single
+/// spaces: `settings angle creases groups seams border` (the switches 0 or
+/// 1); `position x y z` per vertex; `triangles`, `groups`, `half-sources`,
+/// `half-strength`, `vertex-sources`, `degree` and `corners` each a whole
+/// list on one line; `source coplanarity|assigned`;
+/// `curve SOURCE STRENGTH x y z ...` per curve; `pruned CHAINS EDGES`;
+/// `polyline SOURCES STRENGTH CLOSED`, then that polyline's `vertices` and
+/// `keys`; and `tangent x y z` per vertex. Flags are their integers, floats
+/// C#'s `"R"`, so each reads back as the bits Vixen had. A blank line or
+/// one starting with `#` is skipped.
+///
+/// Package-internal, as the types it reads into are.
+///
+/// ```sable
+/// let text = "# Vixen\nsettings 35 1 1 0 1\nposition 0 0 0\ntriangles 0 0 0\nsource assigned\ncurve 16 0.5 0 0 0 1 0 0\npolyline 17 0.5 1\nvertices 4 5 4\nkeys 0 2\npruned 2 3\n"
+/// let oracle = try! OracleFeatures.parse(text)
+/// assert(oracle.settings == RemeshSettings() && oracle.groupSource == MeshGroupSource.Assigned)
+/// assert(oracle.curves[0].source == FeatureSource.Guide && oracle.curves[0].points == [Vector3.zero, Vector3.unitX])
+/// assert(oracle.polylines[0].sources == [.Dihedral, .Guide] && oracle.polylines[0].isClosed)
+/// assert(oracle.polylines[0].keys == [0, 2] && oracle.prunedChains == 2 && oracle.prunedEdges == 3)
+/// ```
+package struct OracleFeatures {
+    /// The settings detection ran with.
+    package var settings: RemeshSettings = RemeshSettings()
+
+    /// The conditioned view's vertices.
+    package var positions: Vector3[>..] = []
+
+    /// Its triangles, three indices each.
+    package var triangles: Int[>..] = []
+
+    /// Its group per triangle.
+    package var groups: Int[>..] = []
+
+    /// Where its groups came from.
+    package var groupSource: MeshGroupSource = MeshGroupSource.Coplanarity
+
+    /// The curves detection was given.
+    package var curves: FeatureCurve[>..] = []
+
+    /// Per half-edge, its sources.
+    package var halfSources: FeatureSource[>..] = []
+
+    /// Per half-edge, its strength.
+    package var halfStrength: F32[>..] = []
+
+    /// Per vertex, its sources.
+    package var vertexSources: FeatureSource[>..] = []
+
+    /// Per vertex, its feature degree.
+    package var degree: Int[>..] = []
+
+    /// The corners, ascending.
+    package var corners: Int[>..] = []
+
+    /// How many chains, and edges, the prune threw away.
+    package var prunedChains: Int = 0
+    package var prunedEdges: Int = 0
+
+    /// The polylines, in the graph's order.
+    package var polylines: FeaturePolyline[>..] = []
+
+    /// Per vertex, its tangent.
+    package var tangents: Vector3[>..] = []
+
+    /// An empty record.
+    package init() { }
+
+    /// The view the graph was detected on, as Vixen's `ManifoldMesh.Build`
+    /// made it of the same arrays.
+    package fn view() -> ManifoldMesh => ManifoldMesh.build(points: positions, indices: triangles, groups: groups, source: groupSource)
+
+    /// The file at the path, relative to where the tests run (the
+    /// repository root).
+    package static fn read(_ path: some PathLike) throws -> OracleFeatures {
+        return try parse(try File.read(path))
+    }
+
+    /// The records of the text.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try OracleFeatures.parse("vertices 1\n")
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error == OracleDataError.Malformed(line: 1, reason: "vertices comes before any polyline"))
+    /// }
+    /// ```
+    package static fn parse(_ text: String) throws(OracleDataError) -> OracleFeatures {
+        var oracle = OracleFeatures()
+        var number = 0
+        for line in text.lines() {
+            number += 1
+            if line.isEmpty || line.hasPrefix("#") {
+                continue
+            }
+
+            let fields = line.split(separator: ' ')
+            let keyword = fields[0]
+            if keyword == "position" {
+                oracle.positions.append(try vector3(fields, 1, number))
+            } else if keyword == "tangent" {
+                oracle.tangents.append(try vector3(fields, 1, number))
+            } else if keyword == "settings" {
+                if fields.count != 6 {
+                    throw .Malformed(line: number, reason: "settings wants five values and has \(fields.count - 1)")
+                }
+
+                let switches = try ints(fields[2..<fields.count], number)
+                oracle.settings = RemeshSettings(featureAngle: try float(fields, 1, number), keepCreases: switches[0] != 0, keepGroups: switches[1] != 0, keepUvSeams: switches[2] != 0, freezeBorder: switches[3] != 0)
+            } else if keyword == "curve" {
+                if fields.count < 3 || (fields.count - 3) % 3 != 0 {
+                    throw .Malformed(line: number, reason: "a curve wants a source, a strength and whole points")
+                }
+
+                var points: Vector3[>..] = []
+                var at = 3
+                while at < fields.count {
+                    points.append(try vector3(fields, at, number))
+                    at += 3
+                }
+
+                oracle.curves.append(FeatureCurve(points: points, source: try flags(fields[1], number), strength: try float(fields, 2, number)))
+            } else if keyword == "polyline" {
+                if fields.count != 4 {
+                    throw .Malformed(line: number, reason: "a polyline wants three values and has \(fields.count - 1)")
+                }
+
+                oracle.polylines.append(FeaturePolyline(vertices: [], keys: [], sources: try flags(fields[1], number), strength: try float(fields, 2, number), isClosed: fields[3] == "1"))
+            } else if keyword == "vertices" || keyword == "keys" {
+                if oracle.polylines.isEmpty {
+                    throw .Malformed(line: number, reason: "\(keyword) comes before any polyline")
+                }
+
+                let values = try ints(fields[1..<fields.count], number)
+                let last = oracle.polylines.count - 1
+                if keyword == "vertices" {
+                    oracle.polylines[last].vertices = values
+                } else {
+                    oracle.polylines[last].keys = values
+                }
+            } else if keyword == "pruned" {
+                let values = try ints(fields[1..<fields.count], number)
+                if values.count != 2 {
+                    throw .Malformed(line: number, reason: "pruned wants two values and has \(values.count)")
+                }
+
+                oracle.prunedChains = values[0]
+                oracle.prunedEdges = values[1]
+            } else if keyword == "triangles" {
+                oracle.triangles = try ints(fields[1..<fields.count], number)
+            } else if keyword == "groups" {
+                oracle.groups = try ints(fields[1..<fields.count], number)
+            } else if keyword == "half-sources" {
+                oracle.halfSources = try fields[1..<fields.count].map { try flags($0, number) }
+            } else if keyword == "half-strength" {
+                var values: F32[>..] = []
+                for at in 1..<fields.count {
+                    values.append(try float(fields, at, number))
+                }
+
+                oracle.halfStrength = values
+            } else if keyword == "vertex-sources" {
+                oracle.vertexSources = try fields[1..<fields.count].map { try flags($0, number) }
+            } else if keyword == "degree" {
+                oracle.degree = try ints(fields[1..<fields.count], number)
+            } else if keyword == "corners" {
+                oracle.corners = try ints(fields[1..<fields.count], number)
+            } else if keyword == "source" && fields.count == 2 && (fields[1] == "assigned" || fields[1] == "coplanarity") {
+                oracle.groupSource = fields[1] == "assigned" ? MeshGroupSource.Assigned : MeshGroupSource.Coplanarity
+            } else {
+                throw .Malformed(line: number, reason: "no record is \(line)")
+            }
+        }
+
+        return oracle
+    }
+
+    private static fn ints(_ fields: String[:], _ line: Int) throws(OracleDataError) -> Int[>..] {
+        var values: Int[>..] = []
+        for field in fields {
+            guard let value = try? Int.parse(field) else {
+                throw .Malformed(line: line, reason: "\(field) is not an integer")
+            }
+
+            values.append(value)
+        }
+
+        return values
+    }
+
+    private static fn flags(_ field: String, _ line: Int) throws(OracleDataError) -> FeatureSource {
+        guard let value = try? U8.parse(field) else {
+            throw .Malformed(line: line, reason: "\(field) is not a set of sources")
+        }
+
+        return value as FeatureSource
+    }
+
+    private static fn float(_ fields: String[:], _ at: Int, _ line: Int) throws(OracleDataError) -> F32 {
+        if at >= fields.count {
+            throw .Malformed(line: line, reason: "\(fields[0]) has too few values")
+        }
+
+        guard let value = try? F32.parse(fields[at]) else {
+            throw .Malformed(line: line, reason: "\(fields[at]) is not a number")
+        }
+
+        return value
+    }
+
+    private static fn vector3(_ fields: String[:], _ at: Int, _ line: Int) throws(OracleDataError) -> Vector3 {
+        return Vector3(try float(fields, at, line), try float(fields, at + 1, line), try float(fields, at + 2, line))
+    }
+}

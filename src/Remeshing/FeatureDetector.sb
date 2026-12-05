@@ -1,0 +1,769 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Stage two of the remesher: which edges of the conditioned surface the
+/// quad mesh must keep, as a `FeatureGraph`.
+///
+/// Six sources unioned into an edge set — the dihedral angle, assigned
+/// group boundaries and the open rim off the surface itself; creases, UV
+/// seams and guides off curves (`FeatureCurves`) — chained into polylines
+/// between corners, short chains pruned, each chain simplified to key
+/// vertices, and a tangent for every feature vertex.
+///
+/// **The prune is the step that decides whether any of this runs on
+/// generated input.** A staircase sphere's raw dihedral set chains into
+/// hundreds of runs, nearly all of them one voxel facet's edge; every one
+/// would be a hard constraint on the field and a boundary of the layout.
+/// Up to eight rounds clear every chain shorter than `minFeatureFraction`
+/// of the diagonal, chaining again after each, since clearing a spur can
+/// join two runs into one long enough to stay.
+///
+/// **Every length is a fraction of the bounding box's diagonal**, so the
+/// same shape at any scale gives the same graph.
+///
+/// The steps, as Vixen's (`FeatureDetector.cs:75`):
+///
+/// 1. *Intrinsic*, per edge: a rim half is `Boundary` when
+///    `freezeBorder` is on; an interior edge is `Group` when `keepGroups`
+///    is on, the view's groups were assigned (never a coplanarity guess,
+///    which would make every facet of a faceted surface a feature) and the
+///    two triangles' groups differ; and `Dihedral` when both triangles have
+///    a normal (a sliver never makes a feature) and their dot is under the
+///    cosine of `featureAngle`, clamped to `[0, 180]`.
+/// 2. *Extrinsic*, per curve: every vertex within `curveTolerance` of the
+///    diagonal of the curve is found through a grid of that cell size; an
+///    edge between two such vertices whose midpoint is near the curve too
+///    (a chord across a bend is not) takes the curve's source on both
+///    halves, and a guide's strength where that is softer.
+/// 3. *Chain and prune*, as above.
+/// 4. *Simplify*: Douglas–Peucker at `simplifyFraction` of the diagonal;
+///    a closed chain is first split at its furthest vertex from its start.
+/// 5. *Order*: by lowest vertex, ties in chaining order.
+/// 6. *Vertices*: each one's sources and degree; corners are the vertices
+///    of degree neither zero nor two.
+/// 7. *Tangents*: along each chain, across a window of `tangentWindow`
+///    vertices each way (wrapping round a loop), flattened into the
+///    vertex's tangent plane; a feature vertex no chain reached points at
+///    its lowest-index feature neighbour.
+///
+/// What it does with broken input, none of which throws, traps or loops:
+/// an empty view gives an empty graph; a degenerate triangle's edges are no
+/// dihedral feature; a non-manifold edge's unpaired halves are rim halves;
+/// a curve of fewer than two points, or with a NaN or infinite point,
+/// claims nothing; and curves are not read at all when the diagonal is
+/// zero, NaN or infinite — with a NaN diagonal no chain is long enough, so
+/// the prune clears every one, as Vixen's did. Vixen read a curve with a non-finite point, and
+/// every curve over a view with a NaN diagonal, as near every vertex, and
+/// walked a segment of infinite length in two billion steps; it also gave
+/// a NaN guide strength to every edge the guide claimed, which
+/// `FeatureCurves.clamp` reads as zero here. A segment is only sampled
+/// where it passes near the view's grid: the same samples Vixen's took
+/// there, and none of the ones that could find nothing.
+///
+/// Single-threaded and deterministic: neighbours sorted at every vertex,
+/// corners walked in ascending order, a stable order of chains, and the
+/// grid's dictionary only looked up, never iterated.
+///
+/// Ported from Vixen's `FeatureDetector` (`FeatureDetector.cs:37`).
+///
+/// ```sable
+/// // A flat 6 × 6 grid: no feature on it but its rim, which is one loop
+/// // when the border is frozen and nothing when it is not.
+/// let plane = ShapeParameters(kind: ShapeKind.Plane, size: Vector3(1, 0, 1), sides: 6, steps: 6)
+/// let (view, _) = MeshConditioner.condition(MeshShapes.create(plane), ConditioningSettings(preRemeshIterations: 0))
+/// assert(FeatureDetector.detect(view, RemeshSettings(freezeBorder: false)).polylines.isEmpty)
+/// let rim = FeatureDetector.detect(view, RemeshSettings())
+/// assert(rim.polylines.count == 1 && rim.polylines[0].isClosed && rim.corners.isEmpty)
+/// assert(rim.polylines[0].sources == FeatureSource.Boundary)
+/// ```
+package enum FeatureDetector {
+    /// Chains shorter than this fraction of the diagonal are noise
+    /// (`FeatureDetector.cs:46`).
+    package static let minFeatureFraction: F32 = 0.15
+
+    /// The Douglas–Peucker tolerance, as a fraction of the diagonal
+    /// (`FeatureDetector.cs:49`).
+    package static let simplifyFraction: F32 = 0.002
+
+    /// How near a curve a vertex has to be to be on it, as a fraction of
+    /// the diagonal (`FeatureDetector.cs:58`).
+    package static let curveTolerance: F32 = 0.01
+
+    /// How many rounds of chain, cut and chain again the prune runs
+    /// (`FeatureDetector.cs:68`).
+    package static let pruneRounds: Int = 8
+
+    /// How many vertices each way a chain's tangent is taken across
+    /// (`FeatureDetector.cs:723`).
+    package static let tangentWindow: Int = 2
+
+    /// The feature graph of a view: its own dihedral angles, group
+    /// boundaries and rim as the settings ask, and the curves given
+    /// (`FeatureCurves.all` of the source it was conditioned from).
+    package static fn detect(_ mesh: ManifoldMesh, _ settings: RemeshSettings, curves: FeatureCurve[:] = []) -> FeatureGraph {
+        let halves = mesh.triangles.count
+        var sources = FeatureSource[>..](repeating: FeatureSource.None, count: halves)
+        var strength = F32[>..](repeating: 1, count: halves)
+        FeatureDetector.intrinsic(mesh, settings, &sources)
+        if !curves.isEmpty {
+            FeatureDetector.extrinsic(mesh, curves, &sources, &strength)
+        }
+
+        let diagonal = mesh.diagonal
+        let minimum = FeatureDetector.minFeatureFraction * diagonal
+        var chains: FeaturePolyline[>..] = []
+        var pruned = 0
+        var prunedEdges = 0
+        for round in 0...FeatureDetector.pruneRounds {
+            chains = FeatureDetector.chain(mesh, sources, strength)
+            if round == FeatureDetector.pruneRounds {
+                break
+            }
+
+            var cut = 0
+            for chain in chains {
+                if FeatureDetector.length(mesh, chain) >= minimum {
+                    continue
+                }
+
+                FeatureDetector.clear(mesh, &sources, chain)
+                cut += 1
+                prunedEdges += chain.edgeCount
+            }
+
+            if cut == 0 {
+                break
+            }
+
+            pruned += cut
+        }
+
+        let tolerance = FeatureDetector.simplifyFraction * diagonal
+        for at in 0..<chains.count {
+            chains[at].keys = FeatureDetector.simplify(mesh, chains[at].vertices, tolerance)
+        }
+
+        // Stable: by lowest vertex, ties in the order the chains were made.
+        var order = Int[>..](0..<chains.count)
+        let lowest = chains.map { FeatureDetector.lowest($0) }
+        order.sort(by: { lowest[$0] < lowest[$1] || (lowest[$0] == lowest[$1] && $0 < $1) })
+        let ordered = order.map { chains[$0] }
+        let (vertexSources, degree, corner, corners) = FeatureDetector.vertices(mesh, sources)
+        let tangents = FeatureDetector.tangents(mesh, sources, vertexSources, ordered)
+        return FeatureGraph(halfSources: sources, vertexSources: vertexSources, halfStrength: strength, tangents: tangents, corner: corner, degree: degree, polylines: ordered, corners: corners, prunedChains: pruned, prunedEdges: prunedEdges)
+    }
+
+    // The surface's own sources, per edge once ('FeatureDetector.cs:158').
+    private static fn intrinsic(_ mesh: ManifoldMesh, _ settings: RemeshSettings, _ sources: inout FeatureSource[>..]) {
+        // The dot of two normals is under the cosine of the angle exactly
+        // when the angle between them is over it. A NaN angle is NaN here,
+        // and no dot is under it.
+        let angle = settings.featureAngle < 0 ? 0 : settings.featureAngle > 180 ? 180 : settings.featureAngle
+        let limit = F32.cos(angle * (F32.pi / 180))
+        let groups = settings.keepGroups && mesh.groupSource == MeshGroupSource.Assigned
+        for half in 0..<sources.count {
+            let twin = mesh.twin(half)
+            if twin < 0 {
+                if settings.freezeBorder {
+                    sources[half] = sources[half] | FeatureSource.Boundary
+                }
+
+                continue
+            }
+
+            if twin < half {
+                continue
+            }
+
+            let one = half / 3
+            let two = twin / 3
+            if groups && mesh.group(of: one) != mesh.group(of: two) {
+                sources[half] = sources[half] | FeatureSource.Group
+                sources[twin] = sources[twin] | FeatureSource.Group
+            }
+
+            let a = mesh.triangleNormal(one)
+            let b = mesh.triangleNormal(two)
+            if a.lengthSquared <= 0 || b.lengthSquared <= 0 {
+                continue
+            }
+
+            if a.dot(b) < limit {
+                sources[half] = sources[half] | FeatureSource.Dihedral
+                sources[twin] = sources[twin] | FeatureSource.Dihedral
+            }
+        }
+    }
+
+    // The curves' sources, resolved onto the surface
+    // ('FeatureDetector.cs:212').
+    private static fn extrinsic(_ mesh: ManifoldMesh, _ curves: FeatureCurve[:], _ sources: inout FeatureSource[>..], _ strength: inout F32[>..]) {
+        let tolerance = FeatureDetector.curveTolerance * mesh.diagonal
+        if !(tolerance > 0) || !tolerance.isFinite {
+            return
+        }
+
+        let grid = VertexGrid(mesh.positions, cell: tolerance)
+        var stamp = Int[>..](repeating: 0, count: mesh.vertexCount)
+        var touched: Int[>..] = []
+        var mark = 0
+        for curve in curves {
+            if curve.points.count < 2 || !curve.points.allSatisfy({ $0.isFinite }) {
+                continue
+            }
+
+            mark += 1
+            touched.removeAll(keepingCapacity: true)
+            grid.near(curve.points, tolerance, &stamp, mark, &touched)
+            let soft = curve.source == FeatureSource.Guide ? FeatureCurves.clamp(curve.strength) : 1
+            for vertex in touched {
+                for half in mesh.outgoing(vertex) {
+                    let other = mesh.triangles[ManifoldMesh.next(half)]
+                    if stamp[other] != mark {
+                        continue
+                    }
+
+                    // Both ends near the curve is not enough: a chord across
+                    // a tight bend has both, and its midpoint does not.
+                    let middle = (mesh.positions[vertex] + mesh.positions[other]) * 0.5
+                    if FeatureDetector.distance(curve.points, middle) > tolerance {
+                        continue
+                    }
+
+                    let twin = mesh.twin(half)
+                    sources[half] = sources[half] | curve.source
+                    strength[half] = strength[half].minimum(soft)
+                    if twin >= 0 {
+                        sources[twin] = sources[twin] | curve.source
+                        strength[twin] = strength[twin].minimum(soft)
+                    }
+                }
+            }
+        }
+    }
+
+    // Every chain of the marked edges ('FeatureDetector.cs:279'): open runs
+    // from every corner first, ascending, then what is left, which is
+    // exactly the closed loops.
+    private static fn chain(_ mesh: ManifoldMesh, _ sources: FeatureSource[:], _ strength: F32[:]) -> FeaturePolyline[>..] {
+        let count = mesh.vertexCount
+        var starts = Int[>..](repeating: 0, count: count + 1)
+        for half in 0..<sources.count {
+            if FeatureDetector.canonical(mesh, sources, half) {
+                starts[mesh.triangles[half] + 1] += 1
+                starts[mesh.triangles[ManifoldMesh.next(half)] + 1] += 1
+            }
+        }
+
+        for vertex in 0..<count {
+            starts[vertex + 1] += starts[vertex]
+        }
+
+        var neighbours = Int[>..](repeating: 0, count: starts[count])
+        var edges = Int[>..](repeating: 0, count: starts[count])
+        var cursor = Int[>..](repeating: 0, count: count)
+        for half in 0..<sources.count {
+            if !FeatureDetector.canonical(mesh, sources, half) {
+                continue
+            }
+
+            let from = mesh.triangles[half]
+            let to = mesh.triangles[ManifoldMesh.next(half)]
+            neighbours[starts[from] + cursor[from]] = to
+            edges[starts[from] + cursor[from]] = half
+            cursor[from] += 1
+            neighbours[starts[to] + cursor[to]] = from
+            edges[starts[to] + cursor[to]] = half
+            cursor[to] += 1
+        }
+
+        // Ascending within each vertex, so a junction is left by the same
+        // edge on every run. Two slots with one neighbour are two edges of
+        // one pair of vertices, which a manifold view has only at a
+        // degenerate triangle; they keep their half-edge order.
+        for vertex in 0..<count {
+            let low = starts[vertex]
+            let high = starts[vertex + 1]
+            if high - low < 2 {
+                continue
+            }
+
+            var slots = (low..<high).map { (neighbour: neighbours[$0], edge: edges[$0]) }
+            slots.sort(by: { $0.neighbour < $1.neighbour || ($0.neighbour == $1.neighbour && $0.edge < $1.edge) })
+            for at in 0..<slots.count {
+                neighbours[low + at] = slots[at].neighbour
+                edges[low + at] = slots[at].edge
+            }
+        }
+
+        var used = Bool[>..](repeating: false, count: sources.count)
+        var chains: FeaturePolyline[>..] = []
+        for pass in 0..<2 {
+            for vertex in 0..<count {
+                let low = starts[vertex]
+                let high = starts[vertex + 1]
+                let isOpen = high - low != 2
+                if low == high || isOpen != (pass == 0) {
+                    continue
+                }
+
+                for at in low..<high {
+                    if used[edges[at]] {
+                        continue
+                    }
+
+                    let walked = FeatureDetector.walk(vertex, at, starts, neighbours, edges, &used)
+                    chains.append(FeatureDetector.emit(walked, sources, strength, edges, starts, neighbours))
+                }
+            }
+        }
+
+        return chains
+    }
+
+    // One run from a vertex along a slot, through vertices of degree two
+    // only, until it ends or comes back ('FeatureDetector.cs:350').
+    private static fn walk(_ start: Int, _ first: Int, _ starts: Int[:], _ neighbours: Int[:], _ edges: Int[:], _ used: inout Bool[>..]) -> Int[>..] {
+        var chain: Int[>..] = [start]
+        var slot = first
+        while true {
+            used[edges[slot]] = true
+            let next = neighbours[slot]
+            chain.append(next)
+            if next == start {
+                return chain
+            }
+
+            let low = starts[next]
+            let high = starts[next + 1]
+            if high - low != 2 {
+                return chain
+            }
+
+            let take = used[edges[low]] ? low + 1 : low
+            if used[edges[take]] {
+                return chain
+            }
+
+            slot = take
+        }
+    }
+
+    // A walked run as a polyline: its sources' union and its softest
+    // strength, keyed at both ends for now ('FeatureDetector.cs:392').
+    private static fn emit(_ chain: Int[:], _ sources: FeatureSource[:], _ strength: F32[:], _ edges: Int[:], _ starts: Int[:], _ neighbours: Int[:]) -> FeaturePolyline {
+        var joined = FeatureSource.None
+        var softest: F32 = 1
+        for at in 0..<chain.count - 1 {
+            let half = FeatureDetector.edge(chain[at], chain[at + 1], starts, neighbours, edges)
+            if half < 0 {
+                continue
+            }
+
+            joined = joined | sources[half]
+            softest = softest.minimum(strength[half])
+        }
+
+        return FeaturePolyline(vertices: chain, keys: [0, chain.count - 1], sources: joined, strength: softest, isClosed: chain[0] == chain[chain.count - 1])
+    }
+
+    // The first canonical half-edge between two vertices, or -1.
+    private static fn edge(_ from: Int, _ to: Int, _ starts: Int[:], _ neighbours: Int[:], _ edges: Int[:]) -> Int {
+        for at in starts[from]..<starts[from + 1] {
+            if neighbours[at] == to {
+                return edges[at]
+            }
+        }
+
+        return -1
+    }
+
+    // Whether a half-edge is the one that stands for its edge: marked, and
+    // the lower of a pair or a rim half.
+    private static fn canonical(_ mesh: ManifoldMesh, _ sources: FeatureSource[:], _ half: Int) -> Bool {
+        if sources[half] == FeatureSource.None {
+            return false
+        }
+
+        let twin = mesh.twin(half)
+        return twin < 0 || half < twin
+    }
+
+    // Unmarks every edge of a chain, both halves, and a rim half running
+    // either way ('FeatureDetector.cs:441').
+    private static fn clear(_ mesh: ManifoldMesh, _ sources: inout FeatureSource[>..], _ chain: FeaturePolyline) {
+        for at in 0..<chain.vertices.count - 1 {
+            let from = chain.vertices[at]
+            let to = chain.vertices[at + 1]
+            for half in mesh.outgoing(from) {
+                if mesh.triangles[ManifoldMesh.next(half)] != to {
+                    continue
+                }
+
+                let twin = mesh.twin(half)
+                sources[half] = FeatureSource.None
+                if twin >= 0 {
+                    sources[twin] = FeatureSource.None
+                }
+            }
+
+            for half in mesh.outgoing(to) {
+                if mesh.triangles[ManifoldMesh.next(half)] == from {
+                    sources[half] = FeatureSource.None
+                }
+            }
+        }
+    }
+
+    // A chain's length, edge by edge in order.
+    private static fn length(_ mesh: ManifoldMesh, _ chain: FeaturePolyline) -> F32 {
+        var total: F32 = 0
+        for at in 0..<chain.vertices.count - 1 {
+            total += (mesh.positions[chain.vertices[at]] - mesh.positions[chain.vertices[at + 1]]).length
+        }
+
+        return total
+    }
+
+    private static fn lowest(_ chain: FeaturePolyline) -> Int {
+        var low = Int.max
+        for vertex in chain.vertices {
+            low = low < vertex ? low : vertex
+        }
+
+        return low
+    }
+
+    // Douglas–Peucker with an explicit stack: the indices into the chain
+    // that survive, ascending ('FeatureDetector.cs:490').
+    private static fn simplify(_ mesh: ManifoldMesh, _ chain: Int[:], _ tolerance: F32) -> Int[>..] {
+        if chain.count <= 2 {
+            return Int[>..](0..<chain.count)
+        }
+
+        var keep = Bool[>..](repeating: false, count: chain.count)
+        keep[0] = true
+        keep[chain.count - 1] = true
+
+        // A closed run starts and ends at one vertex, so the straight test
+        // between them is degenerate: split at its furthest point first.
+        var stack: (low: Int, high: Int)[>..] = []
+        if chain[0] == chain[chain.count - 1] && chain.count > 3 {
+            let split = FeatureDetector.furthest(mesh, chain, 0, chain.count - 1).at
+            keep[split] = true
+            stack.append((low: 0, high: split))
+            stack.append((low: split, high: chain.count - 1))
+        } else {
+            stack.append((low: 0, high: chain.count - 1))
+        }
+
+        while !stack.isEmpty {
+            let (low, high) = stack.removeLast()
+            if high - low < 2 {
+                continue
+            }
+
+            let (at, deviation) = FeatureDetector.furthest(mesh, chain, low, high)
+            if deviation <= tolerance {
+                continue
+            }
+
+            keep[at] = true
+            stack.append((low: low, high: at))
+            stack.append((low: at, high: high))
+        }
+
+        var keys: Int[>..] = []
+        for at in 0..<keep.count {
+            if keep[at] {
+                keys.append(at)
+            }
+        }
+
+        return keys
+    }
+
+    // The vertex strictly between two that is furthest from the segment
+    // joining them (from the first, where they coincide), the first of
+    // equals ('FeatureDetector.cs:542').
+    private static fn furthest(_ mesh: ManifoldMesh, _ chain: Int[:], _ low: Int, _ high: Int) -> (at: Int, deviation: F32) {
+        let a = mesh.positions[chain[low]]
+        let b = mesh.positions[chain[high]]
+        let span = b - a
+        let lengthSquared = span.lengthSquared
+        var best = low + 1
+        var worst: F32 = -1
+        for at in low + 1..<high {
+            let point = mesh.positions[chain[at]]
+            var distance: F32
+            if lengthSquared <= 0 {
+                distance = (point - a).length
+            } else {
+                let t = FeatureDetector.unitClamp((point - a).dot(span) / lengthSquared)
+                distance = (point - (a + span * t)).length
+            }
+
+            if distance > worst {
+                worst = distance
+                best = at
+            }
+        }
+
+        return (at: best, deviation: worst)
+    }
+
+    // Per vertex: the union of its edges' sources, its degree, whether it
+    // is a corner, and the corners ascending ('FeatureDetector.cs:576').
+    private static fn vertices(_ mesh: ManifoldMesh, _ sources: FeatureSource[:]) -> (FeatureSource[>..], Int[>..], Bool[>..], Int[>..]) {
+        let count = mesh.vertexCount
+        var flags = FeatureSource[>..](repeating: FeatureSource.None, count: count)
+        var degree = Int[>..](repeating: 0, count: count)
+        for half in 0..<sources.count {
+            if !FeatureDetector.canonical(mesh, sources, half) {
+                continue
+            }
+
+            let from = mesh.triangles[half]
+            let to = mesh.triangles[ManifoldMesh.next(half)]
+            flags[from] = flags[from] | sources[half]
+            flags[to] = flags[to] | sources[half]
+            degree[from] += 1
+            degree[to] += 1
+        }
+
+        var corner = Bool[>..](repeating: false, count: count)
+        var corners: Int[>..] = []
+        for vertex in 0..<count {
+            if degree[vertex] == 0 || degree[vertex] == 2 {
+                continue
+            }
+
+            corner[vertex] = true
+            corners.append(vertex)
+        }
+
+        return (flags, degree, corner, corners)
+    }
+
+    // A tangent per feature vertex ('FeatureDetector.cs:642'): the chains
+    // first, in their final order, so a vertex two share takes the first's.
+    private static fn tangents(_ mesh: ManifoldMesh, _ sources: FeatureSource[:], _ flags: FeatureSource[:], _ chains: FeaturePolyline[:]) -> Vector3[>..] {
+        var tangents = Vector3[>..](repeating: Vector3.zero, count: mesh.vertexCount)
+        let window = FeatureDetector.tangentWindow
+        for chain in chains {
+            let vertices = chain.vertices
+            for at in 0..<vertices.count {
+                let vertex = vertices[at]
+                if tangents[vertex].lengthSquared > 0 {
+                    continue
+                }
+
+                // A loop repeats its first vertex as its last, so a window
+                // running off one end wraps into the other rather than
+                // shortening at the seam.
+                if chain.isClosed && vertices.count > 2 {
+                    let span = vertices.count - 1
+                    let before = vertices[((at - window) % span + span) % span]
+                    let after = vertices[((at + window) % span + span) % span]
+                    tangents[vertex] = FeatureDetector.flatten(mesh, vertex, mesh.positions[after] - mesh.positions[before])
+                    continue
+                }
+
+                let low = at - window > 0 ? at - window : 0
+                let high = at + window < vertices.count - 1 ? at + window : vertices.count - 1
+                tangents[vertex] = FeatureDetector.flatten(mesh, vertex, mesh.positions[vertices[high]] - mesh.positions[vertices[low]])
+            }
+        }
+
+        // Anything the chains did not reach: toward the lowest-index
+        // feature neighbour.
+        for vertex in 0..<tangents.count {
+            if flags[vertex] == FeatureSource.None || tangents[vertex].lengthSquared > 0 {
+                continue
+            }
+
+            var first = -1
+            for half in mesh.outgoing(vertex) {
+                if sources[half] != FeatureSource.None {
+                    first = FeatureDetector.lower(first, mesh.triangles[ManifoldMesh.next(half)])
+                }
+
+                // A rim edge that arrives here has its one half in a triangle
+                // where it is the half before an outgoing one.
+                let back = ManifoldMesh.previous(half)
+                if mesh.twin(back) < 0 && sources[back] != FeatureSource.None {
+                    first = FeatureDetector.lower(first, mesh.triangles[back])
+                }
+            }
+
+            if first >= 0 {
+                tangents[vertex] = FeatureDetector.flatten(mesh, vertex, mesh.positions[first] - mesh.positions[vertex])
+            }
+        }
+
+        return tangents
+    }
+
+    private static fn lower(_ first: Int, _ candidate: Int) -> Int => first < 0 || candidate < first ? candidate : first
+
+    // A direction in a vertex's tangent plane, or the direction itself
+    // where it runs along the normal.
+    private static fn flatten(_ mesh: ManifoldMesh, _ vertex: Int, _ along: Vector3) -> Vector3 {
+        let flat = ScaleSafe.flatten(along, mesh.vertexNormal(vertex))
+        return flat.lengthSquared > 0 ? flat : ScaleSafe.unit(along)
+    }
+
+    // Clamped to [0, 1] as C#'s Math.Clamp is: NaN passes through.
+    private static fn unitClamp(_ value: F32) -> F32 => value < 0 ? 0 : value > 1 ? 1 : value
+
+    /// The distance from a point to the nearest point of a polyline, F32's
+    /// largest finite value for one of fewer than two points
+    /// (`FeatureDetector.cs:751`).
+    package static fn distance(_ curve: Vector3[:], _ point: Vector3) -> F32 {
+        var best = F32.greatestFiniteMagnitude
+        if curve.count < 2 {
+            return best
+        }
+
+        for at in 0..<curve.count - 1 {
+            let a = curve[at]
+            let span = curve[at + 1] - a
+            let lengthSquared = span.lengthSquared
+            let near = lengthSquared <= 0 ? a : a + span * FeatureDetector.unitClamp((point - a).dot(span) / lengthSquared)
+            best = best.minimum((point - near).length)
+        }
+
+        return best
+    }
+}
+
+// Vertices bucketed by the cell of a uniform grid, for finding those near a
+// curve ('FeatureDetector.cs:776'). Cell (x, y, z) holds the vertices with
+// floor(p / cell) on each axis, saturated to I32 and NaN as zero as .NET's
+// conversion is, in vertex order. Only looked up, never iterated.
+private struct VertexGrid {
+    private let cells: [GridCell: Int[>..]]
+    private let points: Vector3[>..]
+    private let size: F32
+
+    // The range of the occupied cells, for skipping samples that can find
+    // nothing.
+    private let low: GridCell
+    private let high: GridCell
+
+    init(_ positions: Vector3[:], cell: F32) {
+        var cells: [GridCell: Int[>..]] = [:]
+        var low = GridCell(x: 0, y: 0, z: 0)
+        var high = GridCell(x: 0, y: 0, z: 0)
+        for vertex in 0..<positions.count {
+            let key = VertexGrid.cell(positions[vertex], cell)
+            cells[key, default: []].append(vertex)
+            low = vertex == 0 ? key : GridCell(x: low.x < key.x ? low.x : key.x, y: low.y < key.y ? low.y : key.y, z: low.z < key.z ? low.z : key.z)
+            high = vertex == 0 ? key : GridCell(x: high.x > key.x ? high.x : key.x, y: high.y > key.y ? high.y : key.y, z: high.z > key.z ? high.z : key.z)
+        }
+
+        self.cells = cells
+        self.points = positions.toArray()
+        self.size = cell
+        self.low = low
+        self.high = high
+    }
+
+    // Stamps every vertex within tolerance of the curve, once, adding it to
+    // 'into' in the order found: each segment walked in steps of at most a
+    // cell, each sample probing the 27 cells round it.
+    fn near(_ curve: Vector3[:], _ tolerance: F32, _ stamp: inout Int[>..], _ mark: Int, _ into: inout Int[>..]) {
+        if points.isEmpty || curve.count < 2 {
+            return
+        }
+
+        for at in 0..<curve.count - 1 {
+            let a = curve[at]
+            let b = curve[at + 1]
+            let steps = I32.clamping(((b - a).length / size.maximum(F32.leastNonzeroMagnitude)).rounded(.Up))
+            guard let (first, last) = range(a, b, steps) else {
+                continue
+            }
+
+            for step in first...last {
+                let probe = steps == 0 ? a : a + (b - a) * (F32(step) / F32(steps))
+                self.probe(probe, curve, tolerance, &stamp, mark, &into)
+            }
+        }
+    }
+
+    // The steps of a segment whose samples fall within three cells of the
+    // occupied ones, or none: a sample further out probes no occupied cell.
+    // Worked in F64 from the F32 coordinates, which are exact there.
+    private fn range(_ a: Vector3, _ b: Vector3, _ steps: I32) -> (first: I32, last: I32)? {
+        var enter: F64 = 0
+        var leave: F64 = 1
+        let size = F64(self.size)
+        for axis in 0..<3 {
+            let from = F64(axis == 0 ? a.x : axis == 1 ? a.y : a.z)
+            let to = F64(axis == 0 ? b.x : axis == 1 ? b.y : b.z)
+            // A saturated cell holds every vertex beyond it: unbounded
+            // there.
+            let lowest = axis == 0 ? low.x : axis == 1 ? low.y : low.z
+            let highest = axis == 0 ? high.x : axis == 1 ? high.y : high.z
+            let bottom = lowest <= I32.min + 4 ? -F64.infinity : (F64(lowest) - 3) * size
+            let top = highest >= I32.max - 4 ? F64.infinity : (F64(highest) + 4) * size
+            let span = to - from
+            if span == 0 {
+                if from < bottom || from > top {
+                    return none
+                }
+
+                continue
+            }
+
+            let one = (bottom - from) / span
+            let two = (top - from) / span
+            enter = enter.maximum(one < two ? one : two)
+            leave = leave.minimum(one < two ? two : one)
+        }
+
+        if enter > leave {
+            return none
+        }
+
+        let count = F64(steps)
+        let first = I32.clamping((enter * count).rounded(.Down)) &- 1
+        let last = I32.clamping((leave * count).rounded(.Up))
+        return (first: first < 0 ? 0 : first, last: last >= steps ? steps : last + 1)
+    }
+
+    private fn probe(_ point: Vector3, _ curve: Vector3[:], _ tolerance: F32, _ stamp: inout Int[>..], _ mark: Int, _ into: inout Int[>..]) {
+        let origin = VertexGrid.cell(point, size)
+        for x in -1...1 {
+            for y in -1...1 {
+                for z in -1...1 {
+                    guard let bucket = cells[GridCell(x: origin.x &+ I32(x), y: origin.y &+ I32(y), z: origin.z &+ I32(z))] else {
+                        continue
+                    }
+
+                    for vertex in bucket {
+                        if stamp[vertex] == mark || FeatureDetector.distance(curve, points[vertex]) > tolerance {
+                            continue
+                        }
+
+                        stamp[vertex] = mark
+                        into.append(vertex)
+                    }
+                }
+            }
+        }
+    }
+
+    private static fn cell(_ point: Vector3, _ size: F32) -> GridCell => GridCell(x: I32.clamping((point.x / size).floor()), y: I32.clamping((point.y / size).floor()), z: I32.clamping((point.z / size).floor()))
+}
+
+@derive(Equatable, Hashable)
+private struct GridCell {
+    var x: I32
+    var y: I32
+    var z: I32
+}

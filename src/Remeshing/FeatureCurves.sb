@@ -1,0 +1,155 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Math.Geometry
+
+/// The three carried-in feature sources — creases, UV seams and guides —
+/// read off the source mesh and the settings as `FeatureCurve`s.
+///
+/// **They live on the source, and conditioning renumbers it.** The weld
+/// merges positions, the repair cuts non-manifold edges apart, the
+/// de-speck deletes components and the pre-remesh splits, collapses and
+/// flips, so an edge or position index taken before conditioning names
+/// nothing afterwards. Each source is turned into polylines in the mesh's
+/// own space here, and `FeatureDetector.detect` resolves those onto
+/// whatever surface came out.
+///
+/// **A crease is a smoothing-group boundary.** `RemeshSettings.keepCreases`
+/// speaks of creases, and `EditMesh` has no per-edge crease weight: it has
+/// `MeshFace.group`, which is the separate group source, and
+/// `MeshFace.smoothing`, the shading group normals are split on. A
+/// smoothing-group boundary is the crease an artist authored, so that is
+/// what `fromCreases` reads, as Vixen's does.
+///
+/// **One segment per edge, not chained here**: chaining is the detector's,
+/// on the conditioned surface, where the answer is the one the rest of the
+/// pipeline needs.
+///
+/// Ported from Vixen's `FeatureCurves` (`FeatureCurves.cs:39`).
+///
+/// ```sable
+/// // A box's six sides in six smoothing groups: twelve crease edges.
+/// let box = MeshShapes.create(ShapeKind.Box)
+/// for face in 0..<box.faceCount {
+///     box.setSmoothing(face, face)
+/// }
+/// assert(FeatureCurves.fromCreases(box).count == 12)
+/// assert(FeatureCurves.fromUvSeams(EditMesh()).isEmpty)
+///
+/// // Creases, then seams (off by default), then guides of two points or more.
+/// let guide = RemeshGuide(points: [Vector3.zero, Vector3.unitX], strength: 2)
+/// let short = RemeshGuide(points: [Vector3.zero], strength: 1)
+/// let curves = FeatureCurves.all(box, RemeshSettings(guides: [guide, short]))
+/// assert(curves.count == 13 && curves[0].source == FeatureSource.Crease)
+/// assert(curves[12].source == FeatureSource.Guide && curves[12].strength == 1)
+/// ```
+package enum FeatureCurves {
+    /// Every carried-in source the settings turned on, in a fixed order:
+    /// creases (`keepCreases`), then seams (`keepUvSeams`), then guides.
+    package static fn all(_ source: EditMesh, _ settings: RemeshSettings) -> FeatureCurve[>..] {
+        var curves: FeatureCurve[>..] = []
+        if settings.keepCreases {
+            curves.append(contentsOf: FeatureCurves.fromCreases(source))
+        }
+
+        if settings.keepUvSeams {
+            curves.append(contentsOf: FeatureCurves.fromUvSeams(source))
+        }
+
+        curves.append(contentsOf: FeatureCurves.fromGuides(settings))
+        return curves
+    }
+
+    /// One two-point `Crease` curve, at strength one, per edge with exactly
+    /// two faces whose smoothing groups differ, in edge order. An edge of
+    /// one face or of three is none.
+    package static fn fromCreases(_ source: EditMesh) -> FeatureCurve[>..] {
+        var curves: FeatureCurve[>..] = []
+        let edges = source.edges
+        for edge in 0..<edges.count {
+            let faces = source.faces(of: edge)
+            if faces.count != 2 || source.faces[faces[0]].smoothing == source.faces[faces[1]].smoothing {
+                continue
+            }
+
+            curves.append(FeatureCurve(points: [source.positions[edges[edge].a], source.positions[edges[edge].b]], source: FeatureSource.Crease, strength: 1))
+        }
+
+        return curves
+    }
+
+    /// One two-point `UvSeam` curve, at strength one, per edge with exactly
+    /// two faces across which either end's coordinate differs (exactly), in
+    /// edge order.
+    ///
+    /// **No coordinates mean no seams**: a mesh whose coordinate layer is
+    /// not one per corner gives nothing, and a mesh whose coordinates are
+    /// all zero has one degenerate chart and no seam either.
+    package static fn fromUvSeams(_ source: EditMesh) -> FeatureCurve[>..] {
+        var curves: FeatureCurve[>..] = []
+        if source.texCoords.count != source.cornerCount {
+            return curves
+        }
+
+        let edges = source.edges
+        for edge in 0..<edges.count {
+            let faces = source.faces(of: edge)
+            if faces.count != 2 {
+                continue
+            }
+
+            let a = edges[edge].a
+            let b = edges[edge].b
+            if FeatureCurves.same(FeatureCurves.coordinate(source, faces[0], a), FeatureCurves.coordinate(source, faces[1], a)) && FeatureCurves.same(FeatureCurves.coordinate(source, faces[0], b), FeatureCurves.coordinate(source, faces[1], b)) {
+                continue
+            }
+
+            curves.append(FeatureCurve(points: [source.positions[a], source.positions[b]], source: FeatureSource.UvSeam, strength: 1))
+        }
+
+        return curves
+    }
+
+    /// One `Guide` curve per guide of more than one point, at its strength
+    /// clamped to `[0, 1]`.
+    package static fn fromGuides(_ settings: RemeshSettings) -> FeatureCurve[>..] {
+        var curves: FeatureCurve[>..] = []
+        for guide in settings.guides {
+            if guide.points.count > 1 {
+                curves.append(FeatureCurve(points: guide.points, source: FeatureSource.Guide, strength: FeatureCurves.clamp(guide.strength)))
+            }
+        }
+
+        return curves
+    }
+
+    /// A guide's strength clamped to `[0, 1]`, and a NaN strength zero: a
+    /// guide that pulls at nothing. Vixen's `Math.Clamp` passed NaN
+    /// through, and its `MathF.Min` then made every edge the guide claimed,
+    /// and every chain through one, of NaN strength.
+    package static fn clamp(_ value: F32) -> F32 {
+        if !(value > 0) {
+            return 0
+        }
+
+        return value > 1 ? 1 : value
+    }
+
+    // Vector2's '==' as C#'s is: per component, so a NaN coordinate is a
+    // seam and -0 is 0.
+    private static fn same(_ one: Vector2, _ two: Vector2) -> Bool => one.x == two.x && one.y == two.y
+
+    // A face's coordinate at one of its positions, or zero when the face
+    // does not touch it ('FeatureCurves.cs:160').
+    private static fn coordinate(_ source: EditMesh, _ face: Int, _ position: Int) -> Vector2 {
+        let corners = source.corners(of: face)
+        let start = source.faces[face].start
+        for corner in 0..<corners.count {
+            if corners[corner] == position {
+                return source.texCoords[start + corner]
+            }
+        }
+
+        return Vector2.zero
+    }
+}
