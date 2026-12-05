@@ -1,0 +1,318 @@
+module MeshDistanceFieldBakerTests
+
+// MeshDistanceFieldBaker (#44): ported from Vixen's
+// MeshDistanceFieldBakerTests.cs, the bake held to its closed forms and to
+// what the C# bake made of the same meshes (tools/oracle,
+// tests/data/distance-fields), and a baked sphere marched end to end.
+
+import Geometry.DistanceFields
+import Geometry.Testing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn bake(_ mesh: (vertices: Vector3[>..], indices: Int[>..]), _ settings: DistanceFieldBuildSettings) throws -> MeshDistanceField {
+    return try MeshDistanceFieldBaker.bake(vertices: mesh.vertices, indices: mesh.indices, settings: settings)
+}
+
+fn quad() -> (vertices: Vector3[>..], indices: Int[>..]) {
+    return (vertices: [Vector3(-1, -1, 0), Vector3(1, -1, 0), Vector3(1, 1, 0), Vector3(-1, 1, 0)], indices: [0, 1, 2, 0, 2, 3])
+}
+
+fn bits(_ values: F32[:]) -> U32[>..] => values.map { $0.bits }
+
+// MeshDistanceFieldBakerTests.ABoxMatchesItsClosedFormEverywhere: a box mesh
+// is its closed form, so every sample agrees to float noise. xUnit's
+// three-decimal equality is taken as within half a thousandth.
+@test
+fn aBoxMatchesItsClosedFormEverywhere() throws {
+    let half = Vector3(0.5, 0.4, 0.3)
+    let field = try bake(DistanceFieldShapes.box(half: half), DistanceFieldBuildSettings(resolution: 24))
+    for z in 0..<Int(field.resolution.z) {
+        for y in 0..<Int(field.resolution.y) {
+            for x in 0..<Int(field.resolution.x) {
+                let expected = DistanceFieldShapes.boxDistance(field.positionOf(x, y, z), half: half)
+                expectClose(field[x, y, z], expected, within: 5e-4, "at \(x), \(y), \(z)")
+            }
+        }
+    }
+}
+
+// An inscribed polyhedron's sagitta at this tessellation is under two
+// thousandths of the radius; the tolerance is that, not a fudge factor.
+@test
+fn aSphereMatchesItsClosedFormToItsTessellation() throws {
+    let field = try bake(DistanceFieldShapes.sphere(radius: 1, rings: 32, segments: 64), DistanceFieldBuildSettings(resolution: 20))
+    for z in 0..<Int(field.resolution.z) {
+        for y in 0..<Int(field.resolution.y) {
+            for x in 0..<Int(field.resolution.x) {
+                let expected = DistanceFieldShapes.sphereDistance(field.positionOf(x, y, z), radius: 1)
+                expectClose(field[x, y, z], expected, within: 0.005, "at \(x), \(y), \(z)")
+            }
+        }
+    }
+}
+
+// The centre is exactly −0.5 and the field says a little less: no grid point
+// lands on the peak of |distance|, and a trilinear read of a peak reads
+// under it, by at most a cell diagonal, the direction a tracer survives.
+@test
+fn theInsideIsNegativeAndTheOutsideIsPositive() throws {
+    let field = try bake(DistanceFieldShapes.box(half: Vector3(repeating: 0.5)), DistanceFieldBuildSettings(resolution: 24))
+    let centre = field.sample(Vector3.zero)
+    expect(centre < 0, "the centre of a solid box reads as outside it")
+    expect(field.sample(Vector3(0.55, 0, 0)) > 0, "a point beyond a face reads as inside")
+    expect(centre >= -0.5 && centre <= -0.5 + field.cellSize.length, "the centre reads \(centre)")
+    let middle = field[Int(field.resolution.x) / 2, Int(field.resolution.y) / 2, Int(field.resolution.z) / 2]
+    expectClose(middle, -0.5, within: 0.05)
+}
+
+// The case a parity test inverts.
+@test
+fn aMeshWithAMissingFaceStillBakesAsSolid() throws {
+    let field = try bake(DistanceFieldShapes.openBox(half: Vector3(repeating: 0.5)), DistanceFieldBuildSettings(resolution: 24))
+    expect(field.sample(Vector3(0, -0.3, 0)) < 0, "a point inside an open box reads as outside it")
+    expect(field.sample(Vector3(0, -0.3, 0.9)) > 0, "a point outside an open box reads as inside it")
+}
+
+// A point 0.3 behind a quad two across sees its back over about 37 % of the
+// sphere: the threshold is the literal question "how much of the sky has to
+// be ceiling before this counts as indoors".
+@test
+fn theBackfaceThresholdIsWhatDecidesAnOpenShell() throws {
+    let behind = Vector3(0, 0, -0.3)
+    let byDefault = try bake(quad(), DistanceFieldBuildSettings(resolution: 12, signRayCount: 64))
+    let lenient = try bake(quad(), DistanceFieldBuildSettings(resolution: 12, signRayCount: 64, backfaceThreshold: 0.25))
+    expect(byDefault.sample(behind) > 0, "a lone quad is solid at a half")
+    expect(lenient.sample(behind) < 0, "a lone quad is hollow at a quarter")
+}
+
+@test
+fn twoBakesOfOneMeshAreByteIdentical() throws {
+    let sphere = DistanceFieldShapes.sphere(radius: 1, rings: 16, segments: 24)
+    let first = try bake(sphere, DistanceFieldBuildSettings(resolution: 16))
+    let second = try bake(sphere, DistanceFieldBuildSettings(resolution: 16))
+    expect(bits(first.distances) == bits(second.distances))
+}
+
+// Samples do not read each other, so how the work is split cannot change
+// what any of them computes. Asserted rather than claimed.
+@test
+fn aParallelBakeIsIdenticalToASerialOne() throws {
+    let sphere = DistanceFieldShapes.sphere(radius: 1, rings: 16, segments: 24)
+    let parallel = try bake(sphere, DistanceFieldBuildSettings(resolution: 16))
+    let serial = try bake(sphere, DistanceFieldBuildSettings(resolution: 16, parallel: false))
+    expect(bits(parallel.distances) == bits(serial.distances))
+    expect(parallel == serial)
+}
+
+@test
+fn resolutionFollowsTheBoundsRatherThanBeingCubic() throws {
+    let field = try bake(DistanceFieldShapes.box(half: Vector3(2, 0.25, 0.25)), DistanceFieldBuildSettings(resolution: 32))
+    expect(field.resolution.x == 32)
+    expect(field.resolution.y < field.resolution.x)
+    expect(field.resolution.y == field.resolution.z)
+    // Near-cubic is the point: no axis's cell is twice another's.
+    let cell = field.cellSize
+    expect(cell.maxComponent / cell.minComponent < 2, "cells are \(cell), which is not near-cubic")
+}
+
+// A ground plane has no extent along Y at all, and a fraction of nothing is
+// nothing.
+@test
+fn aFlatMeshStillGetsAVolumeToBeSampledIn() throws {
+    let vertices = [Vector3(-1, 0, -1), Vector3(1, 0, -1), Vector3(1, 0, 1), Vector3(-1, 0, 1)]
+    let field = try MeshDistanceFieldBaker.bake(vertices: vertices, indices: [0, 2, 1, 0, 3, 2], settings: DistanceFieldBuildSettings(resolution: 8))
+    expect(!field.bounds.isEmpty)
+    expect(field.bounds.size.y > 0)
+    try field.validate()
+}
+
+@test
+fn bakingNothingIsRejected() {
+    expectThrows(DistanceFieldError.NoTriangles) {
+        _ = try MeshDistanceFieldBaker.bake(vertices: [], indices: [])
+    }
+}
+
+@test(arguments: [1, 0])
+fn aSettingOutOfRangeIsRejected(_ resolution: Int) {
+    let box = DistanceFieldShapes.box(half: Vector3(repeating: 0.5))
+    expectThrows(DistanceFieldError.SettingOutOfRange(name: "resolution")) {
+        _ = try bake(box, DistanceFieldBuildSettings(resolution: resolution))
+    }
+}
+
+// New: what Vixen's TriangleTree threw for, and Sable's traps on.
+@test
+fn indicesThatAreNotTrianglesOfTheVerticesAreRejected() {
+    let box = DistanceFieldShapes.box(half: Vector3(repeating: 0.5))
+    expectThrows(DistanceFieldError.NotWholeTriangles(count: 4)) {
+        _ = try MeshDistanceFieldBaker.bake(vertices: box.vertices, indices: [0, 1, 2, 3])
+    }
+    expectThrows(DistanceFieldError.IndexOutOfRange(index: 8)) {
+        _ = try MeshDistanceFieldBaker.bake(vertices: box.vertices, indices: [0, 1, 8])
+    }
+    expectThrows(DistanceFieldError.IndexOutOfRange(index: -1)) {
+        _ = try MeshDistanceFieldBaker.bake(vertices: box.vertices, indices: [0, -1, 2])
+    }
+    expectThrows(DistanceFieldError.SettingOutOfRange(name: "signRayCount")) {
+        _ = try bake(box, DistanceFieldBuildSettings(signRayCount: 0))
+    }
+}
+
+// A triangle of one point is grown by a millionth on every side, a box
+// with a size, and sampled as asked.
+@test
+fn aMeshOfOnePointIsGrownByAMillionth() throws {
+    let field = try MeshDistanceFieldBaker.bake(vertices: [Vector3.one], indices: [0, 0, 0], settings: DistanceFieldBuildSettings(resolution: 8))
+    expect(field.resolution == Int3(8, 8, 8))
+    try field.validate()
+    expect(field[0, 0, 0] > 0 && field[0, 0, 0] < 2e-6, "the corner is \(field[0, 0, 0]) from the point")
+}
+
+// Where the millionth is lost to rounding (a point a million out), the box
+// has no size and the field is two samples a side, every one on the point.
+@test
+fn aMeshOfOnePointFarOutIsTwoSamplesASide() throws {
+    let far = Vector3(repeating: 1e6)
+    let field = try MeshDistanceFieldBaker.bake(vertices: [far], indices: [0, 0, 0], settings: DistanceFieldBuildSettings(resolution: 8))
+    expect(field.resolution == Int3(2, 2, 2))
+    expect(field.bounds == BoundingBox(far, far))
+    try field.validate()
+    expect(field.distances.allSatisfy { $0 == 0 })
+    expect(field.sample(far) == 0)
+}
+
+// New: input is untrusted. A NaN or an infinite vertex bakes a field of
+// two samples a side, whatever it holds, rather than trapping.
+@test(arguments: [F32.nan, F32.infinity])
+fn aVertexThatIsNotANumberDoesNotTrap(_ bad: F32) throws {
+    let vertices = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(bad, 1, 0)]
+    let field = try MeshDistanceFieldBaker.bake(vertices: vertices, indices: [0, 1, 2], settings: DistanceFieldBuildSettings(resolution: 8))
+    expect(I64(field.distances.count) == field.resolution.volume)
+    expect(field.resolution.x == 2)
+}
+
+// The directions: unit, none along an axis, the first and last at the poles'
+// ends of the spiral, the golden angle apart.
+@test
+fn theSignRaysAreAFibonacciSphere() {
+    let directions = MeshDistanceFieldBaker.fibonacciSphere(32)
+    expect(directions.count == 32)
+    for direction in directions {
+        expectClose(direction.length, 1, within: 1e-6)
+        expect(direction.abs().maxComponent < 0.999, "\(direction) is along an axis")
+    }
+
+    expect(directions[0].z == 1 - 1.0 / 32 && directions[31].z == -(1 - 1.0 / 32))
+    expect(directions[0].y == 0, "the first is at angle 0")
+}
+
+// New (DistanceFieldTracerTests.ABakedFieldMarchesToTheSamePlaceAnAnalyticOneDoes,
+// on the field rather than through a clipmap): the end-to-end sign check.
+// A unit sphere baked at 32, marched from (−2.5, 0, 0) along +X, stops
+// within one cell of 1.5.
+@test
+fn aBakedFieldMarchesToTheSamePlaceAnAnalyticOneDoes() throws {
+    let field = try bake(DistanceFieldShapes.sphere(radius: 1, rings: 32, segments: 64), DistanceFieldBuildSettings(resolution: 32))
+    let baked = SphereTrace.trace(field: field, origin: Vector3(-2.5, 0, 0), direction: Vector3.unitX, maxDistance: 6, surfaceThreshold: 0.02)
+    expect(baked.hit)
+    expectClose(baked.distance, 1.5, within: field.cellSize.maxComponent)
+    expect(baked.normal.x < -0.9, "the normal at the hit is \(baked.normal)")
+}
+
+// The oracle (#12): the C# bake of each fixture, its inputs recorded with
+// it, baked here from the same bits. The box and resolution are equal; each
+// |distance| is within 1e-5 of the mesh's longest extent of the C#'s (the
+// worst is 2.4e-7, on the spheres: Sable's closest point is rebuilt from its
+// weights, Vixen's is not); and the sign is the C#'s at every sample but
+// those `signsThatDiffer` lists, each with its reason, all within 1e-4 of
+// the longest extent of the surface.
+@test(arguments: ["box-24", "box-16", "sphere-32-64-at-20", "sphere-16-24-at-16", "open-box-24", "quad-12-64-half", "quad-12-64-quarter", "flat-quad-8", "long-box-32"])
+fn theBakeIsVixens(_ name: String) throws {
+    try compareWithVixen(name)
+}
+
+@test(tags: ["nightly"])
+fn theLargeBakeIsVixens() throws {
+    try compareWithVixen("sphere-32-64-at-32")
+}
+
+fn compareWithVixen(_ name: String) throws {
+    let vixen = try VixenBake.read("tests/data/distance-fields/\(name).txt")
+    let field = try MeshDistanceFieldBaker.bake(vertices: vixen.vertices, indices: vixen.indices, settings: vixen.settings)
+    expect(field.bounds == vixen.field.bounds, "\(name): bounds \(field.bounds), expected \(vixen.field.bounds)")
+    require(field.resolution == vixen.field.resolution, "\(name): resolution \(field.resolution), expected \(vixen.field.resolution)")
+    let longest = BoundingBox(containing: vixen.vertices).size.maxComponent
+    var differing: Int[>..] = []
+    for at in 0..<field.distances.count {
+        let ours = field.distances[at]
+        let theirs = vixen.field.distances[at]
+        expect((ours.abs() - theirs.abs()).abs() <= 1e-5 * longest, "\(name): sample \(at) is \(ours), the C# \(theirs)")
+        if (ours < 0) != (theirs < 0) {
+            differing.append(at)
+            expect(theirs.abs() <= 1e-4 * longest, "\(name): sample \(at) is \(ours), the C# \(theirs): the sign differs off the surface")
+        }
+    }
+
+    expect(differing == signsThatDiffer(name), "\(name): the signs differ at \(differing)")
+}
+
+// The samples whose sign is not the C#'s. quad-12-64-quarter: sixteen of
+// the 144 samples of the z = 0 layer, which is the quad's plane exactly, so
+// each is on the face (|d| under 2e-7, the closest point's rounding): the
+// "sample on a face" the issue foresaw. A ray leaving it meets the face at
+// t = 0, give or take a rounding. Vixen's Möller–Trumbore rejects any hit
+// with t² |d|² <= 1e-12 |e1|², so the face casts no vote and the sample is
+// outside; Sable's watertight test keeps a hit at t >= 0, so the rays that
+// rounding puts on the near side of 0 vote, those going +z for the back.
+// At these sixteen they pass a quarter of 64; at no sample do they pass a
+// half, so quad-12-64-half has none. The set is rounding's, and pinned.
+fn signsThatDiffer(_ name: String) -> Int[>..] {
+    if name == "quad-12-64-quarter" {
+        return [172, 173, 174, 185, 186, 194, 198, 206, 207, 211, 220, 223, 224, 233, 234, 246]
+    }
+
+    return []
+}
+
+// A file of tests/data/distance-fields: the soup, the settings and the field
+// the C# baked of them.
+struct VixenBake {
+    var vertices: Vector3[>..] = []
+    var indices: Int[>..] = []
+    var settings = DistanceFieldBuildSettings()
+    var field = MeshDistanceField(bounds: BoundingBox.empty, resolution: Int3.zero, distances: [])
+
+    static fn read(_ path: String) throws -> VixenBake {
+        var bake = VixenBake()
+        for line in try File.read(path).lines() {
+            let fields = line.split(separator: ' ')
+            if fields.isEmpty {
+                continue
+            }
+
+            let keyword = fields[0]
+            if keyword == "position" {
+                bake.vertices.append(Vector3(try F32.parse(fields[1]), try F32.parse(fields[2]), try F32.parse(fields[3])))
+            } else if keyword == "triangle" {
+                bake.indices.append(contentsOf: [try Int.parse(fields[1]), try Int.parse(fields[2]), try Int.parse(fields[3])])
+            } else if keyword == "settings" {
+                bake.settings = DistanceFieldBuildSettings(resolution: try Int.parse(fields[1]), boundsExpansion: try F32.parse(fields[2]), signRayCount: try Int.parse(fields[3]), backfaceThreshold: try F32.parse(fields[4]))
+            } else if keyword == "bounds" {
+                let minimum = Vector3(try F32.parse(fields[1]), try F32.parse(fields[2]), try F32.parse(fields[3]))
+                let maximum = Vector3(try F32.parse(fields[4]), try F32.parse(fields[5]), try F32.parse(fields[6]))
+                bake.field.bounds = BoundingBox(minimum, maximum)
+            } else if keyword == "resolution" {
+                bake.field.resolution = Int3(try I32.parse(fields[1]), try I32.parse(fields[2]), try I32.parse(fields[3]))
+            } else if keyword == "row" {
+                for field in fields[1..<fields.count] {
+                    bake.field.distances.append(try F32.parse(field))
+                }
+            }
+        }
+
+        return bake
+    }
+}

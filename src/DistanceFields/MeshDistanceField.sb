@@ -1,0 +1,210 @@
+module Geometry.DistanceFields
+
+import Sable.Math.Geometry
+import Sable.Serialize
+
+/// How far every point in a box is from a mesh's surface, and which side of
+/// it the point is on: what `MeshDistanceFieldBaker.bake` makes.
+///
+/// Negative inside, positive outside, zero on the surface, in the mesh's
+/// units. That is the sign every published tracing formulation assumes;
+/// backwards, a mesh repels rays instead of stopping them.
+///
+/// **Samples sit on grid points, not in cell centres.** The first sample
+/// along an axis is exactly at `bounds.minimum` and the last exactly at its
+/// maximum, so `cellSize` divides by `resolution - 1`, and trilinear
+/// interpolation covers the whole box with no extrapolation anywhere:
+/// `sample` is exact at the corners and continuous between them.
+///
+/// **The field is only as true as it is dense.** Between samples it is a
+/// trilinear interpolation of distances, and that is not a distance
+/// function: it under-estimates near a concave corner and over-estimates
+/// near a convex one, so a sphere tracer reading it wants a step scale below
+/// one. And anything thinner than a cell is not there at all: no sample
+/// lands inside it.
+///
+/// Stored as `F32`, not quantised: a quantisation is measured against this,
+/// not instead of it. The layout (`distances` X fastest, then Y, then Z, and
+/// `textureCoordinate`'s half texel) is the format the engine uploads and
+/// its shader reads.
+///
+/// Ported from Vixen's `MeshDistanceField` (`MeshDistanceField.cs:40`).
+///
+/// ```sable
+/// // Two samples a side over a unit box: 0 at the low corner, 1 everywhere else.
+/// var distances: F32[>..] = [0, 1, 1, 1, 1, 1, 1, 1]
+/// let field = MeshDistanceField(bounds: BoundingBox(Vector3.zero, Vector3.one), resolution: Int3(2, 2, 2), distances: distances)
+/// try! field.validate()
+/// assert(field[1, 0, 0] == 1 && field.positionOf(1, 1, 1) == Vector3.one)
+/// assert(field.sample(Vector3(0.5, 0, 0)) == 0.5 && field.sample(Vector3(-5, -5, -5)) == 0)
+/// ```
+@derive(Equatable, Debug, Serializable)
+public struct MeshDistanceField: DistanceField, Sendable {
+    /// The box the field covers, in the mesh's own space: grown past the
+    /// mesh by `DistanceFieldBuildSettings.boundsExpansion`, so the surface
+    /// is inside it rather than on its face.
+    public var bounds: BoundingBox
+
+    /// How many samples along each axis; 2 or more on each in a valid field.
+    public var resolution: Int3
+
+    /// The samples, `resolution.volume` of them, X varying fastest and Z
+    /// slowest: sample `(x, y, z)` is at `x + rx * (y + ry * z)`.
+    public var distances: F32[>..]
+
+    /// The field of the parts, as they are: `validate` says whether they
+    /// make one.
+    public init(bounds: BoundingBox, resolution: Int3, distances: F32[>..]) {
+        self.bounds = bounds
+        self.resolution = resolution
+        self.distances = distances
+    }
+
+    /// The size of one cell along each axis: the box's size over
+    /// `resolution - 1`, because a grid of n points has n − 1 gaps.
+    ///
+    /// ```sable
+    /// let field = MeshDistanceField(bounds: BoundingBox(Vector3.zero, Vector3(4, 2, 1)), resolution: Int3(5, 3, 2), distances: [])
+    /// assert(field.cellSize == Vector3.one)
+    /// ```
+    public var cellSize: Vector3 => bounds.size / Vector3(F32(resolution.x - 1), F32(resolution.y - 1), F32(resolution.z - 1))
+
+    /// The signed distance at one grid point.
+    public subscript(x: Int, y: Int, z: Int) -> F32 => distances[index(x, y, z)]
+
+    /// Where one grid point is: `bounds.minimum + cellSize * (x, y, z)`.
+    public fn positionOf(_ x: Int, _ y: Int, _ z: Int) -> Vector3 => bounds.minimum + cellSize * Vector3(F32(x), F32(y), F32(z))
+
+    /// Where a point sits in a volume texture holding `distances`, as 0...1
+    /// across the box: `(grid + ½) / resolution`, `grid` being the point in
+    /// cells from `bounds.minimum`.
+    ///
+    /// ⚠ **The one convention the field and the shader have to share.** A
+    /// sample lives at the *centre* of its texel and sample i is grid point
+    /// i, so grid point i is at (i + ½) / count. Drop the half and the whole
+    /// field shifts half a cell along every axis: geometry subtly in the
+    /// wrong place, invisible in a still frame, and passed by two
+    /// implementations each checked against arithmetic alone. `sample` does
+    /// not go through this; that the two agree is a test.
+    ///
+    /// ```sable
+    /// let field = MeshDistanceField(bounds: BoundingBox(Vector3.zero, Vector3.one), resolution: Int3(2, 2, 2), distances: [])
+    /// assert(field.textureCoordinate(Vector3.zero) == Vector3(repeating: 0.25))
+    /// assert(field.textureCoordinate(Vector3.one) == Vector3(repeating: 0.75))
+    /// ```
+    public fn textureCoordinate(_ position: Vector3) -> Vector3 {
+        let grid = toGrid(position)
+        let count = Vector3(F32(resolution.x), F32(resolution.y), F32(resolution.z))
+        return (grid + Vector3(repeating: 0.5)) / count
+    }
+
+    /// The signed distance at any point, trilinearly interpolated: X, then
+    /// Y, then Z.
+    ///
+    /// A point outside `bounds` is clamped to it rather than extrapolated,
+    /// which under-reports its distance: the safe direction for a tracer, as
+    /// a step too short costs an iteration and a step too long a missed
+    /// surface. A point with a NaN in it reads as NaN.
+    public fn sample(_ position: Vector3) -> F32 {
+        let grid = toGrid(position)
+        let x0 = cellOf(grid.x, resolution.x)
+        let y0 = cellOf(grid.y, resolution.y)
+        let z0 = cellOf(grid.z, resolution.z)
+        let tx = fractionOf(grid.x, x0)
+        let ty = fractionOf(grid.y, y0)
+        let tz = fractionOf(grid.z, z0)
+        let c00 = lerp(self[x0, y0, z0], self[x0 + 1, y0, z0], tx)
+        let c10 = lerp(self[x0, y0 + 1, z0], self[x0 + 1, y0 + 1, z0], tx)
+        let c01 = lerp(self[x0, y0, z0 + 1], self[x0 + 1, y0, z0 + 1], tx)
+        let c11 = lerp(self[x0, y0 + 1, z0 + 1], self[x0 + 1, y0 + 1, z0 + 1], tx)
+        return lerp(lerp(c00, c10, ty), lerp(c01, c11, ty), tz)
+    }
+
+    /// Which way the distance grows fastest at a point, normalised: central
+    /// differences one cell wide, zero where their length is a millionth or
+    /// less. Narrower carries nothing: inside one cell a trilinear field's
+    /// gradient is the cell's own.
+    ///
+    /// ```sable
+    /// let field = MeshDistanceField(bounds: BoundingBox(Vector3.zero, Vector3.one), resolution: Int3(2, 2, 2), distances: [0, 1, 0, 1, 0, 1, 0, 1])
+    /// assert(field.sampleGradient(Vector3(repeating: 0.5)) == Vector3.unitX)
+    /// ```
+    public fn sampleGradient(_ position: Vector3) -> Vector3 {
+        let cell = cellSize
+        let gradient = Vector3(
+            sample(position + Vector3(cell.x, 0, 0)) - sample(position - Vector3(cell.x, 0, 0)),
+            sample(position + Vector3(0, cell.y, 0)) - sample(position - Vector3(0, cell.y, 0)),
+            sample(position + Vector3(0, 0, cell.z)) - sample(position - Vector3(0, 0, cell.z)),
+        )
+        let length = gradient.length
+        return length > 1e-6 ? gradient / length : Vector3.zero
+    }
+
+    /// Throws `MalformedField` if the parts do not describe a field: fewer
+    /// than two samples along an axis, another number of samples than
+    /// `resolution.volume`, or an empty box.
+    ///
+    /// ```sable
+    /// do {
+    ///     try MeshDistanceField(bounds: BoundingBox(Vector3.zero, Vector3.one), resolution: Int3(2, 2, 2), distances: [0]).validate()
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error.description() == "Int3(2, 2, 2) is 8 samples, but 1 were given")
+    /// }
+    /// ```
+    public fn validate() throws(DistanceFieldError) {
+        if resolution.x < 2 || resolution.y < 2 || resolution.z < 2 {
+            throw .MalformedField(reason: "a field needs at least two samples along every axis, not \(resolution.debugDescription())")
+        }
+
+        if I64(distances.count) != resolution.volume {
+            throw .MalformedField(reason: "\(resolution.debugDescription()) is \(resolution.volume) samples, but \(distances.count) were given")
+        }
+
+        if bounds.isEmpty {
+            throw .MalformedField(reason: "a field over an empty box describes nothing")
+        }
+    }
+
+    // Where a sample lives in `distances`.
+    package fn index(_ x: Int, _ y: Int, _ z: Int) -> Int => x + Int(resolution.x) * (y + Int(resolution.y) * z)
+
+    // A position in grid coordinates, one unit a cell, not yet clamped; 0
+    // on an axis whose cell has no size.
+    fn toGrid(_ position: Vector3) -> Vector3 {
+        let cell = cellSize
+        let local = position - bounds.minimum
+        return Vector3(
+            cell.x > 0 ? local.x / cell.x : 0,
+            cell.y > 0 ? local.y / cell.y : 0,
+            cell.z > 0 ? local.z / cell.z : 0,
+        )
+    }
+}
+
+// The cell a grid coordinate is in, clamped to [0, count - 2]: C#'s
+// `(int)MathF.Floor`, which is the lowest int for a NaN or anything below
+// it, clamped to 0, and the highest for anything above.
+fn cellOf(_ grid: F32, _ count: I32) -> Int {
+    let last = Int(count) - 2
+    let floor = grid.floor()
+    if !(floor > 0) {
+        return 0
+    }
+
+    return floor >= F32(last) ? last : Int(floor)
+}
+
+// How far across its cell a grid coordinate is, clamped to [0, 1]; a NaN
+// stays one, as with C#'s `Math.Clamp`.
+fn fractionOf(_ grid: F32, _ cell: Int) -> F32 {
+    let fraction = grid - F32(cell)
+    if fraction < 0 {
+        return 0
+    }
+
+    return fraction > 1 ? 1 : fraction
+}
+
+// `a + (b - a) * t`, as C# wrote it.
+fn lerp(_ from: F32, _ to: F32, _ amount: F32) -> F32 => from + (to - from) * amount

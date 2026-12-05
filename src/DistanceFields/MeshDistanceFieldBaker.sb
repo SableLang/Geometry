@@ -1,0 +1,217 @@
+module Geometry.DistanceFields
+
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Turns a triangle soup into a `MeshDistanceField`: the exact distance to
+/// the nearest triangle at every grid point of a box grown round the mesh,
+/// negative where a vote over a sphere of rays says inside.
+///
+/// Two halves that fail for different reasons, so they are solved apart.
+///
+/// **The distance is exact.** Every sample takes the true distance to the
+/// nearest triangle from a `TriangleTree`, not a propagated one. Sweeping a
+/// chamfer or vector distance transform over the grid is far faster and
+/// approximate in the worst way: invisible until a tracer takes a step
+/// slightly too long and passes through a wall. An exact field can be
+/// checked against a closed form.
+///
+/// **The sign is voted on.** Ray parity (odd crossings are inside) needs a
+/// closed mesh, and meshes are not closed: facades with no back, walls that
+/// are one quad, shells with holes, and parity inverts a whole region of
+/// any of them. So each sample casts `signRayCount` rays and asks *how much
+/// of the sky, from here, is a face seen from behind?* A point inside solid
+/// geometry sees back faces nearly everywhere, a point outside nearly
+/// nowhere, and a point under an open shell over the fraction of the sphere
+/// the shell covers, which `backfaceThreshold` is a dial on. Only a ray's
+/// nearest hit counts, and a ray that hits nothing votes outside. Unreal
+/// does the same, for the same reason. It is not a winding number, which
+/// on an open mesh is a fraction the vote's threshold has no say over.
+///
+/// **The directions are a Fibonacci sphere, not random**: even, seedless, so
+/// two bakes of one mesh are byte-identical, and with no axis-aligned ray,
+/// which is the ray an axis-aligned mesh is hit edge-on by.
+///
+/// **Parallelism does not change the answer.** Samples do not read each
+/// other; one Z slice is one piece of work, and a parallel bake is
+/// byte-identical to a serial one.
+///
+/// Ported from Vixen's `MeshDistanceFieldBaker`
+/// (`MeshDistanceFieldBaker.cs:45`), on Sable's `TriangleTree` rather than
+/// Vixen's: its ray test is Woop, Benthin and Wald's watertight one and
+/// counts a hit at distance 0, where Vixen's Möller–Trumbore rejects one
+/// within a hair of the origin, so a sample lying on a face or a ray along
+/// an edge may vote differently.
+///
+/// ```sable
+/// // A quad two across facing +z: a point just behind it sees it over about
+/// // 37 % of the sky, so it is outside at a half and inside at a quarter.
+/// let vertices = [Vector3(-1, -1, 0), Vector3(1, -1, 0), Vector3(1, 1, 0), Vector3(-1, 1, 0)]
+/// let indices = [0, 1, 2, 0, 2, 3]
+/// let solid = try! MeshDistanceFieldBaker.bake(vertices: vertices, indices: indices, settings: DistanceFieldBuildSettings(resolution: 12, signRayCount: 64))
+/// let hollow = try! MeshDistanceFieldBaker.bake(vertices: vertices, indices: indices, settings: DistanceFieldBuildSettings(resolution: 12, signRayCount: 64, backfaceThreshold: 0.25))
+/// assert(solid.sample(Vector3(0, 0, -0.3)) > 0 && hollow.sample(Vector3(0, 0, -0.3)) < 0)
+/// ```
+public enum MeshDistanceFieldBaker {
+    /// The golden angle in radians, as Vixen's F32 constant: what makes a
+    /// Fibonacci spiral cover a sphere evenly.
+    package static let goldenAngle: F32 = 2.399963
+
+    /// Bakes a field over a triangle soup: triangle i is `vertices` at
+    /// `indices[3i]`, `[3i + 1]` and `[3i + 2]`, its front the side they go
+    /// round counter-clockwise.
+    ///
+    /// The box is the mesh's grown on each side by `boundsExpansion` times
+    /// its extent on that axis, or, on an axis where it has none (a flat
+    /// mesh), by that fraction of its longest extent, so a ground plane gets
+    /// a thickness to sample across. The samples are `resolution` along the
+    /// box's longest axis and in proportion on the others, rounded half to
+    /// even, at least 2 each.
+    ///
+    /// Throws `SettingOutOfRange` for settings that cannot make a field,
+    /// `NoTriangles` for no indices, `NotWholeTriangles` and
+    /// `IndexOutOfRange` for indices that do not make triangles of the
+    /// vertices. A degenerate or NaN triangle is baked as it is.
+    public static fn bake(vertices: Vector3[:], indices: Int[:], settings: DistanceFieldBuildSettings = DistanceFieldBuildSettings()) throws(DistanceFieldError) -> MeshDistanceField {
+        try settings.validate()
+        if indices.count == 0 {
+            throw .NoTriangles
+        }
+
+        if indices.count % 3 != 0 {
+            throw .NotWholeTriangles(count: indices.count)
+        }
+
+        for index in indices {
+            if index < 0 || index >= vertices.count {
+                throw .IndexOutOfRange(index: index)
+            }
+        }
+
+        let tree = TriangleTree(vertices: vertices.toArray(), indices: indices.toArray())
+        let bounds = expand(tree.bounds, settings.boundsExpansion)
+        let resolution = resolutionFor(bounds, settings.resolution)
+        let directions = fibonacciSphere(settings.signRayCount)
+        let threshold = settings.backfaceThreshold
+        var field = MeshDistanceField(bounds: bounds, resolution: resolution, distances: F32[>..](repeating: 0, count: Int(resolution.volume)))
+        let cell = field.cellSize
+        let minimum = bounds.minimum
+        let rx = Int(resolution.x)
+        let ry = Int(resolution.y)
+        let slice = rx * ry
+        let rz = Int(resolution.z)
+        if !settings.parallel || rz < 2 {
+            field.distances.parallelModifyChunks(of: field.distances.count, degree: 1) { chunk in
+                bakeSlices(chunk, tree, 0, rz, rx, ry, minimum, cell, directions, threshold)
+            }
+
+            return field
+        }
+
+        // A run of Z slices a piece, at most `pieces` of them: the samples
+        // never read each other, so how the slices are shared out changes
+        // nothing. Each piece builds its own tree, over its own copy of the
+        // mesh: a tree every thread reads is one whose reference counts
+        // every thread contends for, and the bake then runs slower on ten
+        // threads than on one. Built the same way, it answers the same.
+        let run = (rz + pieces - 1) / pieces
+        let corners = vertices.toArray()
+        let order = indices.toArray()
+        field.distances.parallelModifyChunks(of: run * slice, degree: 0) { chunk in
+            let own = TriangleTree(vertices: corners.map { $0 }, indices: order.map { $0 })
+            let first = chunk.startIndex / slice
+            bakeSlices(chunk, own, first, chunk.count / slice, rx, ry, minimum, cell, directions.map { $0 }, threshold)
+        }
+
+        return field
+    }
+
+    /// The `count` directions of a Fibonacci sphere: for i in 0..<count,
+    /// `z = 1 − 2(i + ½)/count`, `r = √(1 − z²)`, `a = i × goldenAngle`,
+    /// direction `(r cos a, r sin a, z)`. Unit, seedless, and never along an
+    /// axis.
+    ///
+    /// ```sable
+    /// let directions = MeshDistanceFieldBaker.fibonacciSphere(32)
+    /// assert(directions.count == 32 && directions.allSatisfy { ($0.length - 1).abs() < 1e-6 })
+    /// assert(directions[0].z == 1 - 1.0 / 32)
+    /// ```
+    public static fn fibonacciSphere(_ count: Int) -> Vector3[>..] {
+        var directions: Vector3[>..] = []
+        directions.reserveCapacity(count)
+        for index in 0..<count {
+            let z = 1 - 2 * (F32(index) + 0.5) / F32(count)
+            let radius = (1 - z * z).maximum(0).squareRoot()
+            let angle = F32(index) * goldenAngle
+            directions.append(Vector3(radius * cos(angle), radius * sin(angle), z))
+        }
+
+        return directions
+    }
+}
+
+// The most pieces a parallel bake is cut into, so the most trees it builds.
+let pieces = 16
+
+// Bakes `count` Z slices from `first` into the chunk, which starts at the
+// first's first sample.
+fn bakeSlices(_ chunk: ArrayChunk<F32>, _ tree: TriangleTree, _ first: Int, _ count: Int, _ rx: Int, _ ry: Int, _ minimum: Vector3, _ cell: Vector3, _ directions: Vector3[:], _ threshold: F32) {
+    for dz in 0..<count {
+        let z = first + dz
+        for y in 0..<ry {
+            for x in 0..<rx {
+                let position = minimum + cell * Vector3(F32(x), F32(y), F32(z))
+                let distance = (tree.closestPoint(to: position)?.distanceSquared ?? F32.infinity).squareRoot()
+                chunk[x + rx * (y + ry * dz)] = isInside(tree, position, directions, threshold) ? -distance : distance
+            }
+        }
+    }
+}
+
+// Whether enough of the sphere, seen from the point, is a face seen from
+// behind: the nearest hit of each direction counted when it is a back face,
+// against the threshold as an F32 compare, as C# had it.
+fn isInside(_ tree: TriangleTree, _ position: Vector3, _ directions: Vector3[:], _ threshold: F32) -> Bool {
+    var backfaces = 0
+    for direction in directions {
+        if let hit = tree.raycast(Ray(position, direction)), hit.isBackface {
+            backfaces += 1
+        }
+    }
+
+    return F32(backfaces) >= threshold * F32(directions.count)
+}
+
+// The box grown by a fraction of its own extent on each axis, and on an
+// axis of none (a flat mesh) by the fraction of its longest, so it has a
+// thickness to sample across.
+fn expand(_ bounds: BoundingBox, _ fraction: F32) -> BoundingBox {
+    let size = bounds.size
+    let longest = size.x.maximum(size.y.maximum(size.z))
+    let flat = (longest * fraction).maximum(1e-6)
+    let margin = Vector3(marginOf(size.x, fraction, flat), marginOf(size.y, fraction, flat), marginOf(size.z, fraction, flat))
+    return BoundingBox(bounds.minimum - margin, bounds.maximum + margin)
+}
+
+// The margin on an axis: proportional, so an elongated mesh is not padded
+// into a cube; the flat one only where the axis has no extent at all.
+fn marginOf(_ extent: F32, _ fraction: F32, _ flat: F32) -> F32 => extent > 1e-6 ? extent * fraction : flat
+
+// The samples along each axis, so cells are as near cubic as they can be:
+// the longest axis's count scaled by each extent over the longest, rounded
+// half to even as .NET's MathF.Round does, never below 2.
+fn resolutionFor(_ bounds: BoundingBox, _ longestAxis: Int) -> Int3 {
+    let size = bounds.size
+    let longest = size.x.maximum(size.y.maximum(size.z))
+    if longest <= 1e-6 {
+        return Int3(2, 2, 2)
+    }
+
+    return Int3(axisCount(size.x, longest, longestAxis), axisCount(size.y, longest, longestAxis), axisCount(size.z, longest, longestAxis))
+}
+
+fn axisCount(_ extent: F32, _ longest: F32, _ longestAxis: Int) -> I32 {
+    let count = (F32(longestAxis) * (extent / longest)).roundedToNearestOrEven()
+    return count > 2 ? I32(count) : 2
+}
