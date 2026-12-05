@@ -1,0 +1,610 @@
+module BakeTreeTests
+
+// BakeTree (#28): Vixen's BakeTreeTests.cs ported, and the issue's own.
+//
+// Vixen held the wide tree to its plain TriangleTree on random soups. Here
+// two oracles do that: a brute force over every triangle that asks
+// BakeTree.strikes — the tree's own vector and scalar tests, on one
+// triangle — which the tree must agree with to the bit (same triangle, same
+// distance bits), so that what is left to differ is the traversal, the
+// part a wide tree's bugs are in; and Sable's TriangleTree, which is
+// watertight and has no edge tolerance, consulted only for hits further
+// than 1e-4 (in barycentric terms) from every edge, as the issue says.
+//
+// The three properties run Vixen's 300 cases on a pull request (they are
+// fast) and 10,000 nightly. CsCheck's generator becomes a seeded stream:
+// coordinates (Int[-2^20, 2^20] + 0.37) / 2^18, 1–120 triangles, 60 ray
+// floats.
+
+import Geometry
+import Geometry.Baking
+import Sable.Math.Geometry
+import Sable.Testing
+
+// ---- The soups ----
+
+// A seeded xorshift stream, the generator's source of numbers.
+struct Stream {
+    var state: U64
+
+    init(seed: Int) {
+        state = U64.truncating(seed) &* 0x9E37_79B9_7F4A_7C15 ^ 0xD1B5_4A32_D192_ED03
+        if state == 0 {
+            state = 1
+        }
+    }
+
+    mutating fn next() -> U64 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        return state
+    }
+
+    // An integer in low...high.
+    mutating fn number(_ low: Int, _ high: Int) -> Int => low + Int(next() % U64(high - low + 1))
+
+    // Vixen's Coordinate: a lattice point, not Gen.Single, which favours
+    // zeros, denormals and exact powers.
+    mutating fn coordinate() -> F32 => (F32(number(-(1 << 20), 1 << 20)) + 0.37) / 262_144
+
+    mutating fn vector() -> Vector3 {
+        let x = coordinate()
+        let y = coordinate()
+        let z = coordinate()
+        return Vector3(x, y, z)
+    }
+}
+
+// Vixen's Soup: 1 to 120 triangles of their own corners, and 20 vectors
+// that are 10 rays, or 20 points.
+fn soup(seed: Int) -> (points: Vector3[>..], rays: Vector3[>..]) {
+    var stream = Stream(seed: seed)
+    let count = stream.number(1, 120)
+    var points: Vector3[>..] = []
+    for _ in 0..<(count * 3) {
+        points.append(stream.vector())
+    }
+
+    var rays: Vector3[>..] = []
+    for _ in 0..<20 {
+        rays.append(stream.vector())
+    }
+
+    return (points: points, rays: rays)
+}
+
+fn identity(_ count: Int) -> Int[>..] => (0..<count).toArray()
+
+// ---- The brute force ----
+
+// The nearest hit that counts, by asking every triangle in turn with the
+// tree's own per-triangle test, the bound shrinking as the tree's does.
+fn bruteRaycast(_ points: Vector3[:], _ indices: Int[:], from origin: Vector3, along direction: Vector3, facing: RayFacing = .Any) -> (triangle: Int, distance: F32)? {
+    var nearest: F32 = 1
+    var best: (triangle: Int, distance: F32)? = none
+    for triangle in 0..<(indices.count / 3) {
+        let a = points[indices[triangle * 3]]
+        let b = points[indices[triangle * 3 + 1]]
+        let c = points[indices[triangle * 3 + 2]]
+        if let strike = BakeTree.strikes(a, b, c, from: origin, along: direction, within: nearest), facing.counts(isBackface: strike.isBackface) {
+            nearest = strike.distance
+            best = (triangle: triangle, distance: strike.distance)
+        }
+    }
+
+    return best
+}
+
+// The least squared distance to any triangle, by the same closest point.
+fn bruteClosest(_ points: Vector3[:], _ indices: Int[:], _ point: Vector3) -> F32 {
+    var best = F32.infinity
+    for triangle in 0..<(indices.count / 3) {
+        let a = points[indices[triangle * 3]]
+        let b = points[indices[triangle * 3 + 1]]
+        let c = points[indices[triangle * 3 + 2]]
+        let weights = closestOnTriangle(point, a, b, c)
+        let distance = point.distanceSquared(to: a * weights.x + b * weights.y + c * weights.z)
+        if distance < best {
+            best = distance
+        }
+    }
+
+    return best
+}
+
+// Whether the tree and the brute force found the same, to the bit.
+fn same(_ hit: BakeHit?, _ brute: (triangle: Int, distance: F32)?) -> Bool {
+    guard let hit = hit else {
+        return brute == none
+    }
+
+    guard let brute = brute else {
+        return false
+    }
+
+    return hit.triangle == brute.triangle && hit.distance.bits == brute.distance.bits
+}
+
+// ---- Vixen's Grazes: the hit the edge tolerance lets in, in F64 ----
+
+fn wide(_ v: Vector3) -> (F64, F64, F64) => (F64(v.x), F64(v.y), F64(v.z))
+
+fn subtract(_ l: (F64, F64, F64), _ r: (F64, F64, F64)) -> (F64, F64, F64) => (l.0 - r.0, l.1 - r.1, l.2 - r.2)
+
+fn dot(_ l: (F64, F64, F64), _ r: (F64, F64, F64)) -> F64 => l.0 * r.0 + l.1 * r.1 + l.2 * r.2
+
+fn cross(_ l: (F64, F64, F64), _ r: (F64, F64, F64)) -> (F64, F64, F64) => (l.1 * r.2 - l.2 * r.1, l.2 * r.0 - l.0 * r.2, l.0 * r.1 - l.1 * r.0)
+
+// Whether a ray meets a triangle's plane within the tolerance of its edges
+// and not inside it: twice the tolerance outside, for the float rounding
+// on the tree's side, and never deep inside, where the plain tree would
+// have struck it too.
+fn grazes(_ points: Vector3[:], _ triangle: Int, _ origin: Vector3, _ direction: Vector3) -> Bool {
+    let a = wide(points[triangle * 3])
+    let e1 = subtract(wide(points[triangle * 3 + 1]), a)
+    let e2 = subtract(wide(points[triangle * 3 + 2]), a)
+    let o = wide(origin)
+    let d = wide(direction)
+    let across = cross(d, e2)
+    let determinant = dot(e1, across)
+    if determinant.abs() < 1e-12 {
+        return false
+    }
+
+    let to = subtract(o, a)
+    let u = dot(to, across) / determinant
+    let v = dot(d, cross(to, e1)) / determinant
+    let least = u.minimum(v).minimum(1 - u - v)
+    let tolerance = F64(BakeTree.edgeTolerance)
+    return least >= -2 * tolerance && least <= tolerance
+}
+
+// The plain tree's nearest hit on the segment, as a fraction of it, and
+// whether it is further than 1e-4 from every edge: the only hits it is
+// asked about.
+fn plainRaycast(_ plain: TriangleTree, _ origin: Vector3, _ direction: Vector3) -> (distance: F32, deep: Bool)? {
+    let length = direction.length
+    if !(length > 0) {
+        return none
+    }
+
+    guard let hit = plain.raycast(Ray(origin, direction), within: length) else {
+        return none
+    }
+
+    let (a, b, c) = plain.triangle(hit.triangle)
+    return (distance: hit.distance / length, deep: hit.barycentric.minComponent > 1e-4 && !guarded(a, b, c, direction, hit.distance))
+}
+
+// Whether a hit is within (twice) the scale-relative guards of the wide
+// tree's scalar test: at the origin, closer than 1e-6 of the triangle's
+// first edge, or the ray within 1e-6 of the triangle's plane. Vixen's
+// TriangleTree had those guards too, so its test never met the case;
+// Sable's has neither, and strikes a triangle at a distance of nothing.
+fn guarded(_ a: Vector3, _ b: Vector3, _ c: Vector3, _ direction: Vector3, _ distance: F32) -> Bool {
+    let e1 = subtract(wide(b), wide(a))
+    let e2 = subtract(wide(c), wide(a))
+    let across = cross(wide(direction), e2)
+    let edge = dot(e1, e1).squareRoot()
+    let determinant = dot(e1, across).abs()
+    return F64(distance) <= 2e-6 * edge || determinant <= 2e-6 * edge * dot(across, across).squareRoot()
+}
+
+// ---- The properties (BakeTreeTests.cs:56-176) ----
+
+// Raycast_finds_what_the_plain_tree_finds: the brute force exactly; the
+// plain tree's nearest deep hit, or a nearer one the edge tolerance lets in.
+fn raycastFindsWhatThePlainTreeFinds(_ seeds: Range<Int>) {
+    for seed in seeds {
+        let sample = soup(seed: seed)
+        let indices = identity(sample.points.count)
+        let plain = TriangleTree(vertices: sample.points, indices: indices)
+        let tree = BakeTree(vertices: sample.points, indices: indices)
+        var at = 0
+        while at + 1 < sample.rays.count {
+            let origin = sample.rays[at]
+            let direction = sample.rays[at + 1]
+            at += 2
+            let actual = tree.raycast(from: origin, along: direction)
+            for facing in [RayFacing.Any, RayFacing.Front, RayFacing.Back] {
+                let brute = bruteRaycast(sample.points, indices, from: origin, along: direction, facing: facing)
+                require(same(tree.raycast(from: origin, along: direction, facing: facing), brute), "seed \(seed): from \(origin) along \(direction), \(facing)")
+            }
+
+            let expected = plainRaycast(plain, origin, direction)
+            if let expected = expected, let actual = actual, (expected.distance - actual.distance).abs() < 1e-5 {
+                continue
+            }
+
+            if expected == none && actual == none {
+                continue
+            }
+
+            if let expected = expected, !expected.deep {
+                continue
+            }
+
+            require(actual != none, "seed \(seed): the wide tree missed what the plain tree struck, from \(origin) along \(direction)")
+            let hit = actual!
+            require(expected == none || hit.distance < expected.distance, "seed \(seed): from \(origin) along \(direction)")
+            require(grazes(sample.points, hit.triangle, origin, direction), "seed \(seed): a hit past the tolerance, from \(origin) along \(direction)")
+        }
+    }
+}
+
+@test
+fn raycastFindsWhatThePlainTreeFinds() {
+    raycastFindsWhatThePlainTreeFinds(0..<300)
+}
+
+@test(tags: ["nightly"])
+fn raycastFindsWhatThePlainTreeFindsInFull() {
+    raycastFindsWhatThePlainTreeFinds(0..<10_000)
+}
+
+// Occluded_agrees_with_the_plain_tree: blocked exactly when the brute force
+// finds a hit that counts; blocked where the plain tree strikes deep, and
+// otherwise only where the edge tolerance lets a hit in.
+fn occludedAgreesWithThePlainTree(_ seeds: Range<Int>) {
+    for seed in seeds {
+        let sample = soup(seed: seed)
+        let indices = identity(sample.points.count)
+        let plain = TriangleTree(vertices: sample.points, indices: indices)
+        let tree = BakeTree(vertices: sample.points, indices: indices)
+        var at = 0
+        while at + 1 < sample.rays.count {
+            let origin = sample.rays[at]
+            let direction = sample.rays[at + 1]
+            at += 2
+            for facing in [RayFacing.Any, RayFacing.Front, RayFacing.Back] {
+                let brute = bruteRaycast(sample.points, indices, from: origin, along: direction, facing: facing)
+                require(tree.occluded(from: origin, along: direction, facing: facing) == (brute != none), "seed \(seed): from \(origin) along \(direction), \(facing)")
+            }
+
+            let expected = plainRaycast(plain, origin, direction)
+            let blocked = tree.occluded(from: origin, along: direction)
+            if (expected != none) == blocked {
+                continue
+            }
+
+            if let expected = expected {
+                require(!expected.deep, "seed \(seed): the wide tree passed through what the plain tree struck, from \(origin) along \(direction)")
+                continue
+            }
+
+            let near = tree.raycast(from: origin, along: direction)
+            require(near != none && grazes(sample.points, near.triangle, origin, direction), "seed \(seed): from \(origin) along \(direction)")
+        }
+    }
+}
+
+@test
+fn occludedAgreesWithThePlainTree() {
+    occludedAgreesWithThePlainTree(0..<300)
+}
+
+@test(tags: ["nightly"])
+fn occludedAgreesWithThePlainTreeInFull() {
+    occludedAgreesWithThePlainTree(0..<10_000)
+}
+
+// Closest_is_as_close_as_the_plain_tree: the plain tree's distance to four
+// decimal places, as xUnit's Assert.Equal(…, 4) has it; and the brute
+// force's to the bit.
+fn closestIsAsCloseAsThePlainTree(_ seeds: Range<Int>) {
+    for seed in seeds {
+        let sample = soup(seed: seed)
+        let indices = identity(sample.points.count)
+        let plain = TriangleTree(vertices: sample.points, indices: indices)
+        let tree = BakeTree(vertices: sample.points, indices: indices)
+        for point in sample.rays {
+            let found = tree.closest(to: point)!
+            let expected = plain.closestPoint(to: point)!
+            require((F64(expected.distanceSquared) * 10_000).rounded() == (F64(found.distanceSquared) * 10_000).rounded(), "seed \(seed): at \(point), \(found.distanceSquared) against \(expected.distanceSquared)")
+            require(found.distanceSquared.bits == bruteClosest(sample.points, indices, point).bits, "seed \(seed): at \(point)")
+            let (a, b, c) = plain.triangle(found.triangle)
+            require(found.point == a * found.barycentric.x + b * found.barycentric.y + c * found.barycentric.z)
+        }
+    }
+}
+
+@test
+fn closestIsAsCloseAsThePlainTree() {
+    closestIsAsCloseAsThePlainTree(0..<300)
+}
+
+@test(tags: ["nightly"])
+fn closestIsAsCloseAsThePlainTreeInFull() {
+    closestIsAsCloseAsThePlainTree(0..<10_000)
+}
+
+// ---- The facts (BakeTreeTests.cs:178-236) ----
+
+// A_ray_starting_on_a_triangle_is_not_stopped_by_it: the self-hit guard is
+// relative, so it holds at any scale.
+@test(arguments: [F32(1), 1.0 / 1024.0, 1024])
+fn aRayStartingOnATriangleIsNotStoppedByIt(_ scale: F32) {
+    let points = [Vector3(-1, -1, 0) * scale, Vector3(3, -1, 0) * scale, Vector3(-1, 3, 0) * scale]
+    let tree = BakeTree(vertices: points, indices: identity(3))
+    expect(!tree.occluded(from: Vector3.zero, along: Vector3.unitZ * scale))
+    expect(tree.occluded(from: Vector3.unitZ * scale, along: -Vector3.unitZ * 2 * scale))
+}
+
+// An_empty_tree_finds_nothing.
+@test
+fn anEmptyTreeFindsNothing() {
+    let tree = BakeTree(vertices: [], indices: [])
+    expect(!tree.occluded(from: Vector3.zero, along: Vector3.unitX))
+    expect(tree.raycast(from: Vector3.zero, along: Vector3.unitX) == none)
+    expect(tree.closest(to: Vector3.zero) == none)
+    expect(tree.triangleCount == 0)
+    expect(tree.layoutBits().isEmpty)
+}
+
+// A_pile_of_coincident_triangles_builds_and_traverses: every centroid on
+// one point leaves the heuristic nothing to split, and the median does.
+@test
+fn aPileOfCoincidentTrianglesBuildsAndTraverses() {
+    var points: Vector3[>..] = []
+    for _ in 0..<1000 {
+        points.append(Vector3(-1, -1, 0))
+        points.append(Vector3(1, -1, 0))
+        points.append(Vector3(0, 1, 0))
+    }
+
+    let tree = BakeTree(vertices: points, indices: identity(points.count))
+    expect(tree.occluded(from: Vector3(0, 0, 1), along: Vector3(0, 0, -2)))
+    // The first triangle in the order wins a tie, and every one is a tie.
+    let hit = tree.raycast(from: Vector3(0, 0, 1), along: Vector3(0, 0, -2))!
+    expect(hit.distance == 0.5)
+    expectClose(tree.closest(to: Vector3(0, 0, 3))!.distanceSquared, 9, within: 1e-5)
+}
+
+// A_tree_over_members_strikes_only_them_and_keeps_their_numbers.
+@test
+fn aTreeOverMembersStrikesOnlyThemAndKeepsTheirNumbers() {
+    let points = [Vector3(-1, -1, 0), Vector3(1, -1, 0), Vector3(0, 1, 0), Vector3(-1, -1, 1), Vector3(1, -1, 1), Vector3(0, 1, 1)]
+    let tree = BakeTree(vertices: points, indices: identity(6), members: [1])
+    let hit = tree.raycast(from: Vector3(0, 0, -1), along: Vector3(0, 0, 3))!
+    expect(hit.triangle == 1)
+    expect(tree.triangleCount == 1)
+    expect(tree.closest(to: Vector3(0, 0, -1))!.triangle == 1)
+}
+
+// ---- The issue's own ----
+
+// Determinism: a soup big enough to fork the build several levels deep is
+// the same nodes and blocks, to the bit, built serially and on every
+// worker.
+fn sameAtAnyDegree(_ seeds: Range<Int>) {
+    for seed in seeds {
+        var stream = Stream(seed: seed)
+        let count = stream.number(4096, 20_000)
+        var points: Vector3[>..] = []
+        for _ in 0..<(count * 3) {
+            points.append(stream.vector() * 0.01 + stream.vector())
+        }
+
+        let indices = identity(points.count)
+        let serial = BakeTree(vertices: points, indices: indices, degree: 1)
+        let parallel = BakeTree(vertices: points, indices: indices, degree: 0)
+        let two = BakeTree(vertices: points, indices: indices, degree: 2)
+        let bits = serial.layoutBits()
+        require(!bits.isEmpty)
+        require(parallel.layoutBits() == bits, "seed \(seed): \(count) triangles")
+        require(two.layoutBits() == bits, "seed \(seed): \(count) triangles")
+    }
+}
+
+@test
+fn theTreeIsTheSameBuiltOnOneThreadOrMany() {
+    sameAtAnyDegree(0..<3)
+}
+
+@test(tags: ["nightly"])
+fn theTreeIsTheSameBuiltOnOneThreadOrManyInFull() {
+    sameAtAnyDegree(0..<30)
+}
+
+// ParallelInverse: a ray with a zero component has a finite stand-in for
+// its inverse, so the slabs are what Vixen's MinNative and MaxNative give
+// and the traversal still finds what the brute force does.
+fn axisAlignedRaysAgree(_ seeds: Range<Int>) {
+    for seed in seeds {
+        let sample = soup(seed: seed)
+        let indices = identity(sample.points.count)
+        let tree = BakeTree(vertices: sample.points, indices: indices)
+        var stream = Stream(seed: seed + 1_000_000)
+        for k in 0..<sample.points.count {
+            // A ray from beside a triangle toward a point inside it, one or
+            // two of its components zeroed.
+            let first = (k / 3) * 3
+            let inside = sample.points[first] * 0.2 + sample.points[first + 1] * 0.3 + sample.points[first + 2] * 0.5
+            let origin = sample.points[k] * 0.25 + inside * 0.75 + Vector3(0.5, -0.25, 0.75)
+            let toward = inside - origin
+            let zeroed = stream.number(0, 5)
+            let direction = Vector3(zeroed == 0 || zeroed == 3 ? 0 : toward.x * 3, zeroed == 1 || zeroed == 4 ? 0 : toward.y * 3, zeroed == 2 || zeroed == 3 || zeroed == 4 ? 0 : toward.z * 3)
+            require(same(tree.raycast(from: origin, along: direction), bruteRaycast(sample.points, indices, from: origin, along: direction)), "seed \(seed): from \(origin) along \(direction)")
+            require(tree.occluded(from: origin, along: direction) == (bruteRaycast(sample.points, indices, from: origin, along: direction) != none))
+        }
+    }
+}
+
+@test
+fn aRayAlongAnAxisPlaneFindsWhatTheBruteForceFinds() {
+    axisAlignedRaysAgree(0..<300)
+}
+
+@test(tags: ["nightly"])
+fn aRayAlongAnAxisPlaneFindsWhatTheBruteForceFindsInFull() {
+    axisAlignedRaysAgree(0..<10_000)
+}
+
+// Triangles a tenth further out each than the last, each a twentieth of
+// its distance across, leave the heuristic a chain it peels one at a time
+// (the farthest is alone in the last of the sixteen bins), past the depth
+// it stops at: the median takes over, and every ray still finds what the
+// brute force does. A tenth, not a doubling: the scalar test's guards
+// square a triangle's size three times over, and past about 2^21 that
+// overflows F32, as it did in Vixen.
+@test
+fn aChainDeeperThanTheHeuristicFallsBackToTheMedian() {
+    var points: Vector3[>..] = []
+    var at: F32 = 1
+    var places: F32[>..] = []
+    for _ in 0..<60 {
+        points.append(Vector3(at, 0, 0))
+        points.append(Vector3(at * 1.05, 0, 0))
+        points.append(Vector3(at, at * 0.05, 0))
+        places.append(at)
+        at *= 1.1
+    }
+
+    let indices = identity(points.count)
+    let tree = BakeTree(vertices: points, indices: indices)
+    for triangle in 0..<60 {
+        let x = places[triangle]
+        // From as far above as the triangle is far out: the self-hit guard
+        // is relative to the triangle's size.
+        let origin = Vector3(x * 1.01, x * 0.01, x)
+        let direction = Vector3(0, 0, -2 * x)
+        let hit = tree.raycast(from: origin, along: direction)
+        require(same(hit, bruteRaycast(points, indices, from: origin, along: direction)))
+        require(hit!.triangle == triangle)
+        require(tree.closest(to: Vector3(x * 1.01, x * 0.01, 0))!.triangle == triangle)
+    }
+}
+
+// A face that does not count is passed through: two stacked triangles, the
+// near one facing the ray and the far one facing away.
+@test
+fn aFaceThatDoesNotCountIsPassedThrough() {
+    let points = [Vector3(-1, -1, 1), Vector3(1, -1, 1), Vector3(0, 1, 1), Vector3(-1, -1, 0), Vector3(0, 1, 0), Vector3(1, -1, 0)]
+    let tree = BakeTree(vertices: points, indices: identity(6))
+    let from = Vector3(0, 0, 2)
+    let along = Vector3(0, 0, -4)
+    let either = tree.raycast(from: from, along: along)!
+    expect(either.triangle == 0 && !either.isBackface && either.distance == 0.25)
+    expect(either.point == Vector3(0, 0, 1))
+    let back = tree.raycast(from: from, along: along, facing: .Back)!
+    expect(back.triangle == 1 && back.isBackface && back.distance == 0.5)
+    expect(tree.raycast(from: from, along: along, facing: .Front)!.triangle == 0)
+    expect(tree.occluded(from: from, along: along, facing: .Back))
+    expect(!tree.occluded(from: from, along: Vector3(0, 0, -1.5), facing: .Back))
+    expect(tree.raycast(from: Vector3(0, 0, -1), along: Vector3(0, 0, 4), facing: .Front)!.triangle == 1)
+    expect(!tree.occluded(from: Vector3(5, 5, 2), along: along))
+}
+
+// A hit the tolerance lets in from just outside an edge has its weights
+// moved onto the edge: never negative, summing to one. The tolerance does
+// not reach past a leaf's box, which is the triangles' own, as in Vixen: a
+// ray just outside the box misses where the brute force strikes.
+@test
+fn aGrazingHitHasItsWeightsOnTheEdge() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0)]
+    let tree = BakeTree(vertices: points, indices: identity(3))
+    let down = Vector3(0, 0, -2)
+    let hit = tree.raycast(from: Vector3(0.500002, 0.500002, 1), along: down)!
+    expect(hit.barycentric.minComponent >= 0)
+    expectClose(hit.barycentric.sum, 1, within: 1e-6)
+    expect(tree.raycast(from: Vector3(0.6, 0.6, 1), along: down) == none)
+    let corner = tree.raycast(from: Vector3(0.999996, -0.000001, 1), along: down)
+    expect(corner == none)
+    expect(BakeTree.strikes(points[0], points[1], points[2], from: Vector3(0.999996, -0.000001, 1), along: down) != none)
+    let edge = tree.raycast(from: Vector3(0.999996, 0.000006, 1), along: down)!
+    expect(edge.barycentric.minComponent >= 0)
+    expectClose(edge.barycentric.sum, 1, within: 1e-6)
+}
+
+// Broken input: a corner naming no vertex, a corner that is not finite,
+// and a member naming no triangle are left out, and nothing traps.
+@test
+fn brokenTrianglesAreLeftOut() {
+    let points = [Vector3(-1, -1, 0), Vector3(1, -1, 0), Vector3(0, 1, 0), Vector3(F32.nan, 0, 0), Vector3(F32.infinity, 0, 0), Vector3(F32.greatestFiniteMagnitude, F32.greatestFiniteMagnitude, 0)]
+    let indices = [0, 1, 2, 0, 1, 9, 0, 1, 3, 0, 4, 2, -1, 1, 2, 5, 5, 0, 5, 0, 5, 0, 1, 2]
+    let tree = BakeTree(vertices: points, indices: indices)
+    // The three of a centroid that overflows are left out with the rest:
+    // triangles 0 and 7 are held.
+    expect(tree.triangleCount == 2)
+    let hit = tree.raycast(from: Vector3(0, 0, 1), along: Vector3(0, 0, -2))!
+    expect(hit.triangle == 0)
+    let members = BakeTree(vertices: points, indices: indices, members: [7, 3, -2, 40, 7])
+    // A member named twice is held twice, as Vixen held it.
+    expect(members.triangleCount == 2)
+    expect(members.raycast(from: Vector3(0, 0, 1), along: Vector3(0, 0, -2))!.triangle == 7)
+    let nothing = BakeTree(vertices: points, indices: indices, members: [1, 2, 3])
+    expect(nothing.triangleCount == 0 && nothing.closest(to: Vector3.zero) == none)
+}
+
+// A query with a NaN or an infinity in it misses, and does not loop.
+@test
+fn aQueryThatIsNotFiniteMisses() {
+    let points = [Vector3(-1, -1, 0), Vector3(1, -1, 0), Vector3(0, 1, 0)]
+    let tree = BakeTree(vertices: points, indices: identity(3))
+    let nan = Vector3(F32.nan, 0, 0)
+    expect(tree.raycast(from: nan, along: Vector3(0, 0, -2)) == none)
+    expect(!tree.occluded(from: Vector3(0, 0, 1), along: nan))
+    expect(tree.closest(to: nan) == none)
+    expect(tree.raycast(from: Vector3(0, 0, F32.infinity), along: Vector3(0, 0, -2)) == none)
+    expect(tree.raycast(from: Vector3(0, 0, 1), along: Vector3.zero) == none)
+}
+
+// A triangle of no area is never struck, though it can be the closest.
+@test
+fn aTriangleOfNoAreaIsNeverStruck() {
+    let points = [Vector3(-1, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, 0)]
+    let tree = BakeTree(vertices: points, indices: identity(3))
+    expect(tree.triangleCount == 1)
+    expect(tree.raycast(from: Vector3(0, 0, 1), along: Vector3(0, 0, -2)) == none)
+    let nearest = tree.closest(to: Vector3(0.5, 2, 0))!
+    expect(nearest.point.distance(to: Vector3(0.5, 0, 0)) < 1e-6)
+    expectClose(nearest.distanceSquared, 4, within: 1e-5)
+}
+
+// A real mesh, built in parallel, against the brute force: rays from a
+// box round a sphere toward its centre, and out from inside.
+@test
+fn aSphereAgreesWithTheBruteForce() {
+    let mesh = MeshShapes.create(ShapeKind.Sphere)
+    let points = mesh.positions
+    let indices = mesh.triangulate()
+    let tree = BakeTree(vertices: points, indices: indices)
+    var stream = Stream(seed: 7)
+    for _ in 0..<200 {
+        let origin = stream.vector() * 0.5
+        let direction = stream.vector() * 0.5
+        for facing in [RayFacing.Any, RayFacing.Front, RayFacing.Back] {
+            let brute = bruteRaycast(points, indices, from: origin, along: direction, facing: facing)
+            require(same(tree.raycast(from: origin, along: direction, facing: facing), brute))
+            require(tree.occluded(from: origin, along: direction, facing: facing) == (brute != none))
+        }
+
+        require(tree.closest(to: origin)!.distanceSquared.bits == bruteClosest(points, indices, origin).bits)
+    }
+}
+
+// Indices that are not three a triangle are a programming error.
+@test
+fn indicesThatAreNotWholeTrianglesTrap() {
+    _ = expectPanic("whole number of triangles") {
+        _ = BakeTree(vertices: [Vector3.zero, Vector3.unitX], indices: [0, 1])
+    }
+}
+
+// The one-triangle test the brute force asks is the tree's: the facing,
+// the limit and the self-hit guard.
+@test
+fn strikesIsTheTreesTestOnOneTriangle() {
+    let a = Vector3(-1, -1, 0)
+    let b = Vector3(3, -1, 0)
+    let c = Vector3(-1, 3, 0)
+    let front = BakeTree.strikes(a, b, c, from: Vector3(0, 0, 1), along: Vector3(0, 0, -2))!
+    expect(front.distance == 0.5 && !front.isBackface)
+    let back = BakeTree.strikes(a, b, c, from: Vector3(0, 0, -1), along: Vector3(0, 0, 2))!
+    expect(back.isBackface)
+    expect(BakeTree.strikes(a, b, c, from: Vector3(0, 0, 1), along: Vector3(0, 0, -2), within: 0.25) == none)
+    expect(BakeTree.strikes(a, b, c, from: Vector3.zero, along: Vector3(0, 0, 1)) == none)
+    expect(BakeTree.strikes(a, b, c, from: Vector3(5, 5, 1), along: Vector3(0, 0, -2)) == none)
+    expect(BakeTree.strikes(a, b, c, from: Vector3(0, 0, 1), along: Vector3(1, 0, 0)) == none)
+}
