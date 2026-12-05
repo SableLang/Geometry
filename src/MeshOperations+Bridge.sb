@@ -1,0 +1,155 @@
+module Geometry
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Bridge, fill and flip: a tube between two faces, a face across a hole,
+/// and faces turned inside out.
+///
+/// Ported from Vixen's `Bridge`, `FillHole` and `Flip`
+/// (`MeshOperations.cs:799–932`) and `Nearest` (:1776).
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// for (x, y) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+/// }
+/// _ = try! mesh.addFace([0, 1, 2, 3])
+/// assert(MeshOperations.flip(mesh) == 1 && mesh.corners.toArray() == [3, 2, 1, 0])
+/// ```
+extension MeshOperations {
+    /// Joins two faces with a tube of quads and removes both, and gives the
+    /// quads; nothing, and the mesh as it was, when the faces are the same
+    /// face, either is not a face, or their corner counts differ — bridging
+    /// a triangle to a hexagon means deciding which corners share, and every
+    /// rule for that is wrong for some pair, so it declines rather than
+    /// guesses.
+    ///
+    /// Two faces looking at each other wind opposite ways, so the second is
+    /// walked backwards, and turned so its corners pair with the first's
+    /// with the least total squared distance (the first such turn on a tie),
+    /// so the tube does not twist. The quads are one new group, after the
+    /// highest, smoothing zero. The per-corner layers are discarded, as by
+    /// every verb that rebuilds.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for (x, z) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+    ///     _ = mesh.addPosition(Vector3(F32(x), 0, F32(z)))
+    ///     _ = mesh.addPosition(Vector3(F32(x), 2, F32(z)))
+    /// }
+    /// _ = try! mesh.addFace([0, 2, 4, 6])
+    /// _ = try! mesh.addFace([1, 7, 5, 3])
+    /// assert(MeshOperations.bridge(mesh, 0, 1).count == 4 && mesh.faceCount == 4)
+    /// assert(mesh.validate().isConsistent)
+    /// ```
+    public static fn bridge(_ mesh: EditMesh, _ first: Int, _ second: Int) -> Int[] {
+        if first < 0 || first >= mesh.faceCount || second < 0 || second >= mesh.faceCount || first == second {
+            return []
+        }
+
+        let from = mesh.corners(of: first)
+        var to = mesh.corners(of: second).toArray()
+        if from.count != to.count {
+            return []
+        }
+
+        to.reverse()
+        let offset = MeshOperations.nearest(mesh, from, to)
+        var table: MeshLoop[>..] = []
+        for face in 0..<mesh.faceCount {
+            if face != first && face != second {
+                table.append(MeshOperations.entry(mesh, face))
+            }
+        }
+
+        let group = MeshOperations.highest(mesh) + 1
+        var made: Int[>..] = []
+        for corner in 0..<from.count {
+            let next = (corner + 1) % from.count
+            made.append(table.count)
+            table.append(MeshLoop([from[corner], from[next], to[(next + offset) % to.count], to[(corner + offset) % to.count]], group: group))
+        }
+
+        let placed = MeshOperations.replace(mesh, table)
+        return MeshOperations.placed(made, placed)
+    }
+
+    /// Puts a face across the hole a boundary edge is on, and gives it;
+    /// `none` when the edge is not a boundary edge of a rim that closes
+    /// (`MeshTopology.boundaryLoop`, which declines a rim that pinches) or
+    /// the rim has fewer than three positions.
+    ///
+    /// The face is wound against the rim, so it faces out as the faces
+    /// round it do, in a new group after the highest. It is added, not
+    /// rebuilt: the only verb that keeps the per-corner layers, the new
+    /// face's corners zero in each.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for (x, y) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2, 3])
+    /// assert(MeshOperations.fillHole(mesh, edge: 0) == 1)
+    /// assert(mesh.validate().isClosed && mesh.faces[1].group == 1)
+    /// ```
+    public static fn fillHole(_ mesh: EditMesh, edge: Int) -> Int? {
+        var rim: Int[>..<] = []
+        if !MeshTopology.boundaryLoop(mesh, edge: edge, into: &rim) || rim.count < 3 {
+            return none
+        }
+
+        rim.reverse()
+        // Cannot throw: three corners or more, each a position of the mesh.
+        return try! mesh.addFace(rim, group: MeshOperations.highest(mesh) + 1)
+    }
+
+    /// Turns faces inside out, every face when `faces` is `none` or empty,
+    /// and gives how many it turned: each loop reversed, its groups kept.
+    /// Faces that are not faces of the mesh are skipped, a duplicate turns
+    /// once. The per-corner layers are discarded, as by every verb that
+    /// rebuilds.
+    public static fn flip(_ mesh: EditMesh, faces: Int[:]? = none) -> Int {
+        var chosen: Int[>..] = []
+        if let named = faces, !named.isEmpty {
+            chosen = MeshOperations.region(mesh, named)
+        } else {
+            for face in 0..<mesh.faceCount {
+                chosen.append(face)
+            }
+        }
+
+        if chosen.isEmpty {
+            return 0
+        }
+
+        var table = MeshOperations.table(mesh)
+        for face in chosen {
+            table[face].loop.reverse()
+        }
+
+        _ = MeshOperations.replace(mesh, table)
+        return chosen.count
+    }
+
+    // Which turn of one loop against another pairs their corners with the
+    // least total squared distance; the first, on a tie.
+    private static fn nearest(_ mesh: EditMesh, _ from: Int[:], _ to: Int[:]) -> Int {
+        var best = F32.greatestFiniteMagnitude
+        var chosen = 0
+        for offset in 0..<to.count {
+            var total: F32 = 0
+            for corner in 0..<from.count {
+                total += mesh.positions[from[corner]].distanceSquared(to: mesh.positions[to[(corner + offset) % to.count]])
+            }
+
+            if total < best {
+                best = total
+                chosen = offset
+            }
+        }
+
+        return chosen
+    }
+}
