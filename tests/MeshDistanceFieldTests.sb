@@ -1,0 +1,182 @@
+module MeshDistanceFieldTests
+
+// MeshDistanceField (#44): the grid, its interpolation, its gradient and its
+// texture coordinate. Ported from Vixen's MeshDistanceFieldTests.cs and two
+// of SamplingConventionTests.cs' three (the third reads the engine's shader
+// and stays with it), with a serialisation round trip and the edges of the
+// interpolation new here. xUnit's n-decimal equality is taken as within
+// half a unit of the nth decimal.
+
+import Geometry.DistanceFields
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Serialize
+import Sable.Testing
+
+fn bakeBox() throws -> MeshDistanceField {
+    let box = DistanceFieldShapes.box(half: Vector3(0.5, 0.4, 0.3))
+    return try MeshDistanceFieldBaker.bake(vertices: box.vertices, indices: box.indices, settings: DistanceFieldBuildSettings(resolution: 16))
+}
+
+@test
+fn theFirstAndLastSamplesAreOnTheBoundsThemselves() throws {
+    let field = try bakeBox()
+    let last = field.resolution
+    let first = field.positionOf(0, 0, 0)
+    expectClose(first.x, field.bounds.minimum.x, within: 5e-6)
+    expectClose(first.y, field.bounds.minimum.y, within: 5e-6)
+    expectClose(first.z, field.bounds.minimum.z, within: 5e-6)
+    let corner = field.positionOf(Int(last.x) - 1, Int(last.y) - 1, Int(last.z) - 1)
+    expectClose(corner.x, field.bounds.maximum.x, within: 5e-6)
+    expectClose(corner.y, field.bounds.maximum.y, within: 5e-6)
+    expectClose(corner.z, field.bounds.maximum.z, within: 5e-6)
+}
+
+// What "samples sit on grid points" has to mean if it means anything:
+// interpolating at a grid point returns that grid point.
+@test
+fn samplingAtAGridPointReturnsThatSample() throws {
+    let field = try bakeBox()
+    for z in 0..<Int(field.resolution.z) {
+        for y in 0..<Int(field.resolution.y) {
+            for x in 0..<Int(field.resolution.x) {
+                expectClose(field.sample(field.positionOf(x, y, z)), field[x, y, z], within: 5e-5, "at \(x), \(y), \(z)")
+            }
+        }
+    }
+}
+
+@test
+fn samplingHalfwayBetweenTwoSamplesIsTheirMean() throws {
+    let field = try bakeBox()
+    let here = field.positionOf(3, 4, 5)
+    let next = field.positionOf(4, 4, 5)
+    let expected = (field[3, 4, 5] + field[4, 4, 5]) * 0.5
+    expectClose(field.sample((here + next) * 0.5), expected, within: 5e-5)
+}
+
+// Outside the box the field is clamped rather than extrapolated, which
+// under-reports the distance: the safe direction.
+@test
+fn samplingOutsideTheBoundsClampsRatherThanExtrapolating() throws {
+    let field = try bakeBox()
+    let far = field.bounds.maximum + Vector3(repeating: 100)
+    expectClose(field.sample(far), field.sample(field.bounds.maximum), within: 5e-5)
+    let below = field.bounds.minimum - Vector3(repeating: 100)
+    expect(field.sample(below) == field[0, 0, 0])
+}
+
+// A distance field's gradient is the outward normal wherever it is not
+// flat, and on a sphere that is the direction itself.
+@test
+fn theGradientPointsAwayFromTheSurface() throws {
+    let sphere = DistanceFieldShapes.sphere(radius: 1, rings: 32, segments: 64)
+    let field = try MeshDistanceFieldBaker.bake(vertices: sphere.vertices, indices: sphere.indices, settings: DistanceFieldBuildSettings(resolution: 24))
+    for direction in [Vector3.unitX, Vector3.unitY, Vector3.unitZ, Vector3.one.normalized()] {
+        let gradient = field.sampleGradient(direction * 1.1)
+        expect(gradient.dot(direction) > 0.95, "the gradient at \(direction * 1.1) was \(gradient)")
+    }
+}
+
+@test
+fn aFieldThatIsNotOneIsRejected() {
+    let box = BoundingBox(Vector3(repeating: -1), Vector3.one)
+    expectThrows(DistanceFieldError.MalformedField(reason: "a field needs at least two samples along every axis, not Int3(1, 4, 4)")) {
+        try MeshDistanceField(bounds: box, resolution: Int3(1, 4, 4), distances: F32[>..](repeating: 0, count: 16)).validate()
+    }
+    expectThrows(DistanceFieldError.MalformedField(reason: "Int3(4, 4, 4) is 64 samples, but 16 were given")) {
+        try MeshDistanceField(bounds: box, resolution: Int3(4, 4, 4), distances: F32[>..](repeating: 0, count: 16)).validate()
+    }
+    // New: an empty box, which the C# also refused and did not test.
+    expectThrows(DistanceFieldError.MalformedField(reason: "a field over an empty box describes nothing")) {
+        try MeshDistanceField(bounds: BoundingBox.empty, resolution: Int3(2, 2, 2), distances: F32[>..](repeating: 0, count: 8)).validate()
+    }
+}
+
+@test
+fn aWellFormedFieldValidates() throws {
+    try (try bakeBox()).validate()
+}
+
+// The way hardware samples a volume texture: texel centres, trilinear
+// between them, clamped at the edges (SamplingConventionTests.cs'
+// SampleAsHardwareWould).
+fn sampleAsHardwareWould(_ field: MeshDistanceField, _ uvw: Vector3) -> F32 {
+    let size = Vector3(F32(field.resolution.x), F32(field.resolution.y), F32(field.resolution.z))
+    let texel = uvw * size - Vector3(repeating: 0.5)
+    let x0 = Int(texel.x.floor())
+    let y0 = Int(texel.y.floor())
+    let z0 = Int(texel.z.floor())
+    let tx = texel.x - F32(x0)
+    let ty = texel.y - F32(y0)
+    let tz = texel.z - F32(z0)
+    let at = { (x: Int, y: Int, z: Int) -> F32 in
+        field[x.clamped(to: 0...(Int(field.resolution.x) - 1)), y.clamped(to: 0...(Int(field.resolution.y) - 1)), z.clamped(to: 0...(Int(field.resolution.z) - 1))]
+    }
+
+    let lerp = { (a: F32, b: F32, t: F32) -> F32 in a + (b - a) * t }
+    let c00 = lerp(at(x0, y0, z0), at(x0 + 1, y0, z0), tx)
+    let c10 = lerp(at(x0, y0 + 1, z0), at(x0 + 1, y0 + 1, z0), tx)
+    let c01 = lerp(at(x0, y0, z0 + 1), at(x0 + 1, y0, z0 + 1), tx)
+    let c11 = lerp(at(x0, y0 + 1, z0 + 1), at(x0 + 1, y0 + 1, z0 + 1), tx)
+    return lerp(lerp(c00, c10, ty), lerp(c01, c11, ty), tz)
+}
+
+// SamplingConventionTests.HardwareSamplingAgreesWithTheFieldsOwnInterpolation:
+// sampling the volume as a GPU would is the same answer as interpolating
+// the array, at points deliberately off the grid.
+@test
+fn hardwareSamplingAgreesWithTheFieldsOwnInterpolation() throws {
+    let box = DistanceFieldShapes.box(half: Vector3(0.5, 0.4, 0.3))
+    let field = try MeshDistanceFieldBaker.bake(vertices: box.vertices, indices: box.indices, settings: DistanceFieldBuildSettings(resolution: 12))
+    for z in 0...8 {
+        for y in 0...8 {
+            for x in 0...8 {
+                let t = Vector3(F32(x) / 8, F32(y) / 8, F32(z) / 8)
+                let point = field.bounds.minimum + field.bounds.size * t
+                let direct = field.sample(point)
+                let sampled = sampleAsHardwareWould(field, field.textureCoordinate(point))
+                expectClose(sampled, direct, within: 0.0005, "at \(t)")
+            }
+        }
+    }
+}
+
+// SamplingConventionTests.AGridPointLandsOnItsTexelCentre.
+@test
+fn aGridPointLandsOnItsTexelCentre() throws {
+    let box = DistanceFieldShapes.box(half: Vector3(repeating: 0.5))
+    let field = try MeshDistanceFieldBaker.bake(vertices: box.vertices, indices: box.indices, settings: DistanceFieldBuildSettings(resolution: 8))
+    expectClose(field.textureCoordinate(field.positionOf(0, 0, 0)).x, 0.5 / 8, within: 5e-6)
+    expectClose(field.textureCoordinate(field.positionOf(7, 7, 7)).x, 7.5 / 8, within: 5e-6)
+}
+
+// New: a baked field written and read back is the same field, bit for bit.
+@test
+fn aBakedFieldRoundTripsThroughSerialisation() throws {
+    let field = try bakeBox()
+    let json = try Json.decode(MeshDistanceField.self, from: try Json.encode(field))
+    let cbor = try Cbor.decode(MeshDistanceField.self, from: try Cbor.encode(field))
+    for read in [json, cbor] {
+        expect(read.bounds == field.bounds && read.resolution == field.resolution)
+        expect(read.distances.map { $0.bits } == field.distances.map { $0.bits })
+    }
+}
+
+// New: the edges of the interpolation. A box of no size along an axis reads
+// grid 0 there; a NaN reads NaN; a coordinate past every Int clamps.
+@test
+fn theInterpolationsEdgesAreClamped() {
+    let distances: F32[>..] = [0, 1, 2, 3, 4, 5, 6, 7]
+    let flat = MeshDistanceField(bounds: BoundingBox(Vector3.zero, Vector3(1, 0, 1)), resolution: Int3(2, 2, 2), distances: distances)
+    expect(flat.cellSize.y == 0)
+    expect(flat.sample(Vector3(1, 5, 0)) == 1)
+    expect(flat.textureCoordinate(Vector3(0, 5, 0)).y == 0.25)
+    expect(flat.sample(Vector3(F32.nan, 0, 0)).isNaN)
+    expect(flat.sample(Vector3(1e30, 0, 1e30)) == 5)
+    expect(flat.sample(Vector3(-1e30, 0, -1e30)) == 0)
+    // Flat everywhere: a gradient of nothing.
+    let level = MeshDistanceField(bounds: BoundingBox(Vector3.zero, Vector3.one), resolution: Int3(2, 2, 2), distances: F32[>..](repeating: 3, count: 8))
+    expect(level.sampleGradient(Vector3(repeating: 0.5)) == Vector3.zero)
+}
