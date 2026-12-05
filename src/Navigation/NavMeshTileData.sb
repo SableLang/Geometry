@@ -1,0 +1,179 @@
+module Geometry.Navigation
+
+import Sable.Math.Geometry
+import Sable.Serialize
+
+/// A baked navmesh tile: its convex polygons, their vertices, which of them
+/// touch, the height detail over them and the authored connections that
+/// start in it. What the bake produces and vixen-engine's runtime loads.
+///
+/// It is deliberately inert: arrays of numbers, no references out, and no
+/// notion of the mesh it will join. Everything about the surrounding mesh
+/// (the slot, the links across the tile border) is computed by the runtime
+/// when the tile is added and thrown away when it is removed.
+///
+/// ## The format
+///
+/// These are the contract between this repository and vixen-engine. The
+/// bake keeps them and its tests assert them; `validate()` checks only the
+/// two that would make the runtime read out of range, as the runtime does
+/// on load.
+///
+/// 1. **World space**, not tile-local. `x` and `z` are the tile's cell in
+///    the `NavMeshParams` grid it was baked on: `(0, 0)` for a single-tile
+///    bake on `NavMeshParams.single`.
+/// 2. Polygon `p` has `polys[p].vertexCount` vertices, 3 to
+///    `maxVerticesPerPoly`; corner `i` is
+///    `vertices[polyVertices[polys[p].firstVertex + i]]`. The ranges are
+///    packed in polygon order with no gaps.
+/// 3. Every polygon is **convex and counter-clockwise in XZ**: its signed
+///    area with X and Z as the plane, the sum of `a.x * b.z - b.x * a.z`
+///    over its edges `a → b`, is positive. That is the opposite turn to an
+///    upward-facing triangle's corners read the same way. The runtime's
+///    portals, segment clip and convexity tests depend on it.
+/// 4. `polyNeighbours` is parallel to `polyVertices`: entry
+///    `firstVertex + i` is the polygon across the edge from corner `i` to
+///    corner `i + 1` (wrapping), or **-1 for a wall or a tile border**.
+///    Adjacency is symmetric: if `p` names `q` across `a → b`, `q` names `p`
+///    across `b → a`. Tile borders carry no portal flag (Recast's
+///    `0x8000 | side`): the runtime links tiles geometrically, border
+///    vertices within `NavMeshParams.borderTolerance` horizontally (the bake
+///    sets half a cell) and `NavMeshParams.climbTolerance` vertically (the
+///    bake sets the agent's climb).
+/// 5. A vertex shared by two polygons is one index, not two equal
+///    positions (welded on its voxel column within two voxels of height).
+///    Heights are multiples of a sixteenth of the cell height above the
+///    tile volume's minimum.
+/// 6. `detail` is empty (no detail: each polygon is its own surface,
+///    interpolated over the fan of its corners) or one entry per polygon.
+///    Detail triangle `t` of polygon `p` is
+///    `detailTriangles[(detail[p].firstTriangle + t) * 3 + k]` for `k` in
+///    0, 1, 2; an index below `polys[p].vertexCount` names the polygon's own
+///    corner, and any other names
+///    `detailVertices[detail[p].firstVertex + index - polys[p].vertexCount]`.
+///    Corners are never repeated in `detailVertices`. The triangles are
+///    counter-clockwise in XZ and tile the polygon.
+/// 7. `offMeshConnections` are the connections whose **start** falls in
+///    this tile's cell, so unloading a tile takes them with it.
+/// 8. A tile holds at most 2²⁰ polygons and a mesh 2²⁰ tiles (the runtime's
+///    polygon references have that many bits for each); the engine refuses
+///    more, and the bake keeps under it.
+///
+/// `bounds` is derived from `vertices` and is not stored: a stored copy is
+/// a thing that can disagree with them.
+///
+/// Ported from Vixen's `NavMeshTileData` (`NavMeshTileData.cs:117`), with
+/// `NavMesh.MaxVerticesPerPoly` (`NavMesh.cs:277`). The validating
+/// constructor and the empty one for the deserialiser are one memberwise
+/// initialiser here, and `validate()` is called by whoever loads a tile.
+///
+/// ```sable
+/// let tile = NavMeshTileData(
+///     vertices: [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, 1)],
+///     polys: [NavMeshPolyData(firstVertex: 0, vertexCount: 3, area: NavArea.walkable, flags: .Walk)],
+///     polyVertices: [0, 1, 2],
+///     polyNeighbours: [-1, -1, -1],
+/// )
+/// try! tile.validate()
+/// assert(tile.bounds == BoundingBox(Vector3.zero, Vector3(1, 0, 1)))
+/// assert(tile.detail.isEmpty && NavMeshTileData.maxVerticesPerPoly == 6)
+/// ```
+@derive(Equatable, Hashable, Debug, Serializable)
+public struct NavMeshTileData: Sendable {
+    /// The most vertices a polygon may have. Six is Recast's default, and
+    /// what lets the runtime keep a polygon's corners on the stack.
+    public static let maxVerticesPerPoly = 6
+
+    /// The tile's column in its `NavMeshParams` grid.
+    public let x: I32
+
+    /// The tile's row in its `NavMeshParams` grid.
+    public let z: I32
+
+    /// Everything the tile's polygons are made of, in world space.
+    public let vertices: Vector3[>..]
+
+    /// The polygons.
+    public let polys: NavMeshPolyData[>..]
+
+    /// Vertex indices into `vertices`, in the ranges `polys` name.
+    public let polyVertices: I32[>..]
+
+    /// Interior adjacency, parallel to `polyVertices`: the polygon across
+    /// the edge that starts at that corner, or -1.
+    public let polyNeighbours: I32[>..]
+
+    /// One entry per polygon, or empty if the bake did not sample the
+    /// ground. Empty is a complete answer rather than a missing one: a
+    /// polygon with no detail is its own surface.
+    public let detail: NavMeshDetailData[>..]
+
+    /// The vertices the detail added, in world space; the polygons' own are
+    /// not repeated.
+    public let detailVertices: Vector3[>..]
+
+    /// Three indices per detail triangle, resolved through
+    /// `NavMeshDetailData`.
+    public let detailTriangles: I32[>..]
+
+    /// The authored connections that start in this tile.
+    public let offMeshConnections: NavOffMeshConnectionData[>..]
+
+    /// The tile of the parts given, each empty (or zero) unless given. It is
+    /// not checked: call `validate()`.
+    public init(
+        x: I32 = 0,
+        z: I32 = 0,
+        vertices: Vector3[>..] = [],
+        polys: NavMeshPolyData[>..] = [],
+        polyVertices: I32[>..] = [],
+        polyNeighbours: I32[>..] = [],
+        detail: NavMeshDetailData[>..] = [],
+        detailVertices: Vector3[>..] = [],
+        detailTriangles: I32[>..] = [],
+        offMeshConnections: NavOffMeshConnectionData[>..] = [],
+    ) {
+        self.x = x
+        self.z = z
+        self.vertices = vertices
+        self.polys = polys
+        self.polyVertices = polyVertices
+        self.polyNeighbours = polyNeighbours
+        self.detail = detail
+        self.detailVertices = detailVertices
+        self.detailTriangles = detailTriangles
+        self.offMeshConnections = offMeshConnections
+    }
+
+    /// What the tile's polygon vertices span: `BoundingBox.empty` for none.
+    /// Detail vertices and connection ends are not in it.
+    ///
+    /// ```sable
+    /// assert(NavMeshTileData().bounds.isEmpty)
+    /// ```
+    public var bounds: BoundingBox => BoundingBox(containing: vertices)
+
+    /// Throws if the arrays cannot be read as a tile: `NeighboursMismatch`
+    /// if `polyNeighbours` is not as long as `polyVertices`, then
+    /// `DetailMismatch` if `detail` is neither empty nor one per polygon.
+    /// Nothing else of the format is checked, here or by the runtime.
+    ///
+    /// ```sable
+    /// let broken = NavMeshTileData(polyVertices: [0, 1, 2], polyNeighbours: [-1])
+    /// do {
+    ///     try broken.validate()
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error == NavMeshTileError.NeighboursMismatch(polyVertices: 3, neighbours: 1))
+    /// }
+    /// ```
+    public fn validate() throws(NavMeshTileError) {
+        if polyNeighbours.count != polyVertices.count {
+            throw .NeighboursMismatch(polyVertices: polyVertices.count, neighbours: polyNeighbours.count)
+        }
+
+        if detail.count != 0 && detail.count != polys.count {
+            throw .DetailMismatch(polys: polys.count, detail: detail.count)
+        }
+    }
+}

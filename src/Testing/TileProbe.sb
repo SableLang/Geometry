@@ -1,0 +1,264 @@
+module Geometry.Testing
+
+import Geometry.Navigation
+import Sable.Math.Geometry
+
+/// The questions the navmesh bake's tests ask of baked tiles, answered on
+/// the tile data alone: which polygon is nearest a point, how high the
+/// surface is there, whether one polygon can be walked to from another.
+///
+/// Vixen's bake tests ask these through the runtime (`NavMesh.AddTile`,
+/// `NavMeshQuery.FindNearestPoly`, `GetPolyHeight`, `FindPath`,
+/// `TryGetPolyAttributes`), which is the engine's and is not here. These
+/// answer the same questions the same way where a test reads the answer;
+/// what needs the engine's string-pulling funnel (`FindStraightPath`'s
+/// corners and path lengths) is not modelled, and those assertions stay in
+/// vixen-engine. Off-mesh connections are never candidates, and nothing
+/// crosses a tile border.
+///
+/// New in this port (#45), after `NavMeshQuery.cs:122` (`FindNearestPoly`,
+/// `ClosestPointOnPoly`), `NavMesh.cs:585` (`TryGetDetailHeight`) and
+/// `NavMeshQuery.GetPolyHeight`.
+///
+/// ```sable
+/// let tile = NavMeshTileData(
+///     vertices: [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 0, 1), Vector3(0, 0, 1)],
+///     polys: [NavMeshPolyData(firstVertex: 0, vertexCount: 4, area: NavArea.walkable, flags: .Walk)],
+///     polyVertices: [0, 1, 2, 3],
+///     polyNeighbours: [-1, -1, -1, -1],
+/// )
+/// let probe = TileProbe(tile)
+/// let found = probe.nearestPoly(center: Vector3(0.5, 1, 0.5), halfExtents: Vector3(1, 2, 1))!
+/// assert(found.tile == 0 && found.poly == 0 && found.point == Vector3(0.5, 0, 0.5))
+/// assert(probe.polyHeight(tile: 0, poly: 0, at: Vector3(0.25, 9, 0.75)) == 0)
+/// ```
+public struct TileProbe {
+    /// The tiles asked about; a tile is named by its index here.
+    public let tiles: NavMeshTileData[>..]
+
+    /// A probe over one tile, tile 0.
+    public init(_ tile: NavMeshTileData) {
+        self.tiles = [tile]
+    }
+
+    /// A probe over several tiles, in the order given.
+    public init(tiles: NavMeshTileData[>..]) {
+        self.tiles = tiles
+    }
+
+    /// Polygon `poly` of tile `tile`'s corners, in order.
+    ///
+    /// ```sable
+    /// let tile = NavMeshTileData(vertices: [Vector3.zero, Vector3.unitX, Vector3.unitZ], polys: [NavMeshPolyData(firstVertex: 0, vertexCount: 3, area: 1, flags: .Walk)], polyVertices: [2, 0, 1], polyNeighbours: [-1, -1, -1])
+    /// assert(TileProbe(tile).polygonCorners(tile: 0, poly: 0) == [Vector3.unitZ, Vector3.zero, Vector3.unitX])
+    /// ```
+    public fn polygonCorners(tile: Int, poly: Int) -> Vector3[>..] {
+        let data = tiles[tile]
+        let polygon = data.polys[poly]
+        var corners: Vector3[>..] = []
+        for corner in 0..<Int(polygon.vertexCount) {
+            corners.append(data.vertices[Int(data.polyVertices[Int(polygon.firstVertex) + corner])])
+        }
+
+        return corners
+    }
+
+    /// Polygon `poly` of tile `tile`'s area id.
+    ///
+    /// ```sable
+    /// let tile = NavMeshTileData(polys: [NavMeshPolyData(firstVertex: 0, vertexCount: 3, area: 5, flags: .Swim)])
+    /// assert(TileProbe(tile).area(tile: 0, poly: 0) == 5)
+    /// ```
+    public fn area(tile: Int, poly: Int) -> U8 => tiles[tile].polys[poly].area
+
+    /// Polygon `poly` of tile `tile`'s flags.
+    ///
+    /// ```sable
+    /// let tile = NavMeshTileData(polys: [NavMeshPolyData(firstVertex: 0, vertexCount: 3, area: 5, flags: .Swim)])
+    /// assert(TileProbe(tile).flags(tile: 0, poly: 0) == .Swim)
+    /// ```
+    public fn flags(tile: Int, poly: Int) -> NavPolyFlags => tiles[tile].polys[poly].flags
+
+    /// The polygon nearest `center` within the box `halfExtents` either side
+    /// of it, and the point of it nearest `center`; none if no acceptable
+    /// polygon reaches into the box.
+    ///
+    /// As the runtime's `FindNearestPoly`: a polygon is a candidate when its
+    /// tile's bounds and its own (its corners and its detail vertices) meet
+    /// the box, and it passes the filter: it carries one of `flags` and none
+    /// of `excluding` (the engine's default filter's include and exclude
+    /// sets), and has area `area` if one is given. Its nearest point is
+    /// `center` at the polygon's fan height if `center` is over it in XZ,
+    /// otherwise the nearest point of its boundary; it is refused if that
+    /// point is outside the box on any axis. The nearest by squared distance
+    /// wins, the first in tile then polygon order on a tie.
+    ///
+    /// ```sable
+    /// let tile = NavMeshTileData(vertices: [Vector3.zero, Vector3.unitX, Vector3.unitZ], polys: [NavMeshPolyData(firstVertex: 0, vertexCount: 3, area: NavArea.walkable, flags: .Walk)], polyVertices: [0, 1, 2], polyNeighbours: [-1, -1, -1])
+    /// assert(TileProbe(tile).nearestPoly(center: Vector3(3, 0, 0), halfExtents: Vector3(1, 1, 1)) == none)
+    /// assert(TileProbe(tile).nearestPoly(center: Vector3(0.2, 0, 0.2), halfExtents: Vector3.one, flags: .Swim) == none)
+    /// ```
+    public fn nearestPoly(center: Vector3, halfExtents: Vector3, area: U8? = none, flags: NavPolyFlags = .All, excluding: NavPolyFlags = .Disabled) -> (tile: Int, poly: Int, point: Vector3)? {
+        let box = BoundingBox(center - halfExtents, center + halfExtents)
+        var best = F32.greatestFiniteMagnitude
+        var found: (tile: Int, poly: Int, point: Vector3)? = none
+        for tile in 0..<tiles.count {
+            let data = tiles[tile]
+            if !data.bounds.intersects(box) {
+                continue
+            }
+
+            for poly in 0..<data.polys.count {
+                let polygon = data.polys[poly]
+                if (polygon.flags & flags) == .None || (polygon.flags & excluding) != .None {
+                    continue
+                }
+
+                if let wanted = area {
+                    if polygon.area != wanted {
+                        continue
+                    }
+                }
+
+                if !polyBounds(tile: tile, poly: poly).intersects(box) {
+                    continue
+                }
+
+                let closest = closestPoint(polygonCorners(tile: tile, poly: poly), center)
+                let offset = closest - center
+                if offset.x.abs() > halfExtents.x || offset.y.abs() > halfExtents.y || offset.z.abs() > halfExtents.z {
+                    continue
+                }
+
+                let distance = center.distanceSquared(to: closest)
+                if distance < best {
+                    best = distance
+                    found = (tile: tile, poly: poly, point: closest)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The surface height of polygon `poly` of tile `tile` under a point,
+    /// whose own height is ignored: from the detail triangle the point is
+    /// over if the tile has detail and one is found, else from the fan of
+    /// the polygon's corners; none if the point is over neither.
+    ///
+    /// ```sable
+    /// let tile = NavMeshTileData(vertices: [Vector3.zero, Vector3(1, 1, 0), Vector3.unitZ], polys: [NavMeshPolyData(firstVertex: 0, vertexCount: 3, area: NavArea.walkable, flags: .Walk)], polyVertices: [0, 1, 2], polyNeighbours: [-1, -1, -1])
+    /// assert(TileProbe(tile).polyHeight(tile: 0, poly: 0, at: Vector3(0.5, 0, 0.25)) == 0.5)
+    /// assert(TileProbe(tile).polyHeight(tile: 0, poly: 0, at: Vector3(2, 0, 2)) == none)
+    /// ```
+    public fn polyHeight(tile: Int, poly: Int, at point: Vector3) -> F32? {
+        let data = tiles[tile]
+        if !data.detail.isEmpty {
+            let detail = data.detail[poly]
+            for triangle in 0..<Int(detail.triangleCount) {
+                let slot = (Int(detail.firstTriangle) + triangle) * 3
+                let a = detailVertex(tile: tile, poly: poly, index: Int(data.detailTriangles[slot]))
+                let b = detailVertex(tile: tile, poly: poly, index: Int(data.detailTriangles[slot + 1]))
+                let c = detailVertex(tile: tile, poly: poly, index: Int(data.detailTriangles[slot + 2]))
+                if let height = NavGeometry.triangleHeight(at: point, a, b, c) {
+                    return height
+                }
+            }
+        }
+
+        return NavGeometry.height(at: point, polygonCorners(tile: tile, poly: poly))
+    }
+
+    /// Whether polygon `to` can be walked to from polygon `from` within tile
+    /// `tile`, breadth first over `polyNeighbours`, never entering a polygon
+    /// whose area costs +∞: what the bake's tests read from the runtime's
+    /// `FindPath` being complete rather than partial. A polygon is reachable
+    /// from itself; nothing crosses to another tile or along an off-mesh
+    /// connection.
+    ///
+    /// ```sable
+    /// let tile = NavMeshTileData(
+    ///     vertices: [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 0, 1), Vector3(0, 0, 1)],
+    ///     polys: [NavMeshPolyData(firstVertex: 0, vertexCount: 3, area: 1, flags: .Walk), NavMeshPolyData(firstVertex: 3, vertexCount: 3, area: 2, flags: .Walk)],
+    ///     polyVertices: [0, 1, 2, 0, 2, 3],
+    ///     polyNeighbours: [-1, -1, 1, 0, -1, -1],
+    /// )
+    /// assert(TileProbe(tile).isReachable(from: 0, to: 1))
+    /// assert(!TileProbe(tile).isReachable(from: 0, to: 1, areaCost: { area in area == 2 ? F32.infinity : 1 }))
+    /// ```
+    public fn isReachable(tile: Int = 0, from: Int, to: Int, areaCost: (U8) -> F32 = { _ in 1 }) -> Bool {
+        if from == to {
+            return true
+        }
+
+        let data = tiles[tile]
+        var visited = Bool[>..](repeating: false, count: data.polys.count)
+        var queue: Int[>..] = [from]
+        visited[from] = true
+        var head = 0
+        while head < queue.count {
+            let poly = queue[head]
+            head += 1
+            let polygon = data.polys[poly]
+            for edge in 0..<Int(polygon.vertexCount) {
+                let neighbour = Int(data.polyNeighbours[Int(polygon.firstVertex) + edge])
+                if neighbour < 0 || neighbour >= data.polys.count || visited[neighbour] {
+                    continue
+                }
+
+                if areaCost(data.polys[neighbour].area) == F32.infinity {
+                    continue
+                }
+
+                if neighbour == to {
+                    return true
+                }
+
+                visited[neighbour] = true
+                queue.append(neighbour)
+            }
+        }
+
+        return false
+    }
+
+    // A polygon's bounds as the runtime takes them: its corners, and its
+    // detail vertices, which dip below and rise above them.
+    private fn polyBounds(tile: Int, poly: Int) -> BoundingBox {
+        let data = tiles[tile]
+        var bounds = BoundingBox(containing: polygonCorners(tile: tile, poly: poly))
+        if !data.detail.isEmpty {
+            let detail = data.detail[poly]
+            for added in 0..<Int(detail.vertexCount) {
+                bounds = bounds.merged(with: data.detailVertices[Int(detail.firstVertex) + added])
+            }
+        }
+
+        return bounds
+    }
+
+    // One index of a detail triangle: below the polygon's vertex count a
+    // corner, else an added vertex.
+    private fn detailVertex(tile: Int, poly: Int, index: Int) -> Vector3 {
+        let data = tiles[tile]
+        let polygon = data.polys[poly]
+        if index < Int(polygon.vertexCount) {
+            return data.vertices[Int(data.polyVertices[Int(polygon.firstVertex) + index])]
+        }
+
+        return data.detailVertices[Int(data.detail[poly].firstVertex) + index - Int(polygon.vertexCount)]
+    }
+
+    // The runtime's ClosestPointOnPoly for a surface polygon: the point at
+    // the fan height if it is over the polygon, else the nearest boundary
+    // point.
+    private fn closestPoint(_ corners: Vector3[>..], _ position: Vector3) -> Vector3 {
+        if NavGeometry.containsPoint2D(position, corners) {
+            if let height = NavGeometry.height(at: position, corners) {
+                return Vector3(position.x, height, position.z)
+            }
+        }
+
+        return NavGeometry.closestPointOnBoundary2D(position, corners).point
+    }
+}
