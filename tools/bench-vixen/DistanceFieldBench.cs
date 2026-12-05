@@ -1,15 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using BenchmarkDotNet.Attributes;
-using BenchmarkDotNet.Configs;
-using BenchmarkDotNet.Jobs;
-using BenchmarkDotNet.Running;
-using BenchmarkDotNet.Toolchains.InProcess.Emit;
 using Vixen.Core.Mathematics;
 using Vixen.Rendering.DistanceFields;
 using Shapes = Vixen.Rendering.DistanceFields.Tests.Shapes;
 
-namespace Geometry.OracleBench;
+namespace Geometry.BenchVixen;
 
 /// <summary>
 ///     Vixen's <see cref="MeshDistanceFieldBaker" /> on the inputs of
@@ -17,7 +13,7 @@ namespace Geometry.OracleBench;
 ///     64, and the 2 × 0.25 × 0.25 box at 32, 32 sign rays, serial and parallel. Vixen has no
 ///     distance-field benchmark of its own.
 /// </summary>
-[MemoryDiagnoser]
+[Config(typeof(InProcessConfig))]
 public class DistanceFieldBench {
     (Vector3[] Vertices, int[] Indices) sphere;
     (Vector3[] Vertices, int[] Indices) box;
@@ -42,11 +38,4 @@ public class DistanceFieldBench {
 
     float Bake((Vector3[] Vertices, int[] Indices) mesh, int resolution) =>
         MeshDistanceFieldBaker.Bake(mesh.Vertices, mesh.Indices, new() { Resolution = resolution, Parallel = Parallel }).Distances[0];
-}
-
-static class Program {
-    // In process: BenchmarkDotNet 0.15.8 does not know net11.0 and cannot build a child process for it.
-    static void Main(string[] args) =>
-        BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly)
-            .Run(args, DefaultConfig.Instance.AddJob(Job.Default.WithToolchain(InProcessEmitToolchain.Instance)));
 }

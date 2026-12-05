@@ -5,7 +5,7 @@ using BenchmarkDotNet.Attributes;
 using Vixen.Geometry;
 using Vixen.Geometry.Remeshing;
 
-namespace Geometry.OracleBench;
+namespace Geometry.BenchVixen;
 
 /// <summary>
 ///     Vixen's internal <c>BakeCharts.Build</c> (#29), reached by reflection, on the inputs of
@@ -13,7 +13,7 @@ namespace Geometry.OracleBench;
 ///     the hard box at 1024², the band of 256 × 128 at 2048² — on one thread and on every worker. The
 ///     meshes are the oracle exporter's (<c>tools/oracle/Baking.cs</c>), compiled in.
 /// </summary>
-[MemoryDiagnoser]
+[Config(typeof(InProcessConfig))]
 public class BakeChartsBench {
     Func<EditMesh, BakeSettings, ParallelOptions, CancellationToken, object> build = null!;
     EditMesh sphere = null!;

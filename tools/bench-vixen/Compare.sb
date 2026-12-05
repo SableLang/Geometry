@@ -1,0 +1,187 @@
+// Holds a run of the Sable benchmarks to a run of Vixen's on the same machine
+// (#51): each benchmark's median time and the bytes an operation allocates
+// within 1.2× of the C#'s, or a known gap with an issue.
+//
+//     sable run tools/bench-vixen/Compare.sb -- SABLE.csv VIXEN.csv tools/bench-vixen/gaps.csv
+//
+// SABLE.csv is 'sable bench --csv''s; VIXEN.csv is tools/bench-vixen/run.sh's
+// (benchmark, median_ns, allocated_bytes, machine, vixen_commit). A Sable
+// benchmark is named as the C# one is: without its module, its arguments
+// after a slash and unquoted, so 'EditMeshBench.fromTriangles("soup-130k")'
+// is 'fromTriangles/soup-130k'. Its bytes are what it allocated and what it
+// allocated raw; .NET counts only the managed heap, and Vixen allocates no
+// other. Below a kibibyte an operation, a memory ratio is not judged.
+//
+// gaps.csv (benchmark, measure, issue, reason) lists the misses that are
+// known: 'time' or 'memory', and the open issue that says why, as '#N'. A
+// miss excused by a row without an issue still fails. A benchmark on one
+// side alone is reported and does not fail.
+//
+// It prints a Markdown table (for $GITHUB_STEP_SUMMARY) and exits with 1 if
+// a miss is not excused.
+module Compare
+
+import Sable.IO
+import Sable.Process
+import Sable.Serialize
+
+let target = 1.2
+let floorBytes = 1024.0
+
+struct Row {
+    var median: F64
+    var bytes: F64
+}
+
+fn records(_ path: String) -> String[>..][>..] {
+    guard let text = try? File.read(path) else {
+        print("compare: cannot read \(path)")
+        Process.exit(2)
+    }
+
+    guard let rows = try? Csv.parse(text) else {
+        print("compare: \(path) is not CSV")
+        Process.exit(2)
+    }
+
+    return rows
+}
+
+fn column(_ header: String[>..], _ name: String, in path: String) -> Int {
+    guard let at = header.firstIndex(of: name) else {
+        print("compare: \(path) has no column \(name)")
+        Process.exit(2)
+    }
+
+    return at
+}
+
+// 'Module.function("a", 1)' as 'function/a,1'.
+fn plain(_ name: String) -> String {
+    var bare = name
+    if let (_, after) = name.splitOnce(".") {
+        bare = after
+    }
+
+    bare = bare.replacing("\"", with: "").replacing(", ", with: ",")
+    if let (function, arguments) = bare.splitOnce("(") {
+        return "\(function)/\(arguments.replacing(")", with: ""))"
+    }
+
+    return bare
+}
+
+fn number(_ text: String) -> F64 {
+    return (try? F64.parse(text)) ?? 0.0
+}
+
+fn time(_ nanoseconds: F64) -> String {
+    if nanoseconds >= 1e9 {
+        return "\(nanoseconds / 1e9:.2f) s"
+    } else if nanoseconds >= 1e6 {
+        return "\(nanoseconds / 1e6:.2f) ms"
+    }
+
+    return "\(nanoseconds / 1e3:.2f) µs"
+}
+
+fn size(_ bytes: F64) -> String {
+    if bytes >= 1_048_576.0 {
+        return "\(bytes / 1_048_576.0:.2f) MiB"
+    } else if bytes >= 1024.0 {
+        return "\(bytes / 1024.0:.1f) KiB"
+    }
+
+    return "\(bytes:.0f) B"
+}
+
+fn main() {
+    let arguments = Environment.arguments()
+    if arguments.count != 3 {
+        print("usage: sable run tools/bench-vixen/Compare.sb -- SABLE.csv VIXEN.csv GAPS.csv")
+        Process.exit(2)
+    }
+
+    var sable: [String: Row] = [:]
+    let sableRows = records(arguments[0])
+    let sableName = column(sableRows[0], "benchmark", in: arguments[0])
+    let sableMedian = column(sableRows[0], "median_ns", in: arguments[0])
+    let sableBytes = column(sableRows[0], "allocated_bytes", in: arguments[0])
+    let sableNative = column(sableRows[0], "native_bytes", in: arguments[0])
+    for row in sableRows[1...] {
+        sable[plain(row[sableName])] = Row(median: number(row[sableMedian]), bytes: number(row[sableBytes]) + number(row[sableNative]))
+    }
+
+    var vixen: [String: Row] = [:]
+    let vixenRows = records(arguments[1])
+    let vixenName = column(vixenRows[0], "benchmark", in: arguments[1])
+    let vixenMedian = column(vixenRows[0], "median_ns", in: arguments[1])
+    let vixenBytes = column(vixenRows[0], "allocated_bytes", in: arguments[1])
+    for row in vixenRows[1...] {
+        vixen[row[vixenName]] = Row(median: number(row[vixenMedian]), bytes: number(row[vixenBytes]))
+    }
+
+    // A gap is excused by its issue: 'benchmark measure' to '#N'.
+    var gaps: [String: String] = [:]
+    let gapRows = records(arguments[2])
+    for row in gapRows[1...] {
+        if row.count >= 3 && row[2].hasPrefix("#") {
+            gaps["\(row[0]) \(row[1])"] = row[2]
+        }
+    }
+
+    var names: String[>..] = []
+    for (name, _) in sable {
+        names.append(name)
+    }
+
+    for (name, _) in vixen {
+        if sable[name] == none {
+            names.append(name)
+        }
+    }
+
+    names.sort()
+    var failed = 0
+    print("| benchmark | Sable time | Vixen time | × | Sable bytes | Vixen bytes | × | verdict |")
+    print("|---|---|---|---|---|---|---|---|")
+    for name in names {
+        guard let ours = sable[name] else {
+            print("| \(name) | — | \(time(vixen[name]!.median)) | | — | \(size(vixen[name]!.bytes)) | | no Sable benchmark |")
+            continue
+        }
+
+        guard let theirs = vixen[name] else {
+            print("| \(name) | \(time(ours.median)) | — | | \(size(ours.bytes)) | — | | no C# counterpart |")
+            continue
+        }
+
+        let timeRatio = theirs.median > 0.0 ? ours.median / theirs.median : 1.0
+        let judged = ours.bytes >= floorBytes || theirs.bytes >= floorBytes
+        let memoryRatio = ours.bytes / theirs.bytes.max(floorBytes)
+        var verdicts: String[>..] = []
+        for (measure, missed) in [("time", timeRatio > target), ("memory", judged && memoryRatio > target)] {
+            if !missed {
+                continue
+            }
+
+            if let issue = gaps["\(name) \(measure)"] {
+                verdicts.append("\(measure) over, \(issue)")
+            } else {
+                verdicts.append("**\(measure) over**")
+                failed += 1
+            }
+        }
+
+        let verdict = verdicts.isEmpty ? "within" : verdicts.joined(separator: "; ")
+        print("| \(name) | \(time(ours.median)) | \(time(theirs.median)) | \(timeRatio:.2f) | \(size(ours.bytes)) | \(size(theirs.bytes)) | \(judged ? "\(memoryRatio:.2f)" : "–") | \(verdict) |")
+    }
+
+    print("")
+    if failed > 0 {
+        print("\(failed) over \(target)× of Vixen without an issue in tools/bench-vixen/gaps.csv")
+        Process.exit(1)
+    }
+
+    print("every benchmark within \(target)× of Vixen, or a known gap")
+}
