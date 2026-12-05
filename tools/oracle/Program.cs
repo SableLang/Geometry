@@ -53,6 +53,7 @@ static class Program {
         TopologyWalks.Export(commit, files);
         Clusters.Export(commit, files);
         ClusterDag.Export(commit, files);
+        ClusterCut.Export(commit, files);
         DistanceFields.Export(commit, files);
         Boolean.Export(commit, files, sweep);
         Operations.Export(commit, files, sweep);

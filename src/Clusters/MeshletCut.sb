@@ -1,6 +1,7 @@
 module Geometry.Clusters
 
 import Sable.Collections
+import Sable.Math
 import Sable.Math.Geometry
 
 /// Cuts through a cluster DAG: which clusters to draw so that what is drawn
@@ -11,12 +12,22 @@ import Sable.Math.Geometry
 /// boundary between the two was locked at one level and simplified at the
 /// other.
 ///
-/// Here so far is what the build and the validator call: the cut by a
-/// triangle budget the fallback mesh is made with, and the flattening of a
-/// cut into an index buffer. The cuts by error, by residency and by pixel
-/// error are #57.
+/// **A cut by error is chosen per cluster,** with no traversal and no
+/// agreement between neighbours: a cluster is drawn when
+/// `error <= t < parentError`. The intervals along any path through the DAG
+/// tile the number line exactly once, so at every threshold each part of
+/// the surface is drawn exactly once. The renderer's traversal shader asks
+/// the same question hierarchically, so that a rejected subtree costs one
+/// test; this is the CPU reference it is tested against.
 ///
-/// Ported from Vixen's `MeshletCut` (`MeshletCut.cs:130–229`, `:279–291`).
+/// Here: the cut by an error threshold, the same cut when only some
+/// clusters are resident, the projection between object-space error and
+/// pixels, the cut by a triangle budget the fallback mesh is made with, and
+/// the flattening of a cut into an index buffer. Paging, streaming and
+/// uploads are the renderer's.
+///
+/// Ported from Vixen's `MeshletCut` (`MeshletCut.cs`), the residency form
+/// taking a predicate over clusters rather than over pages (#57).
 ///
 /// ```sable
 /// // A root of one triangle simplified from two children of one each.
@@ -30,11 +41,156 @@ import Sable.Math.Geometry
 ///     roots: [2],
 ///     levelCount: 2,
 /// )
+/// assert(MeshletCut.selectByError(mesh, threshold: 0).toArray() == [0, 1])
+/// assert(MeshletCut.selectByError(mesh, threshold: 1).toArray() == [2])
 /// assert(MeshletCut.selectByBudget(mesh, triangleBudget: 1).toArray() == [2])
 /// assert(MeshletCut.selectByBudget(mesh, triangleBudget: 2).toArray() == [0, 1])
 /// assert(MeshletCut.flatten(mesh, [0, 1]).toArray() == [0, 1, 2, 2, 1, 3])
 /// ```
 public enum MeshletCut {
+    /// The clusters to draw at an object-space error threshold, ascending:
+    /// those with `error <= threshold && threshold < parentError`.
+    ///
+    /// Half-open on purpose. Closed at both ends would draw two levels at
+    /// the threshold where they meet, and open at both would draw neither.
+    /// A linear scan in index order, each cluster deciding alone. At
+    /// `F32.greatestFiniteMagnitude` it is the roots (their `parentError` is
+    /// infinite); at 0, level 0. A NaN or an infinite threshold draws
+    /// nothing, as no interval holds it.
+    ///
+    /// Ported from `MeshletCut.cs:35`.
+    ///
+    /// ```sable
+    /// let leaf = Meshlet(vertexCount: 3, triangleCount: 1, bounds: BoundingBox.empty, coneCosine: -1, parentError: 0.5, group: 0)
+    /// let root = Meshlet(vertexCount: 3, triangleCount: 1, bounds: BoundingBox.empty, coneCosine: -1, error: 0.5, level: 1, source: 0)
+    /// let mesh = MeshletMesh(meshlets: [leaf, root], groups: [MeshletGroup(children: [0], parents: [1], error: 0.5, level: 0)], roots: [1], levelCount: 2)
+    /// assert(MeshletCut.selectByError(mesh, threshold: 0.25).toArray() == [0])
+    /// assert(MeshletCut.selectByError(mesh, threshold: 0.5).toArray() == [1])
+    /// assert(MeshletCut.selectByError(mesh, threshold: F32.greatestFiniteMagnitude).toArray() == [1])
+    /// ```
+    public static fn selectByError(_ mesh: MeshletMesh, threshold: F32) -> Int[>..] {
+        var cut: Int[>..] = []
+        for index in 0..<mesh.meshlets.count {
+            let meshlet = mesh.meshlets[index]
+            if meshlet.error <= threshold && threshold < meshlet.parentError {
+                cut.append(index)
+            }
+        }
+
+        return cut
+    }
+
+    /// The clusters to draw at a threshold when only some are resident,
+    /// ascending: the cut at the smallest threshold at or above the one
+    /// asked for whose every cluster `isResident` says is there.
+    ///
+    /// **Streaming degrades by raising the threshold, never by patching the
+    /// cut.** Swapping a missing cluster and its siblings for the group's
+    /// parents can leave finer clusters under them, covering the surface
+    /// twice in one place and once in another; every threshold's cut is an
+    /// antichain by construction. The candidates are `threshold`, then the
+    /// distinct errors of the groups with parents at or above it, ascending
+    /// (the only thresholds where the answer changes), then the roots.
+    /// **Empty when even the roots are not all resident:** a missing cluster
+    /// would read another mesh's slot, which is worse than drawing nothing.
+    /// The result is never partial.
+    ///
+    /// The predicate is over clusters, where Vixen's was over pages: the
+    /// page format is the renderer's, whose port adapts it in one line,
+    /// `selectByError(mesh, threshold) { isResident(pages.clusters[$0].page) }`.
+    /// Out-of-range cluster indices in a malformed mesh trap; run
+    /// `MeshletValidator` first.
+    ///
+    /// Ported from `MeshletCut.cs:51–128`.
+    ///
+    /// ```sable
+    /// let leaf = Meshlet(vertexCount: 3, triangleCount: 1, bounds: BoundingBox.empty, coneCosine: -1, parentError: 0.5, group: 0)
+    /// let root = Meshlet(vertexCount: 3, triangleCount: 1, bounds: BoundingBox.empty, coneCosine: -1, error: 0.5, level: 1, source: 0)
+    /// let mesh = MeshletMesh(meshlets: [leaf, root], groups: [MeshletGroup(children: [0], parents: [1], error: 0.5, level: 0)], roots: [1], levelCount: 2)
+    /// assert(MeshletCut.selectByError(mesh, threshold: 0) { _ in true }.toArray() == [0])
+    /// assert(MeshletCut.selectByError(mesh, threshold: 0) { $0 == 1 }.toArray() == [1])
+    /// assert(MeshletCut.selectByError(mesh, threshold: 0) { _ in false }.isEmpty)
+    /// ```
+    public static fn selectByError(_ mesh: MeshletMesh, threshold: F32, isResident: (Int) -> Bool) -> Int[>..] {
+        // The thresholds where the answer changes: a group's error is where
+        // its children stop being drawn and its parents start. Sorted and
+        // deduplicated, so no set's order reaches the result.
+        var errors: F32[>..] = []
+        for group in mesh.groups {
+            if !group.parents.isEmpty && group.error >= threshold {
+                errors.append(group.error)
+            }
+        }
+
+        errors.sort()
+        var steps: F32[>..] = [threshold]
+        for at in 0..<errors.count {
+            if at == 0 || errors[at] != errors[at - 1] {
+                steps.append(errors[at])
+            }
+        }
+
+        for candidate in steps {
+            let cut = MeshletCut.selectByError(mesh, threshold: candidate)
+            if cut.allSatisfy(isResident) {
+                return cut
+            }
+        }
+
+        // Coarser than every group's error is the roots; if those are
+        // missing, the object is not drawable at all.
+        let roots = MeshletCut.selectByError(mesh, threshold: F32.greatestFiniteMagnitude)
+        return roots.allSatisfy(isResident) ? roots : []
+    }
+
+    /// How many pixels an object-space deviation covers on screen,
+    /// `error * screenHeight / (2 * distance * tan(verticalFieldOfView / 2))`;
+    /// infinite at or behind the eye (`distance <= 0`).
+    ///
+    /// The perspective divide and nothing else, taking the worst case: a
+    /// deviation perpendicular to the view. The renderer's cluster culling
+    /// (Vixen's `GpuClusterCulling.cs:289`) mirrors the constant factor
+    /// `screenHeight / (2 tan(fov / 2))`; its port should call this rather
+    /// than derive it again. `tan` is libm's, so this agrees with Vixen
+    /// within a tolerance, not to the bit.
+    ///
+    /// Ported from `MeshletCut.cs:252`.
+    ///
+    /// ```sable
+    /// let fov = F32.pi / 2
+    /// let pixels = MeshletCut.pixelError(0.01, distance: 1, verticalFieldOfView: fov, screenHeight: 1000)
+    /// assert((pixels - 5).abs() < 1e-3)
+    /// assert(MeshletCut.pixelError(0.01, distance: 0, verticalFieldOfView: fov, screenHeight: 1000) == F32.infinity)
+    /// ```
+    public static fn pixelError(_ error: F32, distance: F32, verticalFieldOfView: F32, screenHeight: F32) -> F32 {
+        if distance <= 0 {
+            return F32.infinity
+        }
+
+        return error * screenHeight / (2 * distance * F32.tan(verticalFieldOfView * 0.5))
+    }
+
+    /// The object-space error that projects to `pixels` on screen: the
+    /// threshold to hand `selectByError`. `pixelError` turned round, so that
+    /// a cut chosen against a threshold and reported in pixels agree;
+    /// infinite for a view of no height (`screenHeight <= 0`).
+    ///
+    /// Ported from `MeshletCut.cs:271`.
+    ///
+    /// ```sable
+    /// let fov = F32.pi / 2
+    /// let error = MeshletCut.errorForPixels(5, distance: 1, verticalFieldOfView: fov, screenHeight: 1000)
+    /// assert((error - 0.01).abs() < 1e-6)
+    /// assert(MeshletCut.errorForPixels(5, distance: 1, verticalFieldOfView: fov, screenHeight: 0) == F32.infinity)
+    /// ```
+    public static fn errorForPixels(_ pixels: F32, distance: F32, verticalFieldOfView: F32, screenHeight: F32) -> F32 {
+        if screenHeight <= 0 {
+            return F32.infinity
+        }
+
+        return pixels * 2 * distance * F32.tan(verticalFieldOfView * 0.5) / screenHeight
+    }
+
     /// The finest cut that fits a triangle budget, as cluster indices,
     /// ascending.
     ///

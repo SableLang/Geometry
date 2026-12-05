@@ -1,28 +1,51 @@
 module MeshletCutTests
 
-// MeshletCut (#56): the two of Vixen's ten MeshletCutTests.cs that the
-// fallback needs (':122', ':131'), named after their C# originals; the other
-// eight are #57's. Then what the port adds: the budget's greedy order and
-// the flattening's.
+// MeshletCut (#56, #57): Vixen's ten MeshletCutTests.cs, each named after its
+// C# original; then what the port adds: the residency form without pages,
+// the budget's greedy order, the flattening's, and the comparison with what
+// the C# cut (tests/data/cluster-cut, tools/oracle/ClusterCut.cs).
 
 import Geometry
 import Geometry.Clusters
 import Geometry.Testing
+import Sable.Collections
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
 import Sable.Testing
+
+// How many distances the sphere is measured at, and how many steps the
+// thresholds take ('MeshletCutTests.cs:19').
+let distances = 20
+
+// The camera the projections are made through.
+let fieldOfView: F32 = F32.pi / 3
+
+// How tall the view is, in pixels.
+let screenHeight: F32 = 1080
 
 fn sphere(_ subdivisions: Int) -> MeshletBuildInput {
     let shape = ClusterShapes.sphere(subdivisions: subdivisions)
     return MeshletBuildInput(positions: shape.positions, indices: shape.indices)
 }
 
+fn grid(_ cells: Int) -> MeshletBuildInput {
+    let shape = ClusterShapes.grid(cells: cells)
+    return MeshletBuildInput(positions: shape.positions, indices: shape.indices)
+}
+
 // The edges of a soup exactly one of its triangles uses ('Geometry.cs').
-fn openEdges(_ corners: Int[:], _ welded: Int[:]) -> Int {
+fn boundary(_ corners: Int[:], _ welded: Int[:]) -> Set<I64> {
     var all = Int[>..](repeating: 0, count: corners.count / 3)
     for triangle in 0..<all.count {
         all[triangle] = triangle
     }
 
-    return Topology.boundaryEdges(corners, welded: welded, triangles: all).count
+    return Topology.boundaryEdges(corners, welded: welded, triangles: all)
+}
+
+fn openEdges(_ corners: Int[:], _ welded: Int[:]) -> Int {
+    return boundary(corners, welded).count
 }
 
 fn count(_ mesh: MeshletMesh, _ cut: Int[:]) -> Int {
@@ -34,7 +57,152 @@ fn count(_ mesh: MeshletMesh, _ cut: Int[:]) -> Int {
     return total
 }
 
+// A spread of thresholds from the finest level to past the coarsest
+// ('MeshletCutTests.cs:156'), in the C#'s order of operations.
+fn thresholds(_ mesh: MeshletMesh) -> F32[>..] {
+    var largest: F32 = 1
+    if !mesh.groups.isEmpty {
+        largest = -F32.infinity
+        for group in mesh.groups {
+            largest = largest.maximum(group.error)
+        }
+    }
+
+    var values: F32[>..] = []
+    for step in 0...distances {
+        values.append(largest * F32(step) / F32(distances) * 1.5)
+    }
+
+    return values
+}
+
+// How many distinct levels a cut draws from.
+fn countLevels(_ mesh: MeshletMesh, _ cut: Int[:]) -> Int {
+    var levels = Set<Int>()
+    for cluster in cut {
+        _ = levels.insert(mesh.meshlets[cluster].level)
+    }
+
+    return levels.count
+}
+
+// The thresholds the residency form tries after the one asked for: the
+// distinct errors of groups with parents at or above `threshold`, ascending,
+// written out here separately from MeshletCut's.
+fn steps(_ mesh: MeshletMesh, above threshold: F32) -> F32[>..] {
+    var errors = Set<F32>()
+    for group in mesh.groups {
+        if !group.parents.isEmpty && group.error >= threshold {
+            _ = errors.insert(group.error)
+        }
+    }
+
+    var ordered = errors.toArray()
+    ordered.sort()
+    return ordered
+}
+
+fn ascending(_ cut: Int[:]) -> Bool {
+    for at in 1..<cut.count {
+        if cut[at - 1] >= cut[at] {
+            return false
+        }
+    }
+
+    return true
+}
+
 // ---- Vixen's ----------------------------------------------------------------
+
+// The strongest statement of crack-freedom available: a sphere has no
+// boundary, so a cut that leaves a gap between two levels leaves an edge with
+// one triangle on it.
+@test
+fn everyCutOfAClosedMeshIsItselfClosed() throws {
+    let mesh = sphere(3)
+    let built = try MeshletBuilder.build(mesh)
+    let welded = Topology.weld(mesh.positions)
+    for threshold in thresholds(built) {
+        let cut = MeshletCut.selectByError(built, threshold: threshold)
+        let edges = openEdges(MeshletCut.flatten(built, cut), welded)
+        expect(edges == 0, "The cut at an error of \(threshold) left \(edges) open edges.")
+    }
+}
+
+@test
+fn everyCutOfAnOpenMeshHasTheSameOutline() throws {
+    let mesh = grid(24)
+    let built = try MeshletBuilder.build(mesh)
+    let welded = Topology.weld(mesh.positions)
+    let outline = boundary(mesh.indices, welded)
+    expect(!outline.isEmpty)
+    for threshold in thresholds(built) {
+        let cut = MeshletCut.selectByError(built, threshold: threshold)
+        expect(boundary(MeshletCut.flatten(built, cut), welded) == outline, "The cut at an error of \(threshold) changed the outline.")
+    }
+}
+
+@test
+fn aCutAtNoErrorIsTheMeshItself() throws {
+    let mesh = sphere(3)
+    let built = try MeshletBuilder.build(mesh)
+    let cut = MeshletCut.selectByError(built, threshold: 0)
+    expect(MeshletCut.flatten(built, cut).count / 3 == mesh.triangleCount)
+    for cluster in cut {
+        expect(built.meshlets[cluster].level == 0)
+    }
+}
+
+@test
+fn aCutAboveEveryErrorIsTheRoots() throws {
+    let built = try MeshletBuilder.build(sphere(3))
+    expect(MeshletCut.selectByError(built, threshold: F32.greatestFiniteMagnitude) == built.roots)
+}
+
+// The intervals [error, parentError) along a path through the DAG tile the
+// number line: an empty one is a hole at one distance, and two overlapping
+// on one path is the same surface drawn twice.
+@test
+fn everyClusterIsDrawnAtSomeThresholdAndNeverTwice() throws {
+    let built = try MeshletBuilder.build(sphere(3))
+    for meshlet in built.meshlets {
+        expect(meshlet.error < meshlet.parentError, "A cluster is drawn between an error of \(meshlet.error) and \(meshlet.parentError).")
+    }
+}
+
+// The deviation is measured by brute force, a few seconds over all twenty
+// distances: the nightly tier takes them all, a pull request every fourth
+// (2, 14, 26, 38 and 50 units), which still coarsens.
+@test(tags: ["nightly"])
+fn theSurfaceStaysUnderThePixelThresholdAtTwentyDistances() throws {
+    try expectUnderOnePixel(every: 1)
+}
+
+@test
+fn theSurfaceStaysUnderThePixelThresholdAtFiveDistances() throws {
+    try expectUnderOnePixel(every: 4)
+}
+
+fn expectUnderOnePixel(every step: Int) throws {
+    let mesh = sphere(4)
+    let built = try MeshletBuilder.build(mesh)
+    let budget: F32 = 1
+    var coarsest = 0
+    for at in stride(from: 0, to: distances, by: step) {
+        let distance = 2 + F32(at) * 3
+        let threshold = MeshletCut.errorForPixels(budget, distance: distance, verticalFieldOfView: fieldOfView, screenHeight: screenHeight)
+        let cut = MeshletCut.selectByError(built, threshold: threshold)
+        let corners = MeshletCut.flatten(built, cut)
+        let deviation = Deviation.measure(mesh.positions, corners: corners, from: mesh.positions)
+        let pixels = MeshletCut.pixelError(deviation, distance: distance, verticalFieldOfView: fieldOfView, screenHeight: screenHeight)
+        expect(pixels <= budget, "At \(distance) units the cut of \(corners.count / 3) triangles deviates by \(deviation), which is \(pixels) pixels against a budget of \(budget).")
+        coarsest = coarsest.max(built.levelCount - countLevels(built, cut))
+    }
+
+    // A build that answered with the original mesh at every distance would
+    // pass everything above.
+    expect(coarsest > 0, "The cut never coarsened, so the threshold was never what chose it.")
+}
 
 @test
 fn theFallbackFitsItsBudgetAndIsAWholeSurface() throws {
@@ -54,7 +222,154 @@ fn aFallbackBudgetBelowTheRootsIsTheRoots() throws {
     expect(openEdges(built.fallback, Topology.weld(mesh.positions)) == 0)
 }
 
-// ---- The port's -------------------------------------------------------------
+// xUnit's Assert.Equal(3f, actual, 3): equal when rounded to 3 decimals.
+@test
+fn pixelErrorAndItsInverseAgree() {
+    let distance: F32 = 12.5
+    let error = MeshletCut.errorForPixels(3, distance: distance, verticalFieldOfView: fieldOfView, screenHeight: screenHeight)
+    let pixels = MeshletCut.pixelError(error, distance: distance, verticalFieldOfView: fieldOfView, screenHeight: screenHeight)
+    expect((pixels * 1000).rounded(.ToNearestOrEven) == 3000)
+}
+
+@test
+fn nothingBehindTheEyeIsEverSmallEnough() {
+    expect(MeshletCut.pixelError(0.001, distance: 0, verticalFieldOfView: fieldOfView, screenHeight: screenHeight) == F32.infinity)
+}
+
+// ---- The port's: residency without pages ------------------------------------
+
+@test
+fn everythingResidentIsTheCutAtTheThreshold() throws {
+    let built = try MeshletBuilder.build(sphere(3))
+    for threshold in thresholds(built) {
+        expect(MeshletCut.selectByError(built, threshold: threshold) { _ in true } == MeshletCut.selectByError(built, threshold: threshold))
+    }
+}
+
+@test
+fn onlyTheRootsResidentIsTheRoots() throws {
+    let built = try MeshletBuilder.build(sphere(3))
+    var roots = Set<Int>()
+    for root in built.roots {
+        _ = roots.insert(root)
+    }
+
+    var all = thresholds(built)
+    all.append(F32.greatestFiniteMagnitude)
+    for threshold in all {
+        expect(MeshletCut.selectByError(built, threshold: threshold) { roots.contains($0) } == built.roots)
+    }
+}
+
+// No interval [error, parentError) holds +infinity, the roots' included, so
+// that threshold's cut is empty and, being empty, all resident: nothing is
+// drawn, as in Vixen. The largest finite threshold is the roots.
+@test
+fn anInfiniteThresholdDrawsNothing() throws {
+    let built = try MeshletBuilder.build(sphere(2))
+    expect(MeshletCut.selectByError(built, threshold: F32.infinity).isEmpty)
+    expect(MeshletCut.selectByError(built, threshold: F32.infinity) { _ in true }.isEmpty)
+    expect(MeshletCut.selectByError(built, threshold: F32.greatestFiniteMagnitude) == built.roots)
+}
+
+@test
+fn nothingResidentIsNothing() throws {
+    let built = try MeshletBuilder.build(sphere(3))
+    for threshold in thresholds(built) {
+        expect(MeshletCut.selectByError(built, threshold: threshold) { _ in false }.isEmpty)
+    }
+}
+
+// The cut at t = 0 is level 0; with one of its clusters absent the answer is
+// the cut at the smallest group error, which is whole and closed.
+@test
+fn oneMissingLevelZeroClusterCoarsensTheWholeCut() throws {
+    let mesh = sphere(3)
+    let built = try MeshletBuilder.build(mesh)
+    var missing = -1
+    for index in 0..<built.meshlets.count {
+        if built.meshlets[index].level == 0 {
+            missing = index
+            break
+        }
+    }
+
+    require(missing >= 0)
+    let cut = MeshletCut.selectByError(built, threshold: 0) { $0 != missing }
+    let smallest = steps(built, above: 0)
+    require(!smallest.isEmpty)
+    expect(smallest[0] > 0)
+    expect(cut == MeshletCut.selectByError(built, threshold: smallest[0]))
+    expect(!cut.contains(missing))
+    expect(!cut.isEmpty)
+    expect(openEdges(MeshletCut.flatten(built, cut), Topology.weld(mesh.positions)) == 0)
+}
+
+@test
+fn residencyByLevelIsTheFirstStepAtThatLevel() throws {
+    let built = try MeshletBuilder.build(sphere(3))
+    for k in 0...built.levelCount {
+        var candidates: F32[>..] = [0]
+        candidates.append(contentsOf: steps(built, above: 0))
+        var expected: Int[>..]? = none
+        for candidate in candidates {
+            let cut = MeshletCut.selectByError(built, threshold: candidate)
+            if cut.allSatisfy({ built.meshlets[$0].level >= k }) {
+                expected = cut
+                break
+            }
+        }
+
+        if expected == none {
+            expected = built.roots.allSatisfy({ built.meshlets[$0].level >= k }) ? built.roots : []
+        }
+
+        let cut = MeshletCut.selectByError(built, threshold: 0) { built.meshlets[$0].level >= k }
+        expect(cut == expected!, "Resident from level \(k)")
+        // Coarser than every level is nothing, never a partial cut.
+        expect(k < built.levelCount || cut.isEmpty)
+    }
+}
+
+// Whatever is resident, the answer is a whole cut at some threshold at or
+// above the one asked for: closed on a sphere, and ascending.
+@test
+fn theResidentCutIsNeverPartial() throws {
+    let mesh = sphere(3)
+    let built = try MeshletBuilder.build(mesh)
+    let welded = Topology.weld(mesh.positions)
+    for threshold in thresholds(built) {
+        for stride in [2, 3, 5] {
+            let cut = MeshletCut.selectByError(built, threshold: threshold) { $0 % stride != 0 || built.meshlets[$0].level == built.levelCount - 1 }
+            expect(ascending(cut))
+            if !cut.isEmpty {
+                expect(openEdges(MeshletCut.flatten(built, cut), welded) == 0)
+            }
+        }
+    }
+}
+
+@test
+fn aNanThresholdOrAnEmptyDagDrawsNothing() throws {
+    let built = try MeshletBuilder.build(sphere(2))
+    expect(MeshletCut.selectByError(built, threshold: F32.nan).isEmpty)
+    expect(MeshletCut.selectByError(built, threshold: F32.nan) { _ in true }.isEmpty)
+    expect(MeshletCut.selectByError(MeshletMesh(), threshold: 0).isEmpty)
+    expect(MeshletCut.selectByError(MeshletMesh(), threshold: 0) { _ in false }.isEmpty)
+}
+
+@test
+fn errorAndPixelsAreInfiniteWithoutADistanceOrAView() {
+    expect(MeshletCut.pixelError(1, distance: -1, verticalFieldOfView: fieldOfView, screenHeight: screenHeight) == F32.infinity)
+    expect(MeshletCut.errorForPixels(1, distance: 10, verticalFieldOfView: fieldOfView, screenHeight: 0) == F32.infinity)
+    expect(MeshletCut.errorForPixels(1, distance: 10, verticalFieldOfView: fieldOfView, screenHeight: -1) == F32.infinity)
+    // Twice as far, half the pixels; twice the pixels, twice the error.
+    let near = MeshletCut.pixelError(0.01, distance: 5, verticalFieldOfView: fieldOfView, screenHeight: screenHeight)
+    let far = MeshletCut.pixelError(0.01, distance: 10, verticalFieldOfView: fieldOfView, screenHeight: screenHeight)
+    expect((near - 2 * far).abs() <= 1e-5 * near)
+}
+
+// ---- The port's: the budget and the flattening ------------------------------
 
 // Each budget's cut is ascending, whole, within the budget wherever the
 // roots are, and no coarser than a smaller budget's.
@@ -70,10 +385,7 @@ fn aLargerBudgetNeverCutsCoarser() throws {
         let triangles = count(built, cut)
         expect(triangles <= budget.max(roots))
         expect(triangles >= previous)
-        for at in 1..<cut.count {
-            expect(cut[at - 1] < cut[at])
-        }
-
+        expect(ascending(cut))
         expect(openEdges(MeshletCut.flatten(built, cut), welded) == 0)
         previous = triangles
     }
@@ -105,4 +417,162 @@ fn flatteningFollowsTheCutsOrder() throws {
     var reversed = second
     reversed.append(contentsOf: first)
     expect(backwards == reversed)
+}
+
+// ---- The oracle -------------------------------------------------------------
+
+// C#'s "R", whose infinities are spelled out.
+fn float(_ field: String) throws -> F32 {
+    if field == "Infinity" {
+        return F32.infinity
+    }
+
+    if field == "-Infinity" {
+        return -F32.infinity
+    }
+
+    return try F32.parse(field)
+}
+
+fn ints(_ fields: String[:]) throws -> Int[>..] {
+    var values: Int[>..] = []
+    for field in fields {
+        values.append(try Int.parse(field))
+    }
+
+    return values
+}
+
+// What follows the '|' of a record.
+fn after(_ fields: String[:]) throws -> Int[>..] {
+    for at in 0..<fields.count {
+        if fields[at] == "|" {
+            return try ints(fields[(at + 1)..<fields.count])
+        }
+    }
+
+    fail("a record without '|'")
+    return []
+}
+
+// The cuts in tests/data/cluster-cut/NAME.txt (tools/oracle/ClusterCut.cs'
+// format), checked against `selectByError` on the DAG the file gives and,
+// where `built` is given, on the one built here (the builder matches Vixen
+// bit for bit, MeshletBuilderTests).
+fn expectCutsMatchVixen(_ name: String, built: MeshletMesh? = none) throws {
+    var meshlets: Meshlet[>..] = []
+    var groups: MeshletGroup[>..] = []
+    var roots: Int[>..] = []
+    var cuts = 0
+    var residents = 0
+    var expectedThresholds: F32[>..] = []
+    for line in try File.read("tests/data/cluster-cut/\(name).txt").lines() {
+        if line.isEmpty || line.hasPrefix("#") {
+            continue
+        }
+
+        let fields = line.split(separator: ' ')
+        let keyword = fields[0]
+        let tail = fields[1..<fields.count]
+        if keyword == "meshlet" {
+            meshlets.append(Meshlet(bounds: BoundingBox.empty, coneCosine: -1, error: try float(tail[0]), parentError: try float(tail[1]), level: try Int.parse(tail[2])))
+        } else if keyword == "group" {
+            groups.append(MeshletGroup(parents: try after(tail), error: try float(tail[0])))
+        } else if keyword == "roots" {
+            roots = try ints(tail)
+        } else if keyword == "cut" {
+            let dag = MeshletMesh(meshlets: meshlets, groups: groups, roots: roots)
+            let threshold = try float(tail[0])
+            let expected = try after(tail)
+            if cuts <= distances {
+                expectedThresholds.append(threshold)
+            }
+
+            expect(MeshletCut.selectByError(dag, threshold: threshold) == expected, "\(name): the cut at \(threshold)")
+            if let mesh = built {
+                expect(MeshletCut.selectByError(mesh, threshold: threshold) == expected, "\(name): the built DAG's cut at \(threshold)")
+            }
+
+            cuts += 1
+        } else if keyword == "resident" {
+            let dag = MeshletMesh(meshlets: meshlets, groups: groups, roots: roots)
+            let kind = tail[0]
+            let k = try Int.parse(tail[1])
+            let threshold = try float(tail[2])
+            let expected = try after(tail)
+            var actual: Int[>..] = []
+            if kind == "all" {
+                actual = MeshletCut.selectByError(dag, threshold: threshold) { _ in true }
+            } else if kind == "roots" {
+                actual = MeshletCut.selectByError(dag, threshold: threshold) { roots.contains($0) }
+            } else if kind == "none" {
+                actual = MeshletCut.selectByError(dag, threshold: threshold) { _ in false }
+            } else if kind == "missing" {
+                actual = MeshletCut.selectByError(dag, threshold: threshold) { $0 != k }
+            } else if kind == "level" {
+                actual = MeshletCut.selectByError(dag, threshold: threshold) { meshlets[$0].level >= k }
+            } else {
+                fail("\(name): an unknown residency \(kind)")
+                continue
+            }
+
+            expect(actual == expected, "\(name): resident \(kind) \(k) at \(threshold)")
+            residents += 1
+        } else {
+            fail("\(name): an unknown record \(keyword)")
+        }
+    }
+
+    // The 21 thresholds, 0 and the largest finite; and the residency cases.
+    expect(cuts == distances + 3, "\(name): \(cuts) cuts")
+    expect(residents > distances, "\(name): \(residents) residency cases")
+    // The thresholds are the C#'s to the bit, so the PR tier's are too.
+    expect(expectedThresholds == thresholds(MeshletMesh(meshlets: meshlets, groups: groups, roots: roots)), "\(name): the thresholds")
+}
+
+@test(arguments: ["sphere-3", "sphere-4", "grid-24", "strip", "cylinder"])
+fn cutsMatchVixen(_ name: String) throws {
+    try expectCutsMatchVixen(name)
+}
+
+@test
+fn cutsOfTheBuiltDagsMatchVixen() throws {
+    try expectCutsMatchVixen("sphere-3", built: try MeshletBuilder.build(sphere(3)))
+    try expectCutsMatchVixen("grid-24", built: try MeshletBuilder.build(grid(24)))
+}
+
+@test(tags: ["nightly"])
+fn cutsOfTheLargerSphereMatchVixen() throws {
+    try expectCutsMatchVixen("sphere-4", built: try MeshletBuilder.build(sphere(4)))
+}
+
+// tan is libm's here and .NET's there: within 1e-6 relative, and infinities
+// alike.
+@test
+fn pixelProjectionMatchesVixen() throws {
+    var checked = 0
+    for line in try File.read("tests/data/cluster-cut/pixels.txt").lines() {
+        if line.isEmpty || line.hasPrefix("#") {
+            continue
+        }
+
+        let fields = line.split(separator: ' ')
+        let value = try float(fields[1])
+        let distance = try float(fields[2])
+        let fov = try float(fields[3])
+        let height = try float(fields[4])
+        let expected = try float(fields[5])
+        let actual = fields[0] == "pixel"
+            ? MeshletCut.pixelError(value, distance: distance, verticalFieldOfView: fov, screenHeight: height)
+            : MeshletCut.errorForPixels(value, distance: distance, verticalFieldOfView: fov, screenHeight: height)
+        if expected.isInfinite || actual.isInfinite {
+            expect(actual == expected, "\(line): \(actual)")
+        } else {
+            expect((actual - expected).abs() <= 1e-6 * expected.abs().maximum(actual.abs()), "\(line): \(actual)")
+        }
+
+        checked += 1
+    }
+
+    expect(checked == 2 * 5 * 7 * 4 * 4)
 }

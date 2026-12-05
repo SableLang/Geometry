@@ -35,7 +35,7 @@ static class ClusterDag {
     ///     The seamed 16 × 8 cylinder of <c>Simplifier.cs</c>, line for line: its first and last columns share
     ///     positions and differ in the texture coordinate's u, so a UV seam runs up one side.
     /// </summary>
-    static MeshletBuildInput Cylinder(int sides, int rings) {
+    internal static MeshletBuildInput Cylinder(int sides, int rings) {
         var positions = new List<Vector3>();
         var texcoords = new List<Vector2>();
         var indices = new List<int>();
@@ -125,7 +125,7 @@ static class ClusterDag {
     }
 
     /// <summary>The seamed strip of <c>MeshSimplifierTests.ASeamIsNeverCollapsedInto</c>, line for line.</summary>
-    static MeshletBuildInput Strip() {
+    internal static MeshletBuildInput Strip() {
         var positions = new List<Vector3>();
         var texcoords = new List<Vector2>();
         var indices = new List<int>();
