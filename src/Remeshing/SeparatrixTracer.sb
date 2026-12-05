@@ -1,0 +1,394 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Tracing a cross field's separatrices: out of each singularity in all
+/// four of its directions, edge by edge, until a walk meets a feature, an
+/// open rim, another singularity or a curve already traced. What comes
+/// back, with the feature polylines, is the motorcycle-graph partition
+/// (Eppstein, Goodrich, Kim and Tamstorf, 2008) that `PatchLayout` floods.
+///
+/// **A walk steps from vertex to ring vertex**, never through a triangle's
+/// interior. At each vertex the direction is charted into the vertex's
+/// tangent frame; the ring wedge that contains it is found with
+/// `orient2D` — exact, so a direction lying along a ring edge is in the
+/// same wedges whichever way the walk came — and of that wedge's two
+/// corners the one nearer the direction is taken (the larger cosine,
+/// earlier on a tie), never the vertex it came from. Where no wedge claims
+/// the direction (an open ring), every ring vertex is a candidate. Where
+/// the best candidate is not in front (cosine zero or less), the walk has
+/// run into a fold and stops (`Stalled`). Then the direction is
+/// transported to the new vertex and snapped to the nearest of its
+/// cross's four directions: that is what makes the curve a separatrix and
+/// not a geodesic.
+///
+/// **Every walk is bounded**, and that is what makes a degenerate field
+/// safe: a walk that comes back onto a vertex it has already visited, or
+/// that has taken `vertexCount + 4` steps, stops as `Exhausted`, and an
+/// exhausted walk is **discarded** — counted, never marked — because a
+/// half-traced curve left in the cut set is a slit, which the boundary
+/// walk would then have to traverse twice. A walk that stays put (no
+/// edge) is dropped too. Every other walk's edges are marked cut, both
+/// halves, as soon as it ends, so a later walk stops on it (`Traced`).
+///
+/// **Seeds ascending and the four directions in a fixed order** (`d`,
+/// `n × d`, `−d`, `−(n × d)` with the vertex normal): a motorcycle graph is
+/// order-dependent by construction, so the order is a function of the
+/// input alone.
+///
+/// What it does with broken input: a seed outside the mesh, or one whose
+/// field direction is zero or missing (a field shorter than the mesh), is
+/// skipped; a vertex with no ring, or a direction that charts to nothing,
+/// stops the walk (`Stalled`).
+///
+/// Ported from Vixen's `SeparatrixTracer` (`SeparatrixTracer.cs:91`),
+/// without its unread `StepBudget` constant and `Step`'s half-edge out
+/// parameter, which was always -1 and discarded.
+///
+/// ```sable
+/// // A fan of four triangles round vertex 0, every edge from it open to a walk.
+/// let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(-1, 0, 0), Vector3(0, -1, 0)]
+/// let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1])
+/// let field = CrossField([Vector3.unitX, Vector3.unitX, Vector3.unitX, Vector3.unitX, Vector3.unitX])
+/// let features = FeatureDetector.detect(view, RemeshSettings(featureAngle: 180, freezeBorder: false))
+/// var cut = Bool[>..](repeating: false, count: view.triangles.count)
+/// let (curves, exhausted) = SeparatrixTracer.trace(view, field, features, seeds: [0], cut: &cut)
+/// assert(exhausted == 0 && curves.count == 4)
+/// assert(curves[0].vertices == [0, 1] && curves[0].stop == TraceStop.Boundary)
+/// assert(curves[1].vertices == [0, 2] && curves[3].vertices == [0, 4])
+/// assert(SeparatrixTracer.half(view, 0, 1) == 0 && cut[0] && cut[11])
+/// ```
+package enum SeparatrixTracer {
+    /// Traces every separatrix out of `seeds` (ascending; see `seedsOf`),
+    /// in one deterministic pass. `cut` is per half-edge, read and written:
+    /// a walk stops on what is there, and a kept curve's edges are added to
+    /// it. The curves that ended, in seed order then direction order, and
+    /// how many walks were exhausted and discarded.
+    package static fn trace(_ mesh: ManifoldMesh, _ field: CrossField, _ features: FeatureGraph, seeds: Int[:], cut: inout Bool[>..]) -> (curves: TracedCurve[>..], exhausted: Int) {
+        var curves: TracedCurve[>..] = []
+        let count = mesh.vertexCount
+        var singular = Bool[>..](repeating: false, count: count)
+        var visited = Int[>..](repeating: -1, count: count)
+        for seed in seeds {
+            if seed >= 0 && seed < count {
+                singular[seed] = true
+            }
+        }
+
+        var exhausted = 0
+        var walk = 0
+        var chart: Vector2[>..] = []
+        for seed in seeds {
+            let start = SeparatrixTracer.direction(mesh, field, seed)
+            if start.lengthSquared <= 0 {
+                continue
+            }
+
+            let normal = mesh.vertexNormal(seed)
+            for quarter in 0..<4 {
+                let direction = SeparatrixTracer.turn(start, normal, quarter)
+                let curve = SeparatrixTracer.walk(mesh, field, features, singular, cut, &visited, &chart, walk, seed, direction)
+                walk += 1
+                if curve.stop == TraceStop.Exhausted {
+                    exhausted += 1
+                    continue
+                }
+
+                if curve.edgeCount <= 0 {
+                    continue
+                }
+
+                SeparatrixTracer.mark(mesh, &cut, curve.vertices)
+                curves.append(curve)
+            }
+        }
+
+        return (curves: curves, exhausted: exhausted)
+    }
+
+    /// The vertices a singularity list seeds walks from: the lowest corner
+    /// of each singular triangle, without repeats, ascending. A singularity
+    /// belongs to a triangle and a separatrix leaves a vertex, and the
+    /// lowest-index corner is a choice made of the input alone. A triangle
+    /// outside the mesh, or a corner naming no vertex, seeds nothing.
+    ///
+    /// ```sable
+    /// let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(1, 1, 0)]
+    /// let view = ManifoldMesh.build(points: points, indices: [2, 1, 3, 0, 1, 2])
+    /// let found = [FieldSingularity(triangle: 0, index: 1), FieldSingularity(triangle: 1, index: -1), FieldSingularity(triangle: 9, index: 1)]
+    /// assert(SeparatrixTracer.seedsOf(view, found) == [0, 1])
+    /// ```
+    package static fn seedsOf(_ mesh: ManifoldMesh, _ singularities: FieldSingularity[:]) -> Int[>..] {
+        let count = mesh.vertexCount
+        var seen = Bool[>..](repeating: false, count: count)
+        var seeds: Int[>..] = []
+        for single in singularities {
+            if single.triangle < 0 || single.triangle >= mesh.triangleCount {
+                continue
+            }
+
+            let corners = mesh.corners(of: single.triangle)
+            let lowest = corners[0].min(corners[1].min(corners[2]))
+            if lowest >= 0 && lowest < count && !seen[lowest] {
+                seen[lowest] = true
+                seeds.append(lowest)
+            }
+        }
+
+        seeds.sort()
+        return seeds
+    }
+
+    /// The half-edge running from one vertex to another, or -1.
+    package static fn half(_ mesh: ManifoldMesh, _ from: Int, _ to: Int) -> Int {
+        if from < 0 || from >= mesh.vertexCount {
+            return -1
+        }
+
+        let triangles = mesh.triangles
+        for half in mesh.outgoing(from) {
+            if triangles[ManifoldMesh.next(half)] == to {
+                return half
+            }
+        }
+
+        return -1
+    }
+
+    // One walk, from a vertex along a direction, until it stops
+    // ('SeparatrixTracer.cs:219'). The edges are not marked here: an
+    // exhausted walk must leave no trace.
+    private static fn walk(_ mesh: ManifoldMesh, _ field: CrossField, _ features: FeatureGraph, _ singular: Bool[:], _ cut: Bool[:], _ visited: inout Int[>..], _ chart: inout Vector2[>..], _ walk: Int, _ seed: Int, _ start: Vector3) -> TracedCurve {
+        var chain: Int[>..] = [seed]
+        let budget = mesh.vertexCount + 4
+        var previous = -1
+        var current = seed
+        var direction = start
+        visited[seed] = walk
+        for _ in 0..<budget {
+            let next = SeparatrixTracer.step(mesh, current, previous, direction, &chart)
+            if next < 0 {
+                return TracedCurve(vertices: chain, stop: TraceStop.Stalled)
+            }
+
+            chain.append(next)
+            if next == seed {
+                return TracedCurve(vertices: chain, stop: TraceStop.Closed)
+            }
+
+            // Back onto itself without closing on the seed: a cycle by any
+            // other name, counted with the other defects.
+            if visited[next] == walk {
+                return TracedCurve(vertices: chain, stop: TraceStop.Exhausted)
+            }
+
+            visited[next] = walk
+            if features.isFeatureVertex(next) {
+                return TracedCurve(vertices: chain, stop: TraceStop.Feature)
+            }
+
+            if mesh.isBoundary(next) {
+                return TracedCurve(vertices: chain, stop: TraceStop.Boundary)
+            }
+
+            if singular[next] {
+                return TracedCurve(vertices: chain, stop: TraceStop.Singularity)
+            }
+
+            if SeparatrixTracer.onCut(mesh, cut, next) {
+                return TracedCurve(vertices: chain, stop: TraceStop.Traced)
+            }
+
+            // Follow the field rather than the straight line: carry the
+            // heading into the new vertex's plane, then take the nearest of
+            // its cross's four directions.
+            let here = mesh.vertexNormal(current)
+            let there = mesh.vertexNormal(next)
+            direction = CrossField.align(SeparatrixTracer.direction(mesh, field, next), CrossField.transport(direction, from: here, to: there), there)
+            if direction.lengthSquared <= 0 {
+                return TracedCurve(vertices: chain, stop: TraceStop.Stalled)
+            }
+
+            previous = current
+            current = next
+        }
+
+        return TracedCurve(vertices: chain, stop: TraceStop.Exhausted)
+    }
+
+    // Which ring neighbour the direction points at, or -1
+    // ('SeparatrixTracer.cs:323'). The wedge test is exact, the choice
+    // within a wedge a cosine: only the first is a predicate.
+    private static fn step(_ mesh: ManifoldMesh, _ vertex: Int, _ previous: Int, _ direction: Vector3, _ chart: inout Vector2[>..]) -> Int {
+        let ring = mesh.ring(vertex)
+        if ring.isEmpty {
+            return -1
+        }
+
+        let frame = mesh.frame(vertex)
+        let target = SeparatrixTracer.chart(frame, direction)
+        if target == Vector2.zero {
+            return -1
+        }
+
+        let positions = mesh.positions
+        let origin = positions[vertex]
+        chart.removeAll(keepingCapacity: true)
+        for neighbour in ring {
+            chart.append(SeparatrixTracer.chart(frame, positions[neighbour] - origin))
+        }
+
+        let aim = SeparatrixTracer.normalize(target)
+        let rim = mesh.isBoundary(vertex)
+        var best = -1
+        var score = -F32.infinity
+        for at in 0..<ring.count {
+            let next = (at + 1) % ring.count
+
+            // An open ring is a fan: the wedge from its last neighbour back
+            // to its first is the open side.
+            if next == 0 && rim {
+                continue
+            }
+
+            if !SeparatrixTracer.inWedge(chart[at], chart[next], target) {
+                continue
+            }
+
+            for corner in [at, next] {
+                if ring[corner] == previous || chart[corner] == Vector2.zero {
+                    continue
+                }
+
+                let towards = SeparatrixTracer.normalize(chart[corner]).dot(aim)
+                if towards > score {
+                    score = towards
+                    best = corner
+                }
+            }
+        }
+
+        if best < 0 {
+            // Nothing claimed it, where the ring does not close: the
+            // nearest neighbour, which still terminates.
+            for at in 0..<ring.count {
+                if ring[at] == previous || chart[at] == Vector2.zero {
+                    continue
+                }
+
+                let towards = SeparatrixTracer.normalize(chart[at]).dot(aim)
+                if towards > score {
+                    score = towards
+                    best = at
+                }
+            }
+        }
+
+        // Every candidate behind the direction: a fold, not a way across.
+        if best < 0 || score <= 0 {
+            return -1
+        }
+
+        return ring[best]
+    }
+
+    // Whether a chart direction lies in the wedge swept from one ring edge
+    // to the next, either way round; a wedge of two collinear edges claims
+    // nothing ('SeparatrixTracer.cs:412'). The F32 coordinates widen to F64
+    // exactly, so the signs are those of Vixen's float predicate.
+    private static fn inWedge(_ from: Vector2, _ to: Vector2, _ direction: Vector2) -> Bool {
+        let origin: (F64, F64) = (0, 0)
+        let a: (F64, F64) = (F64(from.x), F64(from.y))
+        let b: (F64, F64) = (F64(to.x), F64(to.y))
+        let d: (F64, F64) = (F64(direction.x), F64(direction.y))
+        let turn = orient2D(origin, a, b)
+        if turn == 0 {
+            return false
+        }
+
+        let first = orient2D(origin, a, d)
+        let second = orient2D(origin, d, b)
+        return turn > 0 ? first >= 0 && second >= 0 : first <= 0 && second <= 0
+    }
+
+    // A world direction in a vertex's own two-dimensional chart: flattened
+    // scale-free into the tangent plane first, so it is unit or zero.
+    private static fn chart(_ frame: TangentFrame, _ direction: Vector3) -> Vector2 {
+        let flat = ScaleSafe.flatten(direction, frame.normal)
+        if flat.lengthSquared <= 0 {
+            return Vector2.zero
+        }
+
+        return Vector2(flat.dot(frame.tangent), flat.dot(frame.bitangent))
+    }
+
+    // Vixen's Vector2.Normalize: zero below a squared length of 1e-12, else
+    // times the reciprocal of the length.
+    private static fn normalize(_ value: Vector2) -> Vector2 {
+        let tolerance: F32 = 1e-6
+        let squared = value.x * value.x + value.y * value.y
+        if squared < tolerance * tolerance {
+            return Vector2.zero
+        }
+
+        let inverse = 1 / squared.squareRoot()
+        return Vector2(value.x * inverse, value.y * inverse)
+    }
+
+    // The field's representative at a vertex, zero outside the mesh or the
+    // field.
+    private static fn direction(_ mesh: ManifoldMesh, _ field: CrossField, _ vertex: Int) -> Vector3 {
+        if vertex < 0 || vertex >= mesh.vertexCount || vertex >= field.count {
+            return Vector3.zero
+        }
+
+        return field.direction(vertex)
+    }
+
+    // One of the four directions a cross stands for.
+    private static fn turn(_ direction: Vector3, _ normal: Vector3, _ quarter: Int) -> Vector3 {
+        if quarter == 0 {
+            return direction
+        } else if quarter == 1 {
+            return normal.cross(direction)
+        } else if quarter == 2 {
+            return -direction
+        }
+
+        return -normal.cross(direction)
+    }
+
+    // Whether any half-edge leaving a vertex is cut.
+    private static fn onCut(_ mesh: ManifoldMesh, _ cut: Bool[:], _ vertex: Int) -> Bool {
+        for half in mesh.outgoing(vertex) {
+            if cut[half] {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Marks a chain's edges as partition edges, both halves; a pair that
+    /// is not an edge is skipped.
+    package static fn mark(_ mesh: ManifoldMesh, _ cut: inout Bool[>..], _ chain: Int[:]) {
+        if chain.count < 2 {
+            return
+        }
+
+        for at in 0..<chain.count - 1 {
+            let half = SeparatrixTracer.half(mesh, chain[at], chain[at + 1])
+            if half < 0 {
+                continue
+            }
+
+            cut[half] = true
+            let twin = mesh.twin(half)
+            if twin >= 0 {
+                cut[twin] = true
+            }
+        }
+    }
+}

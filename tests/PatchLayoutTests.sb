@@ -1,0 +1,403 @@
+module PatchLayoutTests
+
+// PatchLayout (#39): Vixen's CreasesBoundPatchesTests.cs (a theory over
+// six fixtures and a fact), FacetedSurfaceTests.A_flooded_partition_is_usable
+// (five) and RemesherTests.No_patch_walks_the_same_arc_twice (seven), each
+// named after its C# original and run over RemesherFixtures, Sable's own
+// stages end to end; then the layout's own cases — the corner search, the
+// fan, the seeded component, the warnings, broken input — and the
+// comparison with what Vixen laid out on its own conditioned meshes, given
+// Vixen's field, features and density (tests/data/layout,
+// tools/oracle/Layouts.cs).
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.Collections
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// Each triangle's patch, or -1 where no patch came out.
+fn patchOf(_ layout: PatchLayout, _ mesh: ManifoldMesh) -> Int[>..] {
+    var patchOf = Int[>..](repeating: -1, count: mesh.triangleCount)
+    for patch in 0..<layout.patches.count {
+        for triangle in layout.patches[patch].triangles {
+            patchOf[triangle] = patch
+        }
+    }
+
+    return patchOf
+}
+
+// --- CreasesBoundPatchesTests ---
+
+// No feature edge has the same patch on both sides: a crease is a layout
+// boundary by construction. Counted over half-edges, both halves checked.
+@test(arguments: ["box", "cylinder", "stairs", "plate", "union", "difference"])
+fn noPatchInteriorCrossesAFeatureEdge(_ name: String) {
+    let (layout, mesh, features) = RemesherFixtures.layout(name)
+    let owner = patchOf(layout, mesh)
+    var edges = 0
+    var inside = 0
+    var asymmetric = 0
+    for half in 0..<mesh.triangles.count {
+        let twin = mesh.twin(half)
+        if twin < half || twin < 0 {
+            continue
+        }
+
+        if !features.isFeatureEdge(half) && !features.isFeatureEdge(twin) {
+            continue
+        }
+
+        edges += 1
+        if features.isFeatureEdge(half) != features.isFeatureEdge(twin) {
+            asymmetric += 1
+        }
+
+        if owner[half / 3] >= 0 && owner[half / 3] == owner[twin / 3] {
+            inside += 1
+        }
+    }
+
+    require(edges > 0, "\(name): the fixture has no feature edge, so it cannot make this point")
+    expect(asymmetric == 0, "\(name): \(asymmetric) of \(edges) feature edges are flagged on one half-edge and not the other")
+    expect(inside == 0, "\(name): \(inside) of \(edges) feature edges have the same patch on both sides")
+}
+
+// The control: the sphere has no feature edge at all.
+@test
+fn theSphereHasNoFeatureEdgeAtAll() {
+    let (_, mesh, features) = RemesherFixtures.layout("sphere")
+    var found = 0
+    for half in 0..<mesh.triangles.count {
+        if features.isFeatureEdge(half) {
+            found += 1
+        }
+    }
+
+    expect(found == 0, "the sphere now has \(found) feature half-edges")
+}
+
+// --- FacetedSurfaceTests ---
+
+@test(arguments: ["box", "cylinder", "sphere", "union", "difference"])
+fn aFloodedPartitionIsUsable(_ name: String) {
+    let (layout, _, _) = RemesherFixtures.layout(name)
+    expect(!layout.patches.isEmpty, "\(name): no patch")
+    expect(layout.isUsable, "\(name): \(layout.warnings)")
+    expect(!layout.warnings.contains { $0.contains("still had unusable patches") })
+}
+
+// --- RemesherTests ---
+
+@test(arguments: ["box", "sphere", "cylinder", "stairs", "plate", "union", "difference"])
+fn noPatchWalksTheSameArcTwice(_ name: String) {
+    let (layout, _, _) = RemesherFixtures.layout(name)
+    require(layout.isUsable, "\(name): \(layout.warnings)")
+    for patch in 0..<layout.patches.count {
+        var seen = Set<Int>()
+        for side in layout.patches[patch].sides {
+            for use in side {
+                expect(seen.insert(use.arc), "\(name): patch \(patch) walks arc \(use.arc) twice, which is a slit in the partition")
+            }
+        }
+    }
+}
+
+// --- The layout's own ---
+
+// Every built patch: four sides, or three for a fan, each non-empty; the
+// sides' uses chain end to start round the loop; triangles ascending.
+fn expectWellFormed(_ name: String, _ layout: PatchLayout) {
+    for patch in layout.patches {
+        expect(patch.sides.count == 4 || patch.sides.count == 3, "\(name): \(patch.sides.count) sides")
+        var uses: ArcUse[>..] = []
+        for side in patch.sides {
+            expect(!side.isEmpty, "\(name): an empty side")
+            uses.append(contentsOf: side)
+        }
+
+        for at in 0..<uses.count {
+            let here = PatchLayout.ends(layout.arcs, uses[at])
+            let next = PatchLayout.ends(layout.arcs, uses[(at + 1) % uses.count])
+            expect(here.to == next.from, "\(name): a use ending at \(here.to) is followed by one starting at \(next.from)")
+        }
+
+        for at in 1..<patch.triangles.count {
+            expect(patch.triangles[at - 1] < patch.triangles[at], "\(name): triangles out of order")
+        }
+    }
+
+    for arc in layout.arcs {
+        expect(arc.vertices.count >= 2, "\(name): an arc of \(arc.vertices.count) vertices")
+        expect(layout.split[arc.vertices[0]] && layout.split[arc.vertices[arc.vertices.count - 1]], "\(name): an arc that does not end at splits")
+    }
+}
+
+@test(arguments: ["box", "sphere", "cylinder", "plate", "union"])
+fn everyPatchIsWellFormed(_ name: String) {
+    let (layout, _, _) = RemesherFixtures.layout(name)
+    expectWellFormed(name, layout)
+}
+
+// The same inputs, the same layout, bit for bit.
+@test
+fn theLayoutIsDeterministic() {
+    let (one, _, _) = RemesherFixtures.layout("union")
+    let (two, _, _) = RemesherFixtures.layout("union")
+    expect(one.arcs == two.arcs && one.patches == two.patches && one.cut == two.cut && one.split == two.split && one.warnings == two.warnings)
+}
+
+// The box's corner search: the box as it is, laid out with no
+// separatrix, so its six faces are the six patches, each side starting at
+// one of the box's eight corners.
+@test
+fn sidesPickTheFourBoxCorners() {
+    let settings = RemeshSettings()
+    let view = FieldFixtures.condition(MeshShapes.create(ShapeKind.Box))
+    let features = FeatureDetector.detect(view, settings)
+    let curvature = CurvatureField.build(view)
+    let field = CrossFieldSolver.solve(view, settings, features, curvature)
+    let layout = PatchLayout.build(view, field, features, DensityField.build(view, settings, features, curvature), [])
+    require(layout.patches.count == 6, "\(layout.patches.count) patches: \(layout.warnings)")
+    expect(features.corners.count == 8)
+    for patch in layout.patches {
+        require(patch.sides.count == 4)
+        var corners = 0
+        for side in patch.sides {
+            if features.isCorner(PatchLayout.ends(layout.arcs, side[0]).from) {
+                corners += 1
+            }
+        }
+
+        expect(corners == 4, "a box patch has \(corners) of its sides starting at a corner")
+    }
+}
+
+// A 2 × 1 rectangle whose loop is six arcs, each long side split at its
+// middle: the corners are the rectangle's, so the long sides are two arcs
+// each — matched opposite sides, never four equal quarters.
+@test
+fn sidesMatchOppositeSidesRatherThanQuarterTheLoop() {
+    // 0 —— 1 —— 2
+    // |          |
+    // 5 —— 4 —— 3, at y = 1 down to y = 0.
+    let points = [Vector3(0, 1, 0), Vector3(1, 1, 0), Vector3(2, 1, 0), Vector3(2, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, 0)]
+    let view = ManifoldMesh.build(points: points, indices: [0, 5, 4, 0, 4, 1, 1, 4, 3, 1, 3, 2])
+    let arcs = [LayoutArc(vertices: [0, 1], isFeature: true, length: 1, target: 1), LayoutArc(vertices: [1, 2], isFeature: true, length: 1, target: 1), LayoutArc(vertices: [2, 3], isFeature: true, length: 1, target: 1), LayoutArc(vertices: [3, 4], isFeature: true, length: 1, target: 1), LayoutArc(vertices: [4, 5], isFeature: true, length: 1, target: 1), LayoutArc(vertices: [5, 0], isFeature: true, length: 1, target: 1)]
+    let uses = [ArcUse(arc: 0, reversed: false), ArcUse(arc: 1, reversed: false), ArcUse(arc: 2, reversed: false), ArcUse(arc: 3, reversed: false), ArcUse(arc: 4, reversed: false), ArcUse(arc: 5, reversed: false)]
+    let sides = PatchLayout.sides(view, arcs, uses)
+    require(sides.count == 4)
+    var lengths: Int[>..] = []
+    for side in sides {
+        lengths.append(side.count)
+    }
+
+    // The first corner is the sharpest turn, ties to the lower vertex: 0.
+    expect(PatchLayout.ends(arcs, sides[0][0]).from == 0, "\(sides)")
+    expect(lengths == [2, 1, 2, 1], "\(lengths)")
+}
+
+// A loop of more arcs than the corner search considers keeps the sharpest
+// and still makes four non-empty sides.
+@test
+fn aLongLoopKeepsItsSharpestCorners() {
+    var points: Vector3[>..] = []
+    var arcs: LayoutArc[>..] = []
+    var uses: ArcUse[>..] = []
+    // A 10 × 10 square walked in unit steps: forty arcs, four corners.
+    for at in 0..<40 {
+        let side = at / 10
+        let step = F32(at % 10)
+        if side == 0 {
+            points.append(Vector3(step, 0, 0))
+        } else if side == 1 {
+            points.append(Vector3(10, step, 0))
+        } else if side == 2 {
+            points.append(Vector3(10 - step, 10, 0))
+        } else {
+            points.append(Vector3(0, 10 - step, 0))
+        }
+
+        arcs.append(LayoutArc(vertices: [at, (at + 1) % 40], isFeature: false, length: 1, target: 1))
+        uses.append(ArcUse(arc: at, reversed: false))
+    }
+
+    let view = ManifoldMesh.build(points: points, indices: [])
+    let sides = PatchLayout.sides(view, arcs, uses)
+    require(sides.count == 4)
+    for side in sides {
+        expect(side.count == 10, "\(side.count)")
+        expect(PatchLayout.ends(arcs, side[0]).from % 10 == 0)
+    }
+}
+
+// A tetrahedron: four faces each bounded by three feature arcs, which
+// neither divide (every arc one edge) nor merge (every arc a crease), so
+// each is carried as a fan.
+@test
+fn aPatchOfThreeCreasesIsCarriedAsAFan() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1)]
+    let view = ManifoldMesh.build(points: points, indices: [0, 2, 1, 0, 1, 3, 0, 3, 2, 1, 2, 3])
+    let settings = RemeshSettings()
+    let features = FeatureDetector.detect(view, settings)
+    let curvature = CurvatureField.build(view)
+    let field = CrossFieldSolver.solve(view, settings, features, curvature)
+    let density = DensityField.build(view, settings, features, curvature)
+    let layout = PatchLayout.build(view, field, features, density, [])
+    expect(layout.isUsable && layout.patches.count == 4 && layout.arcs.count == 6)
+    expect(layout.patches.allSatisfy { $0.isFan })
+    expect(layout.warnings == ["4 patches were bounded by three arcs and are carried as three quads round a centre."], "\(layout.warnings)")
+    expectWellFormed("tetrahedron", layout)
+}
+
+// A torus with no feature and no singularity given has no cut at all; the
+// layout cuts it itself, and says so.
+@test
+fn aComponentNothingCutsIsSeeded() {
+    let view = FieldFixtures.condition(MeshShapes.create(ShapeKind.Torus))
+    let settings = RemeshSettings(featureAngle: 180, keepGroups: false)
+    let features = FeatureDetector.detect(view, settings)
+    let curvature = CurvatureField.build(view)
+    let field = CrossFieldSolver.solve(view, settings, features, curvature)
+    let density = DensityField.build(view, settings, features, curvature)
+    let layout = PatchLayout.build(view, field, features, density, [])
+    expect(layout.warnings.contains { $0 == "1 components had no feature and no singularity on them, so the layout cut them itself." }, "\(layout.warnings)")
+    expect(layout.cut.contains(true))
+}
+
+// An open tube: its two rims are the cuts, the wall between them an
+// annulus, which the bridge cuts to a disc.
+@test
+fn anAnnulusIsBridged() {
+    let view = FieldFixtures.tube(sides: 12, rings: 4, radius: 1, length: 2)
+    let settings = RemeshSettings()
+    let features = FeatureDetector.detect(view, settings)
+    let curvature = CurvatureField.build(view)
+    let field = CrossFieldSolver.solve(view, settings, features, curvature)
+    let density = DensityField.build(view, settings, features, curvature)
+    let layout = PatchLayout.build(view, field, features, density, [])
+    expect(layout.isUsable, "\(layout.warnings)")
+    for patch in layout.patches {
+        expect(patch.triangles.count < view.triangleCount, "the annulus came out whole")
+    }
+
+    expectWellFormed("tube", layout)
+}
+
+// Broken input: nothing traps, nothing loops, and an empty mesh is an
+// unusable layout with no patch.
+@test
+fn anEmptyMeshIsAnUnusableLayout() {
+    let view = ManifoldMesh.build(points: [], indices: [])
+    let settings = RemeshSettings()
+    let features = FeatureDetector.detect(view, settings)
+    let curvature = CurvatureField.build(view)
+    let layout = PatchLayout.build(view, CrossField([]), features, DensityField.build(view, settings, features, curvature), [FieldSingularity(triangle: 3, index: 1)])
+    expect(!layout.isUsable && layout.patches.isEmpty && layout.arcs.isEmpty && layout.warnings.isEmpty)
+}
+
+// A field of NaNs, and one shorter than the mesh: every walk stalls, and
+// the layout is still built.
+@test(arguments: [0, 1])
+fn aBrokenFieldIsStillLaidOut(_ kind: Int) {
+    let view = FieldFixtures.condition(FieldFixtures.shape(ShapeKind.Sphere, sides: 12, steps: 6))
+    let settings = RemeshSettings()
+    let features = FeatureDetector.detect(view, settings)
+    let curvature = CurvatureField.build(view)
+    let field = kind == 0 ? CrossField(Vector3[>..](repeating: Vector3(F32.nan, 0, 0), count: view.vertexCount)) : CrossField([Vector3.unitX])
+    let density = DensityField.build(view, settings, features, curvature)
+    var found: FieldSingularity[>..] = []
+    for triangle in 0..<view.triangleCount {
+        found.append(FieldSingularity(triangle: triangle, index: 1))
+    }
+
+    let layout = PatchLayout.build(view, field, features, density, found)
+    expect(layout.cut.count == view.triangles.count && layout.split.count == view.vertexCount)
+    expectWellFormed("broken field \(kind)", layout)
+}
+
+@test
+fn theHelpersReadEitherHalfOfAnEdge() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(1, 1, 0)]
+    let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 2, 1, 3])
+    var cut = Bool[>..](repeating: false, count: 6)
+    cut[1] = true
+    expect(PatchLayout.isCut(view, cut, 1, 2) && PatchLayout.isCut(view, cut, 2, 1) && !PatchLayout.isCut(view, cut, 0, 1))
+    expect(!PatchLayout.isCut(view, cut, 0, 3))
+    let features = FeatureDetector.detect(view, RemeshSettings())
+    expect(PatchLayout.isFeature(view, features, 0, 1) && PatchLayout.isFeature(view, features, 1, 0) && !PatchLayout.isFeature(view, features, 1, 2))
+}
+
+// --- Against Vixen ---
+
+let oracleNames: String[>..] = ["box-angle-180", "box-no-groups", "box-nothing", "box", "broken-disconnected-pile", "broken-duplicate-faces", "broken-empty", "broken-inconsistent-winding", "broken-mobius", "broken-non-manifold-edge", "broken-open-surface", "broken-self-intersecting", "broken-single-triangle", "broken-single-vertex", "broken-slivers", "broken-specks", "broken-staircase-sphere", "broken-two-components-40-percent", "broken-two-components-hundredth-of-a-percent", "broken-unwelded", "broken-zero-area-triangle", "broken-zero-length-edge", "crease-seam", "cylinder", "faceted", "halved-assigned", "halved-coplanarity", "plane-crease", "plane-guide", "plane-rim", "remesher-box", "remesher-cylinder", "remesher-difference", "remesher-plate", "remesher-sphere", "remesher-stairs", "remesher-union", "sphere-crease", "sphere-guides", "sphere", "staircase-bare", "staircase", "two-boxes"]
+
+fn near(_ one: F32, _ two: F32) -> Bool => (one - two).abs() <= 1e-5 * two.abs().maximum(1)
+
+// Given Vixen's view, graph, placed field, singularities and density, the
+// tracer's first pass and the whole layout are Vixen's exactly: seeds,
+// curves and stops, cut, split, arcs (lengths and targets within 1e-5),
+// patches and their sides, and the warnings word for word.
+fn expectSameLayout(_ name: String, _ oracle: OracleLayout, _ fields: OracleField, _ input: OracleFeatures) {
+    let view = input.view()
+    let graph = input.graph()
+    let field = CrossField(fields.placed)
+    let density = DensityField(lengths: fields.targets, base: fields.base)
+    var cut = Bool[>..](repeating: false, count: view.triangles.count)
+    for half in 0..<cut.count {
+        cut[half] = graph.isFeatureEdge(half) || view.twin(half) < 0
+    }
+
+    let seeds = SeparatrixTracer.seedsOf(view, fields.placedSingularities)
+    expect(seeds == oracle.seeds, "\(name): seeds \(seeds) where Vixen's were \(oracle.seeds)")
+    let (curves, exhausted) = SeparatrixTracer.trace(view, field, graph, seeds: seeds, cut: &cut)
+    expect(exhausted == oracle.tracedExhausted, "\(name): \(exhausted) walks exhausted where Vixen's were \(oracle.tracedExhausted)")
+    expect(curves.count == oracle.curves.count, "\(name): \(curves.count) curves where Vixen traced \(oracle.curves.count)")
+    for at in 0..<curves.count.min(oracle.curves.count) {
+        if curves[at] != oracle.curves[at] {
+            expect(false, "\(name): curve \(at) is \(curves[at]) where Vixen's is \(oracle.curves[at])")
+            break
+        }
+    }
+
+    let layout = PatchLayout.build(view, field, graph, density, fields.placedSingularities)
+    expect(layout.cut == oracle.cut, "\(name): the cut differs")
+    expect(layout.split == oracle.split, "\(name): the splits differ")
+    expect(layout.arcs.count == oracle.arcs.count, "\(name): \(layout.arcs.count) arcs where Vixen cut \(oracle.arcs.count)")
+    for at in 0..<layout.arcs.count.min(oracle.arcs.count) {
+        let mine = layout.arcs[at]
+        let theirs = oracle.arcs[at]
+        if mine.vertices != theirs.vertices || mine.isFeature != theirs.isFeature || !near(mine.length, theirs.length) || !near(mine.target, theirs.target) {
+            expect(false, "\(name): arc \(at) is \(mine) where Vixen's is \(theirs)")
+            break
+        }
+    }
+
+    expect(layout.patches.count == oracle.patches.count, "\(name): \(layout.patches.count) patches where Vixen built \(oracle.patches.count)")
+    for at in 0..<layout.patches.count.min(oracle.patches.count) {
+        if layout.patches[at] != oracle.patches[at] {
+            expect(false, "\(name): patch \(at) is \(layout.patches[at]) where Vixen's is \(oracle.patches[at])")
+            break
+        }
+    }
+
+    expect(layout.warnings == oracle.warnings, "\(name): warned \(layout.warnings) where Vixen warned \(oracle.warnings)")
+    expect(layout.exhausted == oracle.exhausted && layout.isUsable == oracle.isUsable, "\(name): exhausted \(layout.exhausted), usable \(layout.isUsable)")
+}
+
+@test(arguments: oracleNames)
+fn laysOutAsVixenDidOnItsConditionedMesh(_ name: String) throws {
+    let oracle = try OracleLayout.read("tests/data/layout/\(name).txt")
+    expectSameLayout(name, oracle, try OracleField.read("tests/data/fields/\(oracle.input).txt"), try OracleFeatures.read("tests/data/features/\(oracle.input).txt"))
+}
+
+@test(tags: ["nightly"])
+fn laysOutAsVixenDidOnTheStairs() throws {
+    let path = "tools/oracle/data/layout/stairs.txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    expectSameLayout("stairs", try OracleLayout.read(path), try OracleField.read("tools/oracle/data/fields/stairs.txt"), try OracleFeatures.read("tools/oracle/data/features/stairs.txt"))
+}

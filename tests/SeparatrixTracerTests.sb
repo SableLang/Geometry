@@ -1,0 +1,228 @@
+module SeparatrixTracerTests
+
+// SeparatrixTracer (#39). Vixen has no tests of its own for the tracer
+// (#39 asks for these): a sphere's eight singularities each emit four
+// curves; every stop is what it says; a curve never crosses a feature; a
+// degenerate field neither traps nor loops, and an exhausted walk leaves
+// no trace. The comparison with Vixen's tracer is PatchLayoutTests',
+// which reads it from the same records as the layout.
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// A fixture's view, graph and placed field, as RemesherFixtures runs them.
+fn traced(_ name: String) -> (mesh: ManifoldMesh, features: FeatureGraph, field: CrossField, seeds: Int[>..]) {
+    let source = RemesherFixtures.fixture(name)
+    let settings = RemeshSettings(targetQuads: 400)
+    let mesh = RemesherFixtures.condition(source, settings)
+    let features = FeatureDetector.detect(mesh, settings, curves: FeatureCurves.all(source, settings))
+    let curvature = CurvatureField.build(mesh)
+    let (field, _) = SingularityPass.place(mesh, settings, features, curvature, CrossFieldSolver.solve(mesh, settings, features, curvature))
+    return (mesh: mesh, features: features, field: field, seeds: SeparatrixTracer.seedsOf(mesh, SingularityPass.extract(mesh, field)))
+}
+
+fn startingCut(_ mesh: ManifoldMesh, _ features: FeatureGraph) -> Bool[>..] {
+    var cut = Bool[>..](repeating: false, count: mesh.triangles.count)
+    for half in 0..<cut.count {
+        cut[half] = features.isFeatureEdge(half) || mesh.twin(half) < 0
+    }
+
+    return cut
+}
+
+// Every consecutive pair an edge of the mesh, and no vertex twice but a
+// closed curve's last.
+fn expectAWalkOfEdges(_ name: String, _ mesh: ManifoldMesh, _ curve: TracedCurve) {
+    let chain = curve.vertices
+    for at in 0..<chain.count - 1 {
+        expect(SeparatrixTracer.half(mesh, chain[at], chain[at + 1]) >= 0 || SeparatrixTracer.half(mesh, chain[at + 1], chain[at]) >= 0, "\(name): \(chain[at]) to \(chain[at + 1]) is no edge")
+    }
+
+    var seen = Set<Int>()
+    for at in 0..<chain.count {
+        if at == chain.count - 1 && curve.stop == TraceStop.Closed {
+            expect(chain[at] == chain[0], "\(name): a closed curve that does not end on its seed")
+        } else {
+            expect(seen.insert(chain[at]), "\(name): vertex \(chain[at]) twice")
+        }
+    }
+}
+
+@test
+fn aSpheresEightSingularitiesEachEmitFourCurves() {
+    let (mesh, features, field, seeds) = traced("sphere")
+    require(seeds.count == 8, "\(seeds.count) seeds")
+    var cut = startingCut(mesh, features)
+    let (curves, exhausted) = SeparatrixTracer.trace(mesh, field, features, seeds: seeds, cut: &cut)
+    expect(exhausted == 0)
+    expect(curves.count == 32, "\(curves.count) curves")
+    for seed in seeds {
+        var from = 0
+        for curve in curves {
+            if curve.vertices[0] == seed {
+                from += 1
+            }
+        }
+
+        expect(from == 4, "seed \(seed) emitted \(from)")
+    }
+
+    for curve in curves {
+        expectAWalkOfEdges("sphere", mesh, curve)
+    }
+}
+
+// Each stop is what it says: the last vertex is on a feature, on a rim, a
+// seed, on an earlier curve's cut, or the seed again.
+@test(arguments: ["box", "sphere", "cylinder", "plate", "union"])
+fn everyStopIsWhatItSays(_ name: String) {
+    let (mesh, features, field, seeds) = traced(name)
+    var cut = startingCut(mesh, features)
+    let (curves, _) = SeparatrixTracer.trace(mesh, field, features, seeds: seeds, cut: &cut)
+    let seedSet = Set<Int>(seeds)
+    for curve in curves {
+        let last = curve.vertices[curve.vertices.count - 1]
+        expect(curve.edgeCount > 0 && curve.stop != TraceStop.Exhausted)
+        if curve.stop == TraceStop.Feature {
+            expect(features.isFeatureVertex(last), "\(name): \(curve)")
+        } else if curve.stop == TraceStop.Boundary {
+            expect(mesh.isBoundary(last), "\(name): \(curve)")
+        } else if curve.stop == TraceStop.Singularity {
+            expect(seedSet.contains(last), "\(name): \(curve)")
+        } else if curve.stop == TraceStop.Closed {
+            expect(last == curve.vertices[0], "\(name): \(curve)")
+        } else if curve.stop == TraceStop.Traced {
+            var onCut = false
+            for half in mesh.outgoing(last) {
+                onCut = onCut || cut[half]
+            }
+
+            expect(onCut, "\(name): \(curve)")
+        }
+
+        expectAWalkOfEdges(name, mesh, curve)
+    }
+}
+
+// A curve stops at the first feature vertex it reaches, so it never
+// crosses a feature: no vertex but its seed and its last is on one, and an
+// edge along a feature is only ever a one-edge curve out of a seed that is
+// itself on a feature (a box's corner).
+@test(arguments: ["box", "cylinder", "stairs", "plate", "union", "difference"])
+fn aCurveNeverCrossesAFeature(_ name: String) {
+    let (mesh, features, field, seeds) = traced(name)
+    var cut = startingCut(mesh, features)
+    let (curves, _) = SeparatrixTracer.trace(mesh, field, features, seeds: seeds, cut: &cut)
+    for curve in curves {
+        let chain = curve.vertices
+        for at in 1..<chain.count - 1 {
+            expect(!features.isFeatureVertex(chain[at]), "\(name): \(curve) crosses a feature at \(chain[at])")
+        }
+
+        for at in 0..<chain.count - 1 {
+            if PatchLayout.isFeature(mesh, features, chain[at], chain[at + 1]) {
+                expect(chain.count == 2 && features.isFeatureVertex(chain[0]), "\(name): \(curve) walks a feature edge")
+            }
+        }
+    }
+}
+
+// A vortex round the middle of a flat grid: every walk circles, and comes
+// back onto itself. Each is bounded, and one that does not close on its
+// own seed is exhausted and leaves no cut behind.
+@test
+fn aWalkThatCirclesIsBoundedAndAnExhaustedOneLeavesNoTrace() {
+    let size = 12
+    var points: Vector3[>..] = []
+    var directions: Vector3[>..] = []
+    for y in 0...size {
+        for x in 0...size {
+            let point = Vector3(F32(x) - F32(size) * 0.5 + 0.25, F32(y) - F32(size) * 0.5 + 0.125, 0)
+            points.append(point)
+            directions.append(Vector3(-point.y, point.x, 0).normalized())
+        }
+    }
+
+    var indices: Int[>..] = []
+    for y in 0..<size {
+        for x in 0..<size {
+            let a = y * (size + 1) + x
+            indices.append(contentsOf: [a, a + 1, a + size + 2, a, a + size + 2, a + size + 1])
+        }
+    }
+
+    let view = ManifoldMesh.build(points: points, indices: indices)
+    let features = FeatureDetector.detect(view, RemeshSettings(featureAngle: 180, freezeBorder: false))
+    let field = CrossField(directions)
+    var seeds: Int[>..] = []
+    for vertex in 0..<view.vertexCount {
+        if !view.isBoundary(vertex) {
+            seeds.append(vertex)
+        }
+    }
+
+    var cut = Bool[>..](repeating: false, count: view.triangles.count)
+    let (curves, exhausted) = SeparatrixTracer.trace(view, field, features, seeds: seeds, cut: &cut)
+    expect(curves.count + exhausted <= seeds.count * 4)
+    for curve in curves {
+        expect(curve.stop != TraceStop.Exhausted)
+        expectAWalkOfEdges("vortex", view, curve)
+    }
+
+    // One seed alone on a clean cut: what it marks is exactly its kept
+    // curves' edges.
+    for seed in seeds {
+        var alone = Bool[>..](repeating: false, count: view.triangles.count)
+        let (kept, lost) = SeparatrixTracer.trace(view, field, features, seeds: [seed], cut: &alone)
+        var marked = Bool[>..](repeating: false, count: view.triangles.count)
+        for curve in kept {
+            SeparatrixTracer.mark(view, &marked, curve.vertices)
+        }
+
+        expect(alone == marked, "seed \(seed): \(lost) exhausted walks left a trace")
+    }
+}
+
+// Broken input: seeds outside the mesh, a NaN field, a field shorter than
+// the mesh, an empty mesh. Nothing traps, and nothing is traced.
+@test
+fn brokenInputTracesNothing() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(1, 1, 0)]
+    let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 2, 1, 3])
+    let features = FeatureDetector.detect(view, RemeshSettings(featureAngle: 180, freezeBorder: false))
+    var cut = Bool[>..](repeating: false, count: 6)
+    let nan = CrossField(Vector3[>..](repeating: Vector3(F32.nan, F32.nan, F32.nan), count: 4))
+    let (nothing, lost) = SeparatrixTracer.trace(view, nan, features, seeds: [-1, 0, 7], cut: &cut)
+    expect(nothing.isEmpty && lost == 0 && !cut.contains(true))
+    let (short, _) = SeparatrixTracer.trace(view, CrossField([Vector3.unitX]), features, seeds: [2, 3], cut: &cut)
+    expect(short.isEmpty && !cut.contains(true))
+    let empty = ManifoldMesh.build(points: [], indices: [])
+    var noCut: Bool[>..] = []
+    let (curves, _) = SeparatrixTracer.trace(empty, CrossField([]), FeatureDetector.detect(empty, RemeshSettings()), seeds: [0], cut: &noCut)
+    expect(curves.isEmpty)
+    expect(SeparatrixTracer.seedsOf(empty, [FieldSingularity(triangle: 0, index: 1)]).isEmpty)
+    expect(SeparatrixTracer.half(view, -1, 2) == -1 && SeparatrixTracer.half(view, 0, 3) == -1)
+}
+
+// A direction off the open side of a fan, every ring vertex behind it,
+// stalls without an edge and is dropped; the other three leave it.
+@test
+fn aWalkWithNowhereAheadStallsAndIsDropped() {
+    let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0)]
+    let view = ManifoldMesh.build(points: points, indices: [0, 1, 2])
+    let features = FeatureDetector.detect(view, RemeshSettings(featureAngle: 180, freezeBorder: false))
+    var cut = Bool[>..](repeating: false, count: 3)
+    let away = Vector3(-1, -1, 0).normalized()
+    let (curves, exhausted) = SeparatrixTracer.trace(view, CrossField([away, away, away]), features, seeds: [0], cut: &cut)
+    expect(exhausted == 0)
+    expect(curves == [TracedCurve(vertices: [0, 1], stop: TraceStop.Boundary), TracedCurve(vertices: [0, 1], stop: TraceStop.Boundary), TracedCurve(vertices: [0, 2], stop: TraceStop.Boundary)], "\(curves)")
+    // The edge 0–2 has only the half-edge 2 → 0, which a walk from 0 does
+    // not find: marked only from the side that has it, as Vixen's (a rim
+    // is cut before any walk in a layout).
+    expect(cut == [true, false, false])
+}
