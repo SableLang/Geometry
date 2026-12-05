@@ -33,6 +33,8 @@ static class Clusters {
         files["clusters/sphere-3.txt"] = MeshCase(commit, sphere);
         files["clusters/sphere-2-soup.txt"] = MeshCase(commit, Soup(Shapes.Sphere(2)));
         files["clusters/fold.txt"] = MeshCase(commit, Fold());
+        files["clusters/grid-4.txt"] = MeshCase(commit, Shapes.Grid(4));
+        files["clusters/split-pair.txt"] = MeshCase(commit, SplitPair());
 
         files["clusters/lattice-16.txt"] = GraphCase(commit, Lattice(16));
         files["clusters/lattice-20.txt"] = GraphCase(commit, Lattice(20));
@@ -96,6 +98,15 @@ static class Clusters {
     static MeshletBuildInput Fold() => new() {
         Positions = [new(0, 0, 0), new(1, 0, 0), new(0, 1, 0), new(1, 1, 0), new(1, 0, 0), new(0, 0, 1), new(0, 0, -1)],
         Indices = [0, 1, 2, 2, 1, 3, 2, 1, 2, 0, 2, 4, 0, 1, 5, 1, 0, 6]
+    };
+
+    /// <summary>
+    ///     <c>TopologyTests.TwoTrianglesSharingAnEdgeAreNeighboursEvenWhenTheirVerticesAreSplit</c>' pair, line
+    ///     for line (#58): two triangles over one edge whose vertices are split, so they share no index.
+    /// </summary>
+    static MeshletBuildInput SplitPair() => new() {
+        Positions = [new(0, 0, 0), new(1, 0, 0), new(0, 0, 1), new(1, 0, 0), new(0, 0, 1), new(1, 0, 1)],
+        Indices = [0, 1, 2, 3, 5, 4]
     };
 
     /// <summary>The square lattice of <c>GraphPartitionerTests.Grid</c>, line for line.</summary>

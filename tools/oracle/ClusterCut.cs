@@ -20,7 +20,8 @@ namespace Geometry.Oracle;
 ///         overload, its pages one per cluster (page <c>i</c> holds cluster <c>i</c>), so that a predicate
 ///         over pages is one over clusters: <c>all</c> at each of the 21 thresholds, <c>roots</c>,
 ///         <c>none</c>, <c>missing</c> (the first level-0 cluster absent) at 0 and at the largest group
-///         error, and <c>level k</c> (resident when the level is at least k) at 0 for every k.
+///         error, and <c>level k</c> (resident when the level is at least k) at 0 for every k. And
+///         <c>budget triangles | clusters...</c>: <c>SelectByBudget</c> at 1, 100, 800 and 4096 triangles (#58).
 ///     </para>
 ///     <para>
 ///         And, once, in <c>cluster-cut/pixels.txt</c>: <c>pixel error distance fov height result</c> and
@@ -35,6 +36,10 @@ static class ClusterCut {
         files["cluster-cut/grid-24.txt"] = Case(commit, Shapes.Grid(24), new() { Parallel = false });
         files["cluster-cut/strip.txt"] = Case(commit, ClusterDag.Strip(), new() { MaxTriangles = 4, GroupSize = 2, Parallel = false });
         files["cluster-cut/cylinder.txt"] = Case(commit, ClusterDag.Cylinder(16, 8), new() { MaxTriangles = 16, GroupSize = 4, FallbackTriangles = 100, Parallel = false });
+        files["cluster-cut/sphere-2.txt"] = Case(commit, Shapes.Sphere(2), new() { Parallel = false });
+        files["cluster-cut/grid-8.txt"] = Case(commit, Shapes.Grid(8), new() { Parallel = false });
+        files["cluster-cut/grid-16-skinned.txt"] = Case(commit, ClusterDag.Skinned(Shapes.Grid(16)), new() { Parallel = false });
+        files["cluster-cut/strip-default.txt"] = Case(commit, ClusterDag.Strip(), new() { Parallel = false });
         files["cluster-cut/pixels.txt"] = Pixels(commit);
     }
 
@@ -69,6 +74,13 @@ static class ClusterCut {
         foreach (var threshold in thresholds.Append(0f).Append(float.MaxValue)) {
             text.Append("cut ").Append(Float(threshold)).Append(" |");
             Values(text, MeshletCut.SelectByError(mesh, threshold));
+            text.Append('\n');
+        }
+
+        // The budgeted cut of the fallback (#58): at 1, 100, 800 and 4096 triangles.
+        foreach (var budget in (int[])[1, 100, 800, 4096]) {
+            text.Append("budget ").Append(Int(budget)).Append(" |");
+            Values(text, MeshletCut.SelectByBudget(mesh, budget));
             text.Append('\n');
         }
 

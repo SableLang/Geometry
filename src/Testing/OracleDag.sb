@@ -1,0 +1,299 @@
+module Geometry.Testing
+
+import Geometry.Clusters
+import Sable.IO
+import Sable.Math.Geometry
+
+/// What the C# Vixen built of one cluster-DAG case (#56, #58), as
+/// `tools/oracle/ClusterDag.cs` recorded it under `tests/data/cluster-dag/`
+/// (and, too large to commit, `tools/oracle/data/cluster-dag/`): the
+/// settings, the input when the file has one, the DAG, and what Vixen's
+/// validator said of it.
+///
+/// One record per line, a keyword and its values separated by single
+/// spaces: `settings maxTriangles maxVertices groupSize simplifyRatio
+/// fallbackTriangles maxLevels lockClusterBoundaries unlockGroupBoundaries`;
+/// `position x y z` and `texcoord u v` per vertex, `indices`, `bones` and
+/// `weights`; `meshlet` per cluster (its 22 fields in declaration order),
+/// `group level error children... | parents...` per group, `vertices`,
+/// `triangles`, `roots`, `levels n` and `fallback`; and `problem SENTENCE`
+/// per problem. Floats are C#'s `"R"` (infinities spelled out), so each
+/// reads back as the bits Vixen had. A blank line or one starting with `#`
+/// is skipped.
+///
+/// A variant (`{mesh}-{variant}.txt`, `variants`) carries no input: its
+/// input is `fixture(mesh)`, held to the input of the mesh's own file.
+///
+/// ```sable
+/// let dag = try! OracleDag.parse("settings 64 48 16 0.5 4096 32 0 1\nlevels 1\nroots 0\nproblem Cluster 0 is lost.\n")
+/// assert(dag.settings.maxTriangles == 64 && dag.settings.unlockGroupBoundaries)
+/// assert(dag.built.levelCount == 1 && dag.built.roots == [0])
+/// assert(dag.problems == ["Cluster 0 is lost."])
+/// assert(OracleDag.sameProblem("Group 0 has an error of 0.5.", "Group 0 has an error of 0.50."))
+/// assert(OracleDag.fixture("sphere-1")!.triangleCount == 80)
+/// ```
+public struct OracleDag {
+    /// The settings the DAG was built with.
+    public var settings = MeshletBuildSettings()
+
+    /// The input as Vixen had it; empty in a variant's file.
+    public var mesh = MeshletBuildInput()
+
+    /// The DAG Vixen built.
+    public var built = MeshletMesh()
+
+    /// What Vixen's validator said of the DAG, in its order.
+    public var problems: String[>..] = []
+
+    /// An empty case.
+    public init() { }
+
+    /// The settings each variant file changes from the defaults, by the
+    /// name the file takes after its mesh's.
+    public static let variants = ["small", "fallback-800", "fallback-1", "lock-clusters", "unlock-groups"]
+
+    /// The case in `path`.
+    public static fn read(_ path: String) throws -> OracleDag {
+        return try OracleDag.parse(try File.read(path))
+    }
+
+    /// The case `text` holds.
+    public static fn parse(_ text: String) throws(OracleDataError) -> OracleDag {
+        var dag = OracleDag()
+        var meshlets: Meshlet[>..] = []
+        var groups: MeshletGroup[>..] = []
+        var vertices: Int[>..] = []
+        var triangles: U8[>..] = []
+        var roots: Int[>..] = []
+        var levelCount = 0
+        var fallback: Int[>..] = []
+        var line = 0
+        for record in text.lines() {
+            line += 1
+            if record.isEmpty || record.hasPrefix("#") {
+                continue
+            }
+
+            let fields = record.split(separator: ' ')
+            let keyword = fields[0]
+            let tail = fields[1..<fields.count]
+            if keyword == "problem" {
+                dag.problems.append(String(record.dropFirst(8)))
+            } else if keyword == "settings" {
+                try OracleDag.expect(tail.count == 8, line, "a settings record has eight values")
+                dag.settings = MeshletBuildSettings(
+                    maxTriangles: try OracleDag.int(tail[0], line),
+                    maxVertices: try OracleDag.int(tail[1], line),
+                    groupSize: try OracleDag.int(tail[2], line),
+                    simplifyRatio: try OracleDag.float(tail[3], line),
+                    fallbackTriangles: try OracleDag.int(tail[4], line),
+                    maxLevels: try OracleDag.int(tail[5], line),
+                )
+                dag.settings.lockClusterBoundaries = tail[6] == "1"
+                dag.settings.unlockGroupBoundaries = tail[7] == "1"
+            } else if keyword == "position" {
+                try OracleDag.expect(tail.count == 3, line, "a position has three values")
+                dag.mesh.positions.append(Vector3(try OracleDag.float(tail[0], line), try OracleDag.float(tail[1], line), try OracleDag.float(tail[2], line)))
+            } else if keyword == "texcoord" {
+                try OracleDag.expect(tail.count == 2, line, "a texcoord has two values")
+                dag.mesh.texCoords.append(Vector2(try OracleDag.float(tail[0], line), try OracleDag.float(tail[1], line)))
+            } else if keyword == "indices" {
+                dag.mesh.indices = try OracleDag.ints(tail, line)
+            } else if keyword == "bones" {
+                dag.mesh.boneIndices = try OracleDag.ints(tail, line)
+            } else if keyword == "weights" {
+                for field in tail {
+                    dag.mesh.boneWeights.append(try OracleDag.float(field, line))
+                }
+            } else if keyword == "meshlet" {
+                try OracleDag.expect(tail.count == 22, line, "a meshlet has 22 values")
+                meshlets.append(try OracleDag.meshlet(tail, line))
+            } else if keyword == "group" {
+                try OracleDag.expect(tail.count >= 3, line, "a group has a level, an error and a '|'")
+                var children: Int[>..] = []
+                var parents: Int[>..] = []
+                var past = false
+                for field in tail[2..<tail.count] {
+                    if field == "|" {
+                        past = true
+                    } else if past {
+                        parents.append(try OracleDag.int(field, line))
+                    } else {
+                        children.append(try OracleDag.int(field, line))
+                    }
+                }
+
+                try OracleDag.expect(past, line, "a group has a '|'")
+                groups.append(MeshletGroup(children: children, parents: parents, error: try OracleDag.float(tail[1], line), level: try OracleDag.int(tail[0], line)))
+            } else if keyword == "vertices" {
+                vertices = try OracleDag.ints(tail, line)
+            } else if keyword == "triangles" {
+                var corners: U8[>..] = []
+                for field in tail {
+                    let corner = try OracleDag.int(field, line)
+                    try OracleDag.expect(corner >= 0 && corner < 256, line, "a corner is a byte")
+                    corners.append(U8.truncating(corner))
+                }
+
+                triangles = corners
+            } else if keyword == "roots" {
+                roots = try OracleDag.ints(tail, line)
+            } else if keyword == "levels" {
+                try OracleDag.expect(tail.count == 1, line, "levels has one value")
+                levelCount = try OracleDag.int(tail[0], line)
+            } else if keyword == "fallback" {
+                fallback = try OracleDag.ints(tail, line)
+            } else {
+                throw OracleDataError.Malformed(line: line, reason: "an unknown record \(keyword)")
+            }
+        }
+
+        dag.built = MeshletMesh(meshlets: meshlets, groups: groups, vertices: vertices, triangles: triangles, roots: roots, levelCount: levelCount, fallback: fallback)
+        return dag
+    }
+
+    /// The input a case of mesh `name` is of, built here as Vixen's
+    /// `Shapes.cs` and `MeshletBuilderTests.cs` build it: `sphere-N`,
+    /// `grid-N`, `grid-16-skinned` (a bone a row, `Int(z × 16)`, of weight
+    /// one) and `strip`. None for a name it does not know.
+    public static fn fixture(_ name: String) -> MeshletBuildInput? {
+        if name == "strip" {
+            let strip = ClusterShapes.seamedStrip()
+            return MeshletBuildInput(positions: strip.positions, indices: strip.indices, texCoords: strip.texCoords)
+        }
+
+        if name == "grid-16-skinned" {
+            let grid = ClusterShapes.grid(cells: 16)
+            var bones = Int[>..](repeating: 0, count: grid.positions.count * 4)
+            var weights = F32[>..](repeating: 0, count: grid.positions.count * 4)
+            for vertex in 0..<grid.positions.count {
+                bones[vertex * 4] = Int(grid.positions[vertex].z * 16)
+                weights[vertex * 4] = 1
+            }
+
+            return MeshletBuildInput(positions: grid.positions, indices: grid.indices, boneIndices: bones, boneWeights: weights)
+        }
+
+        if name.hasPrefix("sphere-") {
+            if let subdivisions = try? Int.parse(String(name.dropFirst(7))) {
+                let sphere = ClusterShapes.sphere(subdivisions: subdivisions)
+                return MeshletBuildInput(positions: sphere.positions, indices: sphere.indices)
+            }
+        }
+
+        if name.hasPrefix("grid-") {
+            if let cells = try? Int.parse(String(name.dropFirst(5))) {
+                let grid = ClusterShapes.grid(cells: cells)
+                return MeshletBuildInput(positions: grid.positions, indices: grid.indices)
+            }
+        }
+
+        return none
+    }
+
+    /// Whether two of the validator's sentences say the same: the same
+    /// words, a word that reads as a number (a trailing `.` or `,` aside)
+    /// compared as one, so that `0.5` and `0.50` agree. C# and Sable spell
+    /// a float each their own way.
+    public static fn sameProblem(_ left: String, _ right: String) -> Bool {
+        let a = left.split(separator: ' ')
+        let b = right.split(separator: ' ')
+        if a.count != b.count {
+            return false
+        }
+
+        for at in 0..<a.count {
+            if a[at] == b[at] {
+                continue
+            }
+
+            let x = try? F32.parse(OracleDag.unpunctuated(a[at]))
+            let y = try? F32.parse(OracleDag.unpunctuated(b[at]))
+            if let x = x {
+                if let y = y {
+                    if x == y && a[at].hasSuffix(".") == b[at].hasSuffix(".") && a[at].hasSuffix(",") == b[at].hasSuffix(",") {
+                        continue
+                    }
+                }
+            }
+
+            return false
+        }
+
+        return true
+    }
+
+    private static fn unpunctuated(_ word: String) -> String {
+        if word.hasSuffix(".") || word.hasSuffix(",") {
+            return String(word.dropLast(1))
+        }
+
+        return word
+    }
+
+    // VO VC TO TC MINX MINY MINZ MAXX MAXY MAXZ AX AY AZ COS ERROR
+    // PARENTERROR LEVEL GROUP SOURCE MATERIAL FIRSTBONE BONECOUNT
+    private static fn meshlet(_ f: String[:], _ line: Int) throws(OracleDataError) -> Meshlet {
+        return Meshlet(
+            vertexOffset: try OracleDag.int(f[0], line),
+            vertexCount: try OracleDag.int(f[1], line),
+            triangleOffset: try OracleDag.int(f[2], line),
+            triangleCount: try OracleDag.int(f[3], line),
+            bounds: BoundingBox(
+                Vector3(try OracleDag.float(f[4], line), try OracleDag.float(f[5], line), try OracleDag.float(f[6], line)),
+                Vector3(try OracleDag.float(f[7], line), try OracleDag.float(f[8], line), try OracleDag.float(f[9], line)),
+            ),
+            coneAxis: Vector3(try OracleDag.float(f[10], line), try OracleDag.float(f[11], line), try OracleDag.float(f[12], line)),
+            coneCosine: try OracleDag.float(f[13], line),
+            error: try OracleDag.float(f[14], line),
+            parentError: try OracleDag.float(f[15], line),
+            level: try OracleDag.int(f[16], line),
+            group: try OracleDag.int(f[17], line),
+            source: try OracleDag.int(f[18], line),
+            materialIndex: try OracleDag.int(f[19], line),
+            firstBone: try OracleDag.int(f[20], line),
+            boneCount: try OracleDag.int(f[21], line),
+        )
+    }
+
+    private static fn expect(_ condition: Bool, _ line: Int, _ reason: String) throws(OracleDataError) {
+        if !condition {
+            throw OracleDataError.Malformed(line: line, reason: reason)
+        }
+    }
+
+    private static fn int(_ field: String, _ line: Int) throws(OracleDataError) -> Int {
+        if let value = try? Int.parse(field) {
+            return value
+        }
+
+        throw OracleDataError.Malformed(line: line, reason: "\(field) is not an integer")
+    }
+
+    // C#'s "R", whose infinities are spelled out.
+    private static fn float(_ field: String, _ line: Int) throws(OracleDataError) -> F32 {
+        if field == "Infinity" {
+            return F32.infinity
+        }
+
+        if field == "-Infinity" {
+            return -F32.infinity
+        }
+
+        if let value = try? F32.parse(field) {
+            return value
+        }
+
+        throw OracleDataError.Malformed(line: line, reason: "\(field) is not a float")
+    }
+
+    private static fn ints(_ fields: String[:], _ line: Int) throws(OracleDataError) -> Int[>..] {
+        var values: Int[>..] = []
+        values.reserveCapacity(fields.count)
+        for field in fields {
+            values.append(try OracleDag.int(field, line))
+        }
+
+        return values
+    }
+}
