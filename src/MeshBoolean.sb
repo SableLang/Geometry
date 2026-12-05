@@ -1,0 +1,845 @@
+module Geometry
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Union, difference and intersection of two closed meshes, the cut of one
+/// by a plane, and the trim of one by another.
+///
+/// A BSP over the faces (`BspTree`): each solid is built into a tree of its
+/// own planes, each is clipped against the other's, and what survives is
+/// put together by the operation. What makes it hold on blockout geometry —
+/// walls flush with floors, shared edges, identical operands — is how a
+/// point is put on a side:
+///
+/// - **A plane is the three points that defined it** (`PlaneTable`): three
+///   corners of an operand's face, never a normal and an offset, so an
+///   original vertex against an original plane is one exact `orient3D`.
+/// - **A vertex a split made records the planes it lies on**
+///   (`BooleanVertex`), so asked about one of them it answers "on it" from
+///   the record, for ever, rather than from a subtraction.
+///
+/// What that does not make exact is a split vertex against a plane it was
+/// not made on: its position is arithmetic, and so is that answer.
+///
+/// The result is welded on a grid of 1e-5 (absolute: a boolean of meshes at
+/// a scale of 1e-3 welds badly), its faces of no area removed and its
+/// T-junctions stitched, so it is an editable mesh with no crack; a spike
+/// the stitch leaves in a face (`a, b, a`) is taken out, where Vixen kept
+/// it as a non-manifold edge (`MeshBooleanTests`'
+/// `twoTwoHundredFiftySixSidedCylindersAreVixens`). A face with a corner
+/// that is not finite, or none of whose corners span an area, is dropped as
+/// the operands are read; Vixen let a NaN through to an unspecified weld.
+/// Coordinates of 1e18 hold (`hugeOperandsAreCombinedWithoutOverflow`): a
+/// position past the weld grid's range (some 9e13 out) is welded only to
+/// itself.
+///
+/// Ported from Vixen's `MeshBoolean` (`MeshBoolean.cs:68`).
+///
+/// ```sable
+/// let floor = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(6, 1, 6)))
+/// let wall = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(6, 3, 0.5)))
+/// let room = MeshBoolean.apply(floor, wall, BooleanOperation.Union, transform: Matrix4x4(translation: Vector3(0, 1, 0)))!
+/// assert(room.validate().isSolid)
+///
+/// let half = MeshBoolean.planeCut(floor, plane: Plane(Vector3.unitX, 0))!
+/// assert(half.bounds.maximum.x == 0 && half.validate().isSolid)
+/// ```
+public enum MeshBoolean {
+    /// The face group a plane cut's cap goes in: the same every time, so a
+    /// material given to a cut face survives the next cut. It can collide
+    /// with a mesh that already uses group 1000, as in Vixen.
+    public static let capGroup: Int = 1000
+
+    // What `split` did with a face: in the plane facing its way, in it
+    // facing the other way, wholly in front, wholly behind, or across it.
+    package static let coplanarFront: Int = 0
+    package static let coplanarBack: Int = 1
+    package static let inFront: Int = 2
+    package static let behind: Int = 3
+    package static let spanning: Int = 4
+
+    // The weld tolerance of `stitch`: Vixen's `DefaultStitchTolerance`.
+    private static let stitchTolerance: F32 = 1e-5
+
+    /// Combines two solids. `transform` places `right` in `left`'s space.
+    ///
+    /// Gives `none` when nothing is left — a solid subtracted from itself, or
+    /// two that do not meet intersected — which is an answer, not a failure.
+    /// An empty `left` gives a copy of `right` (moved) for a union and `none`
+    /// otherwise; an empty `right` gives `none` for an intersection and a
+    /// copy of `left` otherwise.
+    ///
+    /// Faces keep their groups and smoothing groups. `right`'s groups are
+    /// moved past `left`'s highest so the faces a cut exposes can be told
+    /// apart, and the result's groups are `Assigned` when either operand's
+    /// are.
+    ///
+    /// ```sable
+    /// let slab = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(6, 1, 6)))
+    /// let column = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(2, 5, 2)))
+    /// let holed = MeshBoolean.apply(slab, column, BooleanOperation.Difference, transform: Matrix4x4(translation: Vector3(0, -2, 0)))!
+    /// assert(holed.validate().isSolid && holed.faces.count > 6)
+    /// ```
+    public static fn apply(_ left: EditMesh, _ right: EditMesh, _ operation: BooleanOperation, transform: Matrix4x4? = none) -> EditMesh? {
+        if left.isEmpty {
+            return operation == BooleanOperation.Union ? MeshBoolean.copy(right, transform, MeshBoolean.shift(left)) : none
+        }
+
+        if right.isEmpty {
+            return operation == BooleanOperation.Intersection ? none : EditMesh(copying: left)
+        }
+
+        let table = PlaneTable()
+        let first = MeshBoolean.read(left, table)
+        let second = MeshBoolean.read(right, table, transform: transform, shift: MeshBoolean.shift(left))
+        let one = BspTree()
+        let two = BspTree()
+        one.build(table, first)
+        two.build(table, second)
+
+        // Each step says which parts of one solid survive inside or outside
+        // the other; the inversions turn outside into inside. Kept exactly in
+        // Vixen's order (`MeshBoolean.cs:121`).
+        match operation {
+            case .Difference => {
+                one.invert(table)
+                one.clipTo(table, two)
+                two.clipTo(table, one)
+                two.invert(table)
+                two.clipTo(table, one)
+                two.invert(table)
+                one.build(table, two.all())
+                one.invert(table)
+            }
+            case .Intersection => {
+                one.invert(table)
+                two.clipTo(table, one)
+                two.invert(table)
+                one.clipTo(table, two)
+                two.clipTo(table, one)
+                one.build(table, two.all())
+                one.invert(table)
+            }
+            case .Union => {
+                one.clipTo(table, two)
+                two.clipTo(table, one)
+                two.invert(table)
+                two.clipTo(table, one)
+                two.invert(table)
+                one.build(table, two.all())
+            }
+        }
+
+        let assigned = left.groupSource == MeshGroupSource.Assigned || right.groupSource == MeshGroupSource.Assigned
+        return MeshBoolean.assemble(one.all(), assigned ? MeshGroupSource.Assigned : MeshGroupSource.Coplanarity)
+    }
+
+    /// Cuts a solid by a plane (`n·p + d = 0`, in the mesh's space) and
+    /// keeps the half behind it, or in front of it with `keepFront`, closing
+    /// the opening with a face per loop of its rim in `capGroup`, smoothing
+    /// 0, unless `cap` is false. A face lying in the plane is kept by the
+    /// half it bounds: facing the plane's way, by the half behind.
+    ///
+    /// Gives `none` for an empty mesh, a zero or non-finite normal or a
+    /// non-finite `d`, when nothing survives, and when all that survives lies
+    /// in the cutting plane. The normal is made unit length; the plane's
+    /// point is `n̂ · −d`, which is on the caller's plane only when the
+    /// normal was already unit length: a `Plane(normal * 2, d)` cuts where
+    /// `Plane(normal, d)` does.
+    ///
+    /// The rim is the opening itself: the edges in the plane of the faces
+    /// kept that no other kept face closes. Three differences from Vixen,
+    /// each a hole it left (#20): Vixen built the rim from the faces the
+    /// plane split, from edges between vertices a split made, so a plane
+    /// through a vertex of the mesh (a cylinder cut through two of its
+    /// sides, a sphere through a ring) left the cap short; it kept a face
+    /// lying in the plane in both halves, a sheet hanging off the half it
+    /// does not bound (a staircase cut at a tread); and a cut face that is
+    /// not convex can fold back over its own edge in the plane, which is
+    /// taken out (`unfold`). Where Vixen's cut was closed, this one is the
+    /// same mesh.
+    ///
+    /// **An annulus is capped wrongly** — a pipe or torus cut across its
+    /// axis — as in Vixen: each rim loop becomes a face of its own, so the
+    /// inner loop is a disc wound the other way over the hole rather than the
+    /// hole of one face. The topology closes and the signed volume is right;
+    /// the faces overlap (`MeshBooleanTests.anAnnulusIsCappedWithTwoDiscs`).
+    ///
+    /// ```sable
+    /// let box = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(4, 4, 4)))
+    /// let lower = MeshBoolean.planeCut(box, plane: Plane(Vector3.unitY, -2))!
+    /// let upper = MeshBoolean.planeCut(box, plane: Plane(Vector3.unitY, -2), keepFront: true)!
+    /// assert(lower.bounds.maximum.y == 2 && upper.bounds.minimum.y == 2)
+    /// assert(lower.faces.count(where: { $0.group == MeshBoolean.capGroup }) == 1)
+    /// ```
+    public static fn planeCut(_ mesh: EditMesh, plane: Plane, keepFront: Bool = false, cap: Bool = true) -> EditMesh? {
+        if mesh.isEmpty || plane.normal.isZero || !plane.normal.isFinite || !plane.d.isFinite {
+            return none
+        }
+
+        let table = PlaneTable()
+        let faces = MeshBoolean.read(mesh, table)
+        let normal = PlaneTable.direction(plane.normal)
+        if normal.isZero {
+            return none
+        }
+
+        // Three points spanning the plane, across and then along: the other
+        // order would face it the other way and swap which half `keepFront`
+        // means.
+        let origin = normal * -plane.d
+        let across = MeshBoolean.perpendicular(normal)
+        let along = normal.cross(across)
+        let cutter = table.add(origin, origin + across, origin + along)
+        var kept: BooleanFace[>..] = []
+        for face in faces {
+            let split = MeshBoolean.split(table, cutter, face)
+
+            // A face in the plane is the surface of whichever half is on its
+            // inside: one facing the plane's way is the top of the half
+            // behind it, one facing the other way the bottom of the half in
+            // front. Vixen kept both in both halves, a sheet hanging off the
+            // half it does not bound (#20).
+            if split.side == MeshBoolean.coplanarFront || split.side == MeshBoolean.coplanarBack {
+                if (split.side == MeshBoolean.coplanarBack) == keepFront {
+                    kept.append(face)
+                }
+
+                continue
+            }
+
+            if let part = keepFront ? split.front : split.back {
+                kept.append(part)
+            }
+        }
+
+        if kept.isEmpty {
+            return none
+        }
+
+        // Only faces in the cutting plane kept is a sheet, not a solid: none.
+        let geometry = table.geometry(of: cutter)
+        var solid = false
+        for face in kept {
+            if table.geometry(of: face.plane) != geometry {
+                solid = true
+                break
+            }
+        }
+
+        if !solid {
+            return none
+        }
+
+        if cap {
+            MeshBoolean.capRim(keepFront ? table.opposite(cutter) : cutter, MeshBoolean.rim(table, cutter, kept), into: &kept)
+        }
+
+        return MeshBoolean.assemble(kept, mesh.groupSource)
+    }
+
+    /// Cuts a solid by another one's surface and keeps the part outside it,
+    /// leaving the opening bare: a subtract would line it with the cutter's
+    /// inside. `transform` places `cutter` in `mesh`'s space.
+    ///
+    /// Gives `none` for an empty `mesh` or when nothing survives, and a copy
+    /// of `mesh` for an empty `cutter`.
+    ///
+    /// ```sable
+    /// let wall = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(6, 4, 0.5)))
+    /// let cutter = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(2, 2, 4)))
+    /// let trimmed = MeshBoolean.trim(wall, cutter: cutter)!
+    /// assert(!trimmed.validate().isClosed)
+    /// ```
+    public static fn trim(_ mesh: EditMesh, cutter: EditMesh, transform: Matrix4x4? = none) -> EditMesh? {
+        if mesh.isEmpty {
+            return none
+        }
+
+        if cutter.isEmpty {
+            return EditMesh(copying: mesh)
+        }
+
+        let table = PlaneTable()
+        let kept = BspTree()
+        let against = BspTree()
+        kept.build(table, MeshBoolean.read(mesh, table))
+        against.build(table, MeshBoolean.read(cutter, table, transform: transform, shift: MeshBoolean.shift(mesh)))
+
+        // A subtract with its last steps left off.
+        kept.invert(table)
+        kept.clipTo(table, against)
+        kept.invert(table)
+        let faces = kept.all()
+        return faces.isEmpty ? none : MeshBoolean.assemble(faces, mesh.groupSource)
+    }
+
+    /// The faces of a mesh with their planes, moved by `transform` and their
+    /// groups by `shift`. A face of fewer than three corners, with a corner
+    /// that is not finite, or with no three corners that span an area is
+    /// dropped. The plane is through the first corner and the two that span
+    /// the most area with it.
+    package static fn read(_ mesh: EditMesh, _ table: PlaneTable, transform: Matrix4x4? = none, shift: Int = 0) -> BooleanFace[>..] {
+        var faces: BooleanFace[>..] = []
+        let positions = mesh.positions
+        for face in 0..<mesh.faceCount {
+            let entry = mesh.faces[face]
+            if entry.count < 3 {
+                continue
+            }
+
+            var corners: BooleanVertex[>..] = []
+            var finite = true
+            for index in mesh.corners(of: face) {
+                var position = positions[index]
+                if let matrix = transform {
+                    position = matrix.transformPosition(position)
+                }
+
+                finite = finite && position.isFinite
+                corners.append(BooleanVertex(position: position, planes: []))
+            }
+
+            if !finite {
+                continue
+            }
+
+            guard let (b, c) = MeshBoolean.spanning(corners) else {
+                continue
+            }
+
+            let plane = table.add(corners[0].position, corners[b].position, corners[c].position)
+            let geometry = table.geometry(of: plane)
+            for corner in 0..<corners.count {
+                corners[corner].planes = [geometry]
+            }
+
+            faces.append(BooleanFace(corners: corners, plane: plane, group: entry.group + shift, smoothing: entry.smoothing))
+        }
+
+        return faces
+    }
+
+    /// Splits a face by a plane. `side` says where it went — `coplanarFront`
+    /// or `coplanarBack` (in the plane, facing its way or the other; the
+    /// parts are then `none`), `inFront` or `behind` (the face whole, as that
+    /// part), or `spanning` (cut across, csg.js's way: each part with three
+    /// corners or more, the made vertices from `PlaneTable.between`).
+    package static fn split(_ table: PlaneTable, _ plane: Int, _ face: BooleanFace) -> (side: Int, front: BooleanFace?, back: BooleanFace?) {
+        // On, front and back are 0, 1 and 2, so their OR says which occur.
+        var sides: Int[>..] = []
+        var all = 0
+        for corner in face.corners {
+            let side = table.side(plane, corner)
+            let code = side > 0 ? 1 : side < 0 ? 2 : 0
+            sides.append(code)
+            all = all | code
+        }
+
+        if all == 0 {
+            // A coplanar face goes with the side its own normal agrees with:
+            // decided by direction, where a distance is zero for both.
+            return (side: table.agree(plane, face.plane) ? MeshBoolean.coplanarFront : MeshBoolean.coplanarBack, front: none, back: none)
+        }
+
+        if all == 1 {
+            return (side: MeshBoolean.inFront, front: face, back: none)
+        }
+
+        if all == 2 {
+            return (side: MeshBoolean.behind, front: none, back: face)
+        }
+
+        var ahead: BooleanVertex[>..] = []
+        var behind: BooleanVertex[>..] = []
+        let count = face.corners.count
+        for corner in 0..<count {
+            let next = (corner + 1) % count
+            let here = face.corners[corner]
+            if sides[corner] != 2 {
+                ahead.append(here)
+            }
+
+            if sides[corner] != 1 {
+                behind.append(here)
+            }
+
+            if (sides[corner] | sides[next]) == 3 {
+                let made = table.between(plane, here, face.corners[next])
+                ahead.append(made)
+                behind.append(made)
+            }
+        }
+
+        var front: BooleanFace? = none
+        var back: BooleanFace? = none
+        if ahead.count >= 3 {
+            var part = face
+            part.corners = ahead
+            front = part
+        }
+
+        if behind.count >= 3 {
+            var part = face
+            part.corners = behind
+            back = part
+        }
+
+        return (side: MeshBoolean.spanning, front: front, back: back)
+    }
+
+    // How far a second operand's groups move: past the first's highest,
+    // counting from zero, so at least one.
+    private static fn shift(_ mesh: EditMesh) -> Int {
+        var highest = 0
+        for face in mesh.faces {
+            highest = highest.max(face.group)
+        }
+
+        return highest + 1
+    }
+
+    // A copy of a mesh, moved, its groups shifted, its group source kept
+    // (Vixen's `Copy` over `MeshOperations.Append`).
+    private static fn copy(_ mesh: EditMesh, _ transform: Matrix4x4?, _ shift: Int) -> EditMesh {
+        let made = EditMesh()
+        let matrix = transform ?? Matrix4x4.identity
+        for position in mesh.positions {
+            _ = made.addPosition(matrix.transformPosition(position))
+        }
+
+        for face in 0..<mesh.faceCount {
+            let entry = mesh.faces[face]
+            _ = try? made.addFace(mesh.corners(of: face), group: entry.group + shift, smoothing: entry.smoothing)
+        }
+
+        made.groupSource = mesh.groupSource
+        return made
+    }
+
+    // The two corners that, with the first, span the most area, or none
+    // when every corner is in a line with the first.
+    private static fn spanning(_ corners: BooleanVertex[:]) -> (Int, Int)? {
+        var best: F32 = 0
+        var b = -1
+        var c = -1
+        let origin = corners[0].position
+        for second in 1..<corners.count {
+            for third in second + 1..<corners.count {
+                let area = (corners[second].position - origin).cross(corners[third].position - origin).lengthSquared
+                if area > best {
+                    best = area
+                    b = second
+                    c = third
+                }
+            }
+        }
+
+        return best > 0 && b >= 0 && c >= 0 ? (b, c) : none
+    }
+
+    // A unit vector at a right angle to a unit normal.
+    private static fn perpendicular(_ normal: Vector3) -> Vector3 {
+        let axis = normal.x.abs() < 0.9 ? Vector3.unitX : Vector3.unitY
+        return normal.cross(axis).normalized()
+    }
+
+    // The opening a cut leaves, as the edges a cap has to run along: the
+    // edges of the kept faces that lie in the plane (both ends on it, by
+    // their record or exactly), each split at every such end that lies on
+    // it, less every two that run opposite ways between the same welded
+    // ends (the faces either side are both kept), each turned round to run
+    // against the face it closes. In the kept faces' order.
+    //
+    // Vixen took instead the front part of each face the plane cut, its
+    // edges between vertices a split made: a plane through a vertex of the
+    // mesh's own, or a face lying in the plane, left the cap a gap (#20).
+    // And a split of a face that is not convex can fold an edge back over
+    // one of the face's own in the plane, which the splitting here unfolds.
+    package static fn rim(_ table: PlaneTable, _ plane: Int, _ kept: BooleanFace[:]) -> (BooleanVertex, BooleanVertex)[>..] {
+        var edges: (BooleanVertex, BooleanVertex)[>..] = []
+        var ends: BooleanVertex[>..] = []
+        var seen = Set<Quantised>()
+        for face in kept {
+            var on: Bool[>..] = []
+            for corner in face.corners {
+                on.append(table.side(plane, corner) == 0)
+            }
+
+            for corner in 0..<face.corners.count {
+                let next = (corner + 1) % face.corners.count
+                if on[corner] && on[next] {
+                    edges.append((face.corners[corner], face.corners[next]))
+                    for end in [face.corners[corner], face.corners[next]] {
+                        if seen.insert(Quantised(end.position)) {
+                            ends.append(end)
+                        }
+                    }
+                }
+            }
+        }
+
+        // Each edge in pieces at the ends that lie on it, in order along it.
+        var pieces: (BooleanVertex, BooleanVertex)[>..] = []
+        var found: (at: F32, end: BooleanVertex)[>..] = []
+        let tolerance = MeshBoolean.stitchTolerance
+        for (from, to) in edges {
+            let start = from.position
+            let along = to.position - start
+            let length = along.lengthSquared
+            found.clear()
+            if length > 0 {
+                let low = Quantised(start)
+                let high = Quantised(to.position)
+                for end in ends {
+                    let key = Quantised(end.position)
+                    if key == low || key == high {
+                        continue
+                    }
+
+                    let at = (end.position - start).dot(along) / length
+                    if at > 0 && at < 1 && (end.position - (start + along * at)).lengthSquared <= tolerance * tolerance {
+                        found.append((at: at, end: end))
+                    }
+                }
+
+                found.sort(by: { $0.at < $1.at })
+            }
+
+            var last = from
+            for (_, end) in found {
+                pieces.append((last, end))
+                last = end
+            }
+
+            pieces.append((last, to))
+        }
+
+        var gone = Bool[>..](repeating: false, count: pieces.count)
+        var waiting: [RimKey: Int[>..<]] = [:]
+        for piece in 0..<pieces.count {
+            let key = RimKey(pieces[piece].0.position, pieces[piece].1.position)
+            let reverse = RimKey(pieces[piece].1.position, pieces[piece].0.position)
+            if var partners = waiting[reverse] {
+                if !partners.isEmpty {
+                    gone[piece] = true
+                    gone[partners.remove(at: 0)] = true
+                    waiting[reverse] = partners
+                    continue
+                }
+            }
+
+            waiting[key, default: []].append(piece)
+        }
+
+        var opening: (BooleanVertex, BooleanVertex)[>..] = []
+        for piece in 0..<pieces.count {
+            if !gone[piece] && Quantised(pieces[piece].0.position) != Quantised(pieces[piece].1.position) {
+                opening.append((pieces[piece].1, pieces[piece].0))
+            }
+        }
+
+        return opening
+    }
+
+    // Closes an opening by walking the rim's edges into loops, each joined
+    // to the next by its end's welded position, and making each loop of
+    // three corners or more a face: walked rather than fanned, so an L-shaped
+    // opening is an L-shaped face.
+    private static fn capRim(_ plane: Int, _ rim: (BooleanVertex, BooleanVertex)[:], into faces: inout BooleanFace[>..]) {
+        if rim.count < 3 {
+            return
+        }
+
+        var starts: [Quantised: Int[>..]] = [:]
+        for edge in 0..<rim.count {
+            starts[Quantised(rim[edge].0.position), default: []].append(edge)
+        }
+
+        var used = Bool[>..](repeating: false, count: rim.count)
+        for edge in 0..<rim.count {
+            if used[edge] {
+                continue
+            }
+
+            var loop: BooleanVertex[>..] = []
+            var at = edge
+            var guard_ = 0
+            while !used[at] && guard_ <= rim.count {
+                guard_ += 1
+                used[at] = true
+                loop.append(rim[at].0)
+                guard let candidates = starts[Quantised(rim[at].1.position)] else {
+                    break
+                }
+
+                var moved = false
+                for candidate in candidates {
+                    if !used[candidate] {
+                        at = candidate
+                        moved = true
+                        break
+                    }
+                }
+
+                if !moved {
+                    break
+                }
+            }
+
+            if loop.count >= 3 {
+                faces.append(BooleanFace(corners: loop, plane: plane, group: MeshBoolean.capGroup, smoothing: 0))
+            }
+        }
+    }
+
+    // The surviving faces as a mesh: welded on the 1e-5 grid, consecutive
+    // repeats dropped, faces of no area removed and T-junctions stitched.
+    // None when nothing is left.
+    private static fn assemble(_ faces: BooleanFace[:], _ source: MeshGroupSource) -> EditMesh? {
+        if faces.isEmpty {
+            return none
+        }
+
+        let mesh = EditMesh()
+        mesh.groupSource = source
+        var positions: [Quantised: Int] = [:]
+        var loop: Int[>..<] = []
+        for face in faces {
+            loop.clear()
+            for corner in face.corners {
+                let key = Quantised(corner.position)
+                var index = 0
+                if let known = positions[key] {
+                    index = known
+                } else {
+                    index = mesh.addPosition(corner.position)
+                    positions[key] = index
+                }
+
+                // A split that lands on a corner makes it twice in a row: a
+                // zero-length edge, dropped as it arrives.
+                if loop.isEmpty || loop[loop.count - 1] != index {
+                    loop.append(index)
+                }
+            }
+
+            if loop.count >= 3 && loop[0] == loop[loop.count - 1] {
+                _ = loop.removeLast()
+            }
+
+            if loop.count >= 3 {
+                _ = try? mesh.addFace(loop, group: face.group, smoothing: face.smoothing)
+            }
+        }
+
+        if mesh.isEmpty {
+            return none
+        }
+
+        // A face of no area is what is left of a cut that grazed a corner:
+        // it has no normal, so it faces no way.
+        var degenerate = false
+        for face in 0..<mesh.faceCount {
+            if mesh.area(face) <= 0 {
+                degenerate = true
+                break
+            }
+        }
+
+        if degenerate {
+            var table: (loop: Int[>..], group: Int, smoothing: Int)[>..] = []
+            for face in 0..<mesh.faceCount {
+                if mesh.area(face) > 0 {
+                    let entry = mesh.faces[face]
+                    table.append((loop: mesh.corners(of: face).toArray(), group: entry.group, smoothing: entry.smoothing))
+                }
+            }
+
+            MeshBoolean.replace(mesh, table)
+        }
+
+        MeshBoolean.stitch(mesh)
+        MeshBoolean.unfold(mesh)
+        return mesh.isEmpty ? none : mesh
+    }
+
+    // Takes out of every face each spike — a corner the loop runs out to and
+    // straight back from, `a, b, a` — and drops a face left with fewer than
+    // three distinct corners. A split of a face that is not convex can run
+    // its new edge back over an edge of its own in the plane (a stair's
+    // cheek cut at a tread), which the stitch turns into a spike; a convex
+    // face never makes one, so this changes nothing Vixen did right (#20).
+    private static fn unfold(_ mesh: EditMesh) {
+        var changed = false
+        var table: (loop: Int[>..], group: Int, smoothing: Int)[>..] = []
+        for face in 0..<mesh.faceCount {
+            let entry = mesh.faces[face]
+            var loop = mesh.corners(of: face).toArray()
+            var at = 0
+            while loop.count >= 3 && at < loop.count {
+                let previous = loop[(at + loop.count - 1) % loop.count]
+                let next = loop[(at + 1) % loop.count]
+                if previous == next {
+                    // Out to loop[at] and back: both go, and the corner
+                    // before is looked at again.
+                    let second = (at + 1) % loop.count
+                    if second > at {
+                        _ = loop.remove(at: second)
+                        _ = loop.remove(at: at)
+                    } else {
+                        _ = loop.remove(at: at)
+                        _ = loop.remove(at: second)
+                    }
+
+                    changed = true
+                    at = at > 0 ? at - 1 : 0
+                    continue
+                }
+
+                at += 1
+            }
+
+            table.append((loop: loop, group: entry.group, smoothing: entry.smoothing))
+        }
+
+        if changed {
+            MeshBoolean.replace(mesh, table)
+        }
+    }
+
+    // Inserts every position that lies on an edge, within `stitchTolerance`
+    // of it and strictly between its ends, into the face that owns the edge,
+    // in order along it: the T-junctions a cut makes beside every face it
+    // splits. Vixen's `MeshOperations.Stitch` (`MeshOperations.cs:1119`),
+    // here until #18 brings `stitch`.
+    private static fn stitch(_ mesh: EditMesh) {
+        let positions = mesh.positions
+        let tolerance = MeshBoolean.stitchTolerance
+        var inserted = 0
+        var table: (loop: Int[>..], group: Int, smoothing: Int)[>..] = []
+        var found: (at: F32, position: Int)[>..] = []
+        for face in 0..<mesh.faceCount {
+            let entry = mesh.faces[face]
+            let corners = mesh.corners(of: face)
+            var loop: Int[>..] = []
+            for corner in 0..<entry.count {
+                let from = corners[corner]
+                let to = corners[(corner + 1) % entry.count]
+                loop.append(from)
+                found.clear()
+                let start = positions[from]
+                let end = positions[to]
+                let along = end - start
+                let length = along.lengthSquared
+                if length <= 0 {
+                    continue
+                }
+
+                let low = start.min(end) - Vector3(repeating: tolerance)
+                let high = start.max(end) + Vector3(repeating: tolerance)
+                for position in 0..<positions.count {
+                    if position == from || position == to {
+                        continue
+                    }
+
+                    let point = positions[position]
+                    if point.x < low.x || point.y < low.y || point.z < low.z || point.x > high.x || point.y > high.y || point.z > high.z {
+                        continue
+                    }
+
+                    let at = (point - start).dot(along) / length
+                    if at <= 0 || at >= 1 {
+                        continue
+                    }
+
+                    if (point - (start + along * at)).lengthSquared <= tolerance * tolerance {
+                        found.append((at: at, position: position))
+                    }
+                }
+
+                if found.isEmpty {
+                    continue
+                }
+
+                found.sort(by: { $0.at < $1.at })
+                for (_, position) in found {
+                    if loop[loop.count - 1] == position {
+                        continue
+                    }
+
+                    loop.append(position)
+                    inserted += 1
+                }
+            }
+
+            table.append((loop: loop, group: entry.group, smoothing: entry.smoothing))
+        }
+
+        if inserted > 0 {
+            MeshBoolean.replace(mesh, table)
+        }
+    }
+
+    // Replaces the faces wholesale, keeping the positions, and drops a face
+    // of fewer than three distinct positions (Vixen's
+    // `MeshOperations.Replace`, `MeshOperations.cs:1377`).
+    private static fn replace(_ mesh: EditMesh, _ table: (loop: Int[>..], group: Int, smoothing: Int)[:]) {
+        mesh.clear(keepPositions: true)
+        for entry in table {
+            var distinct: Int[>..] = []
+            for index in entry.loop {
+                if !distinct.contains(index) {
+                    distinct.append(index)
+                }
+            }
+
+            if distinct.count >= 3 {
+                _ = try? mesh.addFace(entry.loop, group: entry.group, smoothing: entry.smoothing)
+            }
+        }
+    }
+}
+
+// A rim edge by the welded positions of its ends, in order.
+@derive(Equatable, Hashable)
+private struct RimKey {
+    let from: Quantised
+    let to: Quantised
+
+    init(_ from: Vector3, _ to: Vector3) {
+        self.from = Quantised(from)
+        self.to = Quantised(to)
+    }
+}
+
+// A position rounded to a grid of 1e-5, half to even as MathF.Round: a key
+// to join positions by, never to decide a side by. A position with a
+// coordinate whose grid step is past I64 (some 9e13 out) is its own key,
+// its coordinates exactly: F32 there is coarser than the grid, and Vixen's
+// saturating cast would have joined every such position into one (#20).
+// There is no NaN, as `read` drops it.
+@derive(Equatable, Hashable)
+private struct Quantised {
+    let x: I64
+    let y: I64
+    let z: I64
+    let far: Vector3
+
+    init(_ point: Vector3) {
+        let limit: F32 = 9_223_372_036_854_775_808.0
+        let scaled = point * 1e5
+        if scaled.x.abs() >= limit || scaled.y.abs() >= limit || scaled.z.abs() >= limit {
+            x = 0
+            y = 0
+            z = 0
+            far = point
+        } else {
+            x = I64(scaled.x.rounded(.ToNearestOrEven))
+            y = I64(scaled.y.rounded(.ToNearestOrEven))
+            z = I64(scaled.z.rounded(.ToNearestOrEven))
+            far = Vector3.zero
+        }
+    }
+}

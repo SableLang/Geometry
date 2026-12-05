@@ -1,0 +1,243 @@
+module Geometry
+
+/// The BSP tree a boolean builds of each solid: per node a plane, the faces
+/// in it, and what is either side — Naylor, Amanatides and Thibault's, in
+/// csg.js's arrangement.
+///
+/// **A tree in an arena, walked with a stack.** Vixen's `BspNode` is a node
+/// object with a `front` and a `back` and recursive methods, and its depth
+/// is the number of distinct planes along a branch: a convex operand is a
+/// chain with a node per face, so a 256-sided sphere is thousands deep.
+/// Here the nodes are indices into flat arrays and every walk keeps its own
+/// stack, so neither the walks nor the release of the tree recurse
+/// (Rikarin/Sable#510: releasing a deep chain of objects overflows the
+/// stack). Each walk visits the nodes in the order Vixen's recursion does —
+/// the node, then its front, then its back — so the planes `invert` adds to
+/// the table and the faces `clip` and `all` give back come in Vixen's order.
+///
+/// A node takes the plane of the first face it is given, as csg.js does,
+/// rather than a balanced choice, so the tree is a function of the faces in
+/// order.
+///
+/// Ported from Vixen's `BspNode` (`MeshBoolean.cs:876`).
+///
+/// ```sable
+/// let table = PlaneTable()
+/// let tree = BspTree()
+/// tree.build(table, MeshBoolean.read(MeshShapes.create(ShapeKind.Box), table))
+/// assert(tree.all().count == 6)
+/// tree.invert(table)
+/// assert(tree.all().count == 6 && tree.clip(table, tree.all()).count == 6)
+/// ```
+package final class BspTree {
+    // Per node: its plane (−1 for none yet), its children (−1 for none),
+    // and the faces in its plane. Node 0 is the root.
+    private var planes: Int[>..] = [-1]
+    private var fronts: Int[>..] = [-1]
+    private var backs: Int[>..] = [-1]
+    private var faces: BooleanFace[>..][>..] = [[]]
+
+    /// An empty tree: everything is outside it.
+    package init() { }
+
+    /// How many nodes the tree has.
+    package var nodeCount: Int => planes.count
+
+    /// Adds faces to the tree: each node takes the plane of the first face to
+    /// reach it, keeps the faces in that plane, and passes the rest on to the
+    /// side they are on, split where they cross it.
+    package fn build(_ table: PlaneTable, _ input: BooleanFace[>..]) {
+        var work: (node: Int, faces: BooleanFace[>..])[>..<] = [(node: 0, faces: input)]
+        while !work.isEmpty {
+            let (node, list) = work.removeLast()
+            if list.isEmpty {
+                continue
+            }
+
+            if planes[node] < 0 {
+                planes[node] = list[0].plane
+            }
+
+            var ahead: BooleanFace[>..] = []
+            var behind: BooleanFace[>..] = []
+            for face in list {
+                let split = MeshBoolean.split(table, planes[node], face)
+                if split.side == MeshBoolean.coplanarFront || split.side == MeshBoolean.coplanarBack {
+                    faces[node].append(face)
+                } else {
+                    if let part = split.front {
+                        ahead.append(part)
+                    }
+
+                    if let part = split.back {
+                        behind.append(part)
+                    }
+                }
+            }
+
+            if !behind.isEmpty {
+                if backs[node] < 0 {
+                    backs[node] = makeNode()
+                }
+
+                work.append((node: backs[node], faces: behind))
+            }
+
+            if !ahead.isEmpty {
+                if fronts[node] < 0 {
+                    fronts[node] = makeNode()
+                }
+
+                work.append((node: fronts[node], faces: ahead))
+            }
+        }
+    }
+
+    /// Removes from this tree's faces every part inside the other solid.
+    package fn clipTo(_ table: PlaneTable, _ other: BspTree) {
+        var work: Int[>..<] = [0]
+        while !work.isEmpty {
+            let node = work.removeLast()
+            faces[node] = other.clip(table, faces[node])
+            if backs[node] >= 0 {
+                work.append(backs[node])
+            }
+
+            if fronts[node] >= 0 {
+                work.append(fronts[node])
+            }
+        }
+    }
+
+    /// What is left of faces once the parts inside this solid are taken
+    /// away. A face in a node's plane goes with the side its own normal
+    /// agrees with; and a node with nothing behind it drops everything
+    /// behind it, which is the whole definition of inside. In order: what
+    /// the front keeps, then what the back keeps, node by node.
+    package fn clip(_ table: PlaneTable, _ input: BooleanFace[:]) -> BooleanFace[>..] {
+        if planes[0] < 0 {
+            return input.toArray()
+        }
+
+        // A node of −1 is a run of faces that is kept as it is.
+        var kept: BooleanFace[>..] = []
+        var work: (node: Int, faces: BooleanFace[>..])[>..<] = [(node: 0, faces: input.toArray())]
+        while !work.isEmpty {
+            let (node, list) = work.removeLast()
+            if node < 0 {
+                kept.append(contentsOf: list)
+                continue
+            }
+
+            var ahead: BooleanFace[>..] = []
+            var behind: BooleanFace[>..] = []
+            for face in list {
+                let split = MeshBoolean.split(table, planes[node], face)
+                if split.side == MeshBoolean.coplanarFront {
+                    ahead.append(face)
+                } else if split.side == MeshBoolean.coplanarBack {
+                    behind.append(face)
+                } else {
+                    if let part = split.front {
+                        ahead.append(part)
+                    }
+
+                    if let part = split.back {
+                        behind.append(part)
+                    }
+                }
+            }
+
+            if backs[node] >= 0 {
+                work.append((node: backs[node], faces: behind))
+            }
+
+            work.append((node: fronts[node], faces: ahead))
+        }
+
+        return kept
+    }
+
+    /// Turns the solid inside out: every face flipped onto the opposite
+    /// plane, every node's plane too, and front and back swapped.
+    package fn invert(_ table: PlaneTable) {
+        var work: Int[>..<] = [0]
+        while !work.isEmpty {
+            let node = work.removeLast()
+            for at in 0..<faces[node].count {
+                faces[node][at] = BspTree.flip(table, faces[node][at])
+            }
+
+            if planes[node] >= 0 {
+                planes[node] = table.opposite(planes[node])
+            }
+
+            let front = fronts[node]
+            fronts[node] = backs[node]
+            backs[node] = front
+            if backs[node] >= 0 {
+                work.append(backs[node])
+            }
+
+            if fronts[node] >= 0 {
+                work.append(fronts[node])
+            }
+        }
+    }
+
+    /// Every face in the tree: a node's own, then its front's, then its
+    /// back's.
+    package fn all() -> BooleanFace[>..] {
+        var into: BooleanFace[>..] = []
+        var work: Int[>..<] = [0]
+        while !work.isEmpty {
+            let node = work.removeLast()
+            into.append(contentsOf: faces[node])
+            if backs[node] >= 0 {
+                work.append(backs[node])
+            }
+
+            if fronts[node] >= 0 {
+                work.append(fronts[node])
+            }
+        }
+
+        return into
+    }
+
+    /// The deepest path from the root, in nodes: what a recursive walk of
+    /// the tree would nest to.
+    package fn depth() -> Int {
+        var deepest = 0
+        var work: (node: Int, depth: Int)[>..<] = [(node: 0, depth: 1)]
+        while !work.isEmpty {
+            let (node, depth) = work.removeLast()
+            deepest = deepest.max(depth)
+            if fronts[node] >= 0 {
+                work.append((node: fronts[node], depth: depth + 1))
+            }
+
+            if backs[node] >= 0 {
+                work.append((node: backs[node], depth: depth + 1))
+            }
+        }
+
+        return deepest
+    }
+
+    private fn makeNode() -> Int {
+        planes.append(-1)
+        fronts.append(-1)
+        backs.append(-1)
+        faces.append([])
+        return planes.count - 1
+    }
+
+    // The face wound the other way, on the opposite plane.
+    private static fn flip(_ table: PlaneTable, _ face: BooleanFace) -> BooleanFace {
+        var flipped = face
+        flipped.corners.reverse()
+        flipped.plane = table.opposite(face.plane)
+        return flipped
+    }
+}
