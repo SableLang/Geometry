@@ -1,0 +1,464 @@
+module Geometry.Baking
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Carries a source mesh's attributes onto another mesh over the same
+/// surface, as a remesh needs: face groups and smoothing, normals rebuilt
+/// per smoothing component, texture coordinates, corner colours and skin
+/// weights clamped to an influence limit. Each is found by closest-point
+/// queries against the source (`SourceSurface`) and blended
+/// barycentrically where the query landed.
+///
+/// **Face groups are decided by covered area, never by the nearest face.**
+/// Nearest-face assignment shreds a material boundary into a sawtooth:
+/// which source face is nearest flips from one target quad to the next.
+/// Each target face is fanned from its first corner and each triangle
+/// sampled at the centroids of its 16 equal sub-triangles (`areaSamples`
+/// per side), each voting its area for the source group and smoothing group
+/// under it. A face mostly on one side is on that side however its corners
+/// fell, so the boundary is a chain. Votes are tallied in first-seen order,
+/// the most area wins and a tie goes to the lower key; no vote keeps the
+/// face's own.
+///
+/// **Every corner is asked about from inside its face**: a quarter of the
+/// way (`cornerInset`) from the corner to the face's centroid, a fraction
+/// of the face and never a distance. A vertex on a hard edge is equidistant
+/// from both sides, and the inset asks what the source is like on this
+/// corner's side.
+///
+/// Shading: the target faces are flooded in face order, crossing an edge
+/// only between faces of the same transferred smoothing group whose unit
+/// normals are within `smoothingAngle` of each other; each component is a
+/// smoothing group of the target, and the corners standing at one position
+/// in one component share one normal, the unit sum of theirs (added in
+/// face, then corner, order), or keep their own where the sum is zero.
+///
+/// Weights: per target position, from the position itself with no inset (a
+/// weight may not jump across a crease), the source's influences blended
+/// by the barycentric weights, sorted by descending weight with ties to the
+/// lower bone, the first `maxInfluences` kept and renormalised to one. A
+/// vertex whose kept weights sum to zero, or whose query misses, is left
+/// unbound and counted.
+///
+/// Single-threaded and deterministic: vote lists rather than hash maps,
+/// total sort keys, and the flood's fixed order.
+///
+/// What it does with broken input: a colour or weight channel of the wrong
+/// length is a `TransferError`, and nothing is written. No target faces, or
+/// a source with no faces or no triangles, gives an empty result (with a
+/// warning about the source). A target face with no area casts no votes
+/// and keeps its group. A query point that is not finite (a NaN or an
+/// infinite target position) misses: the corner keeps zeros and the vertex
+/// is unbound. A source weight that is not positive, NaN included, is
+/// skipped. A degenerate source triangle answers with weights summing to
+/// one, so nothing comes back NaN from it. None of it traps or loops.
+///
+/// Ported from Vixen's `AttributeTransfer` (`Core/Vixen.Geometry.
+/// Remeshing/Transfer/AttributeTransfer.cs`), on Sable's `TriangleTree`.
+/// Two differences, both for broken input: Vixen queried a NaN point (its
+/// tree's answer then decided), and accumulated a NaN source weight.
+/// Between two triangles exactly as near, Sable's tree may choose another
+/// than Vixen's; across an edge the blends agree to rounding.
+///
+/// ```sable
+/// // A source square in two groups, left and right of x = 0, onto a quad.
+/// let source = EditMesh()
+/// for (x, y) in [(-1, -1), (0, -1), (1, -1), (1, 1), (0, 1), (-1, 1)] {
+///     _ = source.addPosition(Vector3(F32(x), F32(y), 0))
+/// }
+/// _ = try! source.addFace([0, 1, 4, 5], group: 3)
+/// _ = try! source.addFace([1, 2, 3, 4], group: 8)
+/// let target = EditMesh()
+/// for (x, y) in [(-0.2, -1.0), (1.0, -1.0), (1.0, 1.0), (-0.2, 1.0)] {
+///     _ = target.addPosition(Vector3(F32(x), F32(y), 0))
+/// }
+/// _ = try! target.addFace([0, 1, 2, 3])
+/// let result = try! AttributeTransfer.transfer(source, .empty, onto: target)
+/// assert(target.faces[0].group == 8)
+/// assert(target.normals.count == 4 && target.normals[0] == Vector3.unitZ)
+/// assert(result.smoothingGroups == 1 && result.colors.isEmpty)
+/// ```
+public enum AttributeTransfer {
+    /// How far a corner's query moves towards its face's centroid, as a
+    /// fraction: far enough to land on its own side of a crease, near
+    /// enough to still be asking about the corner.
+    public static let cornerInset: F32 = 0.25
+
+    /// The lattice a face's area is integrated on, per side: sixteen
+    /// samples a triangle, about three percent of its area each.
+    public static let areaSamples: Int = 4
+
+    /// Carries the source's attributes onto the target, writing the
+    /// target's groups (with `transferGroups`), smoothing groups, normals
+    /// and texture coordinates (with `keepTexCoords`, where the source has
+    /// them), and giving back the channels the mesh has no room for.
+    /// Throws, writing nothing, for a channel not one per source corner
+    /// (colours) or position (weights).
+    public static fn transfer(_ source: EditMesh, _ attributes: SourceAttributes, onto target: EditMesh, _ settings: TransferSettings = TransferSettings()) throws(TransferError) -> TransferResult {
+        if !attributes.colors.isEmpty && attributes.colors.count != source.cornerCount {
+            throw .ColorCount(expected: source.cornerCount, actual: attributes.colors.count)
+        }
+
+        if let binding = attributes.weights, binding.vertexCount != source.positionCount {
+            throw .BindingSize(expected: source.positionCount, actual: binding.vertexCount)
+        }
+
+        var warnings: String[>..<] = []
+        if target.faceCount == 0 || source.faceCount == 0 {
+            if source.faceCount == 0 {
+                warnings.append("The source had no faces, so nothing was transferred.")
+            }
+
+            return TransferResult(warnings: warnings)
+        }
+
+        let surface = SourceSurface.from(source)
+        if surface.triangleCount == 0 {
+            warnings.append("The source triangulated to nothing, so nothing was transferred.")
+            return TransferResult(warnings: warnings)
+        }
+
+        // 1. Face groups and the source's own smoothing, by covered area.
+        let (groups, smoothing) = AttributeTransfer.areas(surface, target)
+        if settings.transferGroups {
+            for face in 0..<target.faceCount {
+                target.setGroup(face, groups[face])
+            }
+        }
+
+        // 2. The shading partition: the source's smoothing first, then the fold.
+        let shading = AttributeTransfer.shading(target, smoothing, settings.smoothingAngle)
+        var components = 0
+        for face in 0..<target.faceCount {
+            components = components.max(shading[face] + 1)
+            target.setSmoothing(face, shading[face])
+        }
+
+        // 3. Everything per corner, asked from the corner's side of any crease.
+        var normals = Vector3[>..](repeating: Vector3.zero, count: target.cornerCount)
+        var coordinates = Vector2[>..](repeating: Vector2.zero, count: target.cornerCount)
+        var colors: Vector4[>..] = attributes.colors.isEmpty ? [] : Vector4[>..](repeating: Vector4.zero, count: target.cornerCount)
+        let wantsCoordinates = settings.keepTexCoords && surface.hasTexCoords
+        let tree = surface.tree
+        for face in 0..<target.faceCount {
+            let entry = target.faces[face]
+            let loop = target.corners(of: face)
+            let centroid = AttributeTransfer.centroid(target, face)
+            for index in 0..<loop.count {
+                let corner = entry.start + index
+                let position = target.positions[loop[index]]
+                guard let hit = AttributeTransfer.closest(tree, position + (centroid - position) * cornerInset) else {
+                    continue
+                }
+
+                normals[corner] = surface.normalAt(hit.triangle, hit.barycentric)
+                if wantsCoordinates {
+                    coordinates[corner] = surface.texCoordAt(hit.triangle, hit.barycentric)
+                }
+
+                if !colors.isEmpty {
+                    let slots = surface.cornersOf(hit.triangle)
+                    colors[corner] = attributes.colors[slots[0]] * hit.barycentric.x + attributes.colors[slots[1]] * hit.barycentric.y + attributes.colors[slots[2]] * hit.barycentric.z
+                }
+            }
+        }
+
+        // 4. Corners at one position in one shading group share one normal.
+        AttributeTransfer.reconcile(target, shading, &normals)
+        try! target.setNormals(normals)
+        if wantsCoordinates {
+            try! target.setTexCoords(coordinates)
+        } else if settings.keepTexCoords && !surface.hasTexCoords {
+            warnings.append("Texture coordinates were asked for and the source had none.")
+        }
+
+        // 5. Weights, per position, clamped to what the target can hold.
+        var weights: SkinBinding? = none
+        var unbound = 0
+        if let binding = attributes.weights {
+            let (skinned, missed) = AttributeTransfer.skin(surface, binding, target, settings.maxInfluences.max(1))
+            weights = skinned
+            unbound = missed
+            if settings.maxInfluences < 1 {
+                warnings.append("An influence limit below one is not a limit; one was used.")
+            }
+        }
+
+        return TransferResult(colors: colors, weights: weights, unboundVertices: unbound, smoothingGroups: components, warnings: warnings)
+    }
+
+    // The closest point of the source, or none for a point that is not
+    // finite, which the tree is not asked about.
+    private static fn closest(_ tree: TriangleTree, _ point: Vector3) -> (triangle: Int, point: Vector3, distanceSquared: F32, barycentric: Vector3)? {
+        if !point.x.isFinite || !point.y.isFinite || !point.z.isFinite {
+            return none
+        }
+
+        return tree.closestPoint(to: point)
+    }
+
+    // The centroids of a triangle cut into areaSamples² equal pieces, as
+    // (u, v) along its two edges from the first corner ('Lattice', :424):
+    // the upright pieces' and, between them, the inverted ones'.
+    private static let lattice: (F32, F32)[>..] = AttributeTransfer.makeLattice()
+
+    private static fn makeLattice() -> (F32, F32)[>..] {
+        let step: F32 = 1 / F32(areaSamples)
+        let third: F32 = step / 3
+        var points: (F32, F32)[>..] = []
+        for i in 0..<areaSamples {
+            for j in 0..<areaSamples - i {
+                points.append((F32(i) * step + third, F32(j) * step + third))
+                if j + i + 1 < areaSamples {
+                    points.append((F32(i) * step + 2 * third, F32(j) * step + 2 * third))
+                }
+            }
+        }
+
+        return points
+    }
+
+    // The face group and smoothing group covering the most of each target
+    // face's area ('Areas', :371).
+    private static fn areas(_ surface: SourceSurface, _ target: EditMesh) -> (Int[>..], Int[>..]) {
+        var groups = Int[>..](repeating: 0, count: target.faceCount)
+        var smoothing = Int[>..](repeating: 0, count: target.faceCount)
+        var groupVotes: (Int, F32)[>..<] = []
+        var smoothingVotes: (Int, F32)[>..<] = []
+        let tree = surface.tree
+        let share: F32 = 1 / F32(areaSamples * areaSamples)
+        for face in 0..<target.faceCount {
+            groupVotes.removeAll(keepingCapacity: true)
+            smoothingVotes.removeAll(keepingCapacity: true)
+            let loop = target.corners(of: face)
+            var corner = 1
+            while corner + 1 < loop.count {
+                let a = target.positions[loop[0]]
+                let b = target.positions[loop[corner]]
+                let c = target.positions[loop[corner + 1]]
+                corner += 1
+                let area = (b - a).cross(c - a).length * 0.5
+                if !(area > 0) {
+                    continue
+                }
+
+                // Vixen divides the area by sixteen; a multiply by 1/16 is the same bits.
+                let vote = area * share
+                for (u, v) in lattice {
+                    guard let hit = AttributeTransfer.closest(tree, a + (b - a) * u + (c - a) * v) else {
+                        continue
+                    }
+
+                    AttributeTransfer.vote(&groupVotes, surface.groupOf(hit.triangle), vote)
+                    AttributeTransfer.vote(&smoothingVotes, surface.smoothingOf(hit.triangle), vote)
+                }
+            }
+
+            groups[face] = AttributeTransfer.winner(groupVotes, target.faces[face].group)
+            smoothing[face] = AttributeTransfer.winner(smoothingVotes, target.faces[face].smoothing)
+        }
+
+        return (groups, smoothing)
+    }
+
+    // Adds one sample's area to a key's tally, in first-seen order.
+    private static fn vote(_ votes: inout (Int, F32)[>..<], _ key: Int, _ area: F32) {
+        for at in 0..<votes.count {
+            if votes[at].0 == key {
+                votes[at].1 += area
+                return
+            }
+        }
+
+        votes.append((key, area))
+    }
+
+    // The key with the most area, a tie to the lower key; the fallback when
+    // there is no vote.
+    private static fn winner(_ votes: (Int, F32)[:], _ fallback: Int) -> Int {
+        var best = fallback
+        var most = -F32.infinity
+        for (key, tally) in votes {
+            if tally > most || (tally == most && key < best) {
+                best = key
+                most = tally
+            }
+        }
+
+        return best
+    }
+
+    // A face's centroid, the mean of its corners: Vixen's 'sum / count',
+    // which multiplies by the reciprocal.
+    private static fn centroid(_ mesh: EditMesh, _ face: Int) -> Vector3 {
+        let loop = mesh.corners(of: face)
+        var sum = Vector3.zero
+        for position in loop {
+            sum = sum + mesh.positions[position]
+        }
+
+        return loop.isEmpty ? Vector3.zero : sum * (1 / F32(loop.count))
+    }
+
+    // Which target faces may share a normal ('Shading', :509): a flood in
+    // face order with a stack, across an edge only between faces of one
+    // smoothing group whose normals are within the angle. The angle is
+    // clamped to [0, 180] by comparisons, so a NaN stays NaN and, as in
+    // Vixen, never splits.
+    private static fn shading(_ target: EditMesh, _ smoothing: Int[:], _ angle: F32) -> Int[>..] {
+        var component = Int[>..](repeating: -1, count: target.faceCount)
+        let clamped: F32 = angle < 0 ? 0 : (angle > 180 ? 180 : angle)
+        let limit = cos(clamped * (F32.pi / 180))
+        var normals = Vector3[>..](repeating: Vector3.zero, count: target.faceCount)
+        for face in 0..<target.faceCount {
+            normals[face] = ScaleSafe.unit(target.normal(face))
+        }
+
+        var next = 0
+        var stack: Int[>..<] = []
+        for seed in 0..<target.faceCount {
+            if component[seed] >= 0 {
+                continue
+            }
+
+            let id = next
+            next += 1
+            component[seed] = id
+            stack.append(seed)
+            while !stack.isEmpty {
+                let face = stack.removeLast()
+                let loop = target.corners(of: face)
+                for index in 0..<loop.count {
+                    let edge = target.edge(between: loop[index], loop[(index + 1) % loop.count])
+                    if edge < 0 {
+                        continue
+                    }
+
+                    for other in target.faces(of: edge) {
+                        if other == face || component[other] >= 0 || smoothing[other] != smoothing[face] {
+                            continue
+                        }
+
+                        if normals[face].dot(normals[other]) < limit {
+                            continue
+                        }
+
+                        component[other] = id
+                        stack.append(other)
+                    }
+                }
+            }
+        }
+
+        return component
+    }
+
+    // The corners at one position in one shading group given the unit sum
+    // of their normals ('Reconcile', :572). The sums are added in face, then
+    // corner, order, which is what their rounding depends on; the table
+    // only finds each sum's slot.
+    private static fn reconcile(_ target: EditMesh, _ shading: Int[:], _ normals: inout Vector3[>..]) {
+        var slots: [Int: Int] = [:]
+        var sums: Vector3[>..<] = []
+        var slotOf = Int[>..](repeating: 0, count: target.cornerCount)
+        let groups = target.faceCount + 1
+        for face in 0..<target.faceCount {
+            let entry = target.faces[face]
+            let loop = target.corners(of: face)
+            for index in 0..<loop.count {
+                let key = loop[index] * groups + shading[face]
+                var slot = sums.count
+                if let found = slots[key] {
+                    slot = found
+                } else {
+                    slots[key] = slot
+                    sums.append(Vector3.zero)
+                }
+
+                sums[slot] = sums[slot] + normals[entry.start + index]
+                slotOf[entry.start + index] = slot
+            }
+        }
+
+        for corner in 0..<target.cornerCount {
+            let averaged = ScaleSafe.unit(sums[slotOf[corner]])
+            if averaged.lengthSquared > 0 {
+                normals[corner] = averaged
+            }
+        }
+    }
+
+    // The weights blended onto each target position, sorted, clamped to the
+    // limit and renormalised ('Skin', :619).
+    private static fn skin(_ surface: SourceSurface, _ source: SkinBinding, _ target: EditMesh, _ limit: Int) -> (SkinBinding, Int) {
+        var influences = SkinInfluence[>..](repeating: SkinInfluence(), count: target.positionCount * limit)
+        var unbound = 0
+        var gathered: (Int, F32)[>..<] = []
+        let tree = surface.tree
+        for vertex in 0..<target.positionCount {
+            gathered.removeAll(keepingCapacity: true)
+            guard let hit = AttributeTransfer.closest(tree, target.positions[vertex]) else {
+                unbound += 1
+                continue
+            }
+
+            let slots = surface.positionsOf(hit.triangle)
+            for corner in 0..<3 {
+                let weight = corner == 0 ? hit.barycentric.x : (corner == 1 ? hit.barycentric.y : hit.barycentric.z)
+                if weight == 0 {
+                    continue
+                }
+
+                for slot in 0..<source.stride {
+                    let influence = source.influences[slots[corner] * source.stride + slot]
+                    if !(influence.weight > 0) {
+                        continue
+                    }
+
+                    AttributeTransfer.accumulate(&gathered, influence.bone, influence.weight * weight)
+                }
+            }
+
+            AttributeTransfer.order(&gathered)
+            let kept = gathered.count.min(limit)
+            var total: F32 = 0
+            for slot in 0..<kept {
+                total += gathered[slot].1
+            }
+
+            if !(total > 0) {
+                unbound += 1
+                continue
+            }
+
+            for slot in 0..<kept {
+                influences[vertex * limit + slot] = SkinInfluence(bone: gathered[slot].0, weight: gathered[slot].1 / total)
+            }
+        }
+
+        return (SkinBinding(influences: influences, stride: limit), unbound)
+    }
+
+    /// Adds a weight to a bone's running total, in a list in first-seen
+    /// order rather than a hash map: there are a few of them, and a hash
+    /// order is not a function of the input.
+    package static fn accumulate(_ gathered: inout (Int, F32)[>..<], _ bone: Int, _ weight: F32) {
+        for at in 0..<gathered.count {
+            if gathered[at].0 == bone {
+                gathered[at].1 += weight
+                return
+            }
+        }
+
+        gathered.append((bone, weight))
+    }
+
+    /// Sorts gathered influences by descending weight, ties to the lower
+    /// bone: which influence is worth keeping, and why two runs keep the
+    /// same one. The bones are distinct, so the order is total.
+    package static fn order(_ gathered: inout (Int, F32)[>..<]) {
+        gathered.sort(by: { $0.1 > $1.1 || ($0.1 == $1.1 && $0.0 < $1.0) })
+    }
+}

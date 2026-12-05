@@ -1,0 +1,199 @@
+module Geometry.Baking
+
+import Geometry
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// The surface a transfer or a bake queries: the source triangulated, a
+/// triangle tree over it, and the way back from a triangle to the face and
+/// the corners it came off.
+///
+/// **A tree answers in triangles and every attribute lives on a corner**,
+/// so something has to hold the map between them. `EditMesh.triangulate`
+/// gives position indices, which is what the geometry needs and not what a
+/// per-corner normal is indexed by: a seam is one position with two values.
+/// Each face gives exactly `count − 2` triangles, in face order (the
+/// `triangulate` contract, #14), so faces and triangles are walked
+/// together with no second table. A triangle's corner is the first corner
+/// of its face standing on that position; a face that walks a position
+/// twice is degenerate, and the first is the same answer on every run.
+///
+/// **Barycentric weights arrive summing to one**, on an edge, on a vertex
+/// and on a triangle with no area, which is `TriangleTree.closestPoint`'s
+/// guarantee, so nothing here renormalises them.
+///
+/// What the mesh holds is copied when the surface is made, so it is
+/// immutable and one is shared by every thread of a bake. The tree is
+/// built on first use (a bake asks its own `BakeTree` instead, through
+/// `rayTree`), once, whichever thread asks first.
+///
+/// Ported from Vixen's `SourceSurface` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/SourceSurface.cs`), which held the mesh itself. Its `RayTree`
+/// is a method here: the surface is in `Geometry.Baking` with `BakeTree`.
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// for (x, y) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+///     _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+/// }
+/// _ = try! mesh.addFace([0, 1, 2, 3], group: 7)
+/// let surface = SourceSurface.from(mesh)
+/// assert(surface.triangleCount == 2 && surface.faceOf(1) == 0 && surface.groupOf(1) == 7)
+/// assert(surface.normalOf(0) == Vector3.unitZ && surface.area(0) == 0.5)
+/// let nearest = surface.tree.closestPoint(to: Vector3(0.75, 0.25, 2))!
+/// assert(nearest.point == Vector3(0.75, 0.25, 0))
+/// ```
+@immutable
+package final class SourceSurface: Sendable {
+    private let points: Vector3[>..]
+    private let triangles: Int[>..]
+    private let faceIndex: Int[>..]
+    private let cornerIndex: Int[>..]
+    private let groups: Int[>..]
+    private let smoothings: Int[>..]
+    private let cornerNormals: Vector3[>..]
+    private let cornerTexCoords: Vector2[>..]
+    private let lazyTree: Lazy<TriangleTree>
+
+    /// Whether the source carried a normal per corner, and had corners.
+    package let hasNormals: Bool
+
+    /// Whether it carried a texture coordinate per corner, and had corners.
+    package let hasTexCoords: Bool
+
+    /// The box round every position, which a position map is normalised into.
+    package let bounds: BoundingBox
+
+    /// The length of the box's diagonal, which every relative tolerance is a
+    /// fraction of; zero for a mesh with no positions.
+    package let diagonal: F32
+
+    private init(_ mesh: EditMesh, _ triangles: Int[>..], _ faceIndex: Int[>..], _ cornerIndex: Int[>..]) {
+        let points = mesh.positions.toArray()
+        self.points = points
+        self.triangles = triangles
+        self.faceIndex = faceIndex
+        self.cornerIndex = cornerIndex
+        var groups = Int[>..](repeating: 0, count: mesh.faceCount)
+        var smoothings = Int[>..](repeating: 0, count: mesh.faceCount)
+        for face in 0..<mesh.faceCount {
+            groups[face] = mesh.faces[face].group
+            smoothings[face] = mesh.faces[face].smoothing
+        }
+
+        self.groups = groups
+        self.smoothings = smoothings
+        hasNormals = mesh.normals.count == mesh.cornerCount && mesh.cornerCount > 0
+        hasTexCoords = mesh.texCoords.count == mesh.cornerCount && mesh.cornerCount > 0
+        cornerNormals = hasNormals ? mesh.normals.toArray() : []
+        cornerTexCoords = hasTexCoords ? mesh.texCoords.toArray() : []
+        bounds = mesh.bounds
+        diagonal = mesh.positionCount > 0 ? (bounds.maximum - bounds.minimum).length : 0
+        lazyTree = Lazy { TriangleTree(vertices: points, indices: triangles) }
+    }
+
+    /// The surface over a mesh: triangulated, with the way back kept. The
+    /// mesh is read, never changed, and not held.
+    package static fn from(_ mesh: EditMesh) -> SourceSurface {
+        let triangles = mesh.triangulate()
+        let count = triangles.count / 3
+        var faceIndex = Int[>..](repeating: 0, count: count)
+        var cornerIndex = Int[>..](repeating: 0, count: count * 3)
+        var at = 0
+        for face in 0..<mesh.faceCount {
+            let entry = mesh.faces[face]
+            let loop = mesh.corners(of: face)
+            let owned = (entry.count - 2).max(0)
+            for _ in 0..<owned {
+                faceIndex[at] = face
+                for slot in 0..<3 {
+                    let position = triangles[at * 3 + slot]
+                    var corner = entry.start
+                    for index in 0..<loop.count {
+                        if loop[index] == position {
+                            corner = entry.start + index
+                            break
+                        }
+                    }
+
+                    cornerIndex[at * 3 + slot] = corner
+                }
+
+                at += 1
+            }
+        }
+
+        return SourceSurface(mesh, triangles, faceIndex, cornerIndex)
+    }
+
+    /// The tree the closest-point queries go through, built on first use.
+    package var tree: TriangleTree => lazyTree.value
+
+    /// A ray tree over some of the triangles, or all of them, answering in
+    /// this surface's triangle numbers: what a bake casts against (#28).
+    package fn rayTree(members: Int[:]? = none) -> BakeTree => BakeTree(vertices: points, indices: triangles, members: members)
+
+    /// How many triangles the surface has.
+    package var triangleCount: Int => faceIndex.count
+
+    /// The positions the triangles index, which a per-vertex field is
+    /// indexed by.
+    package var positions: Vector3[:] => points
+
+    /// The face a triangle came off.
+    package fn faceOf(_ triangle: Int) -> Int => faceIndex[triangle]
+
+    /// The face group a triangle carries.
+    package fn groupOf(_ triangle: Int) -> Int => groups[faceIndex[triangle]]
+
+    /// The smoothing group a triangle carries.
+    package fn smoothingOf(_ triangle: Int) -> Int => smoothings[faceIndex[triangle]]
+
+    /// A triangle's three source corners, in the order of its barycentric
+    /// weights.
+    package fn cornersOf(_ triangle: Int) -> Int[:] => cornerIndex[triangle * 3..<triangle * 3 + 3]
+
+    /// A triangle's three positions, in the same order.
+    package fn positionsOf(_ triangle: Int) -> Int[:] => triangles[triangle * 3..<triangle * 3 + 3]
+
+    /// A triangle's unit geometric normal, its edges made unit before the
+    /// cross product (`ScaleSafe`), so a millimetre mesh keeps its normals;
+    /// zero for a triangle with a zero-length edge or no area.
+    package fn normalOf(_ triangle: Int) -> Vector3 {
+        let at = triangle * 3
+        return ScaleSafe.normal(points[triangles[at]], points[triangles[at + 1]], points[triangles[at + 2]])
+    }
+
+    /// The unit normal at a point of a triangle, blended from the source's
+    /// corner normals; the geometric normal where the source has no normals
+    /// (a boolean result, an `.obj` with no `vn`) or where its three corner
+    /// normals cancel.
+    package fn normalAt(_ triangle: Int, _ barycentric: Vector3) -> Vector3 {
+        if !hasNormals {
+            return normalOf(triangle)
+        }
+
+        let at = triangle * 3
+        let sum = cornerNormals[cornerIndex[at]] * barycentric.x + cornerNormals[cornerIndex[at + 1]] * barycentric.y + cornerNormals[cornerIndex[at + 2]] * barycentric.z
+        let unit = ScaleSafe.unit(sum)
+        return unit.lengthSquared > 0 ? unit : normalOf(triangle)
+    }
+
+    /// The texture coordinate at a point of a triangle; zero where the
+    /// source had none.
+    package fn texCoordAt(_ triangle: Int, _ barycentric: Vector3) -> Vector2 {
+        if !hasTexCoords {
+            return Vector2.zero
+        }
+
+        let at = triangle * 3
+        return cornerTexCoords[cornerIndex[at]] * barycentric.x + cornerTexCoords[cornerIndex[at + 1]] * barycentric.y + cornerTexCoords[cornerIndex[at + 2]] * barycentric.z
+    }
+
+    /// A triangle's area, in the mesh's units squared.
+    package fn area(_ triangle: Int) -> F32 {
+        let at = triangle * 3
+        let origin = points[triangles[at]]
+        return (points[triangles[at + 1]] - origin).cross(points[triangles[at + 2]] - origin).length * 0.5
+    }
+}

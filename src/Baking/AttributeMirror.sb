@@ -1,0 +1,240 @@
+module Geometry.Baking
+
+import Geometry
+import Sable.Math.Geometry
+
+/// A symmetric remesh's attributes: what the transfer carried onto the
+/// solved half, reflected onto the whole mesh through a
+/// `MirrorCorrespondence`.
+///
+/// **Colours and texture coordinates copy, normals reflect, and skin
+/// weights change which bone they name.** A bone is an index with no name,
+/// so nothing here can work out that bone 14's mirror is bone 27: the
+/// caller says, in `SourceAttributes.boneMirror`, and without it a binding
+/// is refused (`refusal`), never guessed at. Texture coordinates copy
+/// unreflected, so the mirrored half lands on its half's island: the
+/// stacked layout a symmetric character wants.
+///
+/// **Mirrored, not transferred twice.** Transferring against the whole
+/// source would need no bone map, but a sculpt is only nearly symmetric, so
+/// a vertex and its mirror would get different answers. The cost, stated:
+/// asymmetric detail in the source's attributes is discarded.
+///
+/// **A vertex on the plane is symmetrised**: it stands in both halves, so
+/// its weights are averaged with their own mirror (half each), which makes
+/// them invariant under the bone mirror. That is the one place an
+/// influence count can grow, so there the smallest are dropped and the
+/// rest rescaled to the total gathered. Elsewhere nothing is dropped, the
+/// scale is exactly one, and a binding round-trips to the bit; it is never
+/// renormalised to one.
+///
+/// Ported from Vixen's `AttributeMirror` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/AttributeMirror.cs`), with `SymmetryPass.MirrorDirection`
+/// (`SymmetryPass.cs:379`), which moves here so that Baking needs nothing
+/// of Remeshing (#42, #43): `SymmetryPass` calls it from here. One
+/// difference: a source weight that is not positive, NaN included, is
+/// skipped as `refusal` skips it, where Vixen gathered a NaN and then
+/// indexed the bone map with its unchecked bone.
+///
+/// ```sable
+/// // A vertex off the plane and its reflection, bound to bone 0 of a
+/// // two-bone mirror: the reflection is bound to bone 1, the same float.
+/// let half = TransferResult(weights: SkinBinding(influences: [SkinInfluence(bone: 0, weight: 0.75)], stride: 1))
+/// let map = MirrorCorrespondence(positionSource: [0, 0], positionIsMirror: [false, true], positionIsSeam: [false, false], cornerSource: [], cornerIsMirror: [])
+/// let whole = AttributeMirror.reflect(half, map, bones: [1, 0])
+/// assert(whole.weights!.at(1)[0] == SkinInfluence(bone: 1, weight: 0.75))
+/// assert(AttributeMirror.mirrorDirection(Vector3(1, 2, 3), Plane(Vector3.unitX, 0), axis: 0) == Vector3(-1, 2, 3))
+/// ```
+package enum AttributeMirror {
+    /// Why a binding cannot be mirrored, or none when it can (or there is
+    /// no binding, or its stride is zero or less). In this order: no bone
+    /// map; an entry naming no bone of the map; a map that is not its own
+    /// inverse; a weighted bone the map does not cover. Each is named
+    /// rather than repaired: a clamped entry or an identity fill makes a
+    /// rig wrong in one limb, which is harder to find than a refusal.
+    package static fn refusal(_ attributes: SourceAttributes) -> String? {
+        guard let binding = attributes.weights, binding.stride > 0 else {
+            return none
+        }
+
+        guard let bones = attributes.boneMirror, !bones.isEmpty else {
+            return "Symmetry was requested for a mesh with skinning weights and no SourceAttributes.BoneMirror, so nothing was transferred. A mirrored vertex's weights belong to the mirrored bone and a bone index carries no name to work that out from; mirroring them onto the bone they already named would drive the right leg from the left arm. docs/plan/41 § D11."
+        }
+
+        // Two passes, so that an out-of-range entry, which is also not its
+        // own inverse, is reported as what it is.
+        for bone in 0..<bones.count {
+            if bones[bone] < 0 || bones[bone] >= bones.count {
+                return "SourceAttributes.BoneMirror sends bone \(bone) to \(bones[bone]), which is not a bone in a map of \(bones.count), so nothing was transferred."
+            }
+        }
+
+        for bone in 0..<bones.count {
+            let other = bones[bone]
+            if bones[other] != bone {
+                return "SourceAttributes.BoneMirror sends bone \(bone) to \(other) and bone \(other) to \(bones[other]), so it is not its own inverse and nothing was transferred."
+            }
+        }
+
+        for influence in binding.influences {
+            if influence.weight > 0 && (influence.bone < 0 || influence.bone >= bones.count) {
+                return "The source binding gives weight to bone \(influence.bone) and SourceAttributes.BoneMirror covers \(bones.count) bones, so that bone has no mirror and nothing was transferred."
+            }
+        }
+
+        return none
+    }
+
+    /// A direction reflected through the plane: a sign flip on axis 0, 1 or
+    /// 2 (exact), or about the plane's normal (assumed unit) for any other
+    /// axis. A direction, so the plane's offset takes no part: reflecting a
+    /// normal as a point would move it by twice the offset.
+    package static fn mirrorDirection(_ direction: Vector3, _ plane: Plane, axis: Int) -> Vector3 {
+        if axis == 0 {
+            return Vector3(-direction.x, direction.y, direction.z)
+        } else if axis == 1 {
+            return Vector3(direction.x, -direction.y, direction.z)
+        } else if axis == 2 {
+            return Vector3(direction.x, direction.y, -direction.z)
+        }
+
+        return direction - plane.normal * (2 * plane.normal.dot(direction))
+    }
+
+    /// The half's normals and texture coordinates written onto the built
+    /// mesh, each layer only where the half has it: normals from each
+    /// corner's source, reflected on a mirrored corner; coordinates copied.
+    /// Without it a symmetric remesh comes back with no layers at all, as
+    /// the reflection builds a fresh mesh. The map's corners must be the
+    /// built mesh's, and name corners of the half.
+    package static fn layers(_ half: EditMesh, _ built: EditMesh, _ map: MirrorCorrespondence, _ plane: Plane, axis: Int) {
+        precondition(map.cornerSource.count == built.cornerCount && map.cornerIsMirror.count == built.cornerCount, "a correspondence of \(map.cornerSource.count) corners for a mesh of \(built.cornerCount)")
+        if half.normals.count == half.cornerCount && half.cornerCount > 0 {
+            var normals = Vector3[>..](repeating: Vector3.zero, count: built.cornerCount)
+            for corner in 0..<normals.count {
+                let from = half.normals[map.cornerSource[corner]]
+                normals[corner] = map.cornerIsMirror[corner] ? AttributeMirror.mirrorDirection(from, plane, axis: axis) : from
+            }
+
+            try! built.setNormals(normals)
+        }
+
+        if half.texCoords.count == half.cornerCount && half.cornerCount > 0 {
+            var coordinates = Vector2[>..](repeating: Vector2.zero, count: built.cornerCount)
+            for corner in 0..<coordinates.count {
+                coordinates[corner] = half.texCoords[map.cornerSource[corner]]
+            }
+
+            try! built.setTexCoords(coordinates)
+        }
+    }
+
+    /// The channels the mesh has no room for, over the whole mesh: colours
+    /// copied a corner at a time; weights renumbered as they are where
+    /// there is no binding to mirror or no map, and otherwise gathered per
+    /// position (a seam vertex half its own and half mirrored, a mirrored
+    /// vertex all mirrored, any other all its own), sorted, kept to the
+    /// stride and scaled to the total gathered. Unbound vertices are
+    /// counted; seam vertices that had more influences than the stride are
+    /// warned about. The map's sources must name the half's corners and
+    /// positions, and `bones` be a map `refusal` accepted.
+    package static fn reflect(_ half: TransferResult, _ map: MirrorCorrespondence, bones: Int[:]?) -> TransferResult {
+        var result = half
+        var colors: Vector4[>..] = []
+        if !half.colors.isEmpty {
+            colors = Vector4[>..](repeating: Vector4.zero, count: map.cornerSource.count)
+            for corner in 0..<colors.count {
+                colors[corner] = half.colors[map.cornerSource[corner]]
+            }
+        }
+
+        result.colors = colors
+        guard let binding = half.weights else {
+            return result
+        }
+
+        guard let bones = bones, binding.stride > 0 else {
+            result.weights = AttributeMirror.renumber(binding, map)
+            return result
+        }
+
+        let stride = binding.stride
+        let count = map.positionSource.count
+        var influences = SkinInfluence[>..](repeating: SkinInfluence(), count: count * stride)
+        var gathered: (Int, F32)[>..<] = []
+        var unbound = 0
+        var crowded = 0
+        for vertex in 0..<count {
+            let from = map.positionSource[vertex]
+            gathered.removeAll(keepingCapacity: true)
+            if map.positionIsSeam[vertex] {
+                AttributeMirror.gather(&gathered, binding, from, bones, 0.5, mirrored: false)
+                AttributeMirror.gather(&gathered, binding, from, bones, 0.5, mirrored: true)
+            } else {
+                AttributeMirror.gather(&gathered, binding, from, bones, 1, mirrored: map.positionIsMirror[vertex])
+            }
+
+            AttributeTransfer.order(&gathered)
+            let kept = gathered.count.min(stride)
+            var whole: F32 = 0
+            var total: F32 = 0
+            for slot in 0..<gathered.count {
+                whole += gathered[slot].1
+                if slot < kept {
+                    total += gathered[slot].1
+                }
+            }
+
+            if !(total > 0) {
+                unbound += 1
+                continue
+            }
+
+            if gathered.count > stride {
+                crowded += 1
+            }
+
+            // Scaled by what was dropped, not normalised to one: with nothing
+            // dropped the factor is exactly 1 and every weight is unchanged.
+            let scale = whole / total
+            for slot in 0..<kept {
+                influences[vertex * stride + slot] = SkinInfluence(bone: gathered[slot].0, weight: gathered[slot].1 * scale)
+            }
+        }
+
+        if crowded > 0 {
+            result.warnings.append("\(crowded) vertices on the symmetry plane inherited more than \(stride) influences once their weights were symmetrised, and the smallest were dropped and the rest rescaled.")
+        }
+
+        result.weights = SkinBinding(influences: influences, stride: stride)
+        result.unboundVertices = unbound
+        return result
+    }
+
+    // One vertex's influences added to a tally, through the bone mirror or not.
+    private static fn gather(_ gathered: inout (Int, F32)[>..<], _ binding: SkinBinding, _ vertex: Int, _ bones: Int[:], _ share: F32, mirrored: Bool) {
+        for slot in 0..<binding.stride {
+            let influence = binding.influences[vertex * binding.stride + slot]
+            if !(influence.weight > 0) {
+                continue
+            }
+
+            AttributeTransfer.accumulate(&gathered, mirrored ? bones[influence.bone] : influence.bone, influence.weight * share)
+        }
+    }
+
+    // A binding spread over the built positions with no bone changed: the
+    // stride-zero and no-map cases, where there is nothing to mirror.
+    private static fn renumber(_ binding: SkinBinding, _ map: MirrorCorrespondence) -> SkinBinding {
+        let stride = binding.stride.max(1)
+        var influences = SkinInfluence[>..](repeating: SkinInfluence(), count: map.positionSource.count * stride)
+        for vertex in 0..<map.positionSource.count {
+            let from = map.positionSource[vertex]
+            for slot in 0..<binding.stride.max(0) {
+                influences[vertex * stride + slot] = binding.influences[from * binding.stride + slot]
+            }
+        }
+
+        return SkinBinding(influences: influences, stride: stride)
+    }
+}

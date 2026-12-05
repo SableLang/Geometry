@@ -1,0 +1,162 @@
+module Geometry.Testing
+
+import Geometry
+import Geometry.Baking
+import Sable.Math.Geometry
+
+/// The surfaces the attribute-transfer tests need, and the measurements
+/// they make on the result: Vixen's `TransferFixtures`
+/// (`Core/Vixen.Geometry.Remeshing.Tests/TransferFixtures.cs`), here so
+/// that the remesher's tests (`LayoutAtlasTests`, #43) share them.
+///
+/// Every fixture is built at an explicit size, and the tests run each at
+/// three scales: a tolerance that is absolute where it should be relative
+/// is invisible at unit scale and total at any other.
+///
+/// The grid's jitter is a hash of the lattice, the same bits as Vixen's
+/// (no random stream, so a failure reproduces); `tools/oracle/Transfer.cs`
+/// records Vixen's grids and `TransferFixturesTests` holds these to them.
+///
+/// ```sable
+/// let sheet = TransferFixtures.twoGroups(cells: 4, size: 2)
+/// assert(sheet.faceCount == 16 && sheet.faces[0].group == 0 && sheet.faces[15].group == 1)
+/// let boundary = TransferFixtures.boundary(sheet)
+/// assert(boundary.count == 4 && TransferFixtures.branching(sheet, boundary) == 2)
+/// let ramp = TransferFixtures.ramp(sheet, size: 2)
+/// assert(ramp.stride == 4 && ramp.vertexCount == sheet.positionCount)
+/// ```
+package enum TransferFixtures {
+    /// A sheet of `cells` × `cells` quads in the `z = 0` plane, `size`
+    /// across and centred on the origin, each face put in the group `group`
+    /// gives its centre. With `jitter`, each interior vertex wanders by up
+    /// to that fraction of a cell (the outline stays a square): the wobble
+    /// is what makes a nearest-face rule shred, as a real extraction's
+    /// quads do; a regular grid gives a staircase under either rule.
+    package static fn grid(cells: Int, size: F32, group: (Vector2) -> Int, jitter: F32 = 0) -> EditMesh {
+        let mesh = EditMesh()
+        let step = size / F32(cells)
+        var indices = Int[>..](repeating: 0, count: (cells + 1) * (cells + 1))
+        for i in 0...cells {
+            for j in 0...cells {
+                var x = -size / 2 + F32(i) * step
+                var y = -size / 2 + F32(j) * step
+                if jitter > 0 && i > 0 && i < cells && j > 0 && j < cells {
+                    x += TransferFixtures.wobble(i, j, 0) * jitter * step
+                    y += TransferFixtures.wobble(i, j, 1) * jitter * step
+                }
+
+                indices[i * (cells + 1) + j] = mesh.addPosition(Vector3(x, y, 0))
+            }
+        }
+
+        for i in 0..<cells {
+            for j in 0..<cells {
+                let loop = [indices[i * (cells + 1) + j], indices[(i + 1) * (cells + 1) + j], indices[(i + 1) * (cells + 1) + j + 1], indices[i * (cells + 1) + j + 1]]
+                var centre = Vector2.zero
+                for corner in loop {
+                    let point = mesh.positions[corner]
+                    centre = centre + Vector2(point.x, point.y) * 0.25
+                }
+
+                _ = try! mesh.addFace(loop, group: group(centre))
+            }
+        }
+
+        return mesh
+    }
+
+    /// A number in `[-1, 1]` from the integer lattice alone, as Vixen's
+    /// `Wobble` hashes it (32-bit, wrapping).
+    package static fn wobble(_ i: Int, _ j: Int, _ channel: Int) -> F32 {
+        var hash = (U32.truncating(i) &* 73_856_093) ^ (U32.truncating(j) &* 19_349_663) ^ (U32.truncating(channel) &* 83_492_791)
+        hash ^= hash >> 15
+        hash = hash &* 2_246_822_519
+        hash ^= hash >> 13
+        return F32(hash % 2001) / 1000 - 1
+    }
+
+    /// A sheet whose two groups meet on the line `x = 0`, along a grid line
+    /// (an even `cells`): a diagonal boundary would be a staircase of
+    /// source cells, and the fixture would measure itself rather than the
+    /// transfer.
+    package static fn twoGroups(cells: Int, size: F32) -> EditMesh {
+        return TransferFixtures.grid(cells: cells, size: size, group: { $0.x < 0 ? 0 : 1 })
+    }
+
+    /// Every edge between two faces of different groups.
+    package static fn boundary(_ mesh: EditMesh) -> MeshEdge[>..] {
+        var edges: MeshEdge[>..] = []
+        let all = mesh.edges
+        for edge in 0..<all.count {
+            let faces = mesh.faces(of: edge)
+            if faces.count == 2 && mesh.faces[faces[0]].group != mesh.faces[faces[1]].group {
+                edges.append(all[edge])
+            }
+        }
+
+        return edges
+    }
+
+    /// The most boundary edges meeting at one position: two is a chain,
+    /// three or more is a shred.
+    package static fn branching(_ mesh: EditMesh, _ boundary: MeshEdge[:]) -> Int {
+        var degree = Int[>..](repeating: 0, count: mesh.positionCount)
+        for edge in boundary {
+            degree[edge.a] += 1
+            degree[edge.b] += 1
+        }
+
+        var most = 0
+        for count in degree {
+            most = most.max(count)
+        }
+
+        return most
+    }
+
+    /// The rule the transfer does not use, so the two can be compared on
+    /// one mesh: each target face takes the group of the source triangle
+    /// nearest its first corner.
+    package static fn nearestFace(_ source: EditMesh, _ target: EditMesh) {
+        let triangles = source.triangulate()
+        let tree = TriangleTree(vertices: source.positions.toArray(), indices: triangles)
+        var owner = Int[>..](repeating: 0, count: triangles.count / 3)
+        var at = 0
+        for face in 0..<source.faceCount {
+            for _ in 0..<(source.faces[face].count - 2).max(0) {
+                owner[at] = source.faces[face].group
+                at += 1
+            }
+        }
+
+        for face in 0..<target.faceCount {
+            if let hit = tree.closestPoint(to: target.positions[target.corners(of: face)[0]]) {
+                target.setGroup(face, owner[hit.triangle])
+            }
+        }
+    }
+
+    /// The same mesh at another size: positions scaled, nothing else.
+    package static fn scaled(_ mesh: EditMesh, _ factor: F32) -> EditMesh {
+        let copy = EditMesh(copying: mesh)
+        for vertex in 0..<copy.positionCount {
+            copy.movePosition(vertex, to: mesh.positions[vertex] * factor)
+        }
+
+        return copy
+    }
+
+    /// Two bones sharing every vertex by its `x`, left to right across
+    /// `size`: bone 1 holds `t = x / size + ½` (clamped to `[0, 1]`) and
+    /// bone 0 the rest, the larger first, four slots a vertex.
+    package static fn ramp(_ mesh: EditMesh, size: F32) -> SkinBinding {
+        var influences = SkinInfluence[>..](repeating: SkinInfluence(), count: mesh.positionCount * 4)
+        for vertex in 0..<mesh.positionCount {
+            let t = (mesh.positions[vertex].x / size + 0.5).max(0).min(1)
+            influences[vertex * 4] = t >= 0.5 ? SkinInfluence(bone: 1, weight: t) : SkinInfluence(bone: 0, weight: 1 - t)
+            influences[vertex * 4 + 1] = t >= 0.5 ? SkinInfluence(bone: 0, weight: 1 - t) : SkinInfluence(bone: 1, weight: t)
+        }
+
+        return SkinBinding(influences: influences, stride: 4)
+    }
+}

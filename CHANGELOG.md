@@ -7,6 +7,22 @@ user of Vixen's output would notice.
 
 ## Unreleased
 
+### `Geometry.Baking`: the attribute transfer (#34)
+
+`AttributeTransfer.transfer` gives Vixen's answers on Vixen's own fixtures
+(groups and smoothing exactly, the rest within 1e-5 or 1e-6;
+`AttributeTransferTests`). On broken input it differs in two ways:
+
+- **A target position that is not finite is not asked about.** Its corner
+  queries and its weight query miss, so its corners keep zero normals and
+  it is counted unbound; Vixen asked its tree about the NaN point and took
+  whatever came back.
+- **A source weight that is not positive is skipped, NaN included**, in
+  the transfer and in the mirror (`AttributeMirror.reflect`). Vixen skipped
+  only weights of zero or less, so a NaN weight was blended into every
+  vertex near it, and in the mirror its bone was looked up in the bone map
+  unchecked.
+
 ### `Geometry.Baking`: the 8-bit encoding (#30)
 
 `MeshMapEncoding.encode` is the editor's `MeshMapBake.Encode` without its

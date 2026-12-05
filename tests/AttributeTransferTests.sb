@@ -1,0 +1,590 @@
+module AttributeTransferTests
+
+// AttributeTransfer (#34). First Vixen's AttributeTransferTests
+// (Core/Vixen.Geometry.Remeshing.Tests/AttributeTransferTests.cs), with
+// their tolerances: the material boundary a chain where the nearest-face
+// rule shreds it, a crease keeping its two normals, a source with no
+// normals, the skin ramp round trip, the clamp, the unbound source,
+// colours, three scales and the degenerate triangle. The one that remeshes
+// first waits on the remesher (#42).
+//
+// Then this port's own: the errors and the empty cases, the warnings, the
+// source's layers carried, smoothing groups respected, broken input, and
+// Vixen's own answers on the TransferFixtures grids at three scales
+// (tools/oracle/Transfer.cs).
+
+import Geometry
+import Geometry.Baking
+import Geometry.Testing
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// Two sheets meeting at a right angle along x = z = 0: a wall (t < 0,
+// smoothing group 1) climbing x = 0 and a floor (smoothing group 2) along
+// z = 0, `cells` quads a side ('Fold', AttributeTransferTests.cs:459).
+fn fold(_ cells: Int) -> EditMesh {
+    let mesh = EditMesh()
+    var indices = Int[>..](repeating: 0, count: (2 * cells + 1) * (cells + 1))
+    for i in 0...2 * cells {
+        for j in 0...cells {
+            let t = F32(i) / F32(cells) - 1
+            let y = F32(j) / F32(cells) - 0.5
+            indices[i * (cells + 1) + j] = mesh.addPosition(t < 0 ? Vector3(0, y, -t) : Vector3(t, y, 0))
+        }
+    }
+
+    for i in 0..<2 * cells {
+        for j in 0..<cells {
+            _ = try! mesh.addFace([indices[i * (cells + 1) + j], indices[(i + 1) * (cells + 1) + j], indices[(i + 1) * (cells + 1) + j + 1], indices[i * (cells + 1) + j + 1]], group: 0, smoothing: i < cells ? 1 : 2)
+        }
+    }
+
+    return mesh
+}
+
+fn flat(_ cells: Int, jitter: F32 = 0) -> EditMesh {
+    return TransferFixtures.grid(cells: cells, size: 2, group: { _ in 0 }, jitter: jitter)
+}
+
+// The bone's weight among a vertex's influences, zero if it has none.
+fn held(_ binding: SkinBinding, _ vertex: Int, bone: Int) -> F32 {
+    for influence in binding.at(vertex) {
+        if influence.bone == bone {
+            return influence.weight
+        }
+    }
+
+    return 0
+}
+
+// ---- Vixen's tests ----
+
+@test
+fn aMaterialBoundaryComesOutAChainAndTheNearestFaceRuleShredsIt() {
+    let cells = 14
+    let source = TransferFixtures.twoGroups(cells: 64, size: 2)
+    let byArea = flat(cells, jitter: 0.4)
+    let byNearest = flat(cells, jitter: 0.4)
+    _ = try! AttributeTransfer.transfer(source, .empty, onto: byArea)
+    TransferFixtures.nearestFace(source, byNearest)
+    let chain = TransferFixtures.boundary(byArea)
+    let sawtooth = TransferFixtures.boundary(byNearest)
+    let branching = TransferFixtures.branching(byArea, chain)
+    require(chain.count > 0, "Neither group survived, so there is no boundary to measure.")
+    expect(branching <= 2, "The area rule branched \(branching) ways at a vertex: \(chain.count) boundary edges against the nearest-face rule's \(sawtooth.count).")
+
+    // The floor: a straight cut across the sheet crosses one edge a row.
+    expect(chain.count == cells)
+    expect(sawtooth.count > chain.count, "The nearest-face rule gave \(sawtooth.count) boundary edges and the area rule \(chain.count).")
+}
+
+@test
+fn theRemeshersOwnOutputCarriesAMaterialBoundaryThatIsAChain() throws {
+    try skip(if: true, "remeshes TwoGroups(48, 2) to 200 quads first: waits on Remesher.remesh (#42)")
+}
+
+@test(arguments: [F32(1e-3), 1, 1e3])
+fn aCreaseKeepsADifferentNormalOnEachOfItsSides(_ scale: F32) {
+    let source = TransferFixtures.scaled(fold(12), scale)
+    let target = TransferFixtures.scaled(fold(5), scale)
+    _ = try! AttributeTransfer.transfer(source, .empty, onto: target)
+    let normals = target.normals
+    var found = false
+    for position in 0..<target.positionCount {
+        let point = target.positions[position]
+        if point.x.abs() > 1e-4 * scale || point.z.abs() > 1e-4 * scale {
+            continue
+        }
+
+        var seen: Vector3[>..] = []
+        for face in target.faces(at: position) {
+            let entry = target.faces[face]
+            let loop = target.corners(of: face)
+            for index in 0..<loop.count {
+                if loop[index] == position {
+                    seen.append(normals[entry.start + index])
+                }
+            }
+        }
+
+        if seen.count < 2 {
+            continue
+        }
+
+        found = true
+        var apart: F32 = 0
+        for one in seen {
+            for two in seen {
+                apart = apart.max((one - two).length)
+            }
+        }
+
+        expect(apart > 0.5, "At \(point) the crease's corners agree to within \(apart): the fold was smoothed over.")
+    }
+
+    expect(found, "No shared position on the crease was found, so nothing was asserted.")
+}
+
+@test
+fn aSourceWithNoNormalsStillGivesTheOutputSome() {
+    let source = flat(8)
+    let target = flat(3)
+    require(source.normals.isEmpty)
+    _ = try! AttributeTransfer.transfer(source, .empty, onto: target)
+    require(target.normals.count == target.cornerCount)
+    for normal in target.normals {
+        expect(normal.length >= 0.99 && normal.length <= 1.01)
+        expect(normal.x.isFinite && normal.y.isFinite && normal.z.isFinite)
+    }
+}
+
+@test(arguments: [F32(1e-3), 1, 1e3])
+fn skinningWeightsRoundTripARiggedMesh(_ scale: F32) {
+    let source = TransferFixtures.scaled(flat(24), scale)
+    let target = TransferFixtures.scaled(flat(9), scale)
+    let binding = TransferFixtures.ramp(source, size: 2 * scale)
+    let result = try! AttributeTransfer.transfer(source, SourceAttributes(weights: binding), onto: target)
+    let weights = require(result.weights)
+    expect(result.unboundVertices == 0)
+    require(weights.vertexCount == target.positionCount)
+    for vertex in 0..<target.positionCount {
+        let total = weights.total(vertex)
+        expect(total >= 0.999 && total <= 1.001, "vertex \(vertex) sums to \(total)")
+        let wanted = (target.positions[vertex].x / (2 * scale) + 0.5).max(0).min(1)
+        let got = held(weights, vertex, bone: 1)
+        expect((got - wanted).abs() <= 1e-3, "vertex \(vertex): bone 1 holds \(got), not \(wanted)")
+    }
+}
+
+@test
+fn anOverFullInfluenceSetIsClampedToTheTargetsLimit() {
+    let source = flat(4)
+    var influences: SkinInfluence[>..] = []
+    for _ in 0..<source.positionCount {
+        // Eight bones, weights 8/36 … 1/36: bones 0 to 3 survive, and their
+        // renormalised total is (8 + 7 + 6 + 5) / 26.
+        for bone in 0..<8 {
+            influences.append(SkinInfluence(bone: bone, weight: F32(8 - bone) / 36))
+        }
+    }
+
+    let target = flat(2)
+    let result = try! AttributeTransfer.transfer(source, SourceAttributes(weights: SkinBinding(influences: influences, stride: 8)), onto: target, TransferSettings(maxInfluences: 4))
+    let weights = require(result.weights)
+    expect(weights.stride == 4)
+    for vertex in 0..<target.positionCount {
+        let kept = weights.at(vertex)
+        expect(kept.map { $0.bone } == [0, 1, 2, 3])
+        let total = weights.total(vertex)
+        expect(total >= 0.999 && total <= 1.001)
+        expect((kept[0].weight - 8.0 / 26.0).abs() <= 1e-4)
+    }
+}
+
+@test
+fn anUnboundSourceComesBackUnboundRatherThanAttachedToBoneZero() {
+    let source = flat(6)
+    let target = flat(3)
+    let influences = SkinInfluence[>..](repeating: SkinInfluence(), count: source.positionCount * 4)
+    let result = try! AttributeTransfer.transfer(source, SourceAttributes(weights: SkinBinding(influences: influences, stride: 4)), onto: target)
+    let weights = require(result.weights)
+    expect(result.unboundVertices == target.positionCount)
+    for vertex in 0..<target.positionCount {
+        expect(weights.total(vertex) == 0)
+    }
+}
+
+@test
+fn coloursAreInterpolatedAndAnAbsentChannelStaysAbsent() {
+    let source = flat(16)
+    let target = flat(5)
+    var colors = Vector4[>..](repeating: Vector4.zero, count: source.cornerCount)
+    for face in 0..<source.faceCount {
+        let entry = source.faces[face]
+        let loop = source.corners(of: face)
+        for index in 0..<loop.count {
+            colors[entry.start + index] = Vector4(source.positions[loop[index]].x / 2 + 0.5, 0, 0, 1)
+        }
+    }
+
+    let painted = try! AttributeTransfer.transfer(source, SourceAttributes(colors: colors), onto: target)
+    require(painted.colors.count == target.cornerCount)
+    for face in 0..<target.faceCount {
+        let entry = target.faces[face]
+        let loop = target.corners(of: face)
+        for index in 0..<loop.count {
+            let wanted = target.positions[loop[index]].x / 2 + 0.5
+            let color = painted.colors[entry.start + index]
+            expect((color.x - wanted).abs() <= 0.05)
+            expect((color.w - 1).abs() < 5e-4)
+        }
+    }
+
+    let bare = try! AttributeTransfer.transfer(source, .empty, onto: flat(5))
+    expect(bare.colors.isEmpty)
+    expect(bare.weights == none)
+}
+
+// Everything one run gave at one scale ('Answer', :442).
+fn answer(_ scale: F32) -> (groups: Int[>..], normals: Vector3[>..], weights: SkinInfluence[>..]) {
+    let source = TransferFixtures.scaled(TransferFixtures.twoGroups(cells: 32, size: 2), scale)
+    let target = TransferFixtures.scaled(flat(9, jitter: 0.3), scale)
+    let binding = TransferFixtures.ramp(source, size: 2 * scale)
+    let result = try! AttributeTransfer.transfer(source, SourceAttributes(weights: binding), onto: target)
+    var groups: Int[>..] = []
+    for face in target.faces {
+        groups.append(face.group)
+    }
+
+    return (groups: groups, normals: target.normals.toArray(), weights: result.weights!.influences)
+}
+
+@test
+fn theTransferAnswersTheSameAtAThousandthAndAThousandTimesScale() {
+    let baseline = answer(1)
+    for scale in [F32(1e-3), 1e3] {
+        let scaled = answer(scale)
+        expect(baseline.groups == scaled.groups)
+        for at in 0..<baseline.normals.count {
+            expect((baseline.normals[at] - scaled.normals[at]).length < 1e-4, "corner \(at)'s normal moved from \(baseline.normals[at]) to \(scaled.normals[at]) at \(scale)×")
+        }
+
+        for at in 0..<baseline.weights.count {
+            expect(baseline.weights[at].bone == scaled.weights[at].bone)
+            expect((baseline.weights[at].weight - scaled.weights[at].weight).abs() <= 1e-4)
+        }
+    }
+}
+
+@test
+fn aSourceWithADegenerateTriangleProducesNoNan() {
+    let source = EditMesh()
+    let a = source.addPosition(Vector3(-1, -1, 0))
+    let b = source.addPosition(Vector3(1, -1, 0))
+    let c = source.addPosition(Vector3(1, 1, 0))
+    let d = source.addPosition(Vector3(-1, 1, 0))
+    _ = try! source.addFace([a, b, c, d])
+
+    // Three corners at one point: no area, no plane, no interior solution.
+    let e = source.addPosition(Vector3(0, 0, 0))
+    _ = try! source.addFace([e, e, e])
+    let target = flat(3)
+    _ = try! AttributeTransfer.transfer(source, .empty, onto: target)
+    for normal in target.normals {
+        expect(!normal.x.isNaN && !normal.y.isNaN && !normal.z.isNaN)
+    }
+}
+
+// ---- This port's ----
+
+@test
+fn aChannelOfTheWrongLengthIsRefusedAndNothingIsWritten() {
+    let source = flat(2)
+    let target = flat(1)
+    expectThrows(TransferError.ColorCount(expected: source.cornerCount, actual: 3)) {
+        _ = try AttributeTransfer.transfer(source, SourceAttributes(colors: [Vector4.one, Vector4.one, Vector4.one]), onto: target)
+    }
+
+    expectThrows(TransferError.BindingSize(expected: source.positionCount, actual: 2)) {
+        _ = try AttributeTransfer.transfer(source, SourceAttributes(weights: SkinBinding(influences: [SkinInfluence(), SkinInfluence()], stride: 1)), onto: target)
+    }
+
+    expect(target.normals.isEmpty && target.groupSource == MeshGroupSource.Coplanarity)
+}
+
+@test
+fn emptyMeshesGiveAnEmptyResult() {
+    let source = flat(2)
+    let untouched = try! AttributeTransfer.transfer(source, .empty, onto: EditMesh())
+    expect(untouched == TransferResult())
+
+    let target = flat(2)
+    let nothing = try! AttributeTransfer.transfer(EditMesh(), .empty, onto: target)
+    expect(nothing.warnings == ["The source had no faces, so nothing was transferred."])
+    expect(target.normals.isEmpty)
+}
+
+@test
+fn texCoordsAreCarriedWhenAskedAndWarnedAboutWhenMissing() {
+    let source = flat(8)
+    var coordinates: Vector2[>..] = []
+    var normals: Vector3[>..] = []
+    for corner in source.corners {
+        let point = source.positions[corner]
+        coordinates.append(Vector2(point.x / 2 + 0.5, point.y / 2 + 0.5))
+        normals.append(ScaleSafe.unit(Vector3(point.x * 0.2, 0, 1)))
+    }
+
+    try! source.setTexCoords(coordinates)
+    try! source.setNormals(normals)
+    let target = flat(3, jitter: 0.2)
+    let result = try! AttributeTransfer.transfer(source, .empty, onto: target)
+    expect(result.warnings.isEmpty)
+    require(target.texCoords.count == target.cornerCount)
+    for face in 0..<target.faceCount {
+        let entry = target.faces[face]
+        let loop = target.corners(of: face)
+        for index in 0..<loop.count {
+            let point = target.positions[loop[index]]
+            let uv = target.texCoords[entry.start + index]
+            // Asked from a quarter of the way in, so near and not at the corner.
+            expect((uv.x - (point.x / 2 + 0.5)).abs() < 0.1 && (uv.y - (point.y / 2 + 0.5)).abs() < 0.1)
+            expect(target.normals[entry.start + index].x != 0, "the source's normals lean along x")
+        }
+    }
+
+    let bare = flat(3)
+    let warned = try! AttributeTransfer.transfer(flat(4), .empty, onto: bare)
+    expect(warned.warnings == ["Texture coordinates were asked for and the source had none."])
+    expect(bare.texCoords.isEmpty)
+    let quiet = try! AttributeTransfer.transfer(flat(4), .empty, onto: flat(3), TransferSettings(keepTexCoords: false))
+    expect(quiet.warnings.isEmpty)
+    let kept = flat(3)
+    _ = try! AttributeTransfer.transfer(source, .empty, onto: kept, TransferSettings(keepTexCoords: false))
+    expect(kept.texCoords.isEmpty)
+}
+
+@test
+fn groupsAreLeftAloneWhenNotTransferred() {
+    let source = TransferFixtures.twoGroups(cells: 8, size: 2)
+    let target = TransferFixtures.grid(cells: 4, size: 2, group: { _ in 5 })
+    _ = try! AttributeTransfer.transfer(source, .empty, onto: target, TransferSettings(transferGroups: false))
+    for face in target.faces {
+        expect(face.group == 5)
+    }
+
+    _ = try! AttributeTransfer.transfer(source, .empty, onto: target)
+    expect(target.faces[0].group == 0 && target.faces[target.faceCount - 1].group == 1)
+    expect(target.groupSource == MeshGroupSource.Assigned)
+}
+
+@test
+fn theSourcesSmoothingGroupsSplitEvenAFlatSheet() {
+    // A flat source in two smoothing groups: the angle alone would make one
+    // component; the source's groups make two.
+    let source = TransferFixtures.grid(cells: 8, size: 2, group: { _ in 0 })
+    for face in 0..<source.faceCount {
+        let centre = source.positions[source.corners(of: face)[0]]
+        source.setSmoothing(face, centre.x < 0 ? 3 : 4)
+    }
+
+    let target = flat(4)
+    let result = try! AttributeTransfer.transfer(source, .empty, onto: target)
+    expect(result.smoothingGroups == 2)
+    expect(target.faces[0].smoothing != target.faces[target.faceCount - 1].smoothing)
+
+    // One source group and a fold sharper than the angle: two components.
+    let folded = try! AttributeTransfer.transfer(fold(6), .empty, onto: fold(3), TransferSettings(smoothingAngle: 35))
+    expect(folded.smoothingGroups == 2)
+    let flatFold = fold(6)
+    for face in 0..<flatFold.faceCount {
+        flatFold.setSmoothing(face, 0)
+    }
+
+    let wide = try! AttributeTransfer.transfer(flatFold, .empty, onto: fold(3), TransferSettings(smoothingAngle: 120))
+    expect(wide.smoothingGroups == 1)
+    let narrow = try! AttributeTransfer.transfer(flatFold, .empty, onto: fold(3), TransferSettings(smoothingAngle: -10))
+    expect(narrow.smoothingGroups == 2)
+    let nan = try! AttributeTransfer.transfer(flatFold, .empty, onto: fold(3), TransferSettings(smoothingAngle: F32.nan))
+    expect(nan.smoothingGroups == 1, "a NaN angle never splits, as in Vixen")
+}
+
+@test
+fn anInfluenceLimitBelowOneIsOneWithAWarning() {
+    let source = flat(4)
+    let target = flat(2)
+    let result = try! AttributeTransfer.transfer(source, SourceAttributes(weights: TransferFixtures.ramp(source, size: 2)), onto: target, TransferSettings(maxInfluences: 0))
+    let weights = require(result.weights)
+    expect(weights.stride == 1)
+    expect(result.warnings == ["Texture coordinates were asked for and the source had none.", "An influence limit below one is not a limit; one was used."])
+    for vertex in 0..<target.positionCount {
+        expect(weights.total(vertex) == 1)
+    }
+}
+
+@test
+fn aTargetPositionThatIsNotFiniteMissesWithoutTrapping() {
+    let source = flat(4)
+    let target = flat(2)
+    target.movePosition(4, to: Vector3(F32.nan, 0, 0))
+    let result = try! AttributeTransfer.transfer(source, SourceAttributes(weights: TransferFixtures.ramp(source, size: 2)), onto: target)
+    expect(result.unboundVertices == 1)
+    expect(require(result.weights).total(4) == 0)
+    expect(target.normals.count == target.cornerCount)
+}
+
+@test
+fn aNanSourceWeightIsSkipped() {
+    let source = flat(2)
+    var influences: SkinInfluence[>..] = []
+    for _ in 0..<source.positionCount {
+        influences.append(SkinInfluence(bone: 9, weight: F32.nan))
+        influences.append(SkinInfluence(bone: 2, weight: 1))
+    }
+
+    let result = try! AttributeTransfer.transfer(source, SourceAttributes(weights: SkinBinding(influences: influences, stride: 2)), onto: flat(1))
+    let weights = require(result.weights)
+    for vertex in 0..<weights.vertexCount {
+        expect(weights.at(vertex)[0] == SkinInfluence(bone: 2, weight: 1))
+    }
+}
+
+@test
+fn aTargetFaceWithNoAreaKeepsItsGroup() {
+    let source = TransferFixtures.twoGroups(cells: 4, size: 2)
+    let target = EditMesh()
+    let a = target.addPosition(Vector3(0.5, 0, 0))
+    _ = try! target.addFace([a, a, a], group: 6)
+    _ = try! AttributeTransfer.transfer(source, .empty, onto: target)
+    expect(target.faces[0].group == 6)
+}
+
+@test
+fn theTransferIsTheSameRunTwice() {
+    let one = answer(1)
+    let two = answer(1)
+    expect(one.groups == two.groups)
+    for at in 0..<one.normals.count {
+        expect(one.normals[at].x.bits == two.normals[at].x.bits && one.normals[at].y.bits == two.normals[at].y.bits && one.normals[at].z.bits == two.normals[at].z.bits)
+    }
+
+    expect(one.weights == two.weights)
+}
+
+// ---- Vixen's answers ----
+
+// What tools/oracle/Transfer.cs wrote of one case: the transfer's own
+// format beside the meshes.
+struct VixenTransfer {
+    var settings = TransferSettings()
+    var sourceColors: Vector4[>..] = []
+    var sourceStride = 0
+    var sourceInfluences: SkinInfluence[>..] = []
+    var colors: Vector4[>..] = []
+    var stride = -1
+    var influences: SkinInfluence[>..] = []
+    var unbound = 0
+    var smoothingGroups = 0
+    var warnings: String[>..] = []
+}
+
+fn floats(_ fields: String[:]) throws -> F32[>..] {
+    var values: F32[>..] = []
+    for field in fields {
+        values.append(try F32.parse(field))
+    }
+
+    return values
+}
+
+fn readTransfer(_ path: String) throws -> VixenTransfer {
+    var read = VixenTransfer()
+    for line in (try File.read(path)).lines() {
+        if line.isEmpty || line.hasPrefix("#") {
+            continue
+        }
+
+        let fields = line.split(separator: ' ')
+        let keyword = fields[0]
+        if keyword == "settings" {
+            read.settings = TransferSettings(keepTexCoords: fields[1] == "1", maxInfluences: try Int.parse(fields[2]), smoothingAngle: try F32.parse(fields[3]), transferGroups: fields[4] == "1")
+        } else if keyword == "source-color" || keyword == "color" {
+            let values = try floats(fields[1..<5])
+            let color = Vector4(values[0], values[1], values[2], values[3])
+            if keyword == "color" {
+                read.colors.append(color)
+            } else {
+                read.sourceColors.append(color)
+            }
+        } else if keyword == "source-binding" {
+            read.sourceStride = try Int.parse(fields[1])
+        } else if keyword == "binding" {
+            read.stride = try Int.parse(fields[1])
+        } else if keyword == "source-influence" || keyword == "influence" {
+            let influence = SkinInfluence(bone: try Int.parse(fields[1]), weight: try F32.parse(fields[2]))
+            if keyword == "influence" {
+                read.influences.append(influence)
+            } else {
+                read.sourceInfluences.append(influence)
+            }
+        } else if keyword == "unbound" {
+            read.unbound = try Int.parse(fields[1])
+        } else if keyword == "smoothing-groups" {
+            read.smoothingGroups = try Int.parse(fields[1])
+        } else if keyword == "warning" {
+            read.warnings.append(String(line.dropFirst(8)))
+        }
+    }
+
+    return read
+}
+
+// Runs the transfer on Vixen's source and target, and holds what it gave
+// to what Vixen's gave: groups and smoothing exactly, normals and texture
+// coordinates to 1e-5, colours and weights to 1e-6 with the same bones.
+fn transfersAsVixenDid(_ name: String) throws {
+    let meshPath = "tests/data/transfer/\(name).txt"
+    let channelsPath = "tests/data/transfer/\(name)-channels.txt"
+    try skip(if: !File.exists(meshPath) || !File.exists(channelsPath), "\(meshPath) is not there: run tools/oracle/export.sh")
+    let data = try OracleData.read(meshPath)
+    let source = require(data.mesh(named: "source")).editMesh()
+    let target = require(data.mesh(named: "target")).editMesh()
+    let vixen = require(data.mesh(named: "result"))
+    let channels = try readTransfer(channelsPath)
+    let attributes = SourceAttributes(colors: channels.sourceColors, weights: channels.sourceStride > 0 ? SkinBinding(influences: channels.sourceInfluences, stride: channels.sourceStride) : none)
+    let result = try AttributeTransfer.transfer(source, attributes, onto: target, channels.settings)
+
+    require(target.faceCount == vixen.faces.count)
+    var groups = 0
+    var smoothing = 0
+    for face in 0..<target.faceCount {
+        groups += target.faces[face].group == vixen.faces[face].group ? 0 : 1
+        smoothing += target.faces[face].smoothing == vixen.faces[face].smoothing ? 0 : 1
+    }
+
+    expect(groups == 0 && smoothing == 0, "\(name): \(groups) groups and \(smoothing) smoothing groups differ")
+    require(target.normals.count == vixen.normals.count && target.texCoords.count == vixen.texCoords.count)
+    var normal: F32 = 0
+    for corner in 0..<vixen.normals.count {
+        normal = normal.max((target.normals[corner] - vixen.normals[corner]).length)
+    }
+
+    var uv: F32 = 0
+    for corner in 0..<vixen.texCoords.count {
+        uv = uv.max((target.texCoords[corner] - vixen.texCoords[corner]).length)
+    }
+
+    expect(normal <= 1e-5 && uv <= 1e-5, "\(name): normals differ by \(normal) and texture coordinates by \(uv)")
+    require(result.colors.count == channels.colors.count)
+    var color: F32 = 0
+    for corner in 0..<channels.colors.count {
+        let difference = result.colors[corner] - channels.colors[corner]
+        color = color.max(difference.x.abs().max(difference.y.abs()).max(difference.z.abs()).max(difference.w.abs()))
+    }
+
+    expect(color <= 1e-6, "\(name): colours differ by \(color)")
+    if channels.stride < 0 {
+        expect(result.weights == none)
+    } else {
+        let weights = require(result.weights)
+        require(weights.stride == channels.stride && weights.influences.count == channels.influences.count)
+        var bones = 0
+        var weight: F32 = 0
+        for slot in 0..<channels.influences.count {
+            bones += weights.influences[slot].bone == channels.influences[slot].bone ? 0 : 1
+            weight = weight.max((weights.influences[slot].weight - channels.influences[slot].weight).abs())
+        }
+
+        expect(bones == 0 && weight <= 1e-6, "\(name): \(bones) bones differ, and weights by \(weight)")
+    }
+
+    expect(result.unboundVertices == channels.unbound && result.smoothingGroups == channels.smoothingGroups)
+    expect(result.warnings == channels.warnings)
+}
+
+@test(arguments: ["groups-0.001", "groups-1", "groups-1000", "fold-0.001", "fold-1", "fold-1000", "layers-0.001", "layers-1", "layers-1000", "over-full-1"])
+fn transfersAsVixenDidOnTheFixtures(_ name: String) throws {
+    try transfersAsVixenDid(name)
+}
