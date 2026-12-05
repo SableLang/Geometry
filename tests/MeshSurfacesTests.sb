@@ -1,0 +1,506 @@
+module MeshSurfacesTests
+
+// MeshSurfaces (#19): where a face's texels come from and which normals it
+// shades with. Ported from Vixen's MeshSurfaceTests.cs, each test named after
+// its C# original; then the tests this port adds for what Vixen's did not
+// reach (the planar axis, a zero scale, untrusted face lists, the layer made
+// at full size); then the comparison with what Vixen's MeshSurfaces gave on
+// the oracle's meshes.
+//
+// xUnit's `Assert.Equal(expected, actual, precision)` is `expectClose` within
+// half a unit in the last decimal place it keeps.
+
+import Geometry
+import Geometry.Testing
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// Three decimal places.
+let places: F32 = 5e-4
+
+// How far a group's coordinates run, on each axis.
+fn span(_ mesh: EditMesh, _ group: Int) -> Vector2 {
+    var low = Vector2(F32.greatestFiniteMagnitude, F32.greatestFiniteMagnitude)
+    var high = Vector2(-F32.greatestFiniteMagnitude, -F32.greatestFiniteMagnitude)
+    for face in mesh.faces {
+        if face.group != group {
+            continue
+        }
+
+        for corner in face.start..<face.start + face.count {
+            low = low.min(mesh.texCoords[corner])
+            high = high.max(mesh.texCoords[corner])
+        }
+    }
+
+    return high - low
+}
+
+fn centre(_ mesh: EditMesh, _ face: Int) -> Vector2 {
+    let entry = mesh.faces[face]
+    var total = Vector2.zero
+    for corner in entry.start..<entry.start + entry.count {
+        total = total + mesh.texCoords[corner]
+    }
+
+    return total / F32(entry.count)
+}
+
+// The first face of a group.
+fn first(_ mesh: EditMesh, group: Int) -> Int {
+    for face in 0..<mesh.faceCount {
+        if mesh.faces[face].group == group {
+            return face
+        }
+    }
+
+    return -1
+}
+
+fn cylinder() -> EditMesh => MeshShapes.create(ShapeParameters(kind: ShapeKind.Cylinder, size: Vector3(2, 3, 2), sides: 24))
+
+// ---- Ported from MeshSurfaceTests.cs -------------------------------------
+
+@test
+fn aWorldProjectionGivesTwoBoxesOfDifferentSizesTexelsOfTheSameSize() {
+    // Two walls of the same shape, eight metres long and two, and a checker
+    // whose squares have to come out the same size.
+    let small = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(2, 3, 0.2)))
+    let large = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(8, 3, 0.2)))
+    _ = MeshSurfaces.project(small)
+    _ = MeshSurfaces.project(large)
+    expectClose(span(large, MeshShapes.groupFront).y, span(small, MeshShapes.groupFront).y, within: places)
+    // And the long one covers four times as many repeats across.
+    expectClose(span(small, MeshShapes.groupFront).x, 2, within: places)
+    expectClose(span(large, MeshShapes.groupFront).x, 8, within: places)
+}
+
+@test
+fn aWorldProjectionFollowsTheEntityAndABoxProjectionDoesNot() {
+    let moved = Matrix4x4(translation: Vector3(17, 0, 5))
+    let world = MeshShapes.create(ShapeKind.Box)
+    let box = MeshShapes.create(ShapeKind.Box)
+    let here = MeshShapes.create(ShapeKind.Box)
+    _ = MeshSurfaces.project(world, projection: UvProjection.World, toWorld: moved)
+    _ = MeshSurfaces.project(box, projection: UvProjection.Box, toWorld: moved)
+    _ = MeshSurfaces.project(here, projection: UvProjection.Box)
+    // A world projection is nailed to the level; a box projection travels
+    // with the object.
+    expect(world.texCoords[0] != box.texCoords[0])
+    expect(here.texCoords[0] == box.texCoords[0])
+}
+
+@test
+fn onlyTheFacesNamedAreMapped() {
+    let mesh = MeshShapes.create(ShapeKind.Box)
+    _ = MeshSurfaces.project(mesh, faces: [0], projection: UvProjection.Box, scale: 0.5)
+    let untouched = mesh.faces[1]
+    for corner in untouched.start..<untouched.start + untouched.count {
+        expect(mesh.texCoords[corner] == Vector2.zero)
+    }
+
+    expect(mesh.texCoords[mesh.faces[0].start] != Vector2.zero)
+}
+
+@test
+fn aScaleOfTwoMetresARepeatHalvesTheNumbers() {
+    let one = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(4, 4, 4)))
+    let two = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(4, 4, 4)))
+    _ = MeshSurfaces.project(one, projection: UvProjection.Box)
+    _ = MeshSurfaces.project(two, projection: UvProjection.Box, scale: 2)
+    expectClose(span(two, MeshShapes.groupFront).x, span(one, MeshShapes.groupFront).x / 2, within: places)
+}
+
+@test
+fn fittingAFacePutsItExactlyInTheUnitSquare() {
+    let mesh = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(7, 3, 2)))
+    _ = MeshSurfaces.project(mesh, projection: UvProjection.Box)
+    _ = MeshSurfaces.fit(mesh, faces: [0])
+    let face = mesh.faces[0]
+    for corner in face.start..<face.start + face.count {
+        let uv = mesh.texCoords[corner]
+        expect(uv.x >= 0 && uv.x <= 1 && uv.y >= 0 && uv.y <= 1, "\(uv)")
+    }
+
+    expectClose(span(mesh, mesh.faces[0].group).x, 1, within: places)
+    expectClose(span(mesh, mesh.faces[0].group).y, 1, within: places)
+}
+
+@test
+fn aRotationTurnsAFaceAboutItsOwnCentreRatherThanAboutTheOrigin() {
+    let mesh = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(2, 2, 2)))
+    _ = MeshSurfaces.project(mesh, projection: UvProjection.Box)
+    let before = centre(mesh, 0)
+    _ = MeshSurfaces.transform(mesh, faces: [0], rotation: F32.pi * 0.5)
+    // A quarter turn of a wall's texture leaves the texture on the wall.
+    expectClose(centre(mesh, 0).x, before.x, within: places)
+    expectClose(centre(mesh, 0).y, before.y, within: places)
+    // A square turned a quarter turn is the same square.
+    expectClose(span(mesh, mesh.faces[0].group).x, 2, within: places)
+}
+
+@test
+fn anOffsetMovesAFaceAndLeavesItsNeighbours() {
+    let mesh = MeshShapes.create(ShapeKind.Box)
+    _ = MeshSurfaces.project(mesh, projection: UvProjection.Box)
+    let neighbour = mesh.texCoords[mesh.faces[1].start]
+    let before = mesh.texCoords[mesh.faces[0].start]
+    _ = MeshSurfaces.transform(mesh, faces: [0], offset: Vector2(0.25, -0.5))
+    expect(mesh.texCoords[mesh.faces[0].start] == before + Vector2(0.25, -0.5))
+    expect(mesh.texCoords[mesh.faces[1].start] == neighbour)
+}
+
+@test
+fn autoSmoothingACylinderMakesItsWallOneSurfaceAndLeavesItsRimsHard() {
+    let mesh = cylinder()
+    // One group: the wall. The caps meet it at a right angle and stay hard.
+    expect(MeshSurfaces.autoSmooth(mesh) == 1)
+    var wall = 0
+    for face in mesh.faces {
+        if face.group == MeshShapes.groupSide {
+            wall += 1
+            expect(face.smoothing != 0)
+        } else {
+            expect(face.smoothing == 0)
+        }
+    }
+
+    expect(wall == 24)
+}
+
+@test
+fn autoSmoothingABoxLeavesEveryFaceHard() {
+    let mesh = MeshShapes.create(ShapeKind.Box)
+    expect(MeshSurfaces.autoSmooth(mesh) == 0)
+    expect(mesh.faces.allSatisfy({ $0.smoothing == 0 }))
+}
+
+@test
+fn aHardFaceShadesFlatAndASmoothedOneAveragesWithItsGroup() {
+    let mesh = cylinder()
+    let flat = MeshSurfaces.normals(mesh)
+    _ = MeshSurfaces.autoSmooth(mesh)
+    let smooth = MeshSurfaces.normals(mesh)
+    let wall = mesh.faces[first(mesh, group: MeshShapes.groupSide)]
+    let cap = first(mesh, group: MeshShapes.groupTop)
+    // The wall's corners moved off the face normal.
+    expect(flat[wall.start] != smooth[wall.start])
+    expectClose(smooth[wall.start].length, 1, within: places)
+    // The cap's did not, though its corners are shared with the wall's.
+    expect(flat[mesh.faces[cap].start] == smooth[mesh.faces[cap].start])
+    expect(mesh.normal(cap) == smooth[mesh.faces[cap].start])
+}
+
+@test
+fn smoothingSurvivesAnExtrude() {
+    let mesh = MeshShapes.create(ShapeKind.Cylinder)
+    _ = MeshSurfaces.autoSmooth(mesh)
+    let top = first(mesh, group: MeshShapes.groupTop)
+    _ = MeshOperations.extrude(mesh, faces: [top], distance: 2)
+    // A verb that carried the group and dropped the smoothing would give a
+    // cylinder materialled right and faceted.
+    expect(mesh.faces.contains(where: { $0.group == MeshShapes.groupSide && $0.smoothing != 0 }))
+}
+
+// ---- Added by the port ---------------------------------------------------
+
+@test
+fn theDefaultsAreAMetreARepeatAndThirtyDegrees() {
+    expect(MeshSurfaces.defaultScale == 1)
+    expectClose(MeshSurfaces.defaultSmoothingAngle, F32.pi / 6, within: 1e-7)
+}
+
+@test
+fn aProjectionMakesTheLayerAtFullSizeAndANamedFaceIsMappedOnce() {
+    let mesh = MeshShapes.create(ShapeKind.Box)
+    expect(mesh.texCoords.isEmpty)
+    // Out-of-range faces are skipped, a repeated one counts once.
+    expect(MeshSurfaces.project(mesh, faces: [3, -1, 3, 6, 1000]) == 1)
+    expect(mesh.texCoords.count == mesh.cornerCount)
+    expect(MeshSurfaces.project(mesh, faces: []) == 0)
+    expect(MeshSurfaces.transform(mesh, faces: [7]) == 0)
+    expect(MeshSurfaces.fit(mesh, faces: [-2]) == 0)
+    expect(MeshSurfaces.smooth(mesh, faces: [6, 6]) == 0)
+}
+
+@test
+fn aPlanarProjectionWithNoAxisLooksDownY() {
+    let planar = MeshShapes.create(ShapeKind.Box)
+    let down = MeshShapes.create(ShapeKind.Box)
+    _ = MeshSurfaces.project(planar, projection: UvProjection.Planar)
+    _ = MeshSurfaces.project(down, projection: UvProjection.Planar, axis: Vector3(0, 7, 0))
+    expect(planar.texCoords.toArray() == down.texCoords.toArray())
+    // Every face, the walls too, is (x, −z).
+    for corner in 0..<planar.cornerCount {
+        let position = planar.positions[planar.corners[corner]]
+        expect(planar.texCoords[corner] == Vector2(position.x, -position.z))
+    }
+}
+
+@test
+fn aPlanarProjectionAlongATiltedAxisUsesItsDominantComponentForEveryFace() {
+    let mesh = MeshShapes.create(ShapeKind.Box)
+    // Mostly −Z: (−x, y) for every face, whichever way it faces.
+    _ = MeshSurfaces.project(mesh, projection: UvProjection.Planar, scale: 0.5, axis: Vector3(0.3, -0.2, -1))
+    for corner in 0..<mesh.cornerCount {
+        let position = mesh.positions[mesh.corners[corner]]
+        expect(mesh.texCoords[corner] == Vector2(-position.x, position.y) * 2)
+    }
+
+    // Mostly +X: (−z, y); −X: (z, y); +Z: (x, y); −Y: (x, z); and Y wins a
+    // tie with X: (x, −z).
+    let axes = [Vector3(1, 0.5, 0.5), Vector3(-1, 0.5, 0.5), Vector3(0.1, 0.2, 1), Vector3(0, -1, 0), Vector3(1, 1, 0)]
+    for at in 0..<axes.count {
+        _ = MeshSurfaces.project(mesh, projection: UvProjection.Planar, axis: axes[at])
+        for corner in 0..<mesh.cornerCount {
+            let p = mesh.positions[mesh.corners[corner]]
+            let expected = match at {
+                case 0 => Vector2(-p.z, p.y)
+                case 1 => Vector2(p.z, p.y)
+                case 2 => Vector2(p.x, p.y)
+                case 3 => Vector2(p.x, p.z)
+                case _ => Vector2(p.x, -p.z)
+            }
+
+            expect(mesh.texCoords[corner] == expected, "\(axes[at]) at \(corner)")
+        }
+    }
+}
+
+@test
+fn aScaleOfNothingIsReadAsOne() {
+    let one = MeshShapes.create(ShapeKind.Box)
+    let unscaled = MeshShapes.create(ShapeKind.Box)
+    _ = MeshSurfaces.project(one, projection: UvProjection.Box)
+    _ = MeshSurfaces.project(unscaled, projection: UvProjection.Box, scale: 1e-7)
+    expect(one.texCoords.toArray() == unscaled.texCoords.toArray())
+    // A transform with no scale on an axis leaves that axis alone.
+    let before = one.texCoords.toArray()
+    _ = MeshSurfaces.transform(one, faces: [0], scale: Vector2(0, 3))
+    let face = one.faces[0]
+    let middle = centre(unscaled, 0)
+    for corner in face.start..<face.start + face.count {
+        expectClose(one.texCoords[corner].x, before[corner].x, within: 1e-6)
+        expectClose(one.texCoords[corner].y, middle.y + (before[corner].y - middle.y) * 3, within: 1e-5)
+    }
+}
+
+@test
+fn fittingAFaceWithNoExtentOnAnAxisOnlyMovesIt() {
+    let mesh = EditMesh()
+    for x in 0..<3 {
+        _ = mesh.addPosition(Vector3(F32(x), 0, F32(x % 2)))
+    }
+
+    _ = try! mesh.addFace([0, 1, 2])
+    // A planar projection down Z: the face is edge-on, every v zero.
+    _ = MeshSurfaces.project(mesh, projection: UvProjection.Planar, scale: 0.25, axis: Vector3.unitZ)
+    _ = MeshSurfaces.transform(mesh, offset: Vector2(0, 3))
+    expect(MeshSurfaces.fit(mesh) == 1)
+    expect(mesh.texCoords.toArray() == [Vector2(0, 0), Vector2(0.5, 0), Vector2(1, 0)])
+}
+
+@test
+fn smoothingByHandCountsOnlyTheFacesItChanges() {
+    let mesh = MeshShapes.create(ShapeKind.Box)
+    expect(MeshSurfaces.smooth(mesh, faces: [0, 1], group: 3) == 2)
+    expect(MeshSurfaces.smooth(mesh, group: 3) == 4)
+    expect(mesh.faces.allSatisfy({ $0.smoothing == 3 }))
+    expect(MeshSurfaces.smooth(mesh, faces: [2], group: 0) == 1)
+}
+
+@test
+fn autoSmoothClampsItsAngleAndLeavesANonManifoldEdgeHard() {
+    // Three quads on one edge, a fin: no pair across it is joined.
+    let mesh = EditMesh()
+    for position in [Vector3(0, 0, 0), Vector3(0, 1, 0), Vector3(1, 0, 0), Vector3(1, 1, 0), Vector3(-1, 0, 0.01), Vector3(-1, 1, 0.01), Vector3(0, 0, 1), Vector3(0, 1, 1)] {
+        _ = mesh.addPosition(position)
+    }
+
+    _ = try! mesh.addFace([0, 2, 3, 1])
+    _ = try! mesh.addFace([0, 1, 5, 4])
+    _ = try! mesh.addFace([0, 1, 7, 6])
+    expect(MeshSurfaces.autoSmooth(mesh, angle: 100) == 0)
+    // Without the fin the two walls, half a degree off flat, are one surface
+    // past a quarter turn and two below a degree.
+    let walls = EditMesh()
+    for position in [Vector3(0, 0, 0), Vector3(0, 1, 0), Vector3(1, 0, 0), Vector3(1, 1, 0), Vector3(-1, 0, 0.01), Vector3(-1, 1, 0.01)] {
+        _ = walls.addPosition(position)
+    }
+
+    _ = try! walls.addFace([0, 2, 3, 1])
+    _ = try! walls.addFace([0, 1, 5, 4])
+    expect(MeshSurfaces.autoSmooth(walls, angle: 100) == 1)
+    expect(MeshSurfaces.autoSmooth(walls, angle: -1) == 0)
+    expect(walls.faces.allSatisfy({ $0.smoothing == 0 }))
+    expect(MeshSurfaces.autoSmooth(walls, angle: F32.nan) == 1)
+}
+
+@test
+fn twoSurfacesInOneGroupAverageWhereTheyShareAPositionAndNoEdge() {
+    // Two triangles meeting at position 0 only, at a right angle.
+    let mesh = EditMesh()
+    for position in [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, -1), Vector3(-1, 0, 0), Vector3(0, -1, 0)] {
+        _ = mesh.addPosition(position)
+    }
+
+    _ = try! mesh.addFace([0, 1, 2], smoothing: 5)
+    _ = try! mesh.addFace([0, 3, 4], smoothing: 5)
+    let normals = MeshSurfaces.normals(mesh)
+    let shared = (mesh.normal(0) + mesh.normal(1)).normalized()
+    expect(normals[0] == shared && normals[3] == shared)
+    expect(normals[1] == mesh.normal(0) && normals[5] == mesh.normal(1))
+}
+
+@test
+fn aSmoothedFaceWithNoAreaTakesItsOwnNormal() {
+    let mesh = EditMesh()
+    for x in 0..<3 {
+        _ = mesh.addPosition(Vector3(F32(x), 0, 0))
+    }
+
+    _ = try! mesh.addFace([0, 1, 2], smoothing: 1)
+    expect(MeshSurfaces.normals(mesh).toArray() == [Vector3.zero, Vector3.zero, Vector3.zero])
+    expect(MeshSurfaces.normals(EditMesh()).isEmpty)
+}
+
+@test
+fn aNaNPositionNeitherTrapsNorLoops() {
+    let mesh = MeshShapes.create(ShapeKind.Box)
+    mesh.movePosition(0, to: Vector3(F32.nan, 0, 0))
+    expect(MeshSurfaces.project(mesh) == 6)
+    expect(MeshSurfaces.transform(mesh, rotation: 1) == 6)
+    expect(MeshSurfaces.fit(mesh) == 6)
+    _ = MeshSurfaces.autoSmooth(mesh)
+    expect(MeshSurfaces.normals(mesh).count == mesh.cornerCount)
+}
+
+// ---- The oracle (#19 with #12) -------------------------------------------
+//
+// Each function on the oracle's meshes, as tools/oracle recorded Vixen's in
+// tests/data/surfaces (Surfaces.cs): coordinates and normals within 1e-6,
+// those through the transform's trigonometry within 1e-5, and the smoothing
+// groups, with every other field of the faces, exactly. As run, everything
+// but the transform agrees bit for bit; the transform differs from Vixen's
+// in the last place or two (its sine, cosine and centroid's rounding).
+
+let oracleTolerance: F32 = 1e-6
+let trigonometryTolerance: F32 = 1e-5
+
+let moved = Matrix4x4(0.6, 0, -0.8, 0, 0, 1.5, 0, 0, 1.6, 0, 1.2, 0, 3, -1, 7, 1)
+
+// Where a case's input was recorded: the shape as built or welded, a test
+// shape, or the welded Awkward soup.
+fn source(_ name: String) -> (path: String, mesh: String) {
+    if name == "mikk-awkward-7" {
+        return (path: "tests/data/welds/mikk-awkward-7.txt", mesh: "welded")
+    }
+
+    if name == "tube-8-3" || name == "grid-3-3" || name == "box-1" {
+        return (path: "tests/data/test-shapes/\(name).txt", mesh: name)
+    }
+
+    if name.hasSuffix("-welded") {
+        return (path: "tests/data/shapes/\(String(name.dropLast(7))).txt", mesh: "welded")
+    }
+
+    return (path: "tests/data/shapes/\(name).txt", mesh: "shape")
+}
+
+fn sameCoordinates(_ what: String, _ mesh: EditMesh, _ data: OracleData, _ record: String, within reach: F32) {
+    guard let expected = data.soup(named: record) else {
+        recordFailure("\(what): Vixen recorded no \(record)")
+        return
+    }
+
+    if let difference = Comparisons.firstDifference(mesh.texCoords, expected.texCoords, within: reach) {
+        recordFailure("\(what) \(record): texture coordinates differ \(difference)")
+    }
+}
+
+fn sameShading(_ what: String, _ mesh: EditMesh, _ data: OracleData, _ record: String, groups: Int?) {
+    guard let expected = data.mesh(named: record) else {
+        recordFailure("\(what): Vixen recorded no \(record)")
+        return
+    }
+
+    if let difference = Comparisons.firstDifference(mesh.faces, expected.faces) {
+        recordFailure("\(what) \(record): faces differ \(difference)")
+    }
+
+    if let difference = Comparisons.firstDifference(mesh.corners, expected.corners) {
+        recordFailure("\(what) \(record): corners differ \(difference)")
+    }
+
+    if let difference = Comparisons.firstDifference(MeshSurfaces.normals(mesh), expected.normals, within: oracleTolerance) {
+        recordFailure("\(what) \(record): normals differ \(difference)")
+    }
+
+    // Groups are numbered 1, 2, … with none skipped, so their count is the
+    // largest Vixen recorded.
+    if let made = groups {
+        var largest = 0
+        for face in expected.faces {
+            largest = largest.max(face.smoothing)
+        }
+
+        expect(made == largest, "\(what) \(record): \(made) groups, Vixen \(largest)")
+    }
+}
+
+fn compareWithVixen(_ name: String, in root: String) throws {
+    let (path, named) = source(name)
+    let input = require(try OracleData.read(path).mesh(named: named), "\(path) has no mesh \(named)")
+    let data = try OracleData.read("\(root)/surfaces/\(name).txt")
+    var mesh = input.editMesh()
+    _ = MeshSurfaces.project(mesh)
+    sameCoordinates(name, mesh, data, "world", within: oracleTolerance)
+    mesh = input.editMesh()
+    _ = MeshSurfaces.project(mesh, projection: UvProjection.World, toWorld: moved)
+    sameCoordinates(name, mesh, data, "world-moved", within: oracleTolerance)
+    mesh = input.editMesh()
+    _ = MeshSurfaces.project(mesh, projection: UvProjection.Box, scale: 0.5)
+    sameCoordinates(name, mesh, data, "box-half", within: oracleTolerance)
+    mesh = input.editMesh()
+    _ = MeshSurfaces.project(mesh, faces: [2, 0, 2, -1, 1000000], projection: UvProjection.Box, scale: 3)
+    sameCoordinates(name, mesh, data, "box-subset", within: oracleTolerance)
+    mesh = input.editMesh()
+    _ = MeshSurfaces.project(mesh, projection: UvProjection.Planar, scale: 1.5, axis: Vector3(1, 2, -3))
+    sameCoordinates(name, mesh, data, "planar-tilted", within: oracleTolerance)
+    mesh = input.editMesh()
+    _ = MeshSurfaces.project(mesh, projection: UvProjection.Planar, scale: 1e-7)
+    sameCoordinates(name, mesh, data, "planar-zero", within: oracleTolerance)
+    mesh = input.editMesh()
+    _ = MeshSurfaces.project(mesh)
+    _ = MeshSurfaces.transform(mesh, offset: Vector2(0.25, -0.5), rotation: 0.7, scale: Vector2(2, 0.5))
+    sameCoordinates(name, mesh, data, "transformed", within: trigonometryTolerance)
+    mesh = input.editMesh()
+    _ = MeshSurfaces.project(mesh)
+    _ = MeshSurfaces.transform(mesh, faces: [1, 0], rotation: -1.3, scale: Vector2(0, 3))
+    sameCoordinates(name, mesh, data, "transformed-zero", within: trigonometryTolerance)
+    mesh = input.editMesh()
+    _ = MeshSurfaces.project(mesh)
+    _ = MeshSurfaces.fit(mesh)
+    sameCoordinates(name, mesh, data, "fitted", within: oracleTolerance)
+    mesh = input.editMesh()
+    sameShading(name, mesh, data, "flat", groups: none)
+    for (record, angle) in [("smoothed", MeshSurfaces.defaultSmoothingAngle), ("smoothed-wide", F32(1.2)), ("smoothed-all", F32(4)), ("smoothed-none", F32(-1))] {
+        mesh = input.editMesh()
+        let groups = MeshSurfaces.autoSmooth(mesh, angle: angle)
+        sameShading(name, mesh, data, record, groups: groups)
+    }
+}
+
+@test(arguments: ["tube-8-3", "grid-3-3", "box-1", "box", "box-welded", "plane", "plane-welded", "cylinder", "cylinder-welded", "cone", "cone-welded", "stairs", "stairs-welded", "ramp", "ramp-welded", "arch", "arch-welded", "door-frame", "door-frame-welded"])
+fn everySurfaceFunctionOnTheOraclesMeshesIsVixens(_ name: String) throws {
+    try compareWithVixen(name, in: "tests/data")
+}
+
+@test(tags: ["nightly"], arguments: ["sphere", "sphere-welded", "capsule", "capsule-welded", "torus", "torus-welded", "pipe", "pipe-welded", "mikk-awkward-7"])
+fn everySurfaceFunctionOnTheLargeMeshesIsVixens(_ name: String) throws {
+    let path = "tools/oracle/data/surfaces/\(name).txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    try compareWithVixen(name, in: "tools/oracle/data")
+}

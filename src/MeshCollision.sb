@@ -1,0 +1,166 @@
+module Geometry
+
+import Sable.Math.Geometry
+
+/// Collision data worked out from a blockout mesh: its edge-connected
+/// shells, a box round each, and the mesh as a triangle soup for a collider
+/// that has to be exact.
+///
+/// A box per connected *shell* rather than per convex piece: convex
+/// decomposition is a research problem, and a shell is what an `EditMesh`
+/// can tell exactly. For a blockout, made of boxes joined into rooms, the
+/// two mostly coincide; where they do not the box is bigger than the
+/// geometry, the safe way to be wrong for something walked on, and
+/// `triangles` is for the rest. Nothing here builds a physics shape: that
+/// is the host's, which has a physics world.
+///
+/// `shells` numbers its shells differently from `MeshTopology.shell`, which
+/// walks from one face; the two agree on which faces are connected.
+/// Deterministic and single-threaded; nothing throws or traps.
+///
+/// Ported from Vixen's `MeshCollision` (`MeshCollision.cs:41`).
+///
+/// ```sable
+/// let mesh = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(2, 2, 2)))
+/// var shells: Int[>..<] = []
+/// assert(MeshCollision.shells(mesh, into: &shells) == 1)
+/// var boxes: BoundingBox[>..<] = []
+/// assert(MeshCollision.boxes(mesh, into: &boxes) == 1 && boxes[0] == mesh.bounds)
+/// let (positions, indices) = MeshCollision.triangles(mesh)
+/// assert(positions.count == 8 && indices.count == 36)
+/// ```
+public enum MeshCollision {
+    /// Which shell each face belongs to, in `into` (emptied first), and how
+    /// many shells there are.
+    ///
+    /// A union-find over the faces joined by a shared edge — every face of a
+    /// non-manifold edge joined to its first — numbered 0, 1, … in face
+    /// order of each shell's first face. Faces that meet only at a position
+    /// are separate shells.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for x in 0..<5 {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(x % 2), 0))
+    /// }
+    /// // Two triangles meeting only at position 2.
+    /// _ = try! mesh.addFace([0, 1, 2])
+    /// _ = try! mesh.addFace([2, 3, 4])
+    /// var shells: Int[>..<] = []
+    /// assert(MeshCollision.shells(mesh, into: &shells) == 2 && shells == [0, 1])
+    /// ```
+    public static fn shells(_ mesh: EditMesh, into: inout Int[>..<]) -> Int {
+        into.clear()
+        var parent = Int[>..](repeating: 0, count: mesh.faceCount)
+        for face in 0..<mesh.faceCount {
+            parent[face] = face
+        }
+
+        for edge in 0..<mesh.edges.count {
+            let sharing = mesh.faces(of: edge)
+            for index in 1..<sharing.count.max(1) {
+                let left = MeshCollision.find(&parent, sharing[0])
+                let right = MeshCollision.find(&parent, sharing[index])
+                if left != right {
+                    parent[left] = right
+                }
+            }
+        }
+
+        // A shell's number by its root, -1 for a root not yet met: an array
+        // rather than a map, so no hash order reaches the numbering.
+        var numbers = Int[>..](repeating: -1, count: mesh.faceCount)
+        var count = 0
+        for face in 0..<mesh.faceCount {
+            let root = MeshCollision.find(&parent, face)
+            if numbers[root] < 0 {
+                numbers[root] = count
+                count += 1
+            }
+
+            into.append(numbers[root])
+        }
+
+        return count
+    }
+
+    /// A box round each shell, over its faces' corners, in shell order, in
+    /// `into` (emptied first), and how many there are.
+    ///
+    /// Axis-aligned in the mesh's own space: a wall turned on its entity has
+    /// a box here and an oriented one in the level, and the entity's
+    /// transform is the caller's. A position no face uses is in no box.
+    ///
+    /// ```sable
+    /// let mesh = EditMesh()
+    /// for x in 0..<5 {
+    ///     _ = mesh.addPosition(Vector3(F32(x), F32(x % 2), 0))
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2])
+    /// _ = try! mesh.addFace([2, 3, 4])
+    /// var boxes: BoundingBox[>..<] = []
+    /// assert(MeshCollision.boxes(mesh, into: &boxes) == 2)
+    /// assert(boxes[1] == BoundingBox(Vector3(2, 0, 0), Vector3(4, 1, 0)))
+    /// ```
+    public static fn boxes(_ mesh: EditMesh, into: inout BoundingBox[>..<]) -> Int {
+        into.clear()
+        var shells: Int[>..<] = []
+        let count = MeshCollision.shells(mesh, into: &shells)
+        if count == 0 {
+            return 0
+        }
+
+        var low = Vector3[>..](repeating: Vector3.zero, count: count)
+        var high = Vector3[>..](repeating: Vector3.zero, count: count)
+        var seen = Bool[>..](repeating: false, count: count)
+        for face in 0..<mesh.faceCount {
+            let shell = shells[face]
+            for position in mesh.corners(of: face) {
+                let point = mesh.positions[position]
+                if !seen[shell] {
+                    low[shell] = point
+                    high[shell] = point
+                    seen[shell] = true
+                    continue
+                }
+
+                low[shell] = low[shell].min(point)
+                high[shell] = high[shell].max(point)
+            }
+        }
+
+        // Every shell has a face and every face three corners, so every
+        // shell is seen.
+        for shell in 0..<count {
+            into.append(BoundingBox(low[shell], high[shell]))
+        }
+
+        return into.count
+    }
+
+    /// The mesh as a triangle soup: a copy of every position, the ones no
+    /// face uses too, and `EditMesh.triangulate`'s indices into them. Shared
+    /// positions rather than a vertex per corner, since a collider has no
+    /// normals or coordinates to split on.
+    ///
+    /// ```sable
+    /// let mesh = MeshShapes.create(ShapeKind.Cylinder)
+    /// let (positions, indices) = MeshCollision.triangles(mesh)
+    /// assert(positions.count == mesh.positionCount)
+    /// assert(indices.count == mesh.triangulate().count)
+    /// ```
+    public static fn triangles(_ mesh: EditMesh) -> (positions: Vector3[], indices: Int[]) {
+        return (positions: mesh.positions.toArray() as Vector3[], indices: mesh.triangulate() as Int[])
+    }
+
+    // The root of a face's set, halving the path as it goes.
+    private static fn find(_ parent: inout Int[>..], _ start: Int) -> Int {
+        var face = start
+        while parent[face] != face {
+            parent[face] = parent[parent[face]]
+            face = parent[face]
+        }
+
+        return face
+    }
+}

@@ -29,6 +29,7 @@ Two runs write the same bytes. The format is `Geometry.Testing`'s
 | `test-shapes/{name}.txt` | `TestShapes.Tube()`, `Grid()` and `Box()` of Vixen's tests | `TestShapesTests`, `ComparisonsTests` |
 | `topology/{name}.txt` | Every `MeshTopology` walk from every seed (#15, `tools/oracle/TopologyWalks.cs`) of every shape as built and as welded, the three `TestShapes` and the welded Awkward soup of seed 7: loops, rings and boundary loops from every edge, coplanar regions and shells from every face (a shell as its length and FNV-1a hash), and every group | `MeshTopologyTests` |
 | `operations/{name}.txt`, `operations/{name}-meshes.txt` | The modelling verbs (#17, `tools/oracle/Operations.cs`) on the three `TestShapes` and every shape but the four large ones: extrude, inset, bevel, loop cut, subdivide, bridge, fill and flip, twenty-one cases each: the manifest of cases and what each verb gave (`case`, `made`, `unresolved`), and the meshes, the input with face 0 deleted (`holed`) and each result, without triangles | `MeshOperationsTests` |
+| `surfaces/{name}.txt` | `MeshSurfaces` (#19, `tools/oracle/Surfaces.cs`) on every shape but the four large ones, as built and as welded, and the three `TestShapes`: the coordinates of each projection, the transform and the fit (`soup` of `texcoord`s), and the faces and corner normals as built and after auto-smooth at four angles (`mesh` of `face`s and `normal`s) | `MeshSurfacesTests` |
 
 Not committed: the clamp sweep for #16 (every kind at its default size
 times 1e-3 and 1e3, and at 3, 16 and 256 sides; 1.7 MB) is written by the
@@ -37,4 +38,6 @@ the other nine hundred boolean pairs (`boolean/pairs-1.txt` to `pairs-9.txt`)
 and the two 256-sided cylinders' union, difference and intersection
 (`boolean/deep.txt`), read by `MeshBooleanTests`' nightly tests; and the
 sphere, capsule, torus and pipe's `operations/` files (1.1 MB), read by
-`MeshOperationsTests`' nightly test.
+`MeshOperationsTests`' nightly test; and their `surfaces/` files, as built
+and as welded, with the welded Awkward soup of seed 7's (3.6 MB), read by
+`MeshSurfacesTests`' nightly test.

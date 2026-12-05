@@ -1,0 +1,424 @@
+module Geometry
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Blockout texturing and shading: texture coordinates projected, moved and
+/// fitted per face, smoothing groups assigned by hand or by angle, and the
+/// per-corner normals the smoothing groups give.
+///
+/// What needs no renderer of a surface: a projection is a function of a
+/// position and a normal, a smoothing group is a rule for averaging, and the
+/// per-face transform is two-by-two arithmetic. The material a face is
+/// drawn with is the engine's.
+///
+/// - **Coordinates are per corner, not per position.** A cube's corner is
+///   three corners in three faces with three different UVs, which is what
+///   lets a box projection map two faces of one box differently.
+/// - **A face that is not named keeps the coordinates it had.** Every UV
+///   function starts from the mesh's layer, made at full size with zeroes
+///   if the mesh has none, and writes the whole layer back: so it creates
+///   the layer, and the faces nobody named start at zero.
+/// - **`faces` is untrusted.** `none` is every face; otherwise a face that
+///   is not one is skipped and a repeated one counts once, in the order the
+///   faces are first named.
+///
+/// Deterministic and single-threaded; nothing throws or traps.
+///
+/// Ported from Vixen's `MeshSurfaces` (`MeshSurfaces.cs:64`).
+///
+/// ```sable
+/// let mesh = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(8, 3, 2)))
+/// // A world projection measures the box in metres, one repeat a metre.
+/// assert(MeshSurfaces.project(mesh) == mesh.faceCount)
+/// assert(mesh.texCoords.count == mesh.cornerCount)
+/// // The box is all corners at right angles: auto-smooth leaves it hard.
+/// assert(MeshSurfaces.autoSmooth(mesh) == 0)
+/// let normals = MeshSurfaces.normals(mesh)
+/// assert(normals[0] == mesh.normal(0))
+/// ```
+public enum MeshSurfaces {
+    /// How many world units one repeat of a texture covers unless a caller
+    /// says otherwise: one metre, what a blockout is measured in.
+    public static let defaultScale: F32 = 1
+
+    /// The angle below which `autoSmooth` treats two faces as one surface:
+    /// thirty degrees, as Blender and 3ds Max default to. A cylinder of
+    /// twelve sides is the first that stops being smooth.
+    public static let defaultSmoothingAngle: F32 = F32.pi / 6
+
+    /// Maps faces by projecting them, and gives how many were mapped.
+    ///
+    /// Each face is dropped onto the axis pair its normal most points along
+    /// (Y on a tie with X or Z, then X on a tie with Z), one coordinate
+    /// negated on three of the six sides so that the texture reads the right
+    /// way round from outside, and scaled by `1 / scale` — by 1 where
+    /// `|scale|` is not above a millionth.
+    ///
+    /// - `World` moves the positions by `toWorld.transformPosition` and the
+    ///   face normal by `transformDirection` (identity when `toWorld` is
+    ///   `none`). The normal is neither renormalised nor moved by the normal
+    ///   matrix, so under a scale that differs by axis a face may pick
+    ///   another dominant axis than its geometric normal would: as Vixen.
+    /// - `Box` uses the mesh's own positions and normals; `toWorld` is
+    ///   ignored.
+    /// - `Planar` uses `axis` normalised, or +Y where `axis` is zero, for
+    ///   every face.
+    ///
+    /// ```sable
+    /// let mesh = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(4, 4, 4)))
+    /// // Only face 0, two metres a repeat: its corners run over two repeats.
+    /// assert(MeshSurfaces.project(mesh, faces: [0, 0, 99], projection: UvProjection.Box, scale: 2) == 1)
+    /// let start = mesh.faces[0].start
+    /// let across = mesh.texCoords[start + 2] - mesh.texCoords[start]
+    /// assert(across.x.abs() == 2 && across.y.abs() == 2)
+    /// assert(mesh.texCoords[mesh.faces[1].start] == Vector2.zero)
+    /// ```
+    public static fn project(_ mesh: EditMesh, faces: Int[:]? = none, projection: UvProjection = UvProjection.World, scale: F32 = MeshSurfaces.defaultScale, toWorld: Matrix4x4? = none, axis: Vector3 = Vector3.zero) -> Int {
+        var coordinates = MeshSurfaces.layer(mesh)
+        let step: F32 = scale.abs() > 1e-6 ? 1 / scale : 1
+        let matrix = toWorld ?? Matrix4x4.identity
+        let world = projection == UvProjection.World
+        let planar = axis.isZero ? Vector3.unitY : axis.normalized()
+        let chosen = MeshSurfaces.chosen(mesh, faces)
+        for face in chosen {
+            let entry = mesh.faces[face]
+            let normal = projection == UvProjection.Planar ? planar : world ? matrix.transformDirection(mesh.normal(face)) : mesh.normal(face)
+            let dominant = MeshSurfaces.dominant(normal)
+            for corner in entry.start..<entry.start + entry.count {
+                var position = mesh.positions[mesh.corners[corner]]
+                if world {
+                    position = matrix.transformPosition(position)
+                }
+
+                coordinates[corner] = MeshSurfaces.flatten(position, dominant) * step
+            }
+        }
+
+        MeshSurfaces.write(mesh, coordinates)
+        return chosen.count
+    }
+
+    /// Scales, turns and moves the coordinates of faces, each about its own
+    /// centre, and gives how many faces were changed.
+    ///
+    /// About each face's own UV centroid rather than the origin of the
+    /// mapping, so that a quarter turn of a wall's texture leaves it on the
+    /// wall: per corner, the offset from the centroid is scaled component by
+    /// component (a component of `scale` not above a millionth in size is
+    /// read as 1), turned by `rotation` radians anticlockwise, and put back
+    /// at the centroid moved by `offset`.
+    ///
+    /// ```sable
+    /// let mesh = MeshShapes.create(ShapeKind.Box)
+    /// _ = MeshSurfaces.project(mesh, projection: UvProjection.Box)
+    /// let before = mesh.texCoords[0]
+    /// assert(MeshSurfaces.transform(mesh, faces: [0], offset: Vector2(0.25, -0.5)) == 1)
+    /// assert(mesh.texCoords[0] == before + Vector2(0.25, -0.5))
+    /// ```
+    public static fn transform(_ mesh: EditMesh, faces: Int[:]? = none, offset: Vector2 = Vector2.zero, rotation: F32 = 0, scale: Vector2 = Vector2.zero) -> Int {
+        var coordinates = MeshSurfaces.layer(mesh)
+        let sizeX: F32 = scale.x.abs() > 1e-6 ? scale.x : 1
+        let sizeY: F32 = scale.y.abs() > 1e-6 ? scale.y : 1
+        let cosine = cos(rotation)
+        let sine = sin(rotation)
+        let chosen = MeshSurfaces.chosen(mesh, faces)
+        for face in chosen {
+            let entry = mesh.faces[face]
+            var centre = Vector2.zero
+            for corner in entry.start..<entry.start + entry.count {
+                centre = centre + coordinates[corner]
+            }
+
+            centre = centre / F32(entry.count)
+            for corner in entry.start..<entry.start + entry.count {
+                let local = coordinates[corner] - centre
+                let sized = Vector2(local.x * sizeX, local.y * sizeY)
+                coordinates[corner] = centre + Vector2(sized.x * cosine - sized.y * sine, sized.x * sine + sized.y * cosine) + offset
+            }
+        }
+
+        MeshSurfaces.write(mesh, coordinates)
+        return chosen.count
+    }
+
+    /// Stretches each face's coordinates onto the unit square, and gives how
+    /// many faces were fitted.
+    ///
+    /// Per face, so it breaks the mapping across a seam: "put the whole of
+    /// this sign on this wall" is one face's intent. The face's UV box is
+    /// mapped onto [0, 1]²; an axis with an extent not above a millionth is
+    /// only moved to 0, never divided by.
+    ///
+    /// ```sable
+    /// let mesh = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(7, 3, 2)))
+    /// _ = MeshSurfaces.project(mesh)
+    /// assert(MeshSurfaces.fit(mesh, faces: [0]) == 1)
+    /// let face = mesh.faces[0]
+    /// for corner in face.start..<face.start + face.count {
+    ///     let uv = mesh.texCoords[corner]
+    ///     assert((uv.x == 0 || uv.x == 1) && (uv.y == 0 || uv.y == 1))
+    /// }
+    /// ```
+    public static fn fit(_ mesh: EditMesh, faces: Int[:]? = none) -> Int {
+        var coordinates = MeshSurfaces.layer(mesh)
+        let chosen = MeshSurfaces.chosen(mesh, faces)
+        for face in chosen {
+            let entry = mesh.faces[face]
+            var low = coordinates[entry.start]
+            var high = low
+            for corner in entry.start + 1..<entry.start + entry.count {
+                low = low.min(coordinates[corner])
+                high = high.max(coordinates[corner])
+            }
+
+            let extent = high - low
+            let sizeX: F32 = extent.x > 1e-6 ? 1 / extent.x : 1
+            let sizeY: F32 = extent.y > 1e-6 ? 1 / extent.y : 1
+            for corner in entry.start..<entry.start + entry.count {
+                let local = coordinates[corner] - low
+                coordinates[corner] = Vector2(local.x * sizeX, local.y * sizeY)
+            }
+        }
+
+        MeshSurfaces.write(mesh, coordinates)
+        return chosen.count
+    }
+
+    /// Puts faces in a smoothing group, or with `group` zero makes every
+    /// edge round them hard, and gives how many faces changed. A hard edge is
+    /// the absence of a smoothing group, which is why zero is a value.
+    ///
+    /// ```sable
+    /// let mesh = MeshShapes.create(ShapeKind.Box)
+    /// assert(MeshSurfaces.smooth(mesh, faces: [0, 1]) == 2)
+    /// assert(MeshSurfaces.smooth(mesh) == 4)
+    /// assert(MeshSurfaces.smooth(mesh, faces: [0], group: 0) == 1 && mesh.faces[0].smoothing == 0)
+    /// ```
+    public static fn smooth(_ mesh: EditMesh, faces: Int[:]? = none, group: Int = 1) -> Int {
+        var changed = 0
+        for face in MeshSurfaces.chosen(mesh, faces) {
+            if mesh.faces[face].smoothing != group {
+                mesh.setSmoothing(face, group)
+                changed += 1
+            }
+        }
+
+        return changed
+    }
+
+    /// Groups faces by how sharply they meet, so that curves shade smooth
+    /// and corners stay hard, and gives how many smoothing groups it made.
+    ///
+    /// A union-find over the faces, joining the two faces of an edge with
+    /// exactly two when the dot product of their normals is at least
+    /// `cos(angle)`, the angle clamped to [0, π]. Smoothing has to be
+    /// transitive round a cylinder, which a flag per edge is not. An edge of
+    /// one face is a rim, and one of three or more is a non-manifold join,
+    /// whose averaging would make a seam that moves with which pair was
+    /// compared: neither joins anything.
+    ///
+    /// Every face's smoothing is set: zero for one joined to nothing — the
+    /// same picture as a group of its own, without a group per face — and
+    /// 1, 2, … for the others, numbered in face order of each group's first
+    /// face. A NaN angle, or a face whose normal is NaN, compares as within
+    /// the angle, as in Vixen.
+    ///
+    /// ```sable
+    /// let mesh = MeshShapes.create(ShapeParameters(kind: ShapeKind.Cylinder, size: Vector3(2, 3, 2), sides: 24))
+    /// // The wall is one surface; the caps meet it at a right angle.
+    /// assert(MeshSurfaces.autoSmooth(mesh) == 1)
+    /// // At more than a right angle the caps join the wall.
+    /// assert(MeshSurfaces.autoSmooth(mesh, angle: 2) == 1)
+    /// assert(mesh.faces.allSatisfy({ $0.smoothing == 1 }))
+    /// ```
+    public static fn autoSmooth(_ mesh: EditMesh, angle: F32 = MeshSurfaces.defaultSmoothingAngle) -> Int {
+        var parent = Int[>..](repeating: 0, count: mesh.faceCount)
+        var joined = Bool[>..](repeating: false, count: mesh.faceCount)
+        for face in 0..<mesh.faceCount {
+            parent[face] = face
+        }
+
+        // Written out so that a NaN angle stays NaN, as Math.Clamp leaves it.
+        let clamped = angle < 0 ? 0 : angle > F32.pi ? F32.pi : angle
+        let limit = cos(clamped)
+        for edge in 0..<mesh.edges.count {
+            let sharing = mesh.faces(of: edge)
+            if sharing.count != 2 {
+                continue
+            }
+
+            if mesh.normal(sharing[0]).dot(mesh.normal(sharing[1])) < limit {
+                continue
+            }
+
+            let left = MeshSurfaces.find(&parent, sharing[0])
+            let right = MeshSurfaces.find(&parent, sharing[1])
+            if left == right {
+                continue
+            }
+
+            parent[left] = right
+            joined[sharing[0]] = true
+            joined[sharing[1]] = true
+        }
+
+        // A group's number by its root, zero for a root not yet met: an
+        // array rather than a map, so no hash order reaches the numbering.
+        var numbers = Int[>..](repeating: 0, count: mesh.faceCount)
+        var count = 0
+        for face in 0..<mesh.faceCount {
+            if !joined[face] {
+                mesh.setSmoothing(face, 0)
+                continue
+            }
+
+            let root = MeshSurfaces.find(&parent, face)
+            if numbers[root] == 0 {
+                count += 1
+                numbers[root] = count
+            }
+
+            mesh.setSmoothing(face, numbers[root])
+        }
+
+        return count
+    }
+
+    /// One normal per corner, in corner order, honouring the smoothing
+    /// groups.
+    ///
+    /// A corner of a face with smoothing zero takes the face's own normal:
+    /// flat shading. A corner of a face in a group takes the sum, over the
+    /// faces at its *position* in the same group (a face once per corner it
+    /// has there), of each one's normal times its area, normalised — or the
+    /// face's own normal where that sum is zero. Weighted by area so that a
+    /// cap's fan of thin triangles does not outvote the quad beside it.
+    ///
+    /// Groups are matched by id at a shared position, not by connectivity:
+    /// two faces of one group that meet only at a corner average together,
+    /// because a position is what the mesh shares.
+    ///
+    /// ```sable
+    /// let mesh = MeshShapes.create(ShapeParameters(kind: ShapeKind.Cylinder, size: Vector3(2, 3, 2), sides: 24))
+    /// let flat = MeshSurfaces.normals(mesh)
+    /// _ = MeshSurfaces.autoSmooth(mesh)
+    /// let smooth = MeshSurfaces.normals(mesh)
+    /// assert(flat.count == mesh.cornerCount && smooth.count == mesh.cornerCount)
+    /// var side = 0
+    /// while mesh.faces[side].group != MeshShapes.groupSide {
+    ///     side += 1
+    /// }
+    /// assert(smooth[mesh.faces[side].start] != flat[mesh.faces[side].start])
+    /// ```
+    public static fn normals(_ mesh: EditMesh) -> Vector3[] {
+        var normals = Vector3[>..](repeating: Vector3.zero, count: mesh.cornerCount)
+        var facing = Vector3[>..](repeating: Vector3.zero, count: mesh.faceCount)
+        for face in 0..<mesh.faceCount {
+            facing[face] = mesh.normal(face) * mesh.area(face)
+        }
+
+        for face in 0..<mesh.faceCount {
+            let entry = mesh.faces[face]
+            let flat = mesh.normal(face)
+            for corner in entry.start..<entry.start + entry.count {
+                if entry.smoothing == 0 {
+                    normals[corner] = flat
+                    continue
+                }
+
+                var total = Vector3.zero
+                for neighbour in mesh.faces(at: mesh.corners[corner]) {
+                    if mesh.faces[neighbour].smoothing == entry.smoothing {
+                        total = total + facing[neighbour]
+                    }
+                }
+
+                normals[corner] = total.lengthSquared > 0 ? total.normalized() : flat
+            }
+        }
+
+        return normals as Vector3[]
+    }
+
+    // The root of a face's set, halving the path as it goes.
+    private static fn find(_ parent: inout Int[>..], _ start: Int) -> Int {
+        var face = start
+        while parent[face] != face {
+            parent[face] = parent[parent[face]]
+            face = parent[face]
+        }
+
+        return face
+    }
+
+    // The faces named: every face for none, else those in range, each once,
+    // in the order first named.
+    private static fn chosen(_ mesh: EditMesh, _ faces: Int[:]?) -> Int[>..] {
+        var chosen: Int[>..] = []
+        guard let named = faces else {
+            for face in 0..<mesh.faceCount {
+                chosen.append(face)
+            }
+
+            return chosen
+        }
+
+        var seen = Bool[>..](repeating: false, count: mesh.faceCount)
+        for face in named {
+            if face >= 0 && face < mesh.faceCount && !seen[face] {
+                seen[face] = true
+                chosen.append(face)
+            }
+        }
+
+        return chosen
+    }
+
+    // The mesh's coordinate layer, at full size, zeroes where it has none.
+    private static fn layer(_ mesh: EditMesh) -> Vector2[>..] {
+        var coordinates = Vector2[>..](repeating: Vector2.zero, count: mesh.cornerCount)
+        let existing = mesh.texCoords
+        for corner in 0..<existing.count.min(mesh.cornerCount) {
+            coordinates[corner] = existing[corner]
+        }
+
+        return coordinates
+    }
+
+    // Cannot throw: the layer is one value per corner.
+    private static fn write(_ mesh: EditMesh, _ coordinates: Vector2[:]) {
+        try! mesh.setTexCoords(coordinates)
+    }
+
+    // Which axis a normal most points along, signed: 1, 2 or 3 for X, Y or
+    // Z, negated the other way.
+    private static fn dominant(_ normal: Vector3) -> Int {
+        let x = normal.x.abs()
+        let y = normal.y.abs()
+        let z = normal.z.abs()
+        if y >= x && y >= z {
+            return normal.y < 0 ? -2 : 2
+        }
+
+        if x >= z {
+            return normal.x < 0 ? -1 : 1
+        }
+
+        return normal.z < 0 ? -3 : 3
+    }
+
+    // A position dropped onto the axis pair a dominant axis names, one axis
+    // negated on three of the six sides: dropping a coordinate projects
+    // through the surface, so the far side would come out mirrored.
+    private static fn flatten(_ position: Vector3, _ dominant: Int) -> Vector2 {
+        return match dominant {
+            case 1  => Vector2(-position.z, position.y)
+            case -1 => Vector2(position.z, position.y)
+            case 2  => Vector2(position.x, -position.z)
+            case -2 => Vector2(position.x, position.z)
+            case 3  => Vector2(position.x, position.y)
+            case _  => Vector2(-position.x, position.y)
+        }
+    }
+}
