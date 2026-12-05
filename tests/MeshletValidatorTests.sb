@@ -1,0 +1,325 @@
+module MeshletValidatorTests
+
+// MeshletValidator (#56): Vixen's nine MeshletValidatorTests.cs, each named
+// after its C# original, every one breaking something specific and holding
+// the validator to saying so; then what the port adds: the checks a broken
+// DAG reaches that Vixen's tests did not, and the ranges Vixen read past.
+// Vixen's third sabotage switch, SkipErrorMonotonicity, is not ported: on
+// icosphere(4) it built a DAG this validator passes (MeshletBuildSettings).
+
+import Geometry.Clusters
+import Geometry.Testing
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn sphere(_ subdivisions: Int) -> MeshletBuildInput {
+    let shape = ClusterShapes.sphere(subdivisions: subdivisions)
+    return MeshletBuildInput(positions: shape.positions, indices: shape.indices)
+}
+
+fn grid(_ cells: Int) -> MeshletBuildInput {
+    let shape = ClusterShapes.grid(cells: cells)
+    return MeshletBuildInput(positions: shape.positions, indices: shape.indices)
+}
+
+fn trianglesAt(_ mesh: MeshletMesh, _ level: Int) -> Int {
+    var total = 0
+    for meshlet in mesh.meshlets {
+        if meshlet.level == level {
+            total += meshlet.triangleCount
+        }
+    }
+
+    return total
+}
+
+fn mentions(_ problems: String[:], _ text: String) -> Bool {
+    for problem in problems {
+        if problem.contains(text) {
+            return true
+        }
+    }
+
+    return false
+}
+
+// The records are values with no setters: a sabotage is a copy with one
+// part changed.
+fn changed(
+    _ meshlet: Meshlet,
+    vertexOffset: Int? = none,
+    vertexCount: Int? = none,
+    triangleCount: Int? = none,
+    error: F32? = none,
+    parentError: F32? = none,
+    level: Int? = none,
+    group: Int? = none,
+    source: Int? = none,
+) -> Meshlet {
+    return Meshlet(
+        vertexOffset: vertexOffset ?? meshlet.vertexOffset,
+        vertexCount: vertexCount ?? meshlet.vertexCount,
+        triangleOffset: meshlet.triangleOffset,
+        triangleCount: triangleCount ?? meshlet.triangleCount,
+        bounds: meshlet.bounds,
+        coneAxis: meshlet.coneAxis,
+        coneCosine: meshlet.coneCosine,
+        error: error ?? meshlet.error,
+        parentError: parentError ?? meshlet.parentError,
+        level: level ?? meshlet.level,
+        group: group ?? meshlet.group,
+        source: source ?? meshlet.source,
+        materialIndex: meshlet.materialIndex,
+        firstBone: meshlet.firstBone,
+        boneCount: meshlet.boneCount,
+    )
+}
+
+fn changed(
+    _ mesh: MeshletMesh,
+    meshlets: Meshlet[>..]? = none,
+    groups: MeshletGroup[>..]? = none,
+    vertices: Int[>..]? = none,
+    triangles: U8[>..]? = none,
+    roots: Int[>..]? = none,
+) -> MeshletMesh {
+    return MeshletMesh(
+        meshlets: meshlets ?? mesh.meshlets,
+        groups: groups ?? mesh.groups,
+        vertices: vertices ?? mesh.vertices,
+        triangles: triangles ?? mesh.triangles,
+        roots: roots ?? mesh.roots,
+        levelCount: mesh.levelCount,
+        fallback: mesh.fallback,
+    )
+}
+
+fn replacing(_ mesh: MeshletMesh, meshlet index: Int, with meshlet: Meshlet) -> MeshletMesh {
+    var meshlets = mesh.meshlets
+    meshlets[index] = meshlet
+    return changed(mesh, meshlets: meshlets)
+}
+
+fn replacing(_ mesh: MeshletMesh, group index: Int, with group: MeshletGroup) -> MeshletMesh {
+    var groups = mesh.groups
+    groups[index] = group
+    return changed(mesh, groups: groups)
+}
+
+fn sabotaged(_ settings: MeshletBuildSettings, lockClusters: Bool = false, unlockGroups: Bool = false) -> MeshletBuildSettings {
+    var changed = settings
+    changed.lockClusterBoundaries = lockClusters
+    changed.unlockGroupBoundaries = unlockGroups
+    return changed
+}
+
+// ---- Vixen's ----------------------------------------------------------------
+
+@test
+fn aWellBuiltDagHasNothingWrongWithIt() throws {
+    let mesh = sphere(3)
+    expect(MeshletValidator.validate(try MeshletBuilder.build(mesh), source: mesh).isEmpty)
+}
+
+@test
+fn anOpenMeshBuildsAValidDagToo() throws {
+    let mesh = grid(24)
+    expect(MeshletValidator.validate(try MeshletBuilder.build(mesh), source: mesh).isEmpty)
+}
+
+// Sphere(4), not smaller: a mesh whose clusters fit one group has no group
+// boundary to move, and the test would pass for the wrong reason.
+@test
+fn simplifyingWithoutLockingTheGroupBoundaryIsRefused() throws {
+    let mesh = sphere(4)
+    let built = try MeshletBuilder.build(mesh, settings: sabotaged(MeshletBuildSettings(), unlockGroups: true))
+    let problems = MeshletValidator.validate(built, source: mesh)
+    expect(!problems.isEmpty)
+    expect(mentions(problems, "boundary moved"))
+}
+
+@test
+fn anErrorThatDoesNotIncreaseIsRefused() throws {
+    let mesh = sphere(3)
+    let built = try MeshletBuilder.build(mesh)
+    let group = built.groups[0]
+    let flat = MeshletGroup(children: group.children, parents: group.parents, error: built.meshlets[group.children[0]].error, level: group.level)
+    let broken = replacing(built, group: 0, with: flat)
+    expect(!MeshletValidator.validate(broken, source: mesh).isEmpty)
+    expect(group.error != broken.groups[0].error)
+}
+
+@test
+fn aClusterWhoseParentErrorDisagreesWithItsGroupIsRefused() throws {
+    let mesh = sphere(3)
+    let built = try MeshletBuilder.build(mesh)
+    let child = built.groups[0].children[0]
+    let broken = replacing(built, meshlet: child, with: changed(built.meshlets[child], parentError: built.meshlets[child].parentError * 2))
+    expect(mentions(MeshletValidator.validate(broken, source: mesh), "parent error"))
+}
+
+// A dropped triangle at level zero is a hole seen from close up, and the
+// failure a partition is likeliest to have.
+@test
+fn aLostTriangleIsRefused() throws {
+    let mesh = sphere(3)
+    let built = try MeshletBuilder.build(mesh)
+    var leaf = 0
+    while built.meshlets[leaf].level != 0 {
+        leaf += 1
+    }
+
+    let broken = replacing(built, meshlet: leaf, with: changed(built.meshlets[leaf], triangleCount: built.meshlets[leaf].triangleCount - 1))
+    expect(mentions(MeshletValidator.validate(broken, source: mesh), "missing"))
+}
+
+@test
+fn aClusterPointingPastTheSharedArraysIsRefused() throws {
+    let mesh = sphere(2)
+    let built = try MeshletBuilder.build(mesh)
+    let broken = replacing(built, meshlet: 0, with: changed(built.meshlets[0], vertexOffset: built.vertices.count))
+    expect(!MeshletValidator.validate(broken, source: mesh).isEmpty)
+}
+
+@test
+fn aDagOverAMeshWithNoClustersIsRefused() {
+    expect(!MeshletValidator.validate(MeshletMesh(), source: sphere(2)).isEmpty)
+}
+
+// The other reading of "do not move the shared edges", and the one that
+// looks right. Locking more than needed never cracks, so it is a quality
+// failure, not a validity one: with the group's boundary locked level one
+// halves exactly, and with each cluster's it never gets close.
+@test
+fn lockingEachClusterInsteadOfTheGroupNeverReachesTheReductionItAsksFor() throws {
+    let mesh = sphere(4)
+    let proper = try MeshletBuilder.build(mesh)
+    let locked = try MeshletBuilder.build(mesh, settings: sabotaged(MeshletBuildSettings(), lockClusters: true))
+    expect(trianglesAt(proper, 1) == mesh.triangleCount / 2)
+    expect(F64(trianglesAt(locked, 1)) > F64(trianglesAt(proper, 1)) * 1.1, "per-cluster locking left \(trianglesAt(locked, 1)) triangles at level one against the group lock's \(trianglesAt(proper, 1))")
+    expect(MeshletValidator.validate(locked, source: mesh).isEmpty)
+}
+
+// ---- The port's -------------------------------------------------------------
+
+@test
+fn aWholeDagOfNoTrianglesOverNoTrianglesIsFine() {
+    expect(MeshletValidator.validate(MeshletMesh(), source: MeshletBuildInput()).isEmpty)
+}
+
+@test
+fn eachBrokenRangeIsNamedAndStopsTheCheck() throws {
+    let mesh = sphere(2)
+    let built = try MeshletBuilder.build(mesh)
+    let first = built.meshlets[0]
+
+    let wide = MeshletValidator.validate(replacing(built, meshlet: 0, with: changed(first, vertexCount: 300)), source: mesh)
+    expect(wide.toArray() == ["Cluster 0 references 300 vertices, which a byte cannot index."])
+
+    let long = MeshletValidator.validate(replacing(built, meshlet: 0, with: changed(first, triangleCount: built.triangleCount + 1)), source: mesh)
+    expect(long.toArray() == ["Cluster 0's triangles run past the end of the shared triangle list."])
+
+    let backwards = MeshletValidator.validate(replacing(built, meshlet: 0, with: changed(first, triangleCount: -1)), source: mesh)
+    expect(backwards.toArray() == ["Cluster 0's triangles run past the end of the shared triangle list."])
+
+    var vertices = built.vertices
+    vertices[first.vertexOffset] = mesh.vertexCount
+    let foreign = MeshletValidator.validate(changed(built, vertices: vertices), source: mesh)
+    expect(foreign.toArray() == ["Cluster 0 references vertex \(mesh.vertexCount), which the mesh does not have."])
+
+    var triangles = built.triangles
+    triangles[first.triangleOffset * 3] = U8.truncating(first.vertexCount)
+    let outside = MeshletValidator.validate(changed(built, triangles: triangles), source: mesh)
+    expect(outside.toArray() == ["Cluster 0 has a corner outside its own vertex list."])
+}
+
+// Vixen read a group's clusters without asking whether they exist, and threw.
+@test
+fn aGroupOrRootNamingNoClusterIsRefused() throws {
+    let mesh = sphere(3)
+    let built = try MeshletBuilder.build(mesh)
+    let group = built.groups[0]
+    let count = built.meshlets.count
+
+    var children = group.children
+    children.append(count)
+    var parents = group.parents
+    parents.append(-1)
+    let dangling = replacing(built, group: 0, with: MeshletGroup(children: children, parents: parents, error: group.error, level: group.level))
+    expect(MeshletValidator.validate(dangling, source: mesh).toArray() == [
+        "Group 0 names cluster \(count), which the DAG does not have.",
+        "Group 0 names cluster -1, which the DAG does not have.",
+    ])
+
+    var roots = built.roots
+    roots.append(count + 1)
+    expect(MeshletValidator.validate(changed(built, roots: roots), source: mesh).toArray() == ["The root list names cluster \(count + 1), which the DAG does not have."])
+}
+
+// The book-keeping checks, each reached by breaking one thing.
+@test
+fn membershipIsCheckedBothWays() throws {
+    let mesh = sphere(3)
+    let built = try MeshletBuilder.build(mesh)
+    let child = built.groups[0].children[0]
+    let parent = built.groups[0].parents[0]
+    let root = built.roots[0]
+
+    let nowhere = MeshletValidator.validate(replacing(built, meshlet: child, with: changed(built.meshlets[child], group: built.groups.count)), source: mesh)
+    expect(mentions(nowhere, "Cluster \(child) names a group that does not exist."))
+
+    let elsewhere = MeshletValidator.validate(replacing(built, meshlet: child, with: changed(built.meshlets[child], group: 1)), source: mesh)
+    expect(mentions(elsewhere, "Cluster \(child) says it is in group 1, which does not list it."))
+
+    let stranger = MeshletValidator.validate(replacing(built, meshlet: parent, with: changed(built.meshlets[parent], source: 1)), source: mesh)
+    expect(mentions(stranger, "Cluster \(parent) says group 1 produced it, which does not list it."))
+
+    let finite = MeshletValidator.validate(replacing(built, meshlet: root, with: changed(built.meshlets[root], parentError: 2)), source: mesh)
+    expect(mentions(finite, "Cluster \(root) is a root and its parent error is 2.0, not infinite."))
+
+    let orphan = MeshletValidator.validate(replacing(built, meshlet: child, with: changed(built.meshlets[child], source: 0)), source: mesh)
+    expect(mentions(orphan, "Cluster \(child) is at level 0 and names source group 0."))
+
+    let lossy = MeshletValidator.validate(replacing(built, meshlet: child, with: changed(built.meshlets[child], error: 0.5)), source: mesh)
+    expect(mentions(lossy, "Cluster \(child) is the original mesh and claims an error of 0.5."))
+
+    let unlisted = MeshletValidator.validate(changed(built, roots: []), source: mesh)
+    expect(mentions(unlisted, "Cluster \(root) disagrees with the root list about whether it is a root."))
+
+    // A parent at its child's level ends the check at the first such group.
+    let sunk = MeshletValidator.validate(replacing(built, meshlet: parent, with: changed(built.meshlets[parent], level: 0)), source: mesh)
+    var climbs = 0
+    for problem in sunk {
+        if problem.contains("produced cluster") && problem.contains("from cluster") {
+            climbs += 1
+        }
+    }
+
+    expect(climbs == 1)
+}
+
+@test
+fn aParentWhoseErrorIsNotItsGroupsIsRefused() throws {
+    let mesh = sphere(3)
+    let built = try MeshletBuilder.build(mesh)
+    let parent = built.groups[0].parents[0]
+    let broken = replacing(built, meshlet: parent, with: changed(built.meshlets[parent], error: built.groups[0].error * 2))
+    expect(mentions(MeshletValidator.validate(broken, source: mesh), "Group 0 produced cluster \(parent) with an error of"))
+}
+
+// A level-zero triangle the mesh never had is counted as extra, as well as
+// the one it displaced as missing.
+@test
+fn aTriangleTheMeshDoesNotHaveIsRefused() throws {
+    let mesh = sphere(2)
+    let built = try MeshletBuilder.build(mesh)
+    let first = built.meshlets[0]
+    var triangles = built.triangles
+    let at = first.triangleOffset * 3
+    let corner = triangles[at]
+    triangles[at] = triangles[at + 1]
+    triangles[at + 1] = corner
+    let problems = MeshletValidator.validate(changed(built, triangles: triangles), source: mesh)
+    expect(mentions(problems, "Level zero is missing 1 of the mesh's \(mesh.triangleCount) triangles."))
+    expect(mentions(problems, "Level zero holds 1 triangles the mesh does not have."))
+}

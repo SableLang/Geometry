@@ -52,6 +52,7 @@ static class Program {
         Simplifier.Export(commit, files);
         TopologyWalks.Export(commit, files);
         Clusters.Export(commit, files);
+        ClusterDag.Export(commit, files);
         DistanceFields.Export(commit, files);
         Boolean.Export(commit, files, sweep);
 

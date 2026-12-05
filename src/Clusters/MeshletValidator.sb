@@ -1,0 +1,285 @@
+module Geometry.Clusters
+
+import Geometry
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Checks that a finished DAG cannot crack, and says exactly where if it
+/// can.
+///
+/// **Two invariants matter and the rest is book-keeping.** Error must
+/// increase strictly along every DAG edge, or there is a threshold at which
+/// a cut draws neither a cluster nor its parent. And a group's outer
+/// boundary must be *bit-identical* between its children and the clusters
+/// that replaced them, or a cut taking one on each side meets two surfaces
+/// that do not join. Ranges, levels and membership are checked so that a
+/// failure of those two is reported as itself rather than as a trap
+/// somewhere downstream.
+///
+/// The checks recompute rather than re-read: the boundaries are rebuilt
+/// from the packed arrays and the welded positions. A check that asked the
+/// builder what it had done would pass whenever the builder was
+/// self-consistently wrong.
+///
+/// Ported from Vixen's `MeshletValidator` (`MeshletValidator.cs:37`), its
+/// messages word for word. One check is added: a group naming a cluster
+/// that does not exist is reported with the ranges, where Vixen read past
+/// the array and threw.
+///
+/// ```sable
+/// let mesh = MeshletBuildInput(positions: [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, 1)], indices: [0, 2, 1])
+/// assert(MeshletValidator.validate(try! MeshletBuilder.build(mesh), source: mesh).isEmpty)
+/// assert(MeshletValidator.validate(MeshletMesh(), source: mesh).toArray() == ["The mesh has 1 triangles and the DAG has no clusters."])
+/// ```
+public enum MeshletValidator {
+    /// Everything wrong with a DAG built from `source`: one message per
+    /// problem, empty if there are none. When a range is broken, only the
+    /// ranges are reported, as everything after indexes through them.
+    public static fn validate(_ mesh: MeshletMesh, source: MeshletBuildInput) -> String[>..] {
+        var problems: String[>..] = []
+        if mesh.meshlets.isEmpty {
+            if source.triangleCount != 0 {
+                problems.append("The mesh has \(source.triangleCount) triangles and the DAG has no clusters.")
+            }
+
+            return problems
+        }
+
+        MeshletValidator.checkRanges(mesh, source, &problems)
+        if !problems.isEmpty {
+            return problems
+        }
+
+        MeshletValidator.checkMembership(mesh, &problems)
+        MeshletValidator.checkErrors(mesh, &problems)
+        MeshletValidator.checkCoverage(mesh, source, &problems)
+        MeshletValidator.checkBoundaries(mesh, source, &problems)
+        return problems
+    }
+
+    // Every offset, count and index addresses something that exists
+    // ('MeshletValidator.cs:71'); and, new, every cluster a group names.
+    private static fn checkRanges(_ mesh: MeshletMesh, _ source: MeshletBuildInput, _ problems: inout String[>..]) {
+        for index in 0..<mesh.meshlets.count {
+            let meshlet = mesh.meshlets[index]
+            if meshlet.vertexCount < 1 || meshlet.vertexCount > 256 {
+                problems.append("Cluster \(index) references \(meshlet.vertexCount) vertices, which a byte cannot index.")
+                continue
+            }
+
+            if meshlet.vertexOffset < 0 || meshlet.vertexOffset + meshlet.vertexCount > mesh.vertices.count {
+                problems.append("Cluster \(index)'s vertices run past the end of the shared vertex list.")
+                continue
+            }
+
+            // A negative count is a range that runs backwards: C# walked
+            // none of it, and Sable's ranges refuse it.
+            if meshlet.triangleOffset < 0 || meshlet.triangleCount < 0 || (meshlet.triangleOffset + meshlet.triangleCount) * 3 > mesh.triangles.count {
+                problems.append("Cluster \(index)'s triangles run past the end of the shared triangle list.")
+                continue
+            }
+
+            for entry in 0..<meshlet.vertexCount {
+                let vertex = mesh.vertices[meshlet.vertexOffset + entry]
+                if vertex < 0 || vertex >= source.vertexCount {
+                    problems.append("Cluster \(index) references vertex \(vertex), which the mesh does not have.")
+                }
+            }
+
+            for corner in 0..<meshlet.triangleCount * 3 {
+                if Int(mesh.triangles[meshlet.triangleOffset * 3 + corner]) >= meshlet.vertexCount {
+                    problems.append("Cluster \(index) has a corner outside its own vertex list.")
+                    break
+                }
+            }
+        }
+
+        for index in 0..<mesh.groups.count {
+            let group = mesh.groups[index]
+            for cluster in group.children {
+                if cluster < 0 || cluster >= mesh.meshlets.count {
+                    problems.append("Group \(index) names cluster \(cluster), which the DAG does not have.")
+                }
+            }
+
+            for cluster in group.parents {
+                if cluster < 0 || cluster >= mesh.meshlets.count {
+                    problems.append("Group \(index) names cluster \(cluster), which the DAG does not have.")
+                }
+            }
+        }
+
+        for root in mesh.roots {
+            if root < 0 || root >= mesh.meshlets.count {
+                problems.append("The root list names cluster \(root), which the DAG does not have.")
+            }
+        }
+    }
+
+    // The DAG's edges agree with the clusters on them ('MeshletValidator.cs:115').
+    private static fn checkMembership(_ mesh: MeshletMesh, _ problems: inout String[>..]) {
+        for index in 0..<mesh.meshlets.count {
+            let meshlet = mesh.meshlets[index]
+            if meshlet.group >= mesh.groups.count || meshlet.source >= mesh.groups.count {
+                problems.append("Cluster \(index) names a group that does not exist.")
+                continue
+            }
+
+            if meshlet.group >= 0 && !mesh.groups[meshlet.group].children.contains(index) {
+                problems.append("Cluster \(index) says it is in group \(meshlet.group), which does not list it.")
+            }
+
+            if meshlet.source >= 0 && !mesh.groups[meshlet.source].parents.contains(index) {
+                problems.append("Cluster \(index) says group \(meshlet.source) produced it, which does not list it.")
+            }
+
+            if meshlet.group < 0 && meshlet.parentError != F32.infinity {
+                problems.append("Cluster \(index) is a root and its parent error is \(meshlet.parentError), not infinite.")
+            }
+
+            if (meshlet.level == 0) != (meshlet.source < 0) {
+                problems.append("Cluster \(index) is at level \(meshlet.level) and names source group \(meshlet.source).")
+            }
+
+            if meshlet.level == 0 && meshlet.error != 0 {
+                problems.append("Cluster \(index) is the original mesh and claims an error of \(meshlet.error).")
+            }
+        }
+
+        var roots = Set<Int>()
+        for root in mesh.roots {
+            _ = roots.insert(root)
+        }
+
+        for index in 0..<mesh.meshlets.count {
+            if (mesh.meshlets[index].group < 0) != roots.contains(index) {
+                problems.append("Cluster \(index) disagrees with the root list about whether it is a root.")
+            }
+        }
+
+        // The first group that does not climb a level ends the whole check,
+        // as Vixen's return does.
+        for index in 0..<mesh.groups.count {
+            let group = mesh.groups[index]
+            for child in group.children {
+                for parent in group.parents {
+                    if mesh.meshlets[parent].level <= mesh.meshlets[child].level {
+                        problems.append("Group \(index) produced cluster \(parent) at level \(mesh.meshlets[parent].level) from cluster \(child) at level \(mesh.meshlets[child].level).")
+                        return
+                    }
+                }
+            }
+        }
+    }
+
+    // Error increases strictly along every DAG edge ('MeshletValidator.cs:180').
+    private static fn checkErrors(_ mesh: MeshletMesh, _ problems: inout String[>..]) {
+        for index in 0..<mesh.groups.count {
+            let group = mesh.groups[index]
+            for child in group.children {
+                let meshlet = mesh.meshlets[child]
+                if meshlet.error >= group.error {
+                    problems.append("Group \(index) has an error of \(group.error) and its child cluster \(child) has \(meshlet.error), which is not below it.")
+                }
+
+                if meshlet.parentError != group.error {
+                    problems.append("Cluster \(child) carries a parent error of \(meshlet.parentError) and its group's is \(group.error).")
+                }
+            }
+
+            for parent in group.parents {
+                if mesh.meshlets[parent].error != group.error {
+                    problems.append("Group \(index) produced cluster \(parent) with an error of \(mesh.meshlets[parent].error) rather than the group's \(group.error).")
+                }
+            }
+        }
+    }
+
+    // Level 0 is the original mesh, triangle for triangle: a multiset of
+    // the source's triangles by their ordered corners, each level-0
+    // triangle taking one ('MeshletValidator.cs:220').
+    private static fn checkCoverage(_ mesh: MeshletMesh, _ source: MeshletBuildInput, _ problems: inout String[>..]) {
+        var counts: [CornerTriple: Int] = [:]
+        for triangle in 0..<source.triangleCount {
+            let key = CornerTriple(a: source.indices[triangle * 3], b: source.indices[triangle * 3 + 1], c: source.indices[triangle * 3 + 2])
+            counts.modify(key, default: 0) { $0 += 1 }
+        }
+
+        var extra = 0
+        for meshlet in mesh.meshlets {
+            if meshlet.level != 0 {
+                continue
+            }
+
+            for triangle in 0..<meshlet.triangleCount {
+                let at = (meshlet.triangleOffset + triangle) * 3
+                let key = CornerTriple(
+                    a: mesh.vertices[meshlet.vertexOffset + Int(mesh.triangles[at])],
+                    b: mesh.vertices[meshlet.vertexOffset + Int(mesh.triangles[at + 1])],
+                    c: mesh.vertices[meshlet.vertexOffset + Int(mesh.triangles[at + 2])],
+                )
+                if let remaining = counts[key], remaining > 0 {
+                    counts[key] = remaining - 1
+                } else {
+                    extra += 1
+                }
+            }
+        }
+
+        // Summed, so the dictionary's order does not matter.
+        var missing = 0
+        for (_, remaining) in counts {
+            missing += remaining
+        }
+
+        if missing > 0 {
+            problems.append("Level zero is missing \(missing) of the mesh's \(source.triangleCount) triangles.")
+        }
+
+        if extra > 0 {
+            problems.append("Level zero holds \(extra) triangles the mesh does not have.")
+        }
+    }
+
+    // No group's outer boundary moved when it was simplified
+    // ('MeshletValidator.cs:276').
+    private static fn checkBoundaries(_ mesh: MeshletMesh, _ source: MeshletBuildInput, _ problems: inout String[>..]) {
+        let welded = Topology.weld(source.positions)
+        for index in 0..<mesh.groups.count {
+            let group = mesh.groups[index]
+            if group.parents.isEmpty {
+                continue
+            }
+
+            let before = MeshletValidator.boundary(mesh, welded, group.children)
+            let after = MeshletValidator.boundary(mesh, welded, group.parents)
+            if before == after {
+                continue
+            }
+
+            let lost = before.subtracting(after).count
+            let gained = after.subtracting(before).count
+            problems.append("Group \(index)'s boundary moved: \(lost) edges lost and \(gained) gained by the simplification.")
+        }
+    }
+
+    // The outer boundary of a set of clusters: the welded edges exactly one
+    // of their triangles uses ('MeshletValidator.cs:305').
+    private static fn boundary(_ mesh: MeshletMesh, _ welded: Int[:], _ clusters: Int[:]) -> Set<I64> {
+        let corners = MeshletCut.flatten(mesh, clusters)
+        var all = Int[>..](repeating: 0, count: corners.count / 3)
+        for triangle in 0..<all.count {
+            all[triangle] = triangle
+        }
+
+        return Topology.boundaryEdges(corners, welded: welded, triangles: all)
+    }
+}
+
+// A triangle's corners in order, as a key of the coverage's multiset.
+@derive(Equatable, Hashable)
+private struct CornerTriple {
+    let a: Int
+    let b: Int
+    let c: Int
+}

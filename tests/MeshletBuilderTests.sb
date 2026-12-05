@@ -1,0 +1,497 @@
+module MeshletBuilderTests
+
+// MeshletBuilder (#56): Vixen's twelve MeshletBuilderTests.cs, each named
+// after its C# original; then what the port adds: the parallel and the
+// sequential build as identical deterministic CBOR, a seamed strip whose
+// charts stay apart, the bones of weights without indices, and the
+// comparison with what the C# built (tests/data/cluster-dag,
+// tools/oracle/ClusterDag.cs).
+
+import Geometry
+import Geometry.Clusters
+import Geometry.Testing
+import Sable.Collections
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Serialize
+import Sable.Testing
+
+fn sphere(_ subdivisions: Int) -> MeshletBuildInput {
+    let shape = ClusterShapes.sphere(subdivisions: subdivisions)
+    return MeshletBuildInput(positions: shape.positions, indices: shape.indices)
+}
+
+fn grid(_ cells: Int) -> MeshletBuildInput {
+    let shape = ClusterShapes.grid(cells: cells)
+    return MeshletBuildInput(positions: shape.positions, indices: shape.indices)
+}
+
+// The edges of a soup exactly one of its triangles uses ('Geometry.cs').
+fn boundary(_ corners: Int[:], _ welded: Int[:]) -> Set<I64> {
+    var all = Int[>..](repeating: 0, count: corners.count / 3)
+    for triangle in 0..<all.count {
+        all[triangle] = triangle
+    }
+
+    return Topology.boundaryEdges(corners, welded: welded, triangles: all)
+}
+
+fn trianglesAt(_ mesh: MeshletMesh, _ level: Int) -> Int {
+    var total = 0
+    for meshlet in mesh.meshlets {
+        if meshlet.level == level {
+            total += meshlet.triangleCount
+        }
+    }
+
+    return total
+}
+
+// Every part a consumer reads ('MeshletBuilderTests.cs:203'), which with the
+// level and count is all of it.
+fn expectSameDag(_ expected: MeshletMesh, _ actual: MeshletMesh) {
+    expect(expected.meshlets == actual.meshlets)
+    expect(expected.vertices == actual.vertices)
+    expect(expected.triangles == actual.triangles)
+    expect(expected.roots == actual.roots)
+    expect(expected.fallback == actual.fallback)
+    expect(expected.groups == actual.groups)
+    expect(expected.levelCount == actual.levelCount)
+}
+
+// ---- Vixen's ----------------------------------------------------------------
+
+@test
+fn emptyMeshBuildsAnEmptyDag() throws {
+    let built = try MeshletBuilder.build(MeshletBuildInput())
+    expect(built.meshlets.isEmpty && built.groups.isEmpty && built.fallback.isEmpty)
+    expect(built.levelCount == 0 && built.roots.isEmpty)
+}
+
+@test
+fn levelZeroIsExactlyTheMeshItWasGiven() throws {
+    let mesh = sphere(4)
+    let built = try MeshletBuilder.build(mesh)
+    expect(trianglesAt(built, 0) == mesh.triangleCount)
+    expect(MeshletValidator.validate(built, source: mesh).isEmpty)
+}
+
+@test
+fn clustersStayInsideTheirBudgets() throws {
+    let settings = MeshletBuildSettings(maxTriangles: 64, maxVertices: 48)
+    let built = try MeshletBuilder.build(sphere(4), settings: settings)
+    for meshlet in built.meshlets {
+        expect(meshlet.triangleCount >= 1 && meshlet.triangleCount <= settings.maxTriangles)
+        expect(meshlet.vertexCount >= 1 && meshlet.vertexCount <= settings.maxVertices)
+    }
+}
+
+// A partition answering one triangle per cluster would pass every other
+// test here; what makes a cluster worth having is that it is nearly full.
+@test
+fn clustersAreAboutTheSizeTheyWereAskedFor() throws {
+    let built = try MeshletBuilder.build(sphere(4))
+    var leaves = 0
+    var triangles = 0
+    for meshlet in built.meshlets {
+        if meshlet.level == 0 {
+            leaves += 1
+            triangles += meshlet.triangleCount
+        }
+    }
+
+    let average = F64(triangles) / F64(leaves)
+    expect(average > 96, "level-zero clusters average \(average) of 128 triangles, over \(leaves) clusters")
+}
+
+@test
+fn theHierarchyConvergesToAHandfulOfRoots() throws {
+    let mesh = sphere(4)
+    let built = try MeshletBuilder.build(mesh)
+    expect(built.levelCount >= 4, "a \(mesh.triangleCount)-triangle sphere produced \(built.levelCount) levels")
+    expect(built.roots.count <= 4, "it converged to \(built.roots.count) roots")
+}
+
+@test
+fn everyLevelIsCoarserThanTheOneBelow() throws {
+    let built = try MeshletBuilder.build(sphere(4))
+    for level in 1..<built.levelCount {
+        expect(trianglesAt(built, level) < trianglesAt(built, level - 1), "level \(level) has \(trianglesAt(built, level)) triangles against \(trianglesAt(built, level - 1)) below")
+    }
+}
+
+// The grid's outer edge is a boundary of the mesh itself, which is every
+// group's boundary wherever it reaches one.
+@test
+fn anOpenMeshKeepsItsOutsideEdge() throws {
+    let mesh = grid(24)
+    let built = try MeshletBuilder.build(mesh)
+    let welded = Topology.weld(mesh.positions)
+    let source = boundary(mesh.indices, welded)
+    for root in built.roots {
+        for edge in boundary(MeshletCut.flatten(built, [root]), welded) {
+            expect(source.contains(edge))
+        }
+    }
+}
+
+// A bone per row, so a cluster's range says where the cluster is.
+@test
+fn skinnedClustersCarryTheBonesTheyTouch() throws {
+    let shape = grid(16)
+    var bones = Int[>..](repeating: 0, count: shape.vertexCount * 4)
+    var weights = F32[>..](repeating: 0, count: shape.vertexCount * 4)
+    for vertex in 0..<shape.vertexCount {
+        bones[vertex * 4] = Int(shape.positions[vertex].z * 16)
+        weights[vertex * 4] = 1
+    }
+
+    let built = try MeshletBuilder.build(MeshletBuildInput(positions: shape.positions, indices: shape.indices, boneIndices: bones, boneWeights: weights))
+    for meshlet in built.meshlets {
+        expect(meshlet.firstBone >= 0 && meshlet.firstBone <= 16)
+        expect(meshlet.boneCount > 0)
+        for entry in 0..<meshlet.vertexCount {
+            let bone = bones[built.vertices[meshlet.vertexOffset + entry] * 4]
+            expect(bone >= meshlet.firstBone && bone <= meshlet.firstBone + meshlet.boneCount - 1)
+        }
+    }
+}
+
+@test
+fn anUnskinnedClusterSaysSoRatherThanClaimingBoneZero() throws {
+    let built = try MeshletBuilder.build(grid(8))
+    for meshlet in built.meshlets {
+        expect(meshlet.firstBone == -1 && meshlet.boneCount == 0)
+    }
+}
+
+// Every triangle inside the cone its cluster claims, to a rounding
+// tolerance: a cone that did not contain one would cull a triangle facing
+// the camera.
+@test
+fn normalConesFaceWhereTheClusterFaces() throws {
+    let mesh = sphere(3)
+    let built = try MeshletBuilder.build(mesh)
+    for meshlet in built.meshlets {
+        if meshlet.coneCosine < 0 {
+            continue
+        }
+
+        var corners = Int[>..](repeating: 0, count: meshlet.triangleCount * 3)
+        try built.getTriangles(meshlet, into: &corners[0..<corners.count])
+        for triangle in 0..<meshlet.triangleCount {
+            let a = mesh.positions[corners[triangle * 3]]
+            let b = mesh.positions[corners[triangle * 3 + 1]]
+            let c = mesh.positions[corners[triangle * 3 + 2]]
+            let normal = (b - a).cross(c - a)
+            if normal.lengthSquared <= 0 {
+                continue
+            }
+
+            expect(meshlet.coneAxis.dot(normal.normalized()) >= meshlet.coneCosine - 1e-4)
+        }
+    }
+}
+
+@test
+fn twoBuildsOfOneMeshAreTheSameDag() throws {
+    let mesh = sphere(4)
+    expectSameDag(try MeshletBuilder.build(mesh), try MeshletBuilder.build(mesh))
+}
+
+@test
+fn simplifyingInParallelChangesNothingButTheOrderOfTheWork() throws {
+    let mesh = sphere(4)
+    let sequential = try MeshletBuilder.build(mesh, settings: MeshletBuildSettings(parallel: false))
+    let parallel = try MeshletBuilder.build(mesh, settings: MeshletBuildSettings(parallel: true))
+    expectSameDag(sequential, parallel)
+}
+
+// ---- The port's -------------------------------------------------------------
+
+// The claim is the bytes, not the records: two builds, one on several
+// threads and one on one, store as the same deterministic CBOR. Under
+// SABLE_CHECK_SHARED=1 this also checks what the parallel closure captures.
+@test
+fn parallelAndSequentialStoreTheSameBytes() throws {
+    let mesh = sphere(4)
+    let sequential = try Cbor.encode(try MeshletBuilder.build(mesh, settings: MeshletBuildSettings(parallel: false)), conformance: .Deterministic)
+    let parallel = try Cbor.encode(try MeshletBuilder.build(mesh, settings: MeshletBuildSettings(parallel: true)), conformance: .Deterministic)
+    expect(sequential.count > 0)
+    expect(sequential == parallel)
+}
+
+// A group that lost no more than its worst child climbs one step above it,
+// C#'s MathF.BitIncrement: the cylinder has such groups, as Vixen's does
+// (tests/data/cluster-dag/cylinder.txt, its level-1 group of 0.07612044 over
+// a child of 0.076120436). At level 1 the step is from 0 to the smallest
+// subnormal, which Sable does not flush. A flat grid does not show it: the
+// distance arithmetic rounds, so even one of sixteenths loses 6e-8.
+@test
+fn aGroupNoWorseThanItsChildrenClimbsByOneStep() throws {
+    let mesh = try DagCase.read("cylinder").mesh
+    let built = try MeshletBuilder.build(mesh, settings: MeshletBuildSettings(maxTriangles: 16, groupSize: 4))
+    var stepped = 0
+    for group in built.groups {
+        var worst: F32 = 0
+        for child in group.children {
+            worst = worst.maximum(built.meshlets[child].error)
+        }
+
+        expect(group.error > worst)
+        if group.error == worst.nextUp {
+            stepped += 1
+        }
+    }
+
+    expect(stepped > 0)
+    let zero: F32 = 0
+    expect(zero.nextUp > 0 && zero.nextUp == F32.leastNonzeroMagnitude)
+}
+
+// The strip of MeshSimplifierTests.cs:105 cut small enough to group: it
+// builds and validates, and every triangle stays in its own chart. Every
+// vertex of a strip one quad wide is on a group's boundary or the seam, so
+// no group reduces and the clusters are all roots, as Vixen's are
+// (tests/data/cluster-dag/strip.txt).
+@test
+fn aSeamedStripKeepsItsChartsApart() throws {
+    let strip = ClusterShapes.seamedStrip()
+    let mesh = MeshletBuildInput(positions: strip.positions, indices: strip.indices, texCoords: strip.texCoords)
+    let built = try MeshletBuilder.build(mesh, settings: MeshletBuildSettings(maxTriangles: 4, groupSize: 2))
+    expect(built.meshlets.count == 8 && built.roots.count == 8)
+    expect(MeshletValidator.validate(built, source: mesh).isEmpty)
+
+    // Vertices 4x and 4x + 1 are the lower chart, 4x + 2 and 4x + 3 the upper.
+    for meshlet in built.meshlets {
+        let corners = built.corners(of: meshlet)
+        for triangle in 0..<meshlet.triangleCount {
+            let upper = corners[triangle * 3] % 4 >= 2
+            expect(corners[triangle * 3 + 1] % 4 >= 2 == upper && corners[triangle * 3 + 2] % 4 >= 2 == upper, "a triangle of cluster at level \(meshlet.level) spans both charts")
+        }
+    }
+}
+
+// A seam that groups do reduce round: the 16 × 8 cylinder whose first and
+// last columns share positions and differ in u. It coarsens, validates,
+// and no triangle at any level spans the seam, which a collapse across it
+// would make: such a triangle's u runs nearly the whole way round.
+@test
+fn noGroupCollapsesAcrossASeam() throws {
+    let mesh = try DagCase.read("cylinder").mesh
+    let built = try MeshletBuilder.build(mesh, settings: MeshletBuildSettings(maxTriangles: 16, groupSize: 4))
+    expect(built.levelCount > 2 && !built.groups.isEmpty)
+    expect(MeshletValidator.validate(built, source: mesh).isEmpty)
+    for meshlet in built.meshlets {
+        let corners = built.corners(of: meshlet)
+        for triangle in 0..<meshlet.triangleCount {
+            let a = mesh.texCoords[corners[triangle * 3]].x
+            let b = mesh.texCoords[corners[triangle * 3 + 1]].x
+            let c = mesh.texCoords[corners[triangle * 3 + 2]].x
+            expect(a.maximum(b).maximum(c) - a.minimum(b).minimum(c) < 0.5, "a triangle at level \(meshlet.level) spans the seam")
+        }
+    }
+}
+
+// Weights with no bone indices are skinned and name no bone: no range,
+// where Vixen read past the empty array.
+@test
+fn weightsWithoutBonesGiveNoRange() throws {
+    let shape = grid(2)
+    let mesh = MeshletBuildInput(positions: shape.positions, indices: shape.indices, boneWeights: F32[>..](repeating: 1, count: shape.vertexCount * 4))
+    let built = try MeshletBuilder.build(mesh)
+    for meshlet in built.meshlets {
+        expect(meshlet.firstBone == -1 && meshlet.boneCount == 0)
+    }
+}
+
+@test
+fn settingsAndInputAreValidatedFirst() {
+    expectThrows(MeshletBuildError.SettingOutOfRange(name: "groupSize", value: "1", range: "2 or more")) {
+        _ = try MeshletBuilder.build(MeshletBuildInput(indices: [0]), settings: MeshletBuildSettings(groupSize: 1))
+    }
+
+    expectThrows(MeshletBuildError.NotWholeTriangles) {
+        _ = try MeshletBuilder.build(MeshletBuildInput(indices: [0]))
+    }
+}
+
+// One level, so one cluster: a mesh no simplification can reduce stops
+// with a wide root rather than looping.
+@test
+fn maxLevelsOfOneStopsAtTheOriginal() throws {
+    let mesh = sphere(3)
+    let built = try MeshletBuilder.build(mesh, settings: MeshletBuildSettings(maxLevels: 1))
+    expect(built.levelCount == 1 && built.groups.isEmpty)
+    expect(built.roots.count == built.meshlets.count)
+    expect(MeshletValidator.validate(built, source: mesh).isEmpty)
+}
+
+// The README's largest case. Its time is #58's, never asserted here. Six
+// subdivisions, not the five the issue says: 20 · 4⁶ is 81,920.
+@test(tags: ["nightly"])
+fn aSphereOfEightyThousandTrianglesBuildsAndValidates() throws {
+    let mesh = sphere(6)
+    let built = try MeshletBuilder.build(mesh)
+    expect(mesh.triangleCount == 81_920)
+    expect(MeshletValidator.validate(built, source: mesh).isEmpty)
+}
+
+// ---- The oracle -------------------------------------------------------------
+
+// One case of tests/data/cluster-dag: the settings, the input and the DAG
+// Vixen built, in tools/oracle/ClusterDag.cs' format.
+struct DagCase {
+    var settings = MeshletBuildSettings()
+    var mesh = MeshletBuildInput()
+    var meshlets: Meshlet[>..] = []
+    var groups: MeshletGroup[>..] = []
+    var vertices: Int[>..] = []
+    var triangles: U8[>..] = []
+    var roots: Int[>..] = []
+    var levelCount = 0
+    var fallback: Int[>..] = []
+
+    init() { }
+
+    static fn read(_ name: String) throws -> DagCase {
+        var dag = DagCase()
+        for line in try File.read("tests/data/cluster-dag/\(name).txt").lines() {
+            if line.isEmpty || line.hasPrefix("#") {
+                continue
+            }
+
+            let fields = line.split(separator: ' ')
+            let keyword = fields[0]
+            let tail = fields[1..<fields.count]
+            if keyword == "settings" {
+                dag.settings = MeshletBuildSettings(
+                    maxTriangles: try Int.parse(tail[0]),
+                    maxVertices: try Int.parse(tail[1]),
+                    groupSize: try Int.parse(tail[2]),
+                    simplifyRatio: try DagCase.float(tail[3]),
+                    fallbackTriangles: try Int.parse(tail[4]),
+                    maxLevels: try Int.parse(tail[5]),
+                )
+            } else if keyword == "position" {
+                dag.mesh.positions.append(Vector3(try DagCase.float(tail[0]), try DagCase.float(tail[1]), try DagCase.float(tail[2])))
+            } else if keyword == "texcoord" {
+                dag.mesh.texCoords.append(Vector2(try DagCase.float(tail[0]), try DagCase.float(tail[1])))
+            } else if keyword == "indices" {
+                dag.mesh.indices = try DagCase.ints(tail)
+            } else if keyword == "meshlet" {
+                dag.meshlets.append(try DagCase.meshlet(tail))
+            } else if keyword == "group" {
+                // group LEVEL ERROR CHILDREN... | PARENTS...
+                var children: Int[>..] = []
+                var parents: Int[>..] = []
+                var past = false
+                for field in tail[2..<tail.count] {
+                    if field == "|" {
+                        past = true
+                    } else if past {
+                        parents.append(try Int.parse(field))
+                    } else {
+                        children.append(try Int.parse(field))
+                    }
+                }
+
+                dag.groups.append(MeshletGroup(children: children, parents: parents, error: try DagCase.float(tail[1]), level: try Int.parse(tail[0])))
+            } else if keyword == "vertices" {
+                dag.vertices = try DagCase.ints(tail)
+            } else if keyword == "triangles" {
+                for field in tail {
+                    dag.triangles.append(U8.truncating(try Int.parse(field)))
+                }
+            } else if keyword == "roots" {
+                dag.roots = try DagCase.ints(tail)
+            } else if keyword == "levels" {
+                dag.levelCount = try Int.parse(tail[0])
+            } else if keyword == "fallback" {
+                dag.fallback = try DagCase.ints(tail)
+            } else {
+                fail("\(name): an unknown record \(keyword)")
+            }
+        }
+
+        return dag
+    }
+
+    // meshlet VO VC TO TC MINX MINY MINZ MAXX MAXY MAXZ AX AY AZ COS ERROR
+    // PARENTERROR LEVEL GROUP SOURCE MATERIAL FIRSTBONE BONECOUNT
+    static fn meshlet(_ f: String[:]) throws -> Meshlet {
+        return Meshlet(
+            vertexOffset: try Int.parse(f[0]),
+            vertexCount: try Int.parse(f[1]),
+            triangleOffset: try Int.parse(f[2]),
+            triangleCount: try Int.parse(f[3]),
+            bounds: BoundingBox(Vector3(try DagCase.float(f[4]), try DagCase.float(f[5]), try DagCase.float(f[6])), Vector3(try DagCase.float(f[7]), try DagCase.float(f[8]), try DagCase.float(f[9]))),
+            coneAxis: Vector3(try DagCase.float(f[10]), try DagCase.float(f[11]), try DagCase.float(f[12])),
+            coneCosine: try DagCase.float(f[13]),
+            error: try DagCase.float(f[14]),
+            parentError: try DagCase.float(f[15]),
+            level: try Int.parse(f[16]),
+            group: try Int.parse(f[17]),
+            source: try Int.parse(f[18]),
+            materialIndex: try Int.parse(f[19]),
+            firstBone: try Int.parse(f[20]),
+            boneCount: try Int.parse(f[21]),
+        )
+    }
+
+    var built: MeshletMesh => MeshletMesh(meshlets: meshlets, groups: groups, vertices: vertices, triangles: triangles, roots: roots, levelCount: levelCount, fallback: fallback)
+
+    // C#'s "R", whose infinities are spelled out.
+    static fn float(_ field: String) throws -> F32 {
+        if field == "Infinity" {
+            return F32.infinity
+        }
+
+        if field == "-Infinity" {
+            return -F32.infinity
+        }
+
+        return try F32.parse(field)
+    }
+
+    static fn ints(_ fields: String[:]) throws -> Int[>..] {
+        var values: Int[>..] = []
+        values.reserveCapacity(fields.count)
+        for field in fields {
+            values.append(try Int.parse(field))
+        }
+
+        return values
+    }
+}
+
+// Bit for bit: every meshlet field, every group, the shared arrays, the
+// roots, the levels and the fallback; then the deterministic CBOR of the
+// whole, which also tells a +0 from a −0.
+@test(arguments: ["sphere-3", "grid-24", "strip", "cylinder"])
+fn matchesVixen(_ name: String) throws {
+    let oracle = try DagCase.read(name)
+    let expected = oracle.built
+    let built = try MeshletBuilder.build(oracle.mesh, settings: oracle.settings)
+    expect(built.meshlets.count == expected.meshlets.count, "\(name): \(built.meshlets.count) clusters against Vixen's \(expected.meshlets.count)")
+    if let at = Comparisons.firstDifference(built.meshlets, expected.meshlets) {
+        fail("\(name): meshlets: \(at)")
+    }
+
+    if let at = Comparisons.firstDifference(built.groups, expected.groups) {
+        fail("\(name): groups: \(at)")
+    }
+
+    expect(built.vertices == expected.vertices, "\(name): the vertices differ from Vixen's")
+    expect(built.triangles == expected.triangles, "\(name): the triangles differ from Vixen's")
+    expect(built.roots == expected.roots, "\(name): the roots differ from Vixen's")
+    expect(built.levelCount == expected.levelCount, "\(name): \(built.levelCount) levels against Vixen's \(expected.levelCount)")
+    expect(built.fallback == expected.fallback, "\(name): the fallback differs from Vixen's")
+    expect(try Cbor.encode(built, conformance: .Deterministic) == try Cbor.encode(expected, conformance: .Deterministic), "\(name): the stored bytes differ")
+    expect(MeshletValidator.validate(expected, source: oracle.mesh).isEmpty, "\(name): Vixen's DAG does not validate here")
+}
+
+@test(tags: ["nightly"])
+fn matchesVixenOnTheLargerSphere() throws {
+    try matchesVixen("sphere-4")
+}
