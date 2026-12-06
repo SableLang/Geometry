@@ -1,6 +1,7 @@
 module Geometry.Remeshing
 
 import Geometry
+import Sable.Concurrency
 import Sable.Math.Geometry
 
 /// One level of the cross-field solve's vertex-cluster hierarchy: a graph,
@@ -128,57 +129,40 @@ package final class FieldLevel {
     /// makes the result depend on the order, which is the neighbour list's
     /// own: fixed, so the answer is.
     package fn relax(_ node: Int) {
-        if hard[node] {
-            directions[node] = hardDirection[node]
-            return
-        }
-
-        let normal = normals[node]
-        var sum = directions[node]
-        if normal.lengthSquared <= 0 || sum.lengthSquared <= 0 {
-            return
-        }
-
-        for at in starts[node]..<starts[node + 1] {
-            let other = neighbours[at]
-            let transported = CrossField.transport(directions[other], from: normals[other], to: normal)
-            if transported.lengthSquared <= 0 {
-                continue
-            }
-
-            sum = sum + CrossField.align(transported, sum, normal) * weights[at]
-        }
-
-        if softWeight[node] > 0 && softDirection[node].lengthSquared > 0 {
-            sum = sum + CrossField.align(softDirection[node], sum, normal) * softWeight[node]
-        }
-
-        if guideWeight[node] > 0 && guideDirection[node].lengthSquared > 0 {
-            sum = sum + CrossField.align(guideDirection[node], sum, normal) * guideWeight[node]
-        }
-
-        let flat = ScaleSafe.flatten(sum, normal)
-        if flat.lengthSquared > 0 {
-            directions[node] = flat
-        }
+        directions[node] = FieldStencil(self).relaxed(node, directions)
     }
 
     /// `iterations` colour-ordered Gauss–Seidel sweeps: each colour in
-    /// ascending order, each node of it in ascending order.
+    /// ascending order, each node of it relaxed against the directions the
+    /// colours before it left.
     ///
-    /// **Serial, where Vixen's ran each colour as a parallel loop.** A
-    /// colour is an independent set, so the result is the same bits at any
-    /// worker count and batch size, and the serial order is one of those
-    /// configurations. Sable has no parallel loop that writes scattered
-    /// indices of one array while reading others (#7, Rikarin/Sable#569);
-    /// until it has, this sweep is serial. To undo: relax each colour's run
-    /// of `colourOrder` through that loop, with the degree and grain
-    /// `CrossFieldSolver.solve` is given.
-    package fn sweep(_ iterations: Int) {
+    /// With no `degree`, on the calling thread, in ascending order (Vixen's
+    /// sweep with no scheduler); with one, on that many threads (0: as many
+    /// as there are workers), each taking at least `grain` nodes at a time
+    /// (Vixen's parallel loop over a colour, `CrossFieldSolver.cs:756`). A
+    /// colour is an independent set, so a node of it reads only other
+    /// colours' directions, and the result is the same bits either way, at
+    /// any degree and grain.
+    package fn sweep(_ iterations: Int, degree: Int? = none, grain: Int = 1) {
+        precondition((degree ?? 0) >= 0 && grain >= 1, "a sweep on \(degree ?? 0) threads, \(grain) nodes at a time")
+        let stencil = FieldStencil(self)
         for _ in 0..<iterations.max(0) {
             for colour in 0..<colours {
-                for at in colourStarts[colour]..<colourStarts[colour + 1] {
-                    relax(colourOrder[at])
+                let start = colourStarts[colour]
+                let end = colourStarts[colour + 1]
+                guard let degree = degree else {
+                    for at in start..<end {
+                        let node = colourOrder[at]
+                        directions[node] = stencil.relaxed(node, directions)
+                    }
+
+                    continue
+                }
+
+                if end > start {
+                    directions.parallelUpdate(at: colourOrder[start..<end], degree: degree, grain: grain) { (node: Int, field: Vector3[:]) -> Vector3 in
+                        return stencil.relaxed(node, field)
+                    }
                 }
             }
         }
@@ -235,5 +219,68 @@ package final class FieldLevel {
         }
 
         return (order, groupStarts)
+    }
+}
+
+// What a relaxation reads of a level besides the field: its graph and its
+// constraints, which no sweep changes, so that one copy serves every
+// thread of one.
+private struct FieldStencil: Sendable {
+    let normals: Vector3[>..]
+    let starts: Int[>..]
+    let neighbours: Int[>..]
+    let weights: F32[>..]
+    let hard: Bool[>..]
+    let hardDirection: Vector3[>..]
+    let softDirection: Vector3[>..]
+    let softWeight: F32[>..]
+    let guideDirection: Vector3[>..]
+    let guideWeight: F32[>..]
+
+    init(_ level: FieldLevel) {
+        normals = level.normals
+        starts = level.starts
+        neighbours = level.neighbours
+        weights = level.weights
+        hard = level.hard
+        hardDirection = level.hardDirection
+        softDirection = level.softDirection
+        softWeight = level.softWeight
+        guideDirection = level.guideDirection
+        guideWeight = level.guideWeight
+    }
+
+    // The node's direction once relaxed against the field: `relax`'s.
+    fn relaxed(_ node: Int, _ directions: Vector3[:]) -> Vector3 {
+        if hard[node] {
+            return hardDirection[node]
+        }
+
+        let normal = normals[node]
+        var sum = directions[node]
+        if normal.lengthSquared <= 0 || sum.lengthSquared <= 0 {
+            return sum
+        }
+
+        for at in starts[node]..<starts[node + 1] {
+            let other = neighbours[at]
+            let transported = CrossField.transport(directions[other], from: normals[other], to: normal)
+            if transported.lengthSquared <= 0 {
+                continue
+            }
+
+            sum = sum + CrossField.align(transported, sum, normal) * weights[at]
+        }
+
+        if softWeight[node] > 0 && softDirection[node].lengthSquared > 0 {
+            sum = sum + CrossField.align(softDirection[node], sum, normal) * softWeight[node]
+        }
+
+        if guideWeight[node] > 0 && guideDirection[node].lengthSquared > 0 {
+            sum = sum + CrossField.align(guideDirection[node], sum, normal) * guideWeight[node]
+        }
+
+        let flat = ScaleSafe.flatten(sum, normal)
+        return flat.lengthSquared > 0 ? flat : directions[node]
     }
 }
