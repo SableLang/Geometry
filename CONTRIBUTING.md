@@ -38,7 +38,7 @@ sable test --filter '!tag:nightly'
 ```
 
 ```bash
-sable test --filter 'tag:nightly'
+SABLE_TEST_CASES_SCALE=10 sable test --filter 'tag:nightly | tag:property'
 ```
 
 ```bash
@@ -61,10 +61,12 @@ sable test && SABLE_GENERICS=unspecialised sable test && SABLE_CHECK_SHARED=1 sa
 
 ## The two tiers
 
-The unit tests run on every pull request (`.github/workflows/ci.yml`). The
-tests tagged `nightly` — property runs at their full counts, large meshes,
-and the comparisons with the C# Vixen's output — run nightly
-(`.github/workflows/nightly.yml`), and on a branch on request:
+The unit tests run on every pull request (`.github/workflows/ci.yml`),
+the property tests (tagged `property`) among them at a tenth of Vixen's
+counts. The tests tagged `nightly` — large meshes and the comparisons with
+the C# Vixen's output — and the property tests again, at Vixen's counts
+(`SABLE_TEST_CASES_SCALE=10`, which multiplies every `forAll`'s cases), run
+nightly (`.github/workflows/nightly.yml`), and on a branch on request:
 
 ```bash
 gh workflow run nightly.yml --ref <branch>

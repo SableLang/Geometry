@@ -76,21 +76,18 @@ sable test --doc
 sable fmt --check
 ```
 
-Tests run in two tiers: the unit tests on every pull request, and the tests
-tagged `nightly` — property runs at their full counts, large meshes, and the
-comparisons with Vixen — every night. A library module is run in three
+Tests run in two tiers: the unit tests on every pull request, with the
+property tests at a tenth of their counts, and every night the tests tagged
+`nightly` — large meshes and the comparisons with Vixen — with the property
+tests at their full counts (`SABLE_TEST_CASES_SCALE=10`). A library module is run in three
 modes, which CI does: the default, `SABLE_GENERICS=unspecialised`, and
 `SABLE_CHECK_SHARED=1`.
 
 ## What is waiting on Sable
 
-Some of the port cannot be finished until the standard library catches up:
-a deterministic parallel loop over disjoint writes, sparse linear algebra
-(`Sable.Math.Sparse`, which the unwrapper's flattening waits on), a
-public closest point on a triangle, atomics on array elements, and a property
-budget for the nightly tier. Each is an issue here, noting the workaround and
-where it is used, so it can be taken out when the gap closes. See the
-`blocked: sable` label.
+Where the standard library falls short, the port works around it and says
+so: each gap is an issue here, noting the workaround and where it is used,
+so it can be taken out when the gap closes. See the `blocked: sable` label.
 
 ## Licence
 
