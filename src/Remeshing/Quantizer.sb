@@ -1,0 +1,433 @@
+module Geometry.Remeshing
+
+import Sable.Collections
+
+/// Stage ⑤ of the remesher: an integer quad count for every arc of a
+/// `PatchLayout`.
+///
+/// **What has to hold.** A four-sided patch is meshable only when its
+/// opposite sides have the same total count; a fan (three sides) needs
+/// three spokes of at least one with each side the sum of the two spokes
+/// it runs between. Each arc keeps one integer, so the equations of two
+/// patches sharing an arc meet in it. Among the counts that satisfy them,
+/// the one closest to the targets, `Σ (count − target)²` over arcs and
+/// spokes, is wanted; `QuantizerFlow` routes unit changes through the
+/// `QuantizerGraph` of the equations to find it.
+///
+/// **What gives, in order.** A feature arc — and an arc both of whose ends
+/// are ends of feature arcs — is held to at least one quad, and when that
+/// makes the system infeasible the budget is raised by `featureRelief`
+/// (1.5, 2, then 3) before a feature arc is let go. A patch whose one
+/// direction collapsed to zero is forced open, its largest-target arc held
+/// to one, for up to `repairRounds` rounds. Fans that the rest of the system
+/// cannot agree with are left out last. Each of these says so in
+/// `warnings`, in Vixen's words.
+///
+/// **Untrusted input.** A layout whose patches are not three- or
+/// four-sided, use an arc that does not exist, or whose arcs have no
+/// vertices is refused with a warning naming the first problem; an empty
+/// one quantizes to nothing, feasibly. Each scaled target is `cleaned`
+/// before the flow sees it: a NaN target (or a NaN scale) is 0, an
+/// infinite one the largest finite F32 of its sign (its count saturates at
+/// the 32-bit range, as .NET's conversion does), and a negative or zero one
+/// is kept, its count rounding to zero or its lower bound — never below
+/// it. Every loop is bounded by the layout's size: four reliefs twice, five
+/// routing rounds an attempt, `augmentBudget · (variables + 1)`
+/// augmentations a route, and each search by its graph (see
+/// `QuantizerFlow`), so it always returns. Vixen's hangs on a NaN or
+/// infinite target; that is fixed here (`cleaned`).
+///
+/// Single-threaded and deterministic: every choice is by ascending index.
+///
+/// Ported from Vixen's `Quantizer` (`Quantizer.cs:137`).
+///
+/// ```sable
+/// // One square patch whose opposite sides want 2.5 and 3.5 quads: both get 3.
+/// let sides: ArcUse[>..][>..] = [[ArcUse(arc: 0, reversed: false)], [ArcUse(arc: 1, reversed: false)], [ArcUse(arc: 2, reversed: true)], [ArcUse(arc: 3, reversed: true)]]
+/// let arcs = [
+///     LayoutArc(vertices: [0, 1], isFeature: false, length: 1, target: 2.5),
+///     LayoutArc(vertices: [1, 2], isFeature: false, length: 1, target: 3.5),
+///     LayoutArc(vertices: [3, 2], isFeature: false, length: 1, target: 2.5),
+///     LayoutArc(vertices: [0, 3], isFeature: false, length: 1, target: 3.5),
+/// ]
+/// let solved = Quantizer.solve(arcs, [LayoutPatch(triangles: [0, 1], sides: sides)])
+/// assert(solved.isFeasible && solved.warnings.isEmpty)
+/// assert(solved.counts[0] == solved.counts[2] && solved.counts[1] == solved.counts[3])
+/// assert(Quantizer.quadCount([LayoutPatch(triangles: [0, 1], sides: sides)], solved) == I64(solved.counts[0] * solved.counts[1]))
+/// ```
+package enum Quantizer {
+    /// How many times a patch that collapsed in one direction is forced
+    /// open and the system routed again.
+    package static let repairRounds: Int = 4
+
+    /// Augmentations a variable a route may take: the bound that makes the
+    /// routing always return.
+    package static let augmentBudget: Int = 64
+
+    /// Augmentations without a better imbalance before the source's
+    /// component is collapsed to its lower bounds.
+    package static let stallLimit: Int = 16
+
+    /// The budget multipliers tried, in order, before a feature arc may
+    /// collapse.
+    package static let featureRelief: F32[>..] = [1, 1.5, 2, 3]
+
+    /// The counts of a layout's arcs, `mode` routing them, every target
+    /// scaled by `scale` (the pipeline's budget brake, #42).
+    package static fn solve(_ layout: PatchLayout, mode: QuantizeMode = QuantizeMode.Exact, scale: F32 = 1) -> Quantization {
+        return Quantizer.solve(layout.arcs, layout.patches, mode: mode, scale: scale)
+    }
+
+    /// The counts of these arcs and patches: `solve(layout)` on a layout's
+    /// parts, so a test can hand it Vixen's (`OracleLayout`) or build one.
+    ///
+    /// ```sable
+    /// // A fan with sides of 2, 3 and 4 quads: spokes 1.5, 2.5, 0.5 rounded and balanced.
+    /// let sides: ArcUse[>..][>..] = [[ArcUse(arc: 0, reversed: false)], [ArcUse(arc: 1, reversed: false)], [ArcUse(arc: 2, reversed: false)]]
+    /// let arcs = [
+    ///     LayoutArc(vertices: [0, 1], isFeature: false, length: 1, target: 2),
+    ///     LayoutArc(vertices: [1, 2], isFeature: false, length: 1, target: 3),
+    ///     LayoutArc(vertices: [2, 0], isFeature: false, length: 1, target: 4),
+    /// ]
+    /// let solved = Quantizer.solve(arcs, [LayoutPatch(triangles: [0], sides: sides)])
+    /// let (a, b, c) = (solved.spokes[0].a, solved.spokes[0].b, solved.spokes[0].c)
+    /// assert(solved.isFeasible && a >= 1 && b >= 1 && c >= 1)
+    /// assert(solved.counts[0] == a + c && solved.counts[1] == a + b && solved.counts[2] == b + c)
+    /// ```
+    package static fn solve(_ arcs: LayoutArc[:], _ patches: LayoutPatch[:], mode: QuantizeMode = QuantizeMode.Exact, scale: F32 = 1) -> Quantization {
+        if let problem = Quantizer.malformed(arcs, patches) {
+            let counts = Int[>..](repeating: 0, count: arcs.count)
+            var targets = F64[>..](repeating: 0, count: arcs.count)
+            for arc in 0..<arcs.count {
+                targets[arc] = Quantizer.cleaned(arcs[arc].target * scale)
+            }
+
+            let spokes = (a: Int, b: Int, c: Int)[>..](repeating: (a: 0, b: 0, c: 0), count: patches.count)
+            return Quantization(counts: counts, spokes: spokes, deviation: Quantizer.energy(counts, targets), isFeasible: false, warnings: ["The layout could not be read, so it was refused: \(problem)."])
+        }
+
+        let solved = Quantizer.relieved(arcs, patches, mode, scale, holdFans: true)
+        var anyFan = false
+        for patch in patches {
+            anyFan = anyFan || patch.isFan
+        }
+
+        if solved.isFeasible || !anyFan {
+            return solved
+        }
+
+        let without = Quantizer.relieved(arcs, patches, mode, scale, holdFans: false)
+        if !without.isFeasible {
+            return solved
+        }
+
+        var warnings = without.warnings
+        warnings.append("The three-sided patches could not be given a centre the rest of the system agreed with, so they were left out.")
+        return Quantization(counts: without.counts, spokes: without.spokes, deviation: without.deviation, isFeasible: true, warnings: warnings)
+    }
+
+    /// How many quads the quantization plans: over four-sided patches the
+    /// product of sides 0 and 1, over fans `ab + bc + ca`. What the
+    /// pipeline's budget brake reads (#42). A count or spoke the
+    /// quantization does not have counts as zero; the products wrap rather
+    /// than trap, as Vixen's `long` does.
+    package static fn quadCount(_ layout: PatchLayout, _ quantization: Quantization) -> I64 {
+        return Quantizer.quadCount(layout.patches, quantization)
+    }
+
+    /// `quadCount(layout, quantization)` over a layout's patches.
+    ///
+    /// ```sable
+    /// let sides: ArcUse[>..][>..] = [[ArcUse(arc: 0, reversed: false)], [ArcUse(arc: 1, reversed: false)], [ArcUse(arc: 2, reversed: false)]]
+    /// let fan = Quantization(counts: [3, 4, 5], spokes: [(a: 1, b: 3, c: 2)], deviation: 0, isFeasible: true, warnings: [])
+    /// assert(Quantizer.quadCount([LayoutPatch(triangles: [0], sides: sides)], fan) == 11)
+    /// ```
+    package static fn quadCount(_ patches: LayoutPatch[:], _ quantization: Quantization) -> I64 {
+        var total: I64 = 0
+        for patch in 0..<patches.count {
+            let sides = patches[patch].sides
+            if patches[patch].isFan {
+                if patch < quantization.spokes.count {
+                    let spokes = quantization.spokes[patch]
+                    let (a, b, c) = (I64(spokes.a), I64(spokes.b), I64(spokes.c))
+                    total = total &+ (a &* b) &+ (b &* c) &+ (c &* a)
+                }
+
+                continue
+            }
+
+            if sides.count >= 2 {
+                total = total &+ (Quantizer.sum(sides[0], quantization.counts) &* Quantizer.sum(sides[1], quantization.counts))
+            }
+        }
+
+        return total
+    }
+
+    /// `Σ (count − target)²` over the first `counts.count` entries.
+    ///
+    /// ```sable
+    /// assert(Quantizer.energy([2, 3], [2.5, 3]) == 0.25)
+    /// ```
+    package static fn energy(_ counts: Int[:], _ targets: F64[:]) -> F64 {
+        var total: F64 = 0
+        for at in 0..<counts.count {
+            let away = F64(counts[at]) - targets[at]
+            total += away * away
+        }
+
+        return total
+    }
+
+    /// The warning `relieved` adds when the budget was raised by `relief`:
+    /// the multiplier with at most one decimal, as C#'s `0.#` gives it.
+    ///
+    /// ```sable
+    /// assert(Quantizer.reliefWarning(1.5) == "The budget was multiplied by 1.5 so that no feature arc had to collapse.")
+    /// assert(Quantizer.reliefWarning(2) == "The budget was multiplied by 2 so that no feature arc had to collapse.")
+    /// ```
+    package static fn reliefWarning(_ relief: F32) -> String {
+        let tenths = Int((F64(relief) * 10).rounded(.ToNearestOrAwayFromZero))
+        let text = tenths % 10 == 0 ? "\(tenths / 10)" : "\(tenths / 10).\(tenths % 10)"
+        return "The budget was multiplied by \(text) so that no feature arc had to collapse."
+    }
+
+    /// A scaled target as the flow reads it: NaN is 0, an infinity the
+    /// largest finite F32 of its sign, anything else itself. Vixen's C#
+    /// passes them through, and a NaN or infinite target makes its marginal
+    /// cost NaN, which never settles in the cheapest-path search: its
+    /// `Quantizer.Solve` never returns on such a target. Fixed here, and
+    /// invisible on every finite target, which is all a layout gives.
+    ///
+    /// ```sable
+    /// assert(Quantizer.cleaned(F32.nan) == 0 && Quantizer.cleaned(-F32.infinity) == -F64(F32.greatestFiniteMagnitude))
+    /// assert(Quantizer.cleaned(2.5) == 2.5 && Quantizer.cleaned(-1) == -1 && Quantizer.cleaned(0) == 0)
+    /// ```
+    package static fn cleaned(_ target: F32) -> F64 {
+        if target.isNaN {
+            return 0
+        }
+
+        let largest = F32.greatestFiniteMagnitude
+        return F64(target.clamped(to: -largest...largest))
+    }
+
+    // The first thing about the layout that no equation can be built from,
+    // or none.
+    private static fn malformed(_ arcs: LayoutArc[:], _ patches: LayoutPatch[:]) -> String? {
+        for arc in 0..<arcs.count {
+            if arcs[arc].vertices.isEmpty {
+                return "arc \(arc) has no vertices"
+            }
+        }
+
+        for patch in 0..<patches.count {
+            let sides = patches[patch].sides
+            if sides.count != 3 && sides.count != 4 {
+                return "patch \(patch) has \(sides.count) sides"
+            }
+
+            for side in sides {
+                for use in side {
+                    if use.arc < 0 || use.arc >= arcs.count {
+                        return "patch \(patch) uses arc \(use.arc), which does not exist"
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    // Each relief in turn with the feature arcs held; the first feasible
+    // wins. None: the features let go at the plain scale ('Quantizer.cs:245').
+    private static fn relieved(_ arcs: LayoutArc[:], _ patches: LayoutPatch[:], _ mode: QuantizeMode, _ scale: F32, holdFans: Bool) -> Quantization {
+        for relief in Quantizer.featureRelief {
+            let solved = Quantizer.attempt(arcs, patches, mode, scale * relief, holdFeatures: true, holdFans: holdFans)
+            if !solved.isFeasible {
+                continue
+            }
+
+            if relief > 1 {
+                var warnings = solved.warnings
+                warnings.append(Quantizer.reliefWarning(relief))
+                return Quantization(counts: solved.counts, spokes: solved.spokes, deviation: solved.deviation, isFeasible: true, warnings: warnings)
+            }
+
+            return solved
+        }
+
+        return Quantizer.attempt(arcs, patches, mode, scale, holdFeatures: false, holdFans: holdFans)
+    }
+
+    // One quantization at one scale: the variables, their bounds and
+    // targets, the graph, then route and force collapsed patches open
+    // ('Quantizer.cs:273').
+    private static fn attempt(_ arcs: LayoutArc[:], _ patches: LayoutPatch[:], _ mode: QuantizeMode, _ scale: F32, holdFeatures: Bool, holdFans: Bool) -> Quantization {
+        let arcCount = arcs.count
+        var warnings: String[>..] = []
+
+        // Fans numbered in patch order, when they are held.
+        var fanOf = Int[>..](repeating: -1, count: patches.count)
+        var fans = 0
+        if holdFans {
+            for patch in 0..<patches.count {
+                if patches[patch].isFan {
+                    fanOf[patch] = fans
+                    fans += 1
+                }
+            }
+        }
+
+        let variables = arcCount + fans * 3
+        var lower = Int[>..](repeating: 0, count: variables)
+        var targets = F64[>..](repeating: 0, count: variables)
+        if !holdFeatures {
+            warnings.append("A feature arc had to be allowed to collapse for the layout to quantize.")
+        }
+
+        // Membership only: no order of the set reaches the result.
+        var creased = Set<Int>()
+        for arc in arcs {
+            if arc.isFeature {
+                creased.insert(arc.vertices[0])
+                creased.insert(arc.vertices[arc.vertices.count - 1])
+            }
+        }
+
+        for at in 0..<arcCount {
+            let arc = arcs[at]
+            targets[at] = Quantizer.cleaned(arc.target * scale)
+            let held = arc.isFeature || (creased.contains(arc.vertices[0]) && creased.contains(arc.vertices[arc.vertices.count - 1]))
+            lower[at] = holdFeatures && held ? 1 : 0
+        }
+
+        for patch in 0..<patches.count {
+            if fanOf[patch] < 0 {
+                continue
+            }
+
+            let sides = patches[patch].sides
+            let slot = arcCount + fanOf[patch] * 3
+            for at in 0..<3 {
+                let wanted = Quantizer.wanted(arcs, sides[at], scale) + Quantizer.wanted(arcs, sides[(at + 1) % 3], scale) - Quantizer.wanted(arcs, sides[(at + 2) % 3], scale)
+                targets[slot + at] = F64(1).maximum(wanted * 0.5)
+                lower[slot + at] = 1
+            }
+        }
+
+        let graph = QuantizerGraph.build(patches, variables: variables, arcs: arcCount, fanOf: fanOf)
+        var best: Int[>..]? = none
+        var collapsed = 0
+        var fewest: Int[>..]? = none
+        var fewestCollapsed = Int.max
+        for round in 0...Quantizer.repairRounds {
+            let (counts, feasible) = QuantizerFlow.route(graph, targets: targets, lower: lower, mode: mode)
+            if !feasible {
+                guard let kept = best else {
+                    warnings.append("The consistency system could not be satisfied, so the layout was refused.")
+                    return Quantizer.result(patches, arcCount, fanOf, counts, targets, false, warnings)
+                }
+
+                warnings.append("Forcing the collapsed patches open made the system unsolvable, so \(collapsed) were left out.")
+                return Quantizer.result(patches, arcCount, fanOf, kept, targets, true, warnings)
+            }
+
+            let forced = Quantizer.collapsed(arcs, patches, counts, &lower)
+            if forced == 0 {
+                return Quantizer.result(patches, arcCount, fanOf, counts, targets, true, warnings)
+            }
+
+            best = counts
+            collapsed = forced
+            if forced < fewestCollapsed {
+                fewestCollapsed = forced
+                fewest = counts
+            }
+
+            if round == Quantizer.repairRounds {
+                warnings.append("\(fewestCollapsed) patches collapsed to nothing, could not be forced open and were left out.")
+                return Quantizer.result(patches, arcCount, fanOf, fewest ?? counts, targets, true, warnings)
+            }
+
+            warnings.append("\(forced) patches quantized to zero in one direction and were forced open.")
+        }
+
+        // Unreachable: the last round returns. As Vixen's, a refusal.
+        return Quantizer.result(patches, arcCount, fanOf, Int[>..](repeating: 0, count: variables), targets, false, warnings)
+    }
+
+    // The quantization of the routed variables: the arcs' counts, each held
+    // fan's spokes, the energy over every variable ('Quantizer.cs:462').
+    private static fn result(_ patches: LayoutPatch[:], _ arcs: Int, _ fanOf: Int[:], _ counts: Int[:], _ targets: F64[:], _ feasible: Bool, _ warnings: String[:]) -> Quantization {
+        var spokes = (a: Int, b: Int, c: Int)[>..](repeating: (a: 0, b: 0, c: 0), count: patches.count)
+        for patch in 0..<patches.count {
+            let slot = fanOf[patch] < 0 ? -1 : arcs + fanOf[patch] * 3
+            if slot >= 0 && slot + 2 < counts.count {
+                spokes[patch] = (a: counts[slot], b: counts[slot + 1], c: counts[slot + 2])
+            }
+        }
+
+        return Quantization(counts: counts[0..<arcs], spokes: spokes, deviation: Quantizer.energy(counts, targets), isFeasible: feasible, warnings: warnings)
+    }
+
+    // A side's scaled targets, summed in F64 after each F32 product.
+    private static fn wanted(_ arcs: LayoutArc[:], _ side: ArcUse[:], _ scale: F32) -> F64 {
+        var total: F64 = 0
+        for use in side {
+            total += Quantizer.cleaned(arcs[use.arc].target * scale)
+        }
+
+        return total
+    }
+
+    // Counts the four-sided patches with a direction of zero on both its
+    // sides and raises the lower bound of that direction's largest-target
+    // arc (strictly larger, the first wins) to one ('Quantizer.cs:557').
+    private static fn collapsed(_ arcs: LayoutArc[:], _ patches: LayoutPatch[:], _ counts: Int[:], _ lower: inout Int[>..]) -> Int {
+        var forced = 0
+        for patch in patches {
+            if patch.isFan {
+                continue
+            }
+
+            let sides = patch.sides
+            for pair in 0..<2 {
+                if Quantizer.sum(sides[pair], counts) > 0 || Quantizer.sum(sides[pair + 2], counts) > 0 {
+                    continue
+                }
+
+                forced += 1
+                var best = -1
+                var score = -F64.infinity
+                for side in [sides[pair], sides[pair + 2]] {
+                    for use in side {
+                        let target = F64(arcs[use.arc].target)
+                        if target > score {
+                            score = target
+                            best = use.arc
+                        }
+                    }
+                }
+
+                if best >= 0 {
+                    lower[best] = lower[best].max(1)
+                }
+            }
+        }
+
+        return forced
+    }
+
+    // A side's counts, summed; an arc past the counts is zero.
+    private static fn sum(_ side: ArcUse[:], _ counts: Int[:]) -> I64 {
+        var total: I64 = 0
+        for use in side {
+            if use.arc >= 0 && use.arc < counts.count {
+                total = total &+ I64(counts[use.arc])
+            }
+        }
+
+        return total
+    }
+}

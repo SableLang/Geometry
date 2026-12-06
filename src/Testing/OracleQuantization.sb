@@ -1,0 +1,173 @@
+module Geometry.Testing
+
+import Geometry
+import Geometry.Remeshing
+import Sable.IO
+
+/// What the C# Vixen's quantizer (#40) made of one of its patch layouts, as
+/// `tools/oracle/Quantizations.cs` recorded it under `tests/data/quantize/`:
+/// one `Quantization` and its planned quad count for each mode and scale it
+/// was solved at.
+///
+/// The layout is Vixen's own and is not repeated: it is the layout record
+/// named by `layout` (`OracleLayout`).
+///
+/// One record per line, a keyword and its values separated by single
+/// spaces: `layout NAME`; then per solve `solve MODE SCALE`, `counts ...`,
+/// `spokes ...` (three a patch), `deviation D`, `feasible 0|1`, a `warning
+/// TEXT` per warning, and `quads N`. Floats are C#'s `"R"`, so each reads
+/// back as the bits Vixen had. A blank line or one starting with `#` is
+/// skipped.
+///
+/// ```sable
+/// let text = "# Vixen\nlayout box\nsolve Approximate 0.001\ncounts 1 0 2\nspokes 0 0 0 1 2 3\ndeviation 0.25\nfeasible 1\nwarning A feature arc had to be allowed to collapse.\nquads 11\n"
+/// let oracle = try! OracleQuantization.parse(text)
+/// assert(oracle.layout == "box" && oracle.solves.count == 1)
+/// let solve = oracle.solves[0]
+/// assert(solve.mode == QuantizeMode.Approximate && solve.scale == 0.001 && solve.quads == 11)
+/// assert(solve.quantization.counts == [1, 0, 2] && solve.quantization.spokes[1].b == 2 && solve.quantization.deviation == 0.25)
+/// assert(solve.quantization.isFeasible && solve.quantization.warnings == ["A feature arc had to be allowed to collapse."])
+/// ```
+package struct OracleQuantization {
+    /// The layout record they were solved on, by name.
+    package var layout: String = ""
+
+    /// Each solve, in the order it was written.
+    package var solves: (mode: QuantizeMode, scale: F32, quantization: Quantization, quads: I64)[>..] = []
+
+    /// An empty record.
+    package init() { }
+
+    /// The file at the path, relative to where the tests run (the
+    /// repository root).
+    package static fn read(_ path: some PathLike) throws -> OracleQuantization {
+        return try parse(try File.read(path))
+    }
+
+    /// The records of the text.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try OracleQuantization.parse("counts 1\n")
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error == OracleDataError.Malformed(line: 1, reason: "counts comes before any solve"))
+    /// }
+    /// ```
+    package static fn parse(_ text: String) throws(OracleDataError) -> OracleQuantization {
+        var oracle = OracleQuantization()
+        var inSolve = false
+        var mode = QuantizeMode.Exact
+        var scale: F32 = 1
+        var counts: Int[>..] = []
+        var spokes: (a: Int, b: Int, c: Int)[>..] = []
+        var deviation: F64 = 0
+        var feasible = false
+        var warnings: String[>..] = []
+        var number = 0
+        for line in text.lines() {
+            number += 1
+            if line.isEmpty || line.hasPrefix("#") {
+                continue
+            }
+
+            let fields = line.split(separator: ' ')
+            let keyword = fields[0]
+            if keyword == "layout" && fields.count == 2 {
+                oracle.layout = fields[1]
+                continue
+            }
+
+            if keyword == "solve" {
+                if fields.count != 3 {
+                    throw .Malformed(line: number, reason: "solve wants a mode and a scale")
+                }
+
+                if fields[1] == "Exact" {
+                    mode = QuantizeMode.Exact
+                } else if fields[1] == "Approximate" {
+                    mode = QuantizeMode.Approximate
+                } else {
+                    throw .Malformed(line: number, reason: "no mode is \(fields[1])")
+                }
+
+                guard let value = try? F32.parse(fields[2]) else {
+                    throw .Malformed(line: number, reason: "\(fields[2]) is not a number")
+                }
+
+                scale = value
+                counts = []
+                spokes = []
+                deviation = 0
+                feasible = false
+                warnings = []
+                inSolve = true
+                continue
+            }
+
+            if !inSolve {
+                throw .Malformed(line: number, reason: "\(keyword) comes before any solve")
+            }
+
+            if line.hasPrefix("warning ") {
+                warnings.append(String(line.dropFirst(8)))
+            } else if keyword == "counts" {
+                counts = try ints(fields, number)
+            } else if keyword == "spokes" {
+                let values = try ints(fields, number)
+                if values.count % 3 != 0 {
+                    throw .Malformed(line: number, reason: "spokes come in threes and there are \(values.count)")
+                }
+
+                spokes = []
+                var at = 0
+                while at < values.count {
+                    spokes.append((a: values[at], b: values[at + 1], c: values[at + 2]))
+                    at += 3
+                }
+            } else if keyword == "deviation" && fields.count == 2 {
+                guard let value = try? F64.parse(fields[1]) else {
+                    throw .Malformed(line: number, reason: "\(fields[1]) is not a number")
+                }
+
+                deviation = value
+            } else if keyword == "feasible" && fields.count == 2 && (fields[1] == "0" || fields[1] == "1") {
+                feasible = fields[1] == "1"
+            } else if keyword == "quads" && fields.count == 2 {
+                guard let quads = try? I64.parse(fields[1]) else {
+                    throw .Malformed(line: number, reason: "\(fields[1]) is not an integer")
+                }
+
+                let quantization = Quantization(counts: counts, spokes: spokes, deviation: deviation, isFeasible: feasible, warnings: warnings)
+                oracle.solves.append((mode: mode, scale: scale, quantization: quantization, quads: quads))
+                inSolve = false
+            } else {
+                throw .Malformed(line: number, reason: "no record is \(line)")
+            }
+        }
+
+        if inSolve {
+            throw .Malformed(line: number, reason: "the last solve has no quads")
+        }
+
+        return oracle
+    }
+
+    // The values after the keyword, as integers.
+    private static fn ints(_ fields: String[:], _ line: Int) throws(OracleDataError) -> Int[>..] {
+        var values: Int[>..] = []
+        for field in fields[1..<fields.count] {
+            if field.isEmpty {
+                continue
+            }
+
+            guard let value = try? Int.parse(field) else {
+                throw .Malformed(line: line, reason: "\(field) is not an integer")
+            }
+
+            values.append(value)
+        }
+
+        return values
+    }
+}

@@ -1,0 +1,465 @@
+module Geometry.Remeshing
+
+import Sable.Collections
+
+/// The quantizer's min-cost flow: integer values for the variables of a
+/// `QuantizerGraph` that make every node's residual zero and stay as close
+/// to the targets as they can, `Σ (count − target)²`.
+///
+/// **Successive shortest paths over a convex cost.** Every variable starts
+/// at its target rounded (a half away from zero), raised to its lower
+/// bound. While some node is out of balance, the first such node in index
+/// order is the source, and one unit of its imbalance is routed to a node
+/// out of balance the other way, or to the ground: moving along a variable
+/// changes it by one, which is refused under its lower bound and costs the
+/// marginal change in its squared deviation. `Exact` finds the cheapest
+/// such path with Dijkstra over (node, sign) states and node potentials;
+/// `Approximate` the one with fewest moves, breadth first.
+///
+/// **It always returns.** At most `Quantizer.augmentBudget · (variables +
+/// 1)` augmentations; each search at most `2 · entries + states + 1`
+/// pushes (a search that would need more finds no sink), each breadth-first
+/// search one visit a state, each walk back one step a state. A source nothing can be routed from has its whole
+/// component set to its lower bounds; so does one that has not improved
+/// the best imbalance for `Quantizer.stallLimit` augmentations. The counts
+/// with the lowest imbalance seen are the answer, feasible when that is 0.
+///
+/// **Deterministic.** Single-threaded; nodes, entries and states are taken
+/// in ascending index, and the heap is ordered by `(cost, state)` with
+/// .NET's total order on the cost (a NaN first), so equal costs pop by
+/// state, as from Vixen's `PriorityQueue`. The targets come in finite
+/// (`Quantizer.cleaned`), so no cost is NaN in practice.
+///
+/// Sable's library has no min-cost flow or network simplex (0.9.0), so it
+/// is written here. Ported from Vixen's `Quantizer.Route`, `Cheapest`,
+/// `Shortest`, `IsSink`, `Apply` and `Collapse` (`Quantizer.cs:612-959`).
+///
+/// ```sable
+/// // One square patch: sides 0 and 2 want 2.5 and 3.5, sides 1 and 3 want 3 and 3.
+/// let sides: ArcUse[>..][>..] = [[ArcUse(arc: 0, reversed: false)], [ArcUse(arc: 1, reversed: false)], [ArcUse(arc: 2, reversed: true)], [ArcUse(arc: 3, reversed: true)]]
+/// let graph = QuantizerGraph.build([LayoutPatch(triangles: [0], sides: sides)], variables: 4, arcs: 4, fanOf: [-1])
+/// let (counts, feasible) = QuantizerFlow.route(graph, targets: [2.5, 3, 3.5, 3], lower: [0, 0, 0, 0], mode: QuantizeMode.Exact)
+/// assert(feasible && counts[0] == counts[2] && counts[1] == 3 && counts[3] == 3)
+/// ```
+package enum QuantizerFlow {
+    /// The counts that balance the graph's nodes at least deviation from
+    /// the targets, each at least its lower bound, and whether every node
+    /// came to balance. `targets` and `lower` have one entry a variable.
+    package static fn route(_ graph: QuantizerGraph, targets: F64[:], lower: Int[:], mode: QuantizeMode) -> (counts: Int[>..], feasible: Bool) {
+        let variables = targets.count
+        var counts = Int[>..](repeating: 0, count: variables)
+        for variable in 0..<variables {
+            counts[variable] = lower[variable].max(QuantizerFlow.rounded(targets[variable]))
+        }
+
+        let search = Search(states: graph.nodes * 2)
+        var residual = graph.residuals(counts)
+        var imbalance = QuantizerFlow.imbalance(residual)
+        var best = counts
+        var lowest = imbalance
+        var stalled = 0
+        var round = 0
+        while round < Quantizer.augmentBudget * (variables + 1) && imbalance > 0 {
+            round += 1
+            let source = QuantizerFlow.source(residual, graph.ground)
+            if source < 0 {
+                break
+            }
+
+            let sink = mode == QuantizeMode.Exact ? search.cheapest(graph, counts, targets, lower, residual, source) : search.shortest(graph, counts, lower, residual, source)
+            if sink >= 0 {
+                search.apply(graph, &counts, lower, sink, source)
+            } else {
+                QuantizerFlow.collapse(graph, &counts, lower, source / 2)
+            }
+
+            graph.residuals(counts, into: &residual)
+            imbalance = QuantizerFlow.imbalance(residual)
+            if imbalance < lowest {
+                lowest = imbalance
+                stalled = 0
+                best = counts
+                continue
+            }
+
+            stalled += 1
+            if stalled >= Quantizer.stallLimit {
+                stalled = 0
+                QuantizerFlow.collapse(graph, &counts, lower, source / 2)
+                graph.residuals(counts, into: &residual)
+                imbalance = QuantizerFlow.imbalance(residual)
+                if imbalance < lowest {
+                    lowest = imbalance
+                    best = counts
+                }
+            }
+        }
+
+        return (counts: lowest <= imbalance ? best : counts, feasible: lowest == 0)
+    }
+
+    /// A target rounded to the nearest integer, a half away from zero, the
+    /// way .NET's `(int)Math.Round` gives it: NaN is 0, and anything past
+    /// the 32-bit range saturates.
+    ///
+    /// ```sable
+    /// assert(QuantizerFlow.rounded(2.5) == 3 && QuantizerFlow.rounded(-2.5) == -3 && QuantizerFlow.rounded(2.4) == 2)
+    /// assert(QuantizerFlow.rounded(F64.nan) == 0 && QuantizerFlow.rounded(1e30) == 2147483647 && QuantizerFlow.rounded(-F64.infinity) == -2147483648)
+    /// ```
+    package static fn rounded(_ target: F64) -> Int {
+        if target.isNaN {
+            return 0
+        }
+
+        let near = target.rounded(.ToNearestOrAwayFromZero)
+        if near >= 2147483647 {
+            return 2147483647
+        }
+
+        if near <= -2147483648 {
+            return -2147483648
+        }
+
+        return Int(near)
+    }
+
+    // Every variable on the node's component, through the graph's edges and
+    // never through the ground, set to its lower bound ('Quantizer.cs:692').
+    private static fn collapse(_ graph: QuantizerGraph, _ counts: inout Int[>..], _ lower: Int[:], _ node: Int) {
+        var seen = Bool[>..](repeating: false, count: graph.nodes)
+        var stack: Int[>..] = [node]
+        seen[node] = true
+        while !stack.isEmpty {
+            let current = stack.removeLast()
+            for index in graph.rowStart(current)..<graph.rowEnd(current) {
+                let entry = graph.entry(index)
+                counts[entry.variable] = lower[entry.variable]
+                let other = graph.other(entry.variable, current).node
+                if other != graph.ground && !seen[other] {
+                    seen[other] = true
+                    stack.append(other)
+                }
+            }
+        }
+    }
+
+    private static fn imbalance(_ residual: Int[:]) -> Int {
+        var total = 0
+        for value in residual {
+            total += value.abs()
+        }
+
+        return total
+    }
+
+    // The first node out of balance, as a state: node · 2, plus 1 when it
+    // is short.
+    private static fn source(_ residual: Int[:], _ ground: Int) -> Int {
+        for node in 0..<residual.count {
+            if node != ground && residual[node] != 0 {
+                return node * 2 + (residual[node] > 0 ? 0 : 1)
+            }
+        }
+
+        return -1
+    }
+}
+
+// One augmentation's search: the predecessors of every state reached, and
+// the potentials Dijkstra carries from one augmentation to the next. The
+// buffers are reused, each search refilling what it reads.
+private final class Search {
+    let states: Int
+    var potential: F64[>..]
+    var distance: F64[>..]
+    var fromVariable: Int[>..]
+    var fromState: Int[>..]
+    var seen: Bool[>..]
+    var queue: Deque<Int> = Deque<Int>()
+    let heap: TentativeHeap = TentativeHeap()
+
+    init(states: Int) {
+        self.states = states
+        self.potential = F64[>..](repeating: 0, count: states)
+        self.distance = F64[>..](repeating: F64.infinity, count: states)
+        self.fromVariable = Int[>..](repeating: -1, count: states)
+        self.fromState = Int[>..](repeating: -1, count: states)
+        self.seen = Bool[>..](repeating: false, count: states)
+    }
+
+    // The cheapest path out of the source to a sink, by Dijkstra over
+    // reduced costs, the potentials then raised by what it found
+    // ('Quantizer.cs:736'); the sink, or -1.
+    fn cheapest(_ graph: QuantizerGraph, _ counts: Int[:], _ targets: F64[:], _ lower: Int[:], _ residual: Int[:], _ source: Int) -> Int {
+        // The buffers are taken out of the search for the loop, so the
+        // inner loop reads locals, and put back after.
+        var distance = self.distance
+        var fromVariable = self.fromVariable
+        var fromState = self.fromState
+        var potential = self.potential
+        self.distance = []
+        self.fromVariable = []
+        self.fromState = []
+        self.potential = []
+        for state in 0..<states {
+            distance[state] = F64.infinity
+            fromVariable[state] = -1
+            fromState[state] = -1
+        }
+
+        distance[source] = 0
+        heap.removeAll()
+        heap.push(0, source)
+        var sink = -1
+
+        // With non-negative finite costs each edge relaxes a state at most
+        // once after the state settles, so this many pushes is never
+        // reached; it bounds the search should a cost not be finite.
+        let budget = 2 * graph.entryCount + states + 1
+        var pushes = 1
+        var exhausted = false
+        while !heap.isEmpty {
+            let (cost, state) = heap.pop()
+            let here = distance[state]
+            if cost > here {
+                continue
+            }
+
+            if state != source && Search.isSink(graph, residual, state, source) {
+                sink = state
+                break
+            }
+
+            let node = state / 2
+            let sign = state % 2 == 0 ? 1 : -1
+            let raised = potential[state]
+            for index in graph.rowStart(node)..<graph.rowEnd(node) {
+                let entry = graph.entry(index)
+                let variable = entry.variable
+                let step = -sign * entry.sign
+                let count = counts[variable]
+                if count + step < lower[variable] {
+                    continue
+                }
+
+                let cost = Search.marginal(count, targets[variable], step)
+                let other = graph.other(variable, node)
+                let next = other.node * 2 + (-sign * other.sign * entry.sign > 0 ? 0 : 1)
+                let reduced = (cost + raised - potential[next]).maximum(0)
+                if here + reduced >= distance[next] {
+                    continue
+                }
+
+                if pushes >= budget {
+                    exhausted = true
+                    break
+                }
+
+                distance[next] = here + reduced
+                fromVariable[next] = variable
+                fromState[next] = state
+                heap.push(distance[next], next)
+                pushes += 1
+            }
+
+            if exhausted {
+                sink = -1
+                break
+            }
+        }
+
+        if sink >= 0 {
+            let reach = distance[sink]
+            for state in 0..<states {
+                potential[state] += distance[state].minimum(reach)
+            }
+        }
+
+        self.distance = distance
+        self.fromVariable = fromVariable
+        self.fromState = fromState
+        self.potential = potential
+        return sink
+    }
+
+    // The path out of the source with the fewest moves to a sink, breadth
+    // first ('Quantizer.cs:822'); the sink, or -1.
+    fn shortest(_ graph: QuantizerGraph, _ counts: Int[:], _ lower: Int[:], _ residual: Int[:], _ source: Int) -> Int {
+        for state in 0..<states {
+            fromVariable[state] = -1
+            fromState[state] = -1
+            seen[state] = false
+        }
+
+        queue.removeAll()
+        queue.append(source)
+        seen[source] = true
+        while let state = queue.removeFirst() {
+            if state != source && Search.isSink(graph, residual, state, source) {
+                return state
+            }
+
+            let node = state / 2
+            let sign = state % 2 == 0 ? 1 : -1
+            for index in graph.rowStart(node)..<graph.rowEnd(node) {
+                let entry = graph.entry(index)
+                let variable = entry.variable
+                let step = -sign * entry.sign
+                if counts[variable] + step < lower[variable] {
+                    continue
+                }
+
+                let other = graph.other(variable, node)
+                let next = other.node * 2 + (-sign * other.sign * entry.sign > 0 ? 0 : 1)
+                if seen[next] {
+                    continue
+                }
+
+                seen[next] = true
+                fromVariable[next] = variable
+                fromState[next] = state
+                queue.append(next)
+            }
+        }
+
+        return -1
+    }
+
+    // Walks back from the sink, moving each variable on the path by its
+    // step, never under its lower bound ('Quantizer.cs:937').
+    fn apply(_ graph: QuantizerGraph, _ counts: inout Int[>..], _ lower: Int[:], _ sink: Int, _ source: Int) {
+        var state = sink
+        var walked = 0
+        while state != source && state >= 0 && walked < states {
+            walked += 1
+            let variable = fromVariable[state]
+            let previous = fromState[state]
+            if variable < 0 || previous < 0 {
+                return
+            }
+
+            let sign = previous % 2 == 0 ? 1 : -1
+            counts[variable] = lower[variable].max(counts[variable] + -sign * graph.incidence(variable, previous / 2))
+            state = previous
+        }
+    }
+
+    // Whether a search may stop at the state: the ground; or a node out of
+    // balance the other way from the state's sign — the source's own node
+    // only when it is out by two or more ('Quantizer.cs:889').
+    static fn isSink(_ graph: QuantizerGraph, _ residual: Int[:], _ state: Int, _ source: Int) -> Bool {
+        let node = state / 2
+        if node == graph.ground {
+            return true
+        }
+
+        if state % 2 == 0 ? residual[node] >= 0 : residual[node] <= 0 {
+            return false
+        }
+
+        return node != source / 2 || residual[node].abs() >= 2
+    }
+
+    // What moving a count by the step does to its squared deviation.
+    static fn marginal(_ count: Int, _ target: F64, _ step: Int) -> F64 {
+        let here = F64(count) - target
+        let there = F64(count + step) - target
+        return there * there - here * here
+    }
+}
+
+// The cheapest-path search's heap of (cost, state): a binary heap in two
+// arrays, least first by cost under .NET's total order on doubles (a NaN
+// below every number, as 'double.CompareTo' puts it), then by state, as
+// Vixen's '(double Cost, int State)' priority. The order is total, so the
+// pops are the same as from any other correct heap, Vixen's included.
+private final class TentativeHeap {
+    var costs: F64[>..] = []
+    var states: Int[>..] = []
+
+    init() { }
+
+    var isEmpty: Bool => states.isEmpty
+
+    fn removeAll() {
+        costs.removeAll(keepingCapacity: true)
+        states.removeAll(keepingCapacity: true)
+    }
+
+    fn push(_ cost: F64, _ state: Int) {
+        costs.append(cost)
+        states.append(state)
+        var at = states.count - 1
+        while at > 0 {
+            let parent = (at - 1) / 2
+            if !TentativeHeap.before(cost, state, costs[parent], states[parent]) {
+                break
+            }
+
+            costs[at] = costs[parent]
+            states[at] = states[parent]
+            at = parent
+        }
+
+        costs[at] = cost
+        states[at] = state
+    }
+
+    // The least; the heap is not empty.
+    fn pop() -> (F64, Int) {
+        let top = (costs[0], states[0])
+        let last = states.count - 1
+        let cost = costs[last]
+        let state = states[last]
+        _ = costs.removeLast()
+        _ = states.removeLast()
+        if last == 0 {
+            return top
+        }
+
+        var at = 0
+        while true {
+            var child = 2 * at + 1
+            if child >= last {
+                break
+            }
+
+            if child + 1 < last && TentativeHeap.before(costs[child + 1], states[child + 1], costs[child], states[child]) {
+                child += 1
+            }
+
+            if !TentativeHeap.before(costs[child], states[child], cost, state) {
+                break
+            }
+
+            costs[at] = costs[child]
+            states[at] = states[child]
+            at = child
+        }
+
+        costs[at] = cost
+        states[at] = state
+        return top
+    }
+
+    static fn before(_ cost: F64, _ state: Int, _ otherCost: F64, _ otherState: Int) -> Bool {
+        if cost < otherCost {
+            return true
+        }
+
+        if cost > otherCost {
+            return false
+        }
+
+        if cost == otherCost {
+            return state < otherState
+        }
+
+        // A NaN on one side or both: NaN is the least, two NaNs are equal.
+        if cost.isNaN {
+            return !otherCost.isNaN || state < otherState
+        }
+
+        return false
+    }
+}

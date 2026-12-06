@@ -1,0 +1,251 @@
+module Geometry.Remeshing
+
+/// The quantizer's consistency system as a bi-directed graph: one node per
+/// equation, one variable per arc and per fan spoke, and each variable an
+/// edge between the (at most two) equations it appears in.
+///
+/// **The nodes**: two per four-sided patch — pair 0 says sides 0 and 2
+/// agree, pair 1 sides 1 and 3, an arc on the first side entering `+1` and
+/// on the opposite `−1` — three per held fan (node `at`: the arcs of side
+/// `at` `+1`, spokes `at` and `at + 2 mod 3` `−1`), none for a fan that was
+/// left out, and one **ground** node last, which absorbs any imbalance a
+/// variable with one equation carries.
+///
+/// **A variable's entries for the same node are summed** and zeros removed
+/// (`residuals` reads all of them); one left with more than two entries or
+/// any `|sign| ≠ 1` is **pinned**: it is no edge of the graph and never
+/// moves, since a unit change to it cannot be routed as a path.
+///
+/// `at(node)` lists the node's `(variable, sign)` pairs in variable order,
+/// which is the order every search here walks them: nothing about it
+/// depends on a hash.
+///
+/// Ported from Vixen's `Quantizer.Graph` (`Quantizer.cs:974`), a nested
+/// class: its own package-internal type here.
+///
+/// ```sable
+/// // One square patch, one arc a side: two equations and the ground.
+/// let sides: ArcUse[>..][>..] = [[ArcUse(arc: 0, reversed: false)], [ArcUse(arc: 1, reversed: false)], [ArcUse(arc: 2, reversed: true)], [ArcUse(arc: 3, reversed: true)]]
+/// let graph = QuantizerGraph.build([LayoutPatch(triangles: [0], sides: sides)], variables: 4, arcs: 4, fanOf: [-1])
+/// assert(graph.nodes == 3 && graph.ground == 2)
+/// assert(graph.at(0).count == 2 && graph.incidence(2, 0) == -1 && graph.other(0, 0).node == graph.ground)
+/// assert(graph.residuals([3, 2, 2, 2]) == [1, 0, 0])
+/// ```
+package final class QuantizerGraph {
+    /// How many nodes, the ground included.
+    package let nodes: Int
+
+    /// The ground node: the last.
+    package let ground: Int
+
+    // The CSR rows: node n's entries are starts[n] ..< starts[n + 1].
+    private let starts: Int[>..]
+    private let entries: (variable: Int, sign: Int)[>..]
+
+    // Per variable, its routable ends, flat: ends[v] of them (0 when
+    // pinned) at endNode[2v], endNode[2v + 1] with their signs.
+    private let ends: Int[>..]
+    private let endNode: Int[>..]
+    private let endSign: Int[>..]
+
+    // Every entry of every variable, pinned ones included, for the
+    // residuals: variable v's are everyStart[v] ..< everyStart[v + 1].
+    private let everyStart: Int[>..]
+    private let everyNode: Int[>..]
+    private let everySign: Int[>..]
+
+    private init(nodes: Int, starts: Int[>..], entries: (variable: Int, sign: Int)[>..], ends: Int[>..], endNode: Int[>..], endSign: Int[>..], everyStart: Int[>..], everyNode: Int[>..], everySign: Int[>..]) {
+        self.nodes = nodes
+        self.ground = nodes - 1
+        self.starts = starts
+        self.entries = entries
+        self.ends = ends
+        self.endNode = endNode
+        self.endSign = endSign
+        self.everyStart = everyStart
+        self.everyNode = everyNode
+        self.everySign = everySign
+    }
+
+    /// How many `(variable, sign)` pairs the nodes hold in all: twice the
+    /// routable variables with two ends, once those with one.
+    package var entryCount: Int => entries.count
+
+    /// The node's `(variable, sign)` pairs, in variable order; a pinned
+    /// variable is in none.
+    package fn at(_ node: Int) -> (variable: Int, sign: Int)[:] => entries[starts[node]..<starts[node + 1]]
+
+    /// Where the node's pairs start in `entry`, and where they end: `at`
+    /// without the slice, for the searches.
+    package fn rowStart(_ node: Int) -> Int => starts[node]
+    package fn rowEnd(_ node: Int) -> Int => starts[node + 1]
+
+    /// One of the pairs `rowStart` and `rowEnd` bound.
+    package fn entry(_ index: Int) -> (variable: Int, sign: Int) => entries[index]
+
+    /// The variable's sign at the node, or 0 where it has none (or is
+    /// pinned).
+    package fn incidence(_ variable: Int, _ node: Int) -> Int {
+        for at in 0..<ends[variable] {
+            if endNode[2 * variable + at] == node {
+                return endSign[2 * variable + at]
+            }
+        }
+
+        return 0
+    }
+
+    /// The variable's other end from the node, with its sign there: the
+    /// ground with sign 0 when it has only the one.
+    package fn other(_ variable: Int, _ node: Int) -> (node: Int, sign: Int) {
+        for at in 0..<ends[variable] {
+            if endNode[2 * variable + at] != node {
+                return (node: endNode[2 * variable + at], sign: endSign[2 * variable + at])
+            }
+        }
+
+        return (node: ground, sign: 0)
+    }
+
+    /// Each node's `Σ sign · count` over every variable in it, pinned ones
+    /// included; the ground's is 0.
+    package fn residuals(_ counts: Int[:]) -> Int[>..] {
+        var residual = Int[>..](repeating: 0, count: nodes)
+        residuals(counts, into: &residual)
+        return residual
+    }
+
+    /// `residuals`, written over a buffer of `nodes` entries.
+    package fn residuals(_ counts: Int[:], into residual: inout Int[>..]) {
+        for node in 0..<nodes {
+            residual[node] = 0
+        }
+
+        let variables = everyStart.count - 1
+        for variable in 0..<variables {
+            let count = counts[variable]
+            for at in everyStart[variable]..<everyStart[variable + 1] {
+                residual[everyNode[at]] += everySign[at] * count
+            }
+        }
+
+        residual[ground] = 0
+    }
+
+    /// The graph of the patches' equations over `variables` variables: the
+    /// `arcs` arcs first, then three spokes for each held fan, `fanOf`
+    /// numbering the fans (-1 for a four-sided patch and a fan left out).
+    /// The patches' arc indices are below `arcs` and each has three or four
+    /// sides; `Quantizer` checks that before it builds.
+    package static fn build(_ patches: LayoutPatch[:], variables: Int, arcs: Int, fanOf: Int[:]) -> QuantizerGraph {
+        var offset = Int[>..](repeating: 0, count: patches.count + 1)
+        for patch in 0..<patches.count {
+            let width = patches[patch].isFan ? (fanOf[patch] >= 0 ? 3 : 0) : 2
+            offset[patch + 1] = offset[patch] + width
+        }
+
+        let nodes = offset[patches.count] + 1
+        var built = (node: Int, sign: Int)[>..][>..](repeating: [], count: variables)
+        for patch in 0..<patches.count {
+            let sides = patches[patch].sides
+            if patches[patch].isFan {
+                if fanOf[patch] < 0 {
+                    continue
+                }
+
+                let slot = arcs + fanOf[patch] * 3
+                for at in 0..<3 {
+                    let node = offset[patch] + at
+                    for use in sides[at] {
+                        built[use.arc].append((node: node, sign: 1))
+                    }
+
+                    built[slot + at].append((node: node, sign: -1))
+                    built[slot + (at + 2) % 3].append((node: node, sign: -1))
+                }
+
+                continue
+            }
+
+            for pair in 0..<2 {
+                let node = offset[patch] + pair
+                for use in sides[pair] {
+                    built[use.arc].append((node: node, sign: 1))
+                }
+
+                for use in sides[pair + 2] {
+                    built[use.arc].append((node: node, sign: -1))
+                }
+            }
+        }
+
+        // Merged by node in first-seen order, zeros dropped.
+        var ends = Int[>..](repeating: 0, count: variables)
+        var endNode = Int[>..](repeating: 0, count: 2 * variables)
+        var endSign = Int[>..](repeating: 0, count: 2 * variables)
+        var everyStart = Int[>..](repeating: 0, count: variables + 1)
+        var everyNode: Int[>..] = []
+        var everySign: Int[>..] = []
+        for variable in 0..<variables {
+            var merged: (node: Int, sign: Int)[>..] = []
+            for entry in built[variable] {
+                var found = -1
+                for at in 0..<merged.count {
+                    if merged[at].node == entry.node {
+                        found = at
+                        break
+                    }
+                }
+
+                if found < 0 {
+                    merged.append(entry)
+                } else {
+                    merged[found] = (node: entry.node, sign: merged[found].sign + entry.sign)
+                }
+            }
+
+            var kept: (node: Int, sign: Int)[>..] = []
+            var routable = true
+            for entry in merged {
+                if entry.sign != 0 {
+                    kept.append(entry)
+                    everyNode.append(entry.node)
+                    everySign.append(entry.sign)
+                    routable = routable && entry.sign.abs() == 1
+                }
+            }
+
+            everyStart[variable + 1] = everyNode.count
+            if routable && kept.count <= 2 {
+                ends[variable] = kept.count
+                for at in 0..<kept.count {
+                    endNode[2 * variable + at] = kept[at].node
+                    endSign[2 * variable + at] = kept[at].sign
+                }
+            }
+        }
+
+        var starts = Int[>..](repeating: 0, count: nodes + 1)
+        for at in 0..<endNode.count {
+            if at % 2 < ends[at / 2] {
+                starts[endNode[at] + 1] += 1
+            }
+        }
+
+        for node in 1...nodes {
+            starts[node] += starts[node - 1]
+        }
+
+        var entries = (variable: Int, sign: Int)[>..](repeating: (variable: 0, sign: 0), count: starts[nodes])
+        var cursor = Int[>..](repeating: 0, count: nodes)
+        for variable in 0..<variables {
+            for at in 0..<ends[variable] {
+                let node = endNode[2 * variable + at]
+                entries[starts[node] + cursor[node]] = (variable: variable, sign: endSign[2 * variable + at])
+                cursor[node] += 1
+            }
+        }
+
+        return QuantizerGraph(nodes: nodes, starts: starts, entries: entries, ends: ends, endNode: endNode, endSign: endSign, everyStart: everyStart, everyNode: everyNode, everySign: everySign)
+    }
+}
