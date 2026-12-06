@@ -42,6 +42,7 @@ Two runs write the same bytes. The format is `Geometry.Testing`'s
 | `fields/{name}.txt` | The remesher's fields (#38, `tools/oracle/Fields.cs`, with Vixen's `CurvatureField.cs`, `CrossField.cs`, `CrossFieldSolver.cs`, `SingularityPass.cs` and `DensityField.cs` compiled into the exporter), stage by stage on every `features/` case (named by its `input`) and on the sphere, cylinder, staircase, two boxes and box with the field's settings varied (adaptivity 0 and 1, no iterations, a 0.1 target length, 400 quads, a density mask): each vertex's principal curvature, direction and angle defect; the serial solve given that curvature, its energy and singularities; the placement given that field, its cancelled count, energy and singularities; and the density's base and targets, read by `OracleField` | `CurvatureFieldTests`, `CrossFieldSolverTests`, `SingularityPassTests`, `DensityFieldTests`, `OracleFieldTests` |
 | `transfer/{name}.txt`, `transfer/{name}-channels.txt` | The attribute transfer (#34, `tools/oracle/Transfer.cs`, Vixen's public `AttributeTransfer.Transfer` on its `TransferFixtures` grids, compiled into the exporter) at a thousandth, one and a thousand times scale: the two-group 32-cell sheet with a ramp binding and colours onto the 9-cell grid jittered by 0.3 (`groups`), `AttributeTransferTests`' fold of 12 onto the fold of 5 (`fold`), a 16-cell sheet with texture coordinates, leaning normals and colours onto the 5-cell grid jittered by 0.25 (`layers`), and, at one scale, eight influences onto a limit of four (`over-full-1`): the source, the target as it went in and as the transfer left it (`mesh source`, `target`, `result`), and in the channels file the settings, the colours and binding given and those it gave, the unbound count, the smoothing groups and the warnings | `AttributeTransferTests`, `TransferFixturesTests` |
 | `layout/{name}.txt` | The remesher's patch layout (#39, `tools/oracle/Layouts.cs`, with Vixen's `SeparatrixTracer.cs` and `PatchLayout.cs` compiled into the exporter) on every `features/` case, given Vixen's placed field, singularities and density from the `fields/` record of the same name: the tracer's first pass on the feature edges and rims (its seeds, each kept curve and its stop, the exhausted count), and the layout's cut, splits, arcs, patches and their sides, warnings, exhausted count and whether it is usable, read by `OracleLayout` | `PatchLayoutTests`, `OracleLayoutTests` |
+| `uv/flatten/{name}.txt`, `uv/flatten/{name}-islands.txt` | The unwrapper's flattening (#24, #52, `tools/oracle/Uv.cs`; Vixen's internal `UvUnwrap.Detail` reached by reflection, serially, with its tests' `ShapeCorpus` compiled into the exporter) on the slit cylinder, the strip, one and two triangles, the strip with a degenerate triangle, the two islands, the bowtie, the closed cylinder whole and with an interior patch charted apart, and the obtuse grid at the default threshold and at 1: the mesh as Vixen built it (`mesh input`), and in the islands file the settings, the chart of each face, each island (its chart, bounds, scale, every corner's coordinates and its distortion), each refusal (chart, reason as its byte, folds), the report's distortion and every warning, every float as its bits in hex, in that file's own format | `UvUnwrapTests` |
 
 Not committed: the clamp sweep for #16 (every kind at its default size
 times 1e-3 and 1e3, and at 3, 16 and 256 sides; 1.7 MB) is written by the
@@ -73,5 +74,11 @@ test; the stairs' `features/` file (0.3 MB), read by
 `cluster-dag/` variants (1 MB), read by `MeshletBuilderTests`' nightly test;
 the stairs' `fields/` file (0.4 MB), read by the nightly tests of
 `CurvatureFieldTests`, `CrossFieldSolverTests`, `SingularityPassTests` and
-`DensityFieldTests`; and the stairs' `layout/` file, read by
-`PatchLayoutTests`' nightly test.
+`DensityFieldTests`; the stairs' `layout/` file, read by
+`PatchLayoutTests`' nightly test; and the larger `uv/flatten/` cases
+(7 MB: the sphere cut open, also with no ARAP, in 48 strips and at
+2^-10, 2^10, 1e-3 and 1e3 times; the torus slit, also in 16 strips and at
+the same scales; the hemisphere, also in 24 strips; the saddle, also in
+four strips of sparse ids and with one of two strips left out; the nearly
+closed sphere; and the closed torus whole and with one face left out),
+read by `UvUnwrapTests`' nightly test.

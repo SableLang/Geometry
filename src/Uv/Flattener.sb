@@ -1,0 +1,308 @@
+module Geometry.Uv
+
+import Geometry
+import Sable.Concurrency
+import Sable.Math.Geometry
+import Sable.Time
+
+/// The flattening ladder: each chart of a mesh climbs it on its own.
+///
+/// `run` extracts the charts (`ChartMesh.extract`) and climbs each in a
+/// parallel loop over the shared pool (at most `degree` threads, `grain`
+/// charts at a time), each index writing only its own result, and collects
+/// them in index order; so the islands are the same bits at any thread
+/// count. The climb:
+///
+/// 1. A chart that is not a disk is refused at once with its reason.
+/// 2. Each triangle is laid in its frame; a chart whose every triangle is
+///    degenerate is refused as `Empty`.
+/// 3. LSCM (`Lscm`), rounded to F32 and measured (`Distortion`).
+/// 4. A chart that is folded, or whose L² stretch or area distortion is
+///    above `UvSettings.distortionThreshold`, runs ARAP (`Arap`) with every
+///    vertex movable but the first pin, the anchor.
+/// 5. A chart still folded runs `repair`: up to `repairPasses` passes, pass
+///    `p` freeing the vertices of every triangle with `orient2D ≤ 0` and
+///    `repairRing + p` rings round them, the anchor held, and running ARAP
+///    over them, until no triangle is folded.
+/// 6. A chart still folded is refused as `Folded`, for the charter to split.
+///
+/// So an island never has a fold: injective by construction. A triangle
+/// with no area is left out of every energy and measure, and its corners
+/// take what their neighbours give them. Each refusal, each clamp of a
+/// negative cotangent and each chart carrying triangles with no area is a
+/// warning, in Vixen's words (its citations of its design notes dropped).
+/// The report has one stage, `Flatten`, its elements the triangle count.
+///
+/// Ported from Vixen's `Flattener` (`Core/Vixen.Geometry.Uv/Flattening/
+/// Flattener.cs:47`), its `JobScheduler` job a `parallelModifyChunks`.
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// for (x, z) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+///     _ = mesh.addPosition(Vector3(F32(x), 0, F32(z)))
+/// }
+/// _ = try! mesh.addFace([0, 1, 2, 3])
+/// let outcome = Flattener.run(mesh, [7], UvSettings())
+/// assert(outcome.islands.count == 1 && outcome.chartOfIsland == [7] && outcome.report.isInjective)
+/// assert(outcome.report.stages[0].stage == UvStage.Flatten && outcome.report.stages[0].elements == 2)
+/// ```
+package enum Flattener {
+    /// How many rings round the folded triangles the first repair pass
+    /// frees; each later pass one more.
+    package static let repairRing = 2
+
+    /// How many repair passes a folded chart gets.
+    package static let repairPasses = 4
+
+    /// Flattens every chart of a mesh, `chartOfFace` one entry a face (a
+    /// negative one leaves the face out). Checks nothing: the public verb
+    /// does.
+    package static fn run(_ mesh: EditMesh, _ chartOfFace: Int[:], _ settings: UvSettings, degree: Int = 0, grain: Int = 1) -> FlattenOutcome {
+        let watch = Stopwatch()
+        let charts = ChartMesh.extract(mesh, chartOfFace)
+        var results = FlattenAttempt[>..](repeating: FlattenAttempt(), count: charts.count)
+        if charts.count > 1 && degree != 1 {
+            results.parallelModifyChunks(of: 1, degree: degree, grain: grain.max(1)) { (chunk: ArrayChunk<FlattenAttempt>) -> Void in
+                for at in 0..<chunk.count {
+                    chunk[at] = Flattener.climb(charts[chunk.startIndex + at], settings)
+                }
+            }
+        } else {
+            for index in 0..<charts.count {
+                results[index] = Flattener.climb(charts[index], settings)
+            }
+        }
+
+        var islands: UvIsland[>..] = []
+        var chartOfIsland: Int[>..] = []
+        var distortion: UvDistortion[>..] = []
+        var measures: MeasuredDistortion[>..] = []
+        var refused: ChartRefused[>..] = []
+        var warnings: String[>..] = []
+        var triangles = 0
+        for index in 0..<charts.count {
+            let chart = charts[index]
+            let attempt = results[index]
+            triangles += chart.triangleCount
+            if attempt.refusal != ChartRefusal.None {
+                refused.append(ChartRefused(chart: chart.id, reason: attempt.refusal, flipped: attempt.measure.distortion.flipped))
+                warnings.append(Flattener.explain(chart, attempt))
+                continue
+            }
+
+            if attempt.clamped > 0 {
+                warnings.append("Chart \(chart.id) has \(attempt.clamped) obtuse triangle corners whose cotangent weight was negative — the most so at \(Flattener.fourPlaces(attempt.worst)) — and every one of them was raised to a positive floor, so the Laplacian stays positive definite. See CotangentWeights: read the cotangent rather than the count, because it is an angle (-0.4 is 114°, -6 is 170°), and an intrinsic Delaunay flip is the upgrade a large one would justify.")
+            }
+
+            if attempt.degenerate > 0 {
+                warnings.append("Chart \(chart.id) carries \(attempt.degenerate) triangles with no area in three dimensions. They were left out of every energy and every measure; their corners took the coordinates their neighbours gave them.")
+            }
+
+            islands.append(attempt.island)
+            chartOfIsland.append(chart.id)
+            distortion.append(attempt.measure.distortion)
+            measures.append(attempt.measure)
+        }
+
+        let report = UvReport(chartCount: islands.count, distortion: Distortion.combine(measures), stages: [UvStageTiming(stage: UvStage.Flatten, elapsed: watch.elapsed, elements: triangles)], warnings: warnings)
+        return FlattenOutcome(islands: islands, chartOfIsland: chartOfIsland, distortion: distortion, refused: refused, report: report)
+    }
+
+    /// The repair passes over a folded chart, from its measure: each pass
+    /// frees the neighbourhood of the folds and runs ARAP over it, until no
+    /// triangle is folded or the passes run out. Gives the last measure;
+    /// `coordinates` and `rounded` are left as it measured them.
+    package static fn repair(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ weights: CotangentWeights, _ settings: UvSettings, anchor: Int, _ measure: MeasuredDistortion, _ coordinates: inout F64[>..], _ rounded: inout Vector2[>..]) -> MeasuredDistortion {
+        var measured = measure
+        var pass = 0
+        while pass < Flattener.repairPasses && measured.distortion.flipped > 0 {
+            var movable = Flattener.neighbourhood(chart, rounded, Flattener.repairRing + pass)
+            movable[anchor] = false
+            _ = Arap.solve(chart, frames, weights, movable, &coordinates, iterations: settings.flattenIterations, solverIterations: settings.solverIterations)
+            Flattener.round(coordinates, &rounded)
+            measured = Distortion.measure(chart, frames, coordinates, rounded)
+            pass += 1
+        }
+
+        return measured
+    }
+
+    /// Rounds the F64 coordinates (x and y a vertex) to F32 points.
+    package static fn round(_ coordinates: F64[:], _ rounded: inout Vector2[>..]) {
+        for vertex in 0..<rounded.count {
+            rounded[vertex] = Vector2(F32(coordinates[vertex * 2]), F32(coordinates[vertex * 2 + 1]))
+        }
+    }
+
+    // One chart up the ladder ('Flattener.cs:202').
+    private static fn climb(_ chart: ChartMesh, _ settings: UvSettings) -> FlattenAttempt {
+        if chart.topology != ChartRefusal.None {
+            return FlattenAttempt(refusal: chart.topology)
+        }
+
+        let frames = TriangleFrame.frames(chart)
+        var degenerate = 0
+        for frame in frames {
+            if frame.isDegenerate {
+                degenerate += 1
+            }
+        }
+
+        if degenerate == chart.triangleCount {
+            return FlattenAttempt(refusal: ChartRefusal.Empty, degenerate: degenerate)
+        }
+
+        var coordinates = F64[>..](repeating: 0, count: chart.vertexCount * 2)
+        var rounded = Vector2[>..](repeating: Vector2.zero, count: chart.vertexCount)
+        _ = Lscm.solve(chart, frames, settings, &coordinates)
+        Flattener.round(coordinates, &rounded)
+        var measure = Distortion.measure(chart, frames, coordinates, rounded)
+        let weights = CotangentWeights.build(chart, frames)
+        let anchor = Pins.choose(chart).first
+
+        // Both fields: a chart inside the bound with one fold has not
+        // passed, since no threshold applies to a fold.
+        if !Flattener.passes(measure, settings) {
+            var movable = Bool[>..](repeating: true, count: chart.vertexCount)
+            movable[anchor] = false
+            _ = Arap.solve(chart, frames, weights, movable, &coordinates, iterations: settings.flattenIterations, solverIterations: settings.solverIterations)
+            Flattener.round(coordinates, &rounded)
+            measure = Distortion.measure(chart, frames, coordinates, rounded)
+        }
+
+        if measure.distortion.flipped > 0 {
+            measure = Flattener.repair(chart, frames, weights, settings, anchor: anchor, measure, &coordinates, &rounded)
+        }
+
+        if measure.distortion.flipped > 0 {
+            return FlattenAttempt(refusal: ChartRefusal.Folded, measure: measure, clamped: weights.clamped, worst: weights.worst, degenerate: degenerate)
+        }
+
+        return FlattenAttempt(refusal: ChartRefusal.None, island: Flattener.island(chart, rounded, measure), measure: measure, clamped: weights.clamped, worst: weights.worst, degenerate: degenerate)
+    }
+
+    private static fn passes(_ measure: MeasuredDistortion, _ settings: UvSettings) -> Bool {
+        return measure.distortion.flipped == 0 && measure.distortion.stretchL2 <= settings.distortionThreshold && measure.distortion.area <= settings.distortionThreshold
+    }
+
+    // The vertices of every folded triangle and `rings` rings round them
+    // ('Flattener.cs:341').
+    private static fn neighbourhood(_ chart: ChartMesh, _ rounded: Vector2[:], _ rings: Int) -> Bool[>..] {
+        var movable = Bool[>..](repeating: false, count: chart.vertexCount)
+        var front: Int[>..] = []
+        for triangle in 0..<chart.triangleCount {
+            let a = chart.triangles[triangle * 3]
+            let b = chart.triangles[triangle * 3 + 1]
+            let c = chart.triangles[triangle * 3 + 2]
+            if Distortion.orientation(rounded[a], rounded[b], rounded[c]) > 0 {
+                continue
+            }
+
+            for corner in 0..<3 {
+                let vertex = chart.triangles[triangle * 3 + corner]
+                if !movable[vertex] {
+                    movable[vertex] = true
+                    front.append(vertex)
+                }
+            }
+        }
+
+        for _ in 0..<rings {
+            var next: Int[>..] = []
+            for vertex in front {
+                for index in chart.adjacentStart[vertex]..<chart.adjacentStart[vertex + 1] {
+                    let neighbour = chart.adjacent[index]
+                    if !movable[neighbour] {
+                        movable[neighbour] = true
+                        next.append(neighbour)
+                    }
+                }
+            }
+
+            front = next
+        }
+
+        return movable
+    }
+
+    // The island: a coordinate a corner, from the rounded values, their
+    // bounds, and the scale sqrt(parameter area / surface area), or 0.
+    private static fn island(_ chart: ChartMesh, _ rounded: Vector2[:], _ measure: MeasuredDistortion) -> UvIsland {
+        var coordinates = Vector2[>..](repeating: Vector2.zero, count: chart.corners.count)
+        var lowest = Vector2(F32.greatestFiniteMagnitude, F32.greatestFiniteMagnitude)
+        var highest = Vector2(-F32.greatestFiniteMagnitude, -F32.greatestFiniteMagnitude)
+        for corner in 0..<chart.corners.count {
+            let coordinate = rounded[chart.triangles[corner]]
+            coordinates[corner] = coordinate
+            lowest = lowest.min(coordinate)
+            highest = highest.max(coordinate)
+        }
+
+        let scale = measure.surfaceArea > 0 && measure.parameterArea > 0 ? F32((measure.parameterArea / measure.surfaceArea).squareRoot()) : F32(0)
+        return UvIsland(coordinates: coordinates, corners: chart.corners, minimum: lowest, maximum: highest, scale: scale)
+    }
+
+    // Why a chart was refused, in Vixen's words ('Flattener.cs:153').
+    private static fn explain(_ chart: ChartMesh, _ attempt: FlattenAttempt) -> String {
+        let id = chart.id
+        return match attempt.refusal {
+            case .Empty             => attempt.degenerate > 0 ? "Chart \(id) has \(attempt.degenerate) triangles and not one of them has any area in three dimensions, so there is nothing to lay flat." : "Chart \(id) has no triangles."
+            case .Disconnected      => "Chart \(id) falls into pieces that share no vertex. Flattening is defined on one connected chart; the split is the charter's to make."
+            case .NonManifoldEdge   => "Chart \(id) has an edge carrying three or more of its own triangles, so it has no consistent orientation to preserve."
+            case .NonManifoldVertex => "Chart \(id) pinches to a point: a boundary position where more than two boundary edges meet. Euler characteristic does not see this — a bowtie counts as a disk — so it is checked on its own."
+            case .Closed            => "Chart \(id) is closed and has no boundary, so no cut has been made and nothing can be laid flat."
+            case .NotADisk          => "Chart \(id) has \(chart.boundaryLoops) boundary loops and Euler characteristic \(chart.eulerCharacteristic), so it is not a disk — χ = 2 − 2g − b, and a disk is 1. ⚠ No injective map to the plane exists, so a flattener that produced one produced a fold. It needs another cut."
+            case _                  => "Chart \(id) still has \(attempt.measure.distortion.flipped) folded triangles after \(Flattener.repairPasses) repair passes. A flipped triangle is a correctness failure, so the chart is refused rather than shipped and is split instead."
+        }
+    }
+
+    // A number as .NET's "0.####" gives it: at most four places, rounded
+    // half away from zero, no trailing zeros.
+    package static fn fourPlaces(_ value: F64) -> String {
+        if !value.isFinite {
+            return "\(value)"
+        }
+
+        let scaled = (value.abs() * 10000).rounded(RoundingRule.ToNearestOrAwayFromZero)
+        let whole = Int(scaled)
+        var text = "\(whole / 10000)"
+        var fraction = whole % 10000
+        if fraction > 0 {
+            var digits = 4
+            while fraction % 10 == 0 {
+                fraction /= 10
+                digits -= 1
+            }
+
+            var places = "\(fraction)"
+            while places.count < digits {
+                places = "0" + places
+            }
+
+            text = text + "." + places
+        }
+
+        return value < 0 ? "-" + text : text
+    }
+}
+
+// One chart's result: its refusal (`None` when it flattened), its island,
+// its measure, its clamp count and worst cotangent, and how many of its
+// triangles had no area. The flattener's alone.
+struct FlattenAttempt: Sendable {
+    var refusal: ChartRefusal
+    var island: UvIsland
+    var measure: MeasuredDistortion
+    var clamped: Int
+    var worst: F64
+    var degenerate: Int
+
+    init(refusal: ChartRefusal = ChartRefusal.None, island: UvIsland = UvIsland(), measure: MeasuredDistortion = MeasuredDistortion(), clamped: Int = 0, worst: F64 = 0, degenerate: Int = 0) {
+        self.refusal = refusal
+        self.island = island
+        self.measure = measure
+        self.clamped = clamped
+        self.worst = worst
+        self.degenerate = degenerate
+    }
+}

@@ -1,0 +1,169 @@
+module Geometry.Uv
+
+import Geometry
+import Sable.Math.Geometry
+
+/// The four distortion measures of a flattened chart, and their
+/// combination over charts.
+///
+/// `measure` weights by 3D area over the triangles with area: `angular` is
+/// the mean of σmax/σmin; `area` the mean of `max(r, 1/r)`, `r` a
+/// triangle's parameter-to-surface area ratio over the chart's; `stretchL2`
+/// is `sqrt(mean of ½(1/σmin² + 1/σmax²)) · sqrt(average)` and
+/// `stretchLInf` is `max(1/σmin) · sqrt(average)`, the singular values
+/// being those of the Jacobian from the triangle's frame to the plane in
+/// closed form, and `average` the chart's own ratio, which makes the
+/// stretch dimensionless. A triangle collapsed to a segment in the plane
+/// (σmin = 0) is left out of the angular and stretch means. `flipped`
+/// counts the triangles with `orient2D ≤ 0` on the F32-rounded
+/// coordinates, by the exact predicate (a NaN orientation is not counted,
+/// as Vixen's was not).
+///
+/// `combine` gives whole-mesh figures, each chart re-gauged by its
+/// `parameterArea / surfaceArea`, so charts of different scales compare.
+///
+/// Ported from Vixen's `Distortion` (`Core/Vixen.Geometry.Uv/Flattening/
+/// Distortion.cs:34`).
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// _ = mesh.addPosition(Vector3(0, 0, 0))
+/// _ = mesh.addPosition(Vector3(1, 0, 0))
+/// _ = mesh.addPosition(Vector3(0, 0, 1))
+/// _ = try! mesh.addFace([0, 1, 2])
+/// let chart = ChartMesh.extract(mesh, [0])[0]
+/// // Laid out at twice its size: conformal, stretched uniformly, and the
+/// // normalisation makes that 1.
+/// let coordinates: F64[>..] = [0, 0, 2, 0, 0, 2]
+/// let measured = Distortion.measure(chart, TriangleFrame.frames(chart), coordinates, [Vector2(0, 0), Vector2(2, 0), Vector2(0, 2)])
+/// assert(measured.distortion.angular == 1 && measured.distortion.stretchL2 == 1 && measured.distortion.flipped == 0)
+/// assert(Distortion.combine([measured]).area == 1)
+/// ```
+package enum Distortion {
+    /// One chart's measures, given its frames, its F64 coordinates (x and y
+    /// a vertex) and the same rounded to F32.
+    package static fn measure(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ coordinates: F64[:], _ rounded: Vector2[:]) -> MeasuredDistortion {
+        var surface = 0.0
+        var parameter = 0.0
+        var angular = 0.0
+        var area = 0.0
+        var stretch = 0.0
+        var worst = 0.0
+        var measurable = 0.0
+        var flipped = 0
+        let triangleCount = chart.triangleCount
+
+        // Two passes: the ratio each triangle is judged against is the
+        // chart's own, not known until every triangle has been visited.
+        var ratio = F64[>..](repeating: 0, count: triangleCount)
+        for triangle in 0..<triangleCount {
+            let frame = frames[triangle]
+            if frame.isDegenerate {
+                continue
+            }
+
+            let a = chart.triangles[triangle * 3]
+            let b = chart.triangles[triangle * 3 + 1]
+            let c = chart.triangles[triangle * 3 + 2]
+            let ux = coordinates[b * 2] - coordinates[a * 2]
+            let uy = coordinates[b * 2 + 1] - coordinates[a * 2 + 1]
+            let vx = coordinates[c * 2] - coordinates[a * 2]
+            let vy = coordinates[c * 2 + 1] - coordinates[a * 2 + 1]
+            let doubledParameter = (ux * vy - uy * vx).abs()
+            surface = surface + 0.5 * frame.doubleArea
+            parameter = parameter + 0.5 * doubledParameter
+            ratio[triangle] = doubledParameter / frame.doubleArea
+            if Distortion.orientation(rounded[a], rounded[b], rounded[c]) <= 0 {
+                flipped += 1
+            }
+        }
+
+        let average = surface > 0 ? parameter / surface : 0.0
+        for triangle in 0..<triangleCount {
+            let frame = frames[triangle]
+            if frame.isDegenerate {
+                continue
+            }
+
+            let weight = 0.5 * frame.doubleArea
+            let relative = average > 0 ? ratio[triangle] / average : 0.0
+            area = area + weight * (relative > 0 ? relative.maximum(1 / relative) : 0.0)
+            let (larger, smaller) = Distortion.singular(chart, frame, coordinates, triangle)
+
+            // A triangle collapsed to a segment has an infinite stretch and
+            // is already counted as flipped: left out of the means rather
+            // than made an infinity in each.
+            if !(smaller > 0) {
+                continue
+            }
+
+            // Sander's singular values are of the inverse map, from the
+            // plane to the surface: the reciprocals, swapped.
+            let largest = 1 / smaller
+            let smallest = 1 / larger
+            angular = angular + weight * (larger / smaller)
+            stretch = stretch + weight * 0.5 * (largest * largest + smallest * smallest)
+            worst = worst.maximum(largest)
+            measurable = measurable + weight
+        }
+
+        let normal = average > 0 ? average.squareRoot() : 0.0
+        let measured = UvDistortion(angular: F32(measurable > 0 ? angular / measurable : 0.0), area: F32(surface > 0 ? area / surface : 0.0), stretchL2: F32(measurable > 0 ? (stretch / measurable).squareRoot() * normal : 0.0), stretchLInf: F32(worst * normal), flipped: flipped)
+        return MeasuredDistortion(distortion: measured, surfaceArea: surface, parameterArea: parameter, measurableArea: measurable, angularSum: angular, areaSum: area, stretchSum: stretch, worstStretch: worst)
+    }
+
+    /// The whole-mesh figures of several charts' measures.
+    package static fn combine(_ charts: MeasuredDistortion[:]) -> UvDistortion {
+        var surface = 0.0
+        var measurable = 0.0
+        var angular = 0.0
+        var area = 0.0
+        var stretch = 0.0
+        var worst = 0.0
+        var flipped = 0
+        for chart in charts {
+            surface = surface + chart.surfaceArea
+            measurable = measurable + chart.measurableArea
+            angular = angular + chart.angularSum
+            area = area + chart.areaSum
+            flipped += chart.distortion.flipped
+            let gauge = chart.surfaceArea > 0 && chart.parameterArea > 0 ? chart.parameterArea / chart.surfaceArea : 0.0
+            stretch = stretch + chart.stretchSum * gauge
+            worst = worst.maximum(chart.worstStretch * gauge.squareRoot())
+        }
+
+        if !(surface > 0) {
+            return UvDistortion(flipped: flipped)
+        }
+
+        return UvDistortion(angular: F32(measurable > 0 ? angular / measurable : 0.0), area: F32(area / surface), stretchL2: F32(measurable > 0 ? (stretch / measurable).squareRoot() : 0.0), stretchLInf: F32(worst), flipped: flipped)
+    }
+
+    /// The exact orientation of three F32 points, widened to F64 (which is
+    /// exact): positive counter-clockwise.
+    package static fn orientation(_ a: Vector2, _ b: Vector2, _ c: Vector2) -> F64 {
+        return orient2D((F64(a.x), F64(a.y)), (F64(b.x), F64(b.y)), (F64(c.x), F64(c.y)))
+    }
+
+    // The singular values of J = U·X⁻¹, X = [[x1, x2], [0, y2]], in closed
+    // form: the larger and the smaller ('Distortion.cs:270').
+    private static fn singular(_ chart: ChartMesh, _ frame: TriangleFrame, _ coordinates: F64[:], _ triangle: Int) -> (F64, F64) {
+        let a = chart.triangles[triangle * 3]
+        let b = chart.triangles[triangle * 3 + 1]
+        let c = chart.triangles[triangle * 3 + 2]
+        let ux = coordinates[b * 2] - coordinates[a * 2]
+        let uy = coordinates[b * 2 + 1] - coordinates[a * 2 + 1]
+        let vx = coordinates[c * 2] - coordinates[a * 2]
+        let vy = coordinates[c * 2 + 1] - coordinates[a * 2 + 1]
+        let determinant = frame.doubleArea
+        let j00 = ux * frame.y2 / determinant
+        let j01 = (vx * frame.x1 - ux * frame.x2) / determinant
+        let j10 = uy * frame.y2 / determinant
+        let j11 = (vy * frame.x1 - uy * frame.x2) / determinant
+        let turn = (Distortion.square((j00 + j11) * 0.5) + Distortion.square((j10 - j01) * 0.5)).squareRoot()
+        let flip = (Distortion.square((j00 - j11) * 0.5) + Distortion.square((j10 + j01) * 0.5)).squareRoot()
+        return (turn + flip, (turn - flip).abs())
+    }
+
+    private static fn square(_ value: F64) -> F64 => value * value
+}

@@ -1,0 +1,160 @@
+module Geometry.Uv
+
+import Geometry
+import Sable.Math.Geometry
+import Sable.Math.Sparse
+
+/// The ladder's first rung: least-squares conformal maps, in complex form,
+/// with two pins, solved by CGLS.
+///
+/// `Pins.choose`'s first pin goes to the origin and its second onto the
+/// abscissa at their world distance (or 1 when that is 0), so the chart
+/// comes out at about its own scale; every other vertex is two unknowns.
+/// Each triangle with area gives a real and an imaginary row weighted by
+/// `1/sqrt(doubleArea)`, the coefficients of its corners `[x2 − x1, −x2,
+/// x1]` and `[y2, −y2, 0]` in its frame; a pinned corner moves to the
+/// right-hand side, and a triangle with no area gives two empty rows (a
+/// vertex only such triangles touch is an empty column, which the solver
+/// leaves where the warm start put it).
+///
+/// The system is solved by `Sable.Math.Sparse`'s `LeastSquaresSolver`
+/// (Jacobi column scaling) from what `coordinates` holds, in at most
+/// `settings.solverIterations · coldBudget` iterations: a cold start is
+/// further from the answer than ARAP's warm ones. Then the chart is
+/// unmirrored: if its summed signed area is negative, every y is negated,
+/// so a chart always comes back counter-clockwise.
+///
+/// Ported from Vixen's `Lscm` (`Core/Vixen.Geometry.Uv/Flattening/
+/// Lscm.cs:50`), whose solver was its own (`Solving/`), here Sable's.
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// _ = mesh.addPosition(Vector3(0, 0, 0))
+/// _ = mesh.addPosition(Vector3(1, 0, 0))
+/// _ = mesh.addPosition(Vector3(0.25, 0, 0.75))
+/// _ = try! mesh.addFace([0, 1, 2])
+/// let chart = ChartMesh.extract(mesh, [0])[0]
+/// var coordinates = F64[>..](repeating: 0, count: 6)
+/// _ = Lscm.solve(chart, TriangleFrame.frames(chart), UvSettings(), &coordinates)
+/// // One triangle, laid out exactly: its sides keep their lengths.
+/// let ab = ((coordinates[2] - coordinates[0]) * (coordinates[2] - coordinates[0]) + (coordinates[3] - coordinates[1]) * (coordinates[3] - coordinates[1])).squareRoot()
+/// assert((ab - 1).abs() < 1e-9)
+/// ```
+package enum Lscm {
+    /// How many times the per-solve budget a cold start is given.
+    package static let coldBudget = 16
+
+    /// Lays a chart flat into `coordinates` (x and y a vertex, the warm
+    /// start), and gives the solver's report.
+    package static fn solve(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ settings: UvSettings, _ coordinates: inout F64[>..]) -> SolveReport {
+        let (first, second, distance) = Pins.choose(chart)
+        let vertexCount = chart.vertexCount
+        var pinned = F64[>..](repeating: 0, count: vertexCount * 2)
+        pinned[second * 2] = distance > 0 ? distance : 1.0
+        var free = Int[>..](repeating: -1, count: vertexCount)
+        var unknowns = 0
+        for vertex in 0..<vertexCount {
+            if vertex != first && vertex != second {
+                free[vertex] = unknowns
+                unknowns += 1
+            }
+        }
+
+        let triangleCount = chart.triangleCount
+        var builder = SparseMatrixBuilder<F64>(rowCount: triangleCount * 2, columnCount: unknowns * 2)
+        builder.reserveCapacity(triangleCount * 12)
+        var right = F64[>..](repeating: 0, count: triangleCount * 2)
+        for triangle in 0..<triangleCount {
+            let frame = frames[triangle]
+            if frame.isDegenerate {
+                continue
+            }
+
+            let weight = 1 / frame.doubleArea.squareRoot()
+
+            // The opposite edge of each corner, as a complex number, in the
+            // triangle's own plane.
+            let realPart: F64[3] = [frame.x2 - frame.x1, -frame.x2, frame.x1]
+            let imaginaryPart: F64[3] = [frame.y2, -frame.y2, 0]
+            let real = triangle * 2
+            let imaginary = real + 1
+            var accumulatedReal = 0.0
+            var accumulatedImaginary = 0.0
+            for corner in 0..<3 {
+                let vertex = chart.triangles[triangle * 3 + corner]
+                let wx = realPart[corner] * weight
+                let wy = imaginaryPart[corner] * weight
+                let column = free[vertex]
+                if column < 0 {
+                    let a = pinned[vertex * 2]
+                    let b = pinned[vertex * 2 + 1]
+                    accumulatedReal = accumulatedReal + (wx * a - wy * b)
+                    accumulatedImaginary = accumulatedImaginary + (wy * a + wx * b)
+                    continue
+                }
+
+                // (wx + i·wy)(a + i·b) = (wx·a − wy·b) + i(wy·a + wx·b).
+                builder.add(real, column * 2, wx)
+                builder.add(real, column * 2 + 1, -wy)
+                builder.add(imaginary, column * 2, wy)
+                builder.add(imaginary, column * 2 + 1, wx)
+            }
+
+            right[real] = -accumulatedReal
+            right[imaginary] = -accumulatedImaginary
+        }
+
+        var solution = F64[>..](repeating: 0, count: unknowns * 2)
+        for vertex in 0..<vertexCount {
+            if free[vertex] >= 0 {
+                solution[free[vertex] * 2] = coordinates[vertex * 2]
+                solution[free[vertex] * 2 + 1] = coordinates[vertex * 2 + 1]
+            }
+        }
+
+        let solver = LeastSquaresSolver(builder.build())
+        let report = solver.solve(right, &solution, iterations: Lscm.budget(settings.solverIterations))
+        for vertex in 0..<vertexCount {
+            let column = free[vertex]
+            coordinates[vertex * 2] = column < 0 ? pinned[vertex * 2] : solution[column * 2]
+            coordinates[vertex * 2 + 1] = column < 0 ? pinned[vertex * 2 + 1] : solution[column * 2 + 1]
+        }
+
+        Lscm.unmirror(chart, frames, &coordinates)
+        return report
+    }
+
+    // The cold budget, saturating rather than overflowing on a huge count
+    // (a negative one is refused before here).
+    private static fn budget(_ iterations: Int) -> Int {
+        let limit = Int.max / Lscm.coldBudget
+        return iterations > limit ? Int.max : (iterations * Lscm.coldBudget).max(0)
+    }
+
+    // Negates every y when the summed signed area is negative.
+    private static fn unmirror(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ coordinates: inout F64[>..]) {
+        var signed = 0.0
+        for triangle in 0..<chart.triangleCount {
+            if frames[triangle].isDegenerate {
+                continue
+            }
+
+            let a = chart.triangles[triangle * 3]
+            let b = chart.triangles[triangle * 3 + 1]
+            let c = chart.triangles[triangle * 3 + 2]
+            let abx = coordinates[b * 2] - coordinates[a * 2]
+            let aby = coordinates[b * 2 + 1] - coordinates[a * 2 + 1]
+            let acx = coordinates[c * 2] - coordinates[a * 2]
+            let acy = coordinates[c * 2 + 1] - coordinates[a * 2 + 1]
+            signed = signed + (abx * acy - aby * acx)
+        }
+
+        if signed >= 0 {
+            return
+        }
+
+        for vertex in 0..<chart.vertexCount {
+            coordinates[vertex * 2 + 1] = -coordinates[vertex * 2 + 1]
+        }
+    }
+}
