@@ -72,12 +72,27 @@ commands; this file is what to hold to while changing things.
 
 ```bash
 sable check
-sable test --filter '!tag:nightly'
-sable test --doc
+sable test --affected origin/master --filter '!tag:nightly'
+sable test --doc --affected origin/master
 sable fmt --check
 ```
 
 - Run from the repository root: tests find their data from there.
+- **Run only the tests your change reaches, never the whole suite.**
+  `sable test --affected origin/master` selects the test modules of the
+  units your branch changed (commits, staged and unstaged edits, new files)
+  and of every unit depending on them; `--list` says which and why. A pull
+  request's CI runs the same selection; master's CI and the nightly run
+  everything. While developing, a filter (`sable test <TestClass>`) is
+  enough.
+- A change to `package.sb`, `sable.lock` or `sable-toolchain` selects every
+  test; that is the one case where the whole suite runs, and it does so
+  through `--affected` too.
+- Oracle data reaches its readers through `tests:` in `package.sb`, which
+  names the `tests/data/` folders each test module reads. A test module that
+  starts reading a folder adds it there. Any other changed file `--affected`
+  lists as unmapped (a script, a bench) reaches no test: run the tests that
+  use it by name.
 - **Two tiers.** Unit tests run on every pull request. A test that takes
   more than a few seconds — a property run at its full count, a large mesh,
   an oracle comparison over a benchmark mesh — is tagged `nightly`
@@ -86,8 +101,11 @@ sable fmt --check
   count; the nightly tier runs it with `SABLE_TEST_CASES_SCALE=10`.
 - The toolchain is pinned in `sable-toolchain`. Raising it is a change of its
   own, with the reason in the commit message.
-- Before calling a change done, run the whole suite, not a filter, and every
-  test whose expected values it changed.
+- Before calling a change done, run the affected tests and doc examples,
+  the affected nightly tests when the change reaches them
+  (`SABLE_TEST_CASES_SCALE=10 sable test --release --affected origin/master
+  --filter 'tag:nightly | tag:property'`), and every test whose expected
+  values it changed.
 
 ## Tests
 

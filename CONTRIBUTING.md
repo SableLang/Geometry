@@ -34,16 +34,21 @@ sable check
 ```
 
 ```bash
-sable test --filter '!tag:nightly'
+sable test --affected origin/master --filter '!tag:nightly'
 ```
 
 ```bash
-SABLE_TEST_CASES_SCALE=10 sable test --filter 'tag:nightly | tag:property'
+SABLE_TEST_CASES_SCALE=10 sable test --release --affected origin/master --filter 'tag:nightly | tag:property'
 ```
 
 ```bash
-sable test --doc
+sable test --doc --affected origin/master
 ```
+
+`--affected origin/master` runs only the tests a change since master can
+reach (`--list` says which and why), the readers of any `tests/data/`
+folder changed among them (`tests:` in `package.sb`). A pull request's CI
+runs the same; master's CI and the nightly run every test.
 
 ```bash
 sable fmt
@@ -96,7 +101,7 @@ benchmark lands on both sides with the same name and the same inputs
 
 ## Before opening a pull request
 
-- `sable fmt --check`, `sable check`, `sable test` and `sable test --doc` all
-  pass.
-- The suite was run unfiltered.
+- `sable fmt --check` and `sable check` pass, and so do
+  `sable test --affected origin/master` and `sable test --doc --affected
+  origin/master`.
 - Anything not run or not verified is said plainly in the description.
