@@ -1,0 +1,424 @@
+module Geometry.Uv
+
+import Geometry
+import Sable.Math.Geometry
+
+/// One chart, lifted out of an `EditMesh` and renumbered to its own
+/// vertices: what every rung of the flattening ladder works on.
+///
+/// The renumbering is what makes a seam free: a position on the boundary
+/// between two charts becomes one vertex in each, so the two sides carry
+/// different coordinates without anybody splitting a vertex. `triangles`
+/// holds chart-local *vertex* indices and `corners` the mesh's *corner*
+/// indices, three a triangle and parallel: the solve runs on vertices, and
+/// the answer is written per corner.
+///
+/// `extract` triangulates through `EditMesh.triangulate`, so face `f`'s
+/// triangles start at the running sum of `max(count − 2, 0)`; reads the
+/// chart ids rather than assuming them dense (a negative id leaves the face
+/// out, and the charts come back in ascending id); numbers each chart's
+/// vertices in the order its faces first reach them; and classifies the
+/// topology, first match winning:
+///
+/// 1. `Empty`: no triangles;
+/// 2. `NonManifoldEdge`: an edge in more than two of the chart's triangles;
+/// 3. `Disconnected`: a vertex unreachable from vertex 0 along edges;
+/// 4. `NonManifoldVertex`: a vertex on more than two boundary edges (a
+///    bowtie, which the Euler characteristic counts as a disk);
+/// 5. `Closed`: no boundary edge at all;
+/// 6. `None` when χ = V − E + F is 1, a disk, else `NotADisk`.
+///
+/// Edges are counted by sorting their keys, not by iterating a hash map, so
+/// no hash order reaches a result. A face that visits a position twice
+/// (which `EditMesh.addFace` allows) gives a triangle with a repeated
+/// vertex; its edge from the vertex to itself is counted as Vixen counts it
+/// (a boundary edge whose both ends are that vertex), and is left out of
+/// the adjacency, where it changes nothing.
+///
+/// Ported from Vixen's `ChartMesh` (`Core/Vixen.Geometry.Uv/Flattening/
+/// ChartMesh.cs:63`).
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// for (x, z) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+///     _ = mesh.addPosition(Vector3(F32(x), 0, F32(z)))
+/// }
+/// _ = try! mesh.addFace([0, 1, 2, 3])
+/// let charts = ChartMesh.extract(mesh, [5])
+/// assert(charts.count == 1 && charts[0].id == 5 && charts[0].triangleCount == 2)
+/// assert(charts[0].topology == ChartRefusal.None && charts[0].eulerCharacteristic == 1 && charts[0].boundaryLoops == 1)
+/// ```
+@derive(Equatable, Debug)
+package struct ChartMesh: Sendable {
+    /// Which chart this is, as the caller numbered it.
+    package var id: Int
+
+    /// Three chart-local vertex indices a triangle.
+    package var triangles: Int[>..]
+
+    /// Three `EditMesh.corners` indices a triangle, parallel to `triangles`.
+    package var corners: Int[>..]
+
+    /// Each vertex's position, in world units.
+    package var positions: Vector3[>..]
+
+    /// Each vertex's index in `EditMesh.positions`.
+    package var origin: Int[>..]
+
+    /// Whether the vertex is on the chart's boundary.
+    package var isBoundary: Bool[>..]
+
+    /// Each vertex's neighbours, as a run of `adjacent`: vertex `v`'s are
+    /// `adjacent[adjacentStart[v]..<adjacentStart[v + 1]]`.
+    package var adjacentStart: Int[>..]
+
+    /// The neighbour lists, ascending within each run.
+    package var adjacent: Int[>..]
+
+    /// How many boundary loops there are: one is a disk, two an annulus.
+    package var boundaryLoops: Int
+
+    /// V − E + F: one exactly when a connected surface is a disk.
+    package var eulerCharacteristic: Int
+
+    /// Whether the chart can be flattened, and why not when it cannot.
+    package var topology: ChartRefusal
+
+    /// A chart of the arrays given, its counts and topology as given.
+    package init(id: Int, triangles: Int[>..], corners: Int[>..], positions: Vector3[>..], origin: Int[>..], isBoundary: Bool[>..], adjacentStart: Int[>..], adjacent: Int[>..], boundaryLoops: Int, eulerCharacteristic: Int, topology: ChartRefusal) {
+        self.id = id
+        self.triangles = triangles
+        self.corners = corners
+        self.positions = positions
+        self.origin = origin
+        self.isBoundary = isBoundary
+        self.adjacentStart = adjacentStart
+        self.adjacent = adjacent
+        self.boundaryLoops = boundaryLoops
+        self.eulerCharacteristic = eulerCharacteristic
+        self.topology = topology
+    }
+
+    /// How many triangles the chart covers.
+    package var triangleCount: Int => triangles.count / 3
+
+    /// How many vertices the solve has.
+    package var vertexCount: Int => positions.count
+
+    /// Whether every vertex is reachable from every other along edges.
+    package var isConnected: Bool => topology != ChartRefusal.Disconnected
+
+    /// Cuts every chart out of a mesh, in ascending chart id. `chartOfFace`
+    /// is one entry a face (a face past its end is left out, as a negative
+    /// entry is).
+    package static fn extract(_ mesh: EditMesh, _ chartOfFace: Int[:]) -> ChartMesh[>..] {
+        let triangulated = mesh.triangulate()
+        let faceCount = mesh.faceCount
+        let faces = mesh.faces
+        var faceStart = Int[>..](repeating: 0, count: faceCount + 1)
+        for face in 0..<faceCount {
+            faceStart[face + 1] = faceStart[face] + (faces[face].count - 2).max(0)
+        }
+
+        // The ids, sorted and each once.
+        var ids: Int[>..] = []
+        for face in 0..<faceCount {
+            if face < chartOfFace.count && chartOfFace[face] >= 0 {
+                ids.append(chartOfFace[face])
+            }
+        }
+
+        ids.sort()
+        var distinct = 0
+        for at in 0..<ids.count {
+            if distinct == 0 || ids[distinct - 1] != ids[at] {
+                ids[distinct] = ids[at]
+                distinct += 1
+            }
+        }
+
+        // Each chart's faces as a run, ascending: a counting sort by slot,
+        // so each chart sees its faces in the order Vixen's single pass
+        // over the faces did.
+        var slotOfFace = Int[>..](repeating: -1, count: faceCount)
+        var runStart = Int[>..](repeating: 0, count: distinct + 1)
+        for face in 0..<faceCount {
+            if face < chartOfFace.count && chartOfFace[face] >= 0 {
+                let slot = ChartMesh.find(ids, distinct, chartOfFace[face])
+                slotOfFace[face] = slot
+                runStart[slot + 1] += 1
+            }
+        }
+
+        for slot in 0..<distinct {
+            runStart[slot + 1] += runStart[slot]
+        }
+
+        var cursor = Int[>..](repeating: 0, count: distinct)
+        for slot in 0..<distinct {
+            cursor[slot] = runStart[slot]
+        }
+
+        var facesOfSlot = Int[>..](repeating: 0, count: runStart[distinct])
+        for face in 0..<faceCount {
+            let slot = slotOfFace[face]
+            if slot >= 0 {
+                facesOfSlot[cursor[slot]] = face
+                cursor[slot] += 1
+            }
+        }
+
+        let corners = mesh.corners
+        var local = Int[>..](repeating: -1, count: mesh.positionCount)
+        var charts: ChartMesh[>..] = []
+        charts.reserveCapacity(distinct)
+        for slot in 0..<distinct {
+            var triangles: Int[>..] = []
+            var chartCorners: Int[>..] = []
+            var origin: Int[>..] = []
+            for at in runStart[slot]..<runStart[slot + 1] {
+                let face = facesOfSlot[at]
+                let entry = faces[face]
+                for triangle in faceStart[face]..<faceStart[face + 1] {
+                    for corner in 0..<3 {
+                        let position = triangulated[triangle * 3 + corner]
+                        var vertex = local[position]
+                        if vertex < 0 {
+                            vertex = origin.count
+                            local[position] = vertex
+                            origin.append(position)
+                        }
+
+                        triangles.append(vertex)
+                        chartCorners.append(entry.start + ChartMesh.slot(corners, entry.start, entry.count, position))
+                    }
+                }
+            }
+
+            for position in origin {
+                local[position] = -1
+            }
+
+            charts.append(ChartMesh.assemble(mesh, ids[slot], triangles, chartCorners, origin))
+        }
+
+        return charts
+    }
+
+    // The slot of an id among the first `count` sorted ids.
+    private static fn find(_ ids: Int[:], _ count: Int, _ id: Int) -> Int {
+        var low = 0
+        var high = count
+        while low < high {
+            let middle = low + (high - low) / 2
+            if ids[middle] < id {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low
+    }
+
+    // Which corner of a face sits at a position: the first, since a face may
+    // visit a position twice, and both corners then carry one coordinate
+    // ('ChartMesh.cs:206').
+    private static fn slot(_ corners: Int[:], _ start: Int, _ count: Int, _ position: Int) -> Int {
+        for corner in 0..<count {
+            if corners[start + corner] == position {
+                return corner
+            }
+        }
+
+        return 0
+    }
+
+    private static fn assemble(_ mesh: EditMesh, _ id: Int, _ triangles: Int[>..], _ corners: Int[>..], _ origin: Int[>..]) -> ChartMesh {
+        let count = origin.count
+        var positions = Vector3[>..](repeating: Vector3.zero, count: count)
+        for vertex in 0..<count {
+            positions[vertex] = mesh.positions[origin[vertex]]
+        }
+
+        // Every side of every triangle as a key low · count + high, sorted:
+        // each run of one key is an undirected edge, and its length how
+        // many of the chart's triangles carry it.
+        var keys = Int[>..](repeating: 0, count: triangles.count)
+        let triangleCount = triangles.count / 3
+        for triangle in 0..<triangleCount {
+            for side in 0..<3 {
+                let a = triangles[triangle * 3 + side]
+                let b = triangles[triangle * 3 + (side + 1) % 3]
+                keys[triangle * 3 + side] = a < b ? a * count + b : b * count + a
+            }
+        }
+
+        keys.sortUnstable()
+        var boundary = Bool[>..](repeating: false, count: count)
+        var valence = Int[>..](repeating: 0, count: count)
+        var degree = Int[>..](repeating: 0, count: count + 1)
+        var boundaryLow: Int[>..] = []
+        var boundaryHigh: Int[>..] = []
+        var edges = 0
+        var overloaded = false
+        var at = 0
+        while at < keys.count {
+            let key = keys[at]
+            var end = at + 1
+            while end < keys.count && keys[end] == key {
+                end += 1
+            }
+
+            let low = key / count
+            let high = key % count
+            let incident = end - at
+            edges += 1
+            if incident == 1 {
+                boundary[low] = true
+                boundary[high] = true
+                valence[low] += 1
+                valence[high] += 1
+                boundaryLow.append(low)
+                boundaryHigh.append(high)
+            } else if incident > 2 {
+                overloaded = true
+            }
+
+            if low != high {
+                degree[low + 1] += 1
+                degree[high + 1] += 1
+            }
+
+            at = end
+        }
+
+        for vertex in 0..<count {
+            degree[vertex + 1] += degree[vertex]
+        }
+
+        var fill = Int[>..](repeating: 0, count: count)
+        for vertex in 0..<count {
+            fill[vertex] = degree[vertex]
+        }
+
+        var adjacent = Int[>..](repeating: 0, count: degree[count])
+        at = 0
+        while at < keys.count {
+            let key = keys[at]
+            var end = at + 1
+            while end < keys.count && keys[end] == key {
+                end += 1
+            }
+
+            let low = key / count
+            let high = key % count
+            if low != high {
+                adjacent[fill[low]] = high
+                fill[low] += 1
+                adjacent[fill[high]] = low
+                fill[high] += 1
+            }
+
+            at = end
+        }
+
+        for vertex in 0..<count {
+            adjacent[degree[vertex]..<degree[vertex + 1]].sortUnstable()
+        }
+
+        var chart = ChartMesh(id: id, triangles: triangles, corners: corners, positions: positions, origin: origin, isBoundary: boundary, adjacentStart: degree, adjacent: adjacent, boundaryLoops: 0, eulerCharacteristic: count - edges + triangleCount, topology: ChartRefusal.None)
+        chart.boundaryLoops = ChartMesh.loops(boundaryLow, boundaryHigh, valence)
+        chart.topology = ChartMesh.classify(chart, overloaded, valence)
+        return chart
+    }
+
+    // How many closed loops the boundary edges form: a union-find over
+    // them rather than a walk, which would have to choose a way at a
+    // bowtie, and the count is wanted before the bowtie is ruled out
+    // ('ChartMesh.cs:313').
+    private static fn loops(_ low: Int[:], _ high: Int[:], _ valence: Int[:]) -> Int {
+        if low.isEmpty {
+            return 0
+        }
+
+        var parent = Int[>..](repeating: 0, count: valence.count)
+        for vertex in 0..<valence.count {
+            parent[vertex] = vertex
+        }
+
+        for edge in 0..<low.count {
+            let left = ChartMesh.root(&parent, low[edge])
+            let right = ChartMesh.root(&parent, high[edge])
+            if left != right {
+                parent[left.max(right)] = left.min(right)
+            }
+        }
+
+        var roots = 0
+        for vertex in 0..<valence.count {
+            if valence[vertex] > 0 && ChartMesh.root(&parent, vertex) == vertex {
+                roots += 1
+            }
+        }
+
+        return roots
+    }
+
+    private static fn root(_ parent: inout Int[>..], _ vertex: Int) -> Int {
+        var at = vertex
+        while parent[at] != at {
+            parent[at] = parent[parent[at]]
+            at = parent[at]
+        }
+
+        return at
+    }
+
+    private static fn classify(_ chart: ChartMesh, _ overloaded: Bool, _ valence: Int[:]) -> ChartRefusal {
+        if chart.triangleCount == 0 {
+            return ChartRefusal.Empty
+        }
+
+        if overloaded {
+            return ChartRefusal.NonManifoldEdge
+        }
+
+        if !ChartMesh.reachable(chart) {
+            return ChartRefusal.Disconnected
+        }
+
+        for count in valence {
+            if count > 2 {
+                return ChartRefusal.NonManifoldVertex
+            }
+        }
+
+        if chart.boundaryLoops == 0 {
+            return ChartRefusal.Closed
+        }
+
+        return chart.eulerCharacteristic == 1 ? ChartRefusal.None : ChartRefusal.NotADisk
+    }
+
+    private static fn reachable(_ chart: ChartMesh) -> Bool {
+        let count = chart.vertexCount
+        var seen = Bool[>..](repeating: false, count: count)
+        var stack: Int[>..] = [0]
+        seen[0] = true
+        var found = 1
+        while !stack.isEmpty {
+            let vertex = stack.removeLast()
+            for index in chart.adjacentStart[vertex]..<chart.adjacentStart[vertex + 1] {
+                let next = chart.adjacent[index]
+                if !seen[next] {
+                    seen[next] = true
+                    found += 1
+                    stack.append(next)
+                }
+            }
+        }
+
+        return found == count
+    }
+}

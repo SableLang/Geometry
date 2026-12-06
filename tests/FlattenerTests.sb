@@ -1,0 +1,167 @@
+module FlattenerTests
+
+// Flattener (#24): Vixen's UvFlattenRepairTests
+// (Core/Vixen.Geometry.Uv.Tests/UvFlattenRepairTests.cs), the third rung
+// handed a fold made on purpose, since nothing in the corpus reaches it;
+// then this port's own: the warning's number format, the serial and
+// parallel runs alike, and the rungs taken in turn.
+
+import Geometry
+import Geometry.Testing
+import Geometry.Uv
+import Sable.Math.Geometry
+import Sable.Testing
+
+struct Fold {
+    var chart: ChartMesh
+    var frames: TriangleFrame[>..]
+    var weights: CotangentWeights
+    var anchor: Int
+    var coordinates: F64[>..]
+    var rounded: Vector2[>..]
+    var before: Int
+}
+
+fn next(_ state: inout U32) -> U32 {
+    state = state &* 1664525 &+ 1013904223
+    return state
+}
+
+// Flattens a mesh by LSCM and then drags interior vertices across their
+// neighbours: thrown past one of them, not reflected through their
+// average, which in a good map is about zero.
+fn fold(_ mesh: EditMesh, _ seed: U32, _ count: Int) -> Fold {
+    let chart = ChartMesh.extract(mesh, ShapeCorpus.oneChart(mesh))[0]
+    let frames = TriangleFrame.frames(chart)
+    var coordinates = F64[>..](repeating: 0, count: chart.vertexCount * 2)
+    var rounded = Vector2[>..](repeating: Vector2.zero, count: chart.vertexCount)
+    _ = Lscm.solve(chart, frames, UvSettings(), &coordinates)
+    var state = seed
+    var folded = 0
+    var attempt = 0
+    while attempt < count * 16 && folded < count {
+        attempt += 1
+        let vertex = Int(next(&state) % U32(chart.vertexCount))
+        if chart.isBoundary[vertex] {
+            continue
+        }
+
+        var x = 0.0
+        var y = 0.0
+        let valence = chart.adjacentStart[vertex + 1] - chart.adjacentStart[vertex]
+        for index in chart.adjacentStart[vertex]..<chart.adjacentStart[vertex + 1] {
+            x += coordinates[chart.adjacent[index] * 2]
+            y += coordinates[chart.adjacent[index] * 2 + 1]
+        }
+
+        x /= F64(valence)
+        y /= F64(valence)
+        let neighbour = chart.adjacent[chart.adjacentStart[vertex]]
+        coordinates[vertex * 2] = x + 3 * (coordinates[neighbour * 2] - x)
+        coordinates[vertex * 2 + 1] = y + 3 * (coordinates[neighbour * 2 + 1] - y)
+        folded += 1
+    }
+
+    Flattener.round(coordinates, &rounded)
+    let before = Distortion.measure(chart, frames, coordinates, rounded).distortion.flipped
+    return Fold(chart: chart, frames: frames, weights: CotangentWeights.build(chart, frames), anchor: Pins.choose(chart).first, coordinates: coordinates, rounded: rounded, before: before)
+}
+
+// --- UvFlattenRepairTests ---
+
+@test
+fn anInjectedFoldIsUndoneByTheNeighbourhoodPass() {
+    var fixture = fold(ShapeCorpus.hemisphere(), 0xC0FFEE, 12)
+    expect(fixture.before > 0, "the fold was not injected, so this proves nothing")
+    let measure = Distortion.measure(fixture.chart, fixture.frames, fixture.coordinates, fixture.rounded)
+    let repaired = Flattener.repair(fixture.chart, fixture.frames, fixture.weights, UvSettings(), anchor: fixture.anchor, measure, &fixture.coordinates, &fixture.rounded)
+    expect(repaired.distortion.flipped == 0, "\(fixture.before) triangles were folded and \(repaired.distortion.flipped) still are.")
+}
+
+@test
+fn theRepairDoesNotDisturbTheFarSideOfTheChart() {
+    var fixture = fold(ShapeCorpus.hemisphere(), 0xBEEF, 6)
+    let before = fixture.coordinates
+    let measure = Distortion.measure(fixture.chart, fixture.frames, fixture.coordinates, fixture.rounded)
+    _ = Flattener.repair(fixture.chart, fixture.frames, fixture.weights, UvSettings(), anchor: fixture.anchor, measure, &fixture.coordinates, &fixture.rounded)
+    var moved = 0
+    for vertex in 0..<fixture.chart.vertexCount {
+        if before[vertex * 2] != fixture.coordinates[vertex * 2] || before[vertex * 2 + 1] != fixture.coordinates[vertex * 2 + 1] {
+            moved += 1
+        }
+    }
+
+    expect(moved > 0, "nothing moved at all, so the pass did nothing")
+    expect(moved < fixture.chart.vertexCount / 2, "\(moved) of \(fixture.chart.vertexCount) vertices moved, which is not a neighbourhood.")
+}
+
+@test
+fn aFoldThatCannotBeUndoneIsRefusedByName() {
+    let mesh = ShapeCorpus.hemisphere()
+    let chart = ChartMesh.extract(mesh, ShapeCorpus.oneChart(mesh))[0]
+    let frames = TriangleFrame.frames(chart)
+    var coordinates = F64[>..](repeating: 0, count: chart.vertexCount * 2)
+    var rounded = Vector2[>..](repeating: Vector2.zero, count: chart.vertexCount)
+    _ = Lscm.solve(chart, frames, UvSettings(), &coordinates)
+
+    // Collapsed onto a line: every triangle exactly degenerate, which the
+    // exact orientation answers with zero, and no neighbourhood can fix.
+    for vertex in 0..<chart.vertexCount {
+        coordinates[vertex * 2 + 1] = 0
+    }
+
+    Flattener.round(coordinates, &rounded)
+    let weights = CotangentWeights.build(chart, frames)
+    let anchor = Pins.choose(chart).first
+    let measure = Distortion.measure(chart, frames, coordinates, rounded)
+    let repaired = Flattener.repair(chart, frames, weights, UvSettings(flattenIterations: 1, solverIterations: 1), anchor: anchor, measure, &coordinates, &rounded)
+    expect(repaired.distortion.flipped > 0, "a chart collapsed to a line came back injective")
+}
+
+// --- This port's own ---
+
+@test(arguments: [(-1.287, "-1.287"), (-0.00001, "-0"), (0.0, "0"), (2.5, "2.5"), (-0.06504, "-0.065"), (1.00005, "1.0001"), (-3.0, "-3"), (12.34567, "12.3457")])
+fn fourPlacesWritesAsDotNetsFormatDid(_ value: F64, _ text: String) {
+    expect(Flattener.fourPlaces(value) == text, "\(value) is \(Flattener.fourPlaces(value))")
+}
+
+@test
+fn fourPlacesWritesWhatIsNotFiniteAsItIs() {
+    expect(!Flattener.fourPlaces(F64.nan).isEmpty)
+    expect(Flattener.fourPlaces(F64.infinity) != Flattener.fourPlaces(-F64.infinity))
+}
+
+@test
+fn theSerialAndParallelRunsAgreeBitForBit() {
+    let mesh = ShapeCorpus.hemisphere()
+    let charts = ShapeCorpus.strips(mesh, 6)
+    let serial = Flattener.run(mesh, charts, UvSettings(), degree: 1)
+    let parallel = Flattener.run(mesh, charts, UvSettings(), degree: 4, grain: 1)
+    require(serial.islands.count == parallel.islands.count)
+    for island in 0..<serial.islands.count {
+        expect(serial.islands[island].corners == parallel.islands[island].corners)
+        for corner in 0..<serial.islands[island].coordinates.count {
+            let a = serial.islands[island].coordinates[corner]
+            let b = parallel.islands[island].coordinates[corner]
+            expect(a.x.bits == b.x.bits && a.y.bits == b.y.bits)
+        }
+    }
+
+    expect(serial.distortion == parallel.distortion && serial.report.warnings == parallel.report.warnings)
+}
+
+@test
+fn noFlattenIterationsStopsAtTheFirstRung() {
+    let mesh = ShapeCorpus.hemisphere()
+    let lscm = Flattener.run(mesh, ShapeCorpus.oneChart(mesh), UvSettings(flattenIterations: 0))
+    let climbed = Flattener.run(mesh, ShapeCorpus.oneChart(mesh), UvSettings(distortionThreshold: 1))
+    require(lscm.islands.count == 1 && climbed.islands.count == 1)
+    var same = true
+    for corner in 0..<lscm.islands[0].coordinates.count {
+        same = same && lscm.islands[0].coordinates[corner] == climbed.islands[0].coordinates[corner]
+    }
+
+    // ARAP moves what LSCM laid down when the threshold asks it to.
+    expect(!same)
+    expect(climbed.report.distortion.flipped == 0)
+}

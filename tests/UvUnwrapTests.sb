@@ -1,0 +1,839 @@
+module UvUnwrapTests
+
+// UvUnwrap.flatten (#24). First Vixen's tests of the verb
+// (Core/Vixen.Geometry.Uv.Tests/): UvFlattenTests, UvFlattenBijectivityTests,
+// UvFlattenDistortionTests, UvFlattenInvarianceTests and
+// UvFlattenDeterminismTests, with their tolerances, over ShapeCorpus as
+// Sable builds it. UvFlattenTests.FlattenedIslandsPackWithoutTheirShapes-
+// Changing is the packer's (#26). Vixen's thread counts and batch sizes
+// are `degree` and `grain` here; its zero-worker row is degree 1.
+//
+// Then this port's own: the errors, untrusted input (NaN, infinite and
+// coincident positions, repeated corners, an edge in three triangles, an
+// empty mesh), and Vixen's own answers on its corpus (tools/oracle/Uv.cs),
+// bit for bit.
+
+import Geometry
+import Geometry.Testing
+import Geometry.Uv
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// xUnit's Assert.Equal(expected, actual, precision): both rounded to so
+// many decimal places, to even, are equal.
+fn sameTo(_ expected: F32, _ actual: F32, _ places: Int) -> Bool {
+    var scale = 1.0
+    for _ in 0..<places {
+        scale = scale * 10
+    }
+
+    return (F64(expected) * scale).rounded(RoundingRule.ToNearestOrEven) == (F64(actual) * scale).rounded(RoundingRule.ToNearestOrEven)
+}
+
+fn line(_ shape: String, _ distortion: UvDistortion) -> String {
+    return "\(shape): angular \(distortion.angular) area \(distortion.area) L² \(distortion.stretchL2) L∞ \(distortion.stretchLInf) flipped \(distortion.flipped)"
+}
+
+fn flattened(_ mesh: EditMesh, _ charts: Int[:], _ settings: UvSettings = UvSettings()) -> (islands: UvIsland[>..], report: UvReport) {
+    return try! UvUnwrap.flattenReporting(mesh, charts: charts, settings: settings)
+}
+
+fn sameBits(_ expected: UvIsland[:], _ actual: UvIsland[:]) -> Bool {
+    if expected.count != actual.count {
+        return false
+    }
+
+    for island in 0..<expected.count {
+        if expected[island].corners != actual[island].corners || expected[island].coordinates.count != actual[island].coordinates.count || expected[island].scale.bits != actual[island].scale.bits {
+            return false
+        }
+
+        for corner in 0..<expected[island].coordinates.count {
+            let want = expected[island].coordinates[corner]
+            let got = actual[island].coordinates[corner]
+            if want.x.bits != got.x.bits || want.y.bits != got.y.bits {
+                return false
+            }
+        }
+    }
+
+    return true
+}
+
+fn triangleTotal(_ islands: UvIsland[:]) -> Int {
+    var total = 0
+    for island in islands {
+        total += island.triangleCount
+    }
+
+    return total
+}
+
+// --- UvFlattenTests ---
+
+@test(arguments: ["cylinder-slit", "strip", "obtuse-grid"])
+fn everyDiskFlattensWithoutAFold(_ shape: String) {
+    everyDiskFlattensWithoutAFoldOn(shape)
+}
+
+// The larger shapes take seconds each: nightly.
+@test(arguments: ["sphere-cut-open", "torus-slit", "hemisphere", "saddle"], tags: ["nightly"])
+fn everyDiskFlattensWithoutAFoldAtFullSize(_ shape: String) {
+    everyDiskFlattensWithoutAFoldOn(shape)
+}
+
+fn everyDiskFlattensWithoutAFoldOn(_ shape: String) {
+    let mesh = FlattenFixtures.build(shape)
+    let (islands, report) = flattened(mesh, ShapeCorpus.oneChart(mesh))
+    require(islands.count == 1)
+    expect(report.chartCount == 1)
+    expect(report.isInjective, "\(shape) came back with \(report.distortion.flipped) folded triangles of \(islands[0].triangleCount).")
+    for warning in report.warnings {
+        expect(!warning.contains("refused"), warning)
+    }
+}
+
+@test(arguments: ["cylinder-slit", "strip", "obtuse-grid"])
+fn everyIslandCarriesOneCoordinatePerCornerAndAUsableScale(_ shape: String) {
+    everyIslandCarriesOneCoordinatePerCornerAndAUsableScaleOn(shape)
+}
+
+// The larger shapes take seconds each: nightly.
+@test(arguments: ["sphere-cut-open", "torus-slit", "hemisphere", "saddle"], tags: ["nightly"])
+fn everyIslandCarriesOneCoordinatePerCornerAndAUsableScaleAtFullSize(_ shape: String) {
+    everyIslandCarriesOneCoordinatePerCornerAndAUsableScaleOn(shape)
+}
+
+fn everyIslandCarriesOneCoordinatePerCornerAndAUsableScaleOn(_ shape: String) {
+    let mesh = FlattenFixtures.build(shape)
+    let island = (try! UvUnwrap.flatten(mesh, charts: ShapeCorpus.oneChart(mesh)))[0]
+    expect(island.corners.count == island.coordinates.count)
+    expect(island.corners.count % 3 == 0)
+    expect(island.scale > 0, "\(shape) reported a scale of \(island.scale), so the packer cannot honour a density.")
+    for coordinate in island.coordinates {
+        expect(coordinate.isFinite, "\(shape) produced \(coordinate).")
+        expect(coordinate.x >= island.minimum.x && coordinate.x <= island.maximum.x && coordinate.y >= island.minimum.y && coordinate.y <= island.maximum.y, "outside its own bounds")
+    }
+}
+
+@test
+fn cornersIndexTheMeshsOwnCornerLayer() {
+    let mesh = ShapeCorpus.saddle()
+    let island = (try! UvUnwrap.flatten(mesh, charts: ShapeCorpus.oneChart(mesh)))[0]
+    var seen = Bool[>..](repeating: false, count: mesh.cornerCount)
+    var distinct = 0
+    for corner in island.corners {
+        require(corner >= 0 && corner < mesh.cornerCount)
+        if !seen[corner] {
+            seen[corner] = true
+            distinct += 1
+        }
+    }
+
+    // Every corner exactly once: the chart is the whole mesh.
+    expect(distinct == mesh.cornerCount)
+}
+
+@test
+fn aFlatChartIsIsometricToWithinRounding() {
+    let mesh = ShapeCorpus.strip()
+    let (_, report) = flattened(mesh, ShapeCorpus.oneChart(mesh))
+    expect(report.distortion.flipped == 0)
+    expect(sameTo(1, report.distortion.angular, 4) && sameTo(1, report.distortion.area, 4) && sameTo(1, report.distortion.stretchL2, 4) && sameTo(1, report.distortion.stretchLInf, 4), line("strip", report.distortion))
+}
+
+@test
+fn oneTriangleIsFlattenedExactly() {
+    let mesh = ShapeCorpus.oneTriangle()
+    let (islands, report) = flattened(mesh, ShapeCorpus.oneChart(mesh))
+    require(islands.count == 1)
+    expect(islands[0].triangleCount == 1)
+    expect(report.distortion.flipped == 0)
+    expect(sameTo(1, report.distortion.stretchL2, 3), line("one triangle", report.distortion))
+}
+
+@test
+fn twoTrianglesSharingAnEdgeAreFlattenedExactly() {
+    let mesh = ShapeCorpus.twoTriangles()
+    let (islands, report) = flattened(mesh, ShapeCorpus.oneChart(mesh))
+    require(islands.count == 1)
+    expect(islands[0].triangleCount == 2)
+    expect(report.distortion.flipped == 0)
+    expect(sameTo(1, report.distortion.stretchL2, 3), line("two triangles", report.distortion))
+}
+
+@test
+fn aTriangleWithNoAreaIsDroppedRatherThanCountedAsAFold() {
+    let mesh = ShapeCorpus.withDegenerateTriangle()
+    let (islands, report) = flattened(mesh, ShapeCorpus.oneChart(mesh))
+    require(islands.count == 1)
+    expect(islands[0].triangleCount == 3)
+    expect(report.distortion.flipped == 0)
+    var named = false
+    for warning in report.warnings {
+        named = named || warning.contains("1 triangles with no area in three")
+    }
+
+    expect(named, "\(report.warnings)")
+
+    // The two real triangles are a flat square, so the measures are one:
+    // true only if the degenerate one contributed nothing.
+    expect(sameTo(1, report.distortion.stretchL2, 4) && sameTo(1, report.distortion.area, 4), line("square", report.distortion))
+}
+
+@test
+fn aNegativeChartLeavesTheFaceOut() {
+    let mesh = ShapeCorpus.saddle()
+    var charts = ShapeCorpus.strips(mesh, 2)
+
+    // A contiguous half, not a checkerboard: one of those is Disconnected.
+    for face in 0..<charts.count {
+        if charts[face] == 1 {
+            charts[face] = -1
+        }
+    }
+
+    let (islands, report) = flattened(mesh, charts)
+    let covered = triangleTotal(islands)
+    expect(covered > 0)
+    expect(covered < mesh.triangulate().count / 3, "every face was flattened, so nothing was excluded")
+    expect(report.distortion.flipped == 0)
+}
+
+@test
+fn chartsAreIndependentAndComeBackInAscendingOrder() {
+    let mesh = ShapeCorpus.sphereCutOpen()
+    let charts = ShapeCorpus.strips(mesh, 12)
+    let (islands, report) = flattened(mesh, charts)
+    expect(islands.count == 12 && report.chartCount == 12)
+    expect(report.distortion.flipped == 0)
+    let detail = try! UvUnwrap.detail(mesh, charts: charts)
+    expect(detail.chartOfIsland == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11])
+}
+
+@test
+fn sparseChartIdsAreKeptAsTheyWere() {
+    let mesh = ShapeCorpus.saddle()
+    var charts = ShapeCorpus.strips(mesh, 4)
+    for face in 0..<charts.count {
+        charts[face] = charts[face] * 7 + 100
+    }
+
+    let detail = try! UvUnwrap.detail(mesh, charts: charts)
+    expect(detail.chartOfIsland == [100, 107, 114, 121])
+}
+
+@test
+fn theReportNamesTheStageAndTheTriangleCount() {
+    let mesh = ShapeCorpus.cylinderSlit()
+    let (_, report) = flattened(mesh, ShapeCorpus.oneChart(mesh))
+    require(report.stages.count == 1)
+    expect(report.stages[0].stage == UvStage.Flatten)
+    expect(report.stages[0].elements == mesh.triangulate().count / 3)
+}
+
+@test
+fn aChartAssignmentOfTheWrongLengthIsRefusedByName() {
+    let mesh = ShapeCorpus.twoTriangles()
+    do {
+        _ = try UvUnwrap.flatten(mesh, charts: [0])
+        expect(false, "a chart assignment of the wrong length was taken")
+    } catch {
+        expect(error.description().contains("1 chart assignments for 2 faces"), error.description())
+    }
+}
+
+// --- UvFlattenBijectivityTests ---
+
+fn hard(_ shape: String) -> EditMesh => FlattenFixtures.build(shape)
+
+@test(arguments: ["cylinder-slit", "strip", "obtuse-grid", "one-triangle", "two-triangles"])
+fn anIslandEitherHasNoFoldOrIsNotAnIsland(_ shape: String) {
+    anIslandEitherHasNoFoldOrIsNotAnIslandOn(shape)
+}
+
+// The larger shapes take seconds each: nightly.
+@test(arguments: ["sphere-cut-open", "torus-slit", "hemisphere", "saddle", "sphere-nearly-closed"], tags: ["nightly"])
+fn anIslandEitherHasNoFoldOrIsNotAnIslandAtFullSize(_ shape: String) {
+    anIslandEitherHasNoFoldOrIsNotAnIslandOn(shape)
+}
+
+fn anIslandEitherHasNoFoldOrIsNotAnIslandOn(_ shape: String) {
+    let mesh = hard(shape)
+    let detail = try! UvUnwrap.detail(mesh, charts: ShapeCorpus.oneChart(mesh))
+    expect(detail.report.distortion.flipped == 0 && detail.report.isInjective)
+    for measured in detail.distortion {
+        expect(measured.flipped == 0)
+    }
+
+    // The flip test again from outside, on the coordinates a caller reads.
+    for island in detail.islands {
+        for triangle in 0..<island.triangleCount {
+            let a = island.coordinates[triangle * 3]
+            let b = island.coordinates[triangle * 3 + 1]
+            let c = island.coordinates[triangle * 3 + 2]
+            let turn = orient2D((F64(a.x), F64(a.y)), (F64(b.x), F64(b.y)), (F64(c.x), F64(c.y)))
+            expect(turn > 0, "\(shape): triangle \(triangle) is \(turn): \(a), \(b), \(c).")
+        }
+    }
+
+    for refusal in detail.refused {
+        expect(refusal.reason != ChartRefusal.None)
+    }
+}
+
+@test(arguments: ["cylinder-slit", "strip", "obtuse-grid", "one-triangle", "two-triangles"])
+fn everyChartComesBackCounterClockwise(_ shape: String) {
+    everyChartComesBackCounterClockwiseOn(shape)
+}
+
+// The larger shapes take seconds each: nightly.
+@test(arguments: ["sphere-cut-open", "torus-slit", "hemisphere", "saddle", "sphere-nearly-closed"], tags: ["nightly"])
+fn everyChartComesBackCounterClockwiseAtFullSize(_ shape: String) {
+    everyChartComesBackCounterClockwiseOn(shape)
+}
+
+fn everyChartComesBackCounterClockwiseOn(_ shape: String) {
+    let mesh = hard(shape)
+    for island in try! UvUnwrap.flatten(mesh, charts: ShapeCorpus.oneChart(mesh)) {
+        var signed = 0.0
+        for triangle in 0..<island.triangleCount {
+            let a = island.coordinates[triangle * 3]
+            let b = island.coordinates[triangle * 3 + 1]
+            let c = island.coordinates[triangle * 3 + 2]
+            signed = signed + ((F64(b.x) - F64(a.x)) * (F64(c.y) - F64(a.y)) - (F64(b.y) - F64(a.y)) * (F64(c.x) - F64(a.x)))
+        }
+
+        expect(signed > 0, "\(shape) came back mirrored: signed area \(signed).")
+    }
+}
+
+// --- UvFlattenDistortionTests ---
+
+// The measured baselines (UvFlattenDistortionTests.cs:23).
+@test(arguments: [
+    ("cylinder-slit", F32(1.001), F32(1.001), F32(1.001), F32(1.01)),
+    ("strip", F32(1.001), F32(1.001), F32(1.001), F32(1.001)),
+    ("obtuse-grid", F32(1.6), F32(1.6), F32(1.3), F32(3.0)),
+])
+fn eachShapeStaysUnderItsMeasuredBaseline(_ shape: String, _ angular: F32, _ area: F32, _ l2: F32, _ lInf: F32) {
+    eachShapeStaysUnderItsMeasuredBaselineOn(shape, angular, area, l2, lInf)
+}
+
+// The larger shapes take seconds each: nightly.
+@test(arguments: [
+    ("saddle", F32(1.25), F32(1.3), F32(1.1), F32(1.6)),
+    ("hemisphere", F32(1.3), F32(1.4), F32(1.15), F32(1.6)),
+    ("torus-slit", F32(1.3), F32(2.2), F32(1.3), F32(2.6)),
+    ("sphere-cut-open", F32(2.6), F32(6.0), F32(2.2), F32(6.0)),
+], tags: ["nightly"])
+fn eachShapeStaysUnderItsMeasuredBaselineAtFullSize(_ shape: String, _ angular: F32, _ area: F32, _ l2: F32, _ lInf: F32) {
+    eachShapeStaysUnderItsMeasuredBaselineOn(shape, angular, area, l2, lInf)
+}
+
+fn eachShapeStaysUnderItsMeasuredBaselineOn(_ shape: String, _ angular: F32, _ area: F32, _ l2: F32, _ lInf: F32) {
+    let mesh = FlattenFixtures.build(shape)
+    let (_, report) = flattened(mesh, ShapeCorpus.oneChart(mesh))
+    let d = report.distortion
+    let measured = line(shape, d)
+    expect(d.flipped == 0, measured)
+    expect(d.angular <= angular, "\(measured): angular over \(angular)")
+    expect(d.area <= area, "\(measured): area over \(area)")
+    expect(d.stretchL2 <= l2, "\(measured): L² over \(l2)")
+    expect(d.stretchLInf <= lInf, "\(measured): L∞ over \(lInf)")
+
+    // Every measure is 1 for an isometric map: below it is the measure
+    // being wrong, which a ceiling alone never catches.
+    expect(d.angular >= 0.999 && d.area >= 0.999 && d.stretchL2 >= 0.999 && d.stretchLInf >= 0.999, "\(measured): under one")
+}
+
+@test
+fn aDevelopableChartStopsAtTheFirstRung() {
+    let mesh = ShapeCorpus.cylinderSlit()
+    let tight = try! UvUnwrap.flatten(mesh, charts: ShapeCorpus.oneChart(mesh), settings: UvSettings(distortionThreshold: 1.0001))
+    let loose = try! UvUnwrap.flatten(mesh, charts: ShapeCorpus.oneChart(mesh), settings: UvSettings(distortionThreshold: 4))
+    expect(loose[0].coordinates == tight[0].coordinates)
+}
+
+// Flattens the sphere cut open twice, seconds: nightly.
+@test(tags: ["nightly"])
+fn aCurvedChartTakesTheSecondRungAndIsBetterForIt() {
+    let mesh = ShapeCorpus.sphereCutOpen()
+    let (_, conformal) = flattened(mesh, ShapeCorpus.oneChart(mesh), UvSettings(flattenIterations: 0))
+    let (_, rigid) = flattened(mesh, ShapeCorpus.oneChart(mesh))
+
+    // Area, not angles: a conformal map is better at angles by construction.
+    expect(rigid.distortion.area < conformal.distortion.area, "LSCM alone measured area \(conformal.distortion.area) and ARAP \(rigid.distortion.area)")
+    expect(rigid.distortion.stretchL2 < conformal.distortion.stretchL2, line("sphere ARAP", rigid.distortion))
+}
+
+// The whole corpus at every rung, half a minute: nightly.
+@test(tags: ["nightly"])
+fn theWholeCorpusIsInjectiveAtEveryRung() {
+    var lines: String[>..] = []
+    var folded = 0
+    for shape in FlattenFixtures.corpus {
+        let mesh = FlattenFixtures.build(shape)
+        let charts = ShapeCorpus.oneChart(mesh)
+        let (_, conformal) = flattened(mesh, charts, UvSettings(flattenIterations: 0))
+        let (_, rigid) = flattened(mesh, charts)
+        lines.append(line("\(shape) LSCM", conformal.distortion))
+        lines.append(line("\(shape) ARAP", rigid.distortion))
+        folded += conformal.distortion.flipped + rigid.distortion.flipped
+    }
+
+    expect(folded == 0, "\(lines)")
+}
+
+// --- UvFlattenInvarianceTests ---
+
+fn byCorner(_ shape: String, _ scale: F32) -> ([Int: Vector2], UvReport) {
+    let mesh = FlattenFixtures.build(shape, scale)
+    let (islands, report) = flattened(mesh, ShapeCorpus.oneChart(mesh))
+    return (FlattenFixtures.byCorner(islands), report)
+}
+
+fn extent(_ coordinates: [Int: Vector2]) -> F32 {
+    var lowest = Vector2(F32.greatestFiniteMagnitude, F32.greatestFiniteMagnitude)
+    var highest = Vector2(-F32.greatestFiniteMagnitude, -F32.greatestFiniteMagnitude)
+    for (_, coordinate) in coordinates {
+        lowest = lowest.min(coordinate)
+        highest = highest.max(coordinate)
+    }
+
+    return (highest - lowest).length
+}
+
+fn near(_ expected: UvDistortion, _ actual: UvDistortion, _ what: String) {
+    expect(expected.flipped == actual.flipped, what)
+    expect(sameTo(expected.angular, actual.angular, 3) && sameTo(expected.area, actual.area, 3) && sameTo(expected.stretchL2, actual.stretchL2, 3), "\(what): \(expected) against \(actual)")
+    expect((expected.stretchLInf - actual.stretchLInf).abs() < 1e-3 * expected.stretchLInf.max(1), "\(what): L∞ went from \(expected.stretchLInf) to \(actual.stretchLInf)")
+}
+
+@test(arguments: ["cylinder-slit", "strip"])
+fn aPowerOfTwoScalesTheAnswerByExactlyThat(_ shape: String) {
+    aPowerOfTwoScalesTheAnswerByExactlyThatOn(shape)
+}
+
+// The larger shapes take seconds each: nightly.
+@test(arguments: ["sphere-cut-open", "hemisphere", "saddle", "torus-slit"], tags: ["nightly"])
+fn aPowerOfTwoScalesTheAnswerByExactlyThatAtFullSize(_ shape: String) {
+    aPowerOfTwoScalesTheAnswerByExactlyThatOn(shape)
+}
+
+fn aPowerOfTwoScalesTheAnswerByExactlyThatOn(_ shape: String) {
+    let down: F32 = 1.0 / 1024
+    let up: F32 = 1024
+    let (reference, referenceReport) = byCorner(shape, 1)
+    let (small, downReport) = byCorner(shape, down)
+    let (large, upReport) = byCorner(shape, up)
+    expect(referenceReport.distortion == downReport.distortion && referenceReport.distortion == upReport.distortion, "\(referenceReport.distortion), \(downReport.distortion), \(upReport.distortion)")
+    var differing = 0
+    for (corner, coordinate) in reference {
+        let wantDown = coordinate * down
+        let wantUp = coordinate * up
+        let gotDown = require(small[corner])
+        let gotUp = require(large[corner])
+        if wantDown.x.bits != gotDown.x.bits || wantDown.y.bits != gotDown.y.bits || wantUp.x.bits != gotUp.x.bits || wantUp.y.bits != gotUp.y.bits {
+            differing += 1
+        }
+    }
+
+    // A power of two is an exponent: every homogeneous expression in the
+    // ladder picks up exactly it.
+    expect(differing == 0, "\(shape): \(differing) corners are not the same bits scaled")
+}
+
+@test(arguments: ["cylinder-slit", "strip"])
+fn theSameChartAtAThousandthAndAThousandTimesIsTheSameMap(_ shape: String) {
+    theSameChartAtAThousandthAndAThousandTimesIsTheSameMapOn(shape)
+}
+
+// The larger shapes take seconds each: nightly.
+@test(arguments: ["sphere-cut-open", "hemisphere", "saddle", "torus-slit"], tags: ["nightly"])
+fn theSameChartAtAThousandthAndAThousandTimesIsTheSameMapAtFullSize(_ shape: String) {
+    theSameChartAtAThousandthAndAThousandTimesIsTheSameMapOn(shape)
+}
+
+fn theSameChartAtAThousandthAndAThousandTimesIsTheSameMapOn(_ shape: String) {
+    let (reference, referenceReport) = byCorner(shape, 1)
+    let (small, smallReport) = byCorner(shape, 1e-3)
+    let (large, largeReport) = byCorner(shape, 1e3)
+    near(referenceReport.distortion, smallReport.distortion, "\(shape) at 1e-3")
+    near(referenceReport.distortion, largeReport.distortion, "\(shape) at 1e+3")
+    let span = extent(reference)
+    var worst: F32 = 0
+    for (corner, coordinate) in reference {
+        let one = require(small[corner])
+        let two = require(large[corner])
+        worst = worst.max((coordinate * 1e-3 - one).length / (span * 1e-3))
+        worst = worst.max((coordinate * 1e3 - two).length / (span * 1e3))
+    }
+
+    expect(worst < 1e-4, "\(shape): a corner slipped \(worst) of the island's extent")
+}
+
+@test(arguments: ["cylinder-slit", "strip"])
+fn renumberingTheVerticesDoesNotMoveTheMap(_ shape: String) {
+    renumberingTheVerticesDoesNotMoveTheMapOn(shape)
+}
+
+// The larger shapes take seconds each: nightly.
+@test(arguments: ["sphere-cut-open", "hemisphere", "saddle", "torus-slit"], tags: ["nightly"])
+fn renumberingTheVerticesDoesNotMoveTheMapAtFullSize(_ shape: String) {
+    renumberingTheVerticesDoesNotMoveTheMapOn(shape)
+}
+
+fn renumberingTheVerticesDoesNotMoveTheMapOn(_ shape: String) {
+    let mesh = FlattenFixtures.build(shape)
+    let moved = ShapeCorpus.renumber(mesh, 0x51F3)
+    expect(mesh.positions.toArray() != moved.positions.toArray())
+    let (before, beforeReport) = flattened(mesh, ShapeCorpus.oneChart(mesh))
+    let (after, afterReport) = flattened(moved, ShapeCorpus.oneChart(moved))
+    near(beforeReport.distortion, afterReport.distortion, "\(shape) renumbered")
+    let reference = FlattenFixtures.byCorner(before)
+    let renumbered = FlattenFixtures.byCorner(after)
+    let span = extent(reference)
+    var worst: F32 = 0
+    for (corner, coordinate) in reference {
+        worst = worst.max((coordinate - require(renumbered[corner])).length / span)
+    }
+
+    // The pin is chosen from the geometry so that this cannot move it.
+    expect(worst < 1e-4, "\(shape): a corner moved \(worst) of the island's extent when the mesh was renumbered")
+}
+
+// --- UvFlattenDeterminismTests ---
+
+@test(arguments: [(4, 1), (0, 1)])
+fn aFlattenIsTheSameBitsAtAnyDegreeAndGrain(_ degree: Int, _ grain: Int) {
+    aFlattenIsTheSameBitsAtAnyDegreeAndGrainOn(degree, grain)
+}
+
+// Each case flattens the 48-chart sphere twice: the rest nightly.
+@test(arguments: [(1, 1), (4, 0), (4, 7), (16, 0), (16, 1), (16, 7), (2, 3)], tags: ["nightly"])
+fn aFlattenIsTheSameBitsAtEveryDegreeAndGrain(_ degree: Int, _ grain: Int) {
+    aFlattenIsTheSameBitsAtAnyDegreeAndGrainOn(degree, grain)
+}
+
+fn aFlattenIsTheSameBitsAtAnyDegreeAndGrainOn(_ degree: Int, _ grain: Int) {
+    let mesh = ShapeCorpus.sphereCutOpen()
+    let charts = ShapeCorpus.strips(mesh, 48)
+    let serial = try! UvUnwrap.detail(mesh, charts: charts, degree: 1)
+
+    // Non-trivial before the comparison means anything.
+    require(serial.islands.count == 48)
+    require(triangleTotal(serial.islands) > 1000, "too few triangles to be a fixture")
+    let parallel = try! UvUnwrap.detail(mesh, charts: charts, degree: degree, grain: grain)
+    expect(serial.report.distortion == parallel.report.distortion)
+    expect(serial.report.warnings == parallel.report.warnings)
+    expect(sameBits(serial.islands, parallel.islands), "degree \(degree), grain \(grain): not the same bits")
+}
+
+// Vixen's worker counts are degrees of parallelism here.
+@test
+fn everyWorkerCountAgreesWithEveryOther() {
+    let mesh = ShapeCorpus.hemisphere()
+    let charts = ShapeCorpus.strips(mesh, 24)
+    var answers: UvIsland[>..][>..] = []
+    for degree in [1, 2, 4, 8, 16] {
+        answers.append((try! UvUnwrap.detail(mesh, charts: charts, degree: degree)).islands)
+    }
+
+    for answer in answers {
+        expect(sameBits(answers[0], answer))
+    }
+}
+
+@test
+fn tenRunsOnOneThreadAreTheSameRun() {
+    let mesh = ShapeCorpus.torusSlit()
+    let charts = ShapeCorpus.strips(mesh, 16)
+    let first = (try! UvUnwrap.detail(mesh, charts: charts, degree: 1)).islands
+    for _ in 0..<9 {
+        expect(sameBits(first, (try! UvUnwrap.detail(mesh, charts: charts, degree: 1)).islands))
+    }
+}
+
+@test
+fn aRefusalIsDeterministicToo() {
+    let mesh = ShapeCorpus.cylinderClosed()
+    let charts = ShapeCorpus.oneChart(mesh)
+    let serial = try! UvUnwrap.detail(mesh, charts: charts, degree: 1)
+    let parallel = try! UvUnwrap.detail(mesh, charts: charts, degree: 4, grain: 3)
+    expect(serial.refused == parallel.refused)
+    expect(serial.report.warnings == parallel.report.warnings)
+}
+
+// --- This port's own ---
+
+@test(arguments: [(UvSettings(flattenIterations: -1), "flattenIterations"), (UvSettings(solverIterations: -1), "solverIterations")])
+fn aNegativeIterationCountIsRefusedByName(_ settings: UvSettings, _ name: String) {
+    let mesh = ShapeCorpus.twoTriangles()
+    expectThrows(UvError.NegativeSetting(name: name)) {
+        _ = try UvUnwrap.flatten(mesh, charts: [0, 0], settings: settings)
+    }
+}
+
+@test
+fn theWrongLengthIsTheTypedError() {
+    let mesh = ShapeCorpus.twoTriangles()
+    expectThrows(UvError.ChartCountMismatch(charts: 3, faces: 2)) {
+        _ = try UvUnwrap.flattenReporting(mesh, charts: [0, 0, 0])
+    }
+}
+
+@test
+fn anEmptyMeshFlattensToNothing() {
+    let (islands, report) = flattened(EditMesh(), [])
+    expect(islands.isEmpty && report.chartCount == 0 && report.isInjective && report.warnings.isEmpty)
+    expect(report.distortion == UvDistortion())
+    expect(report.stages.count == 1 && report.stages[0].elements == 0)
+}
+
+@test
+fn everyFaceLeftOutIsNoChartAtAll() {
+    let mesh = ShapeCorpus.saddle()
+    let (islands, report) = flattened(mesh, Int[>..](repeating: -1, count: mesh.faceCount))
+    expect(islands.isEmpty && report.warnings.isEmpty && report.stages[0].elements == 0)
+}
+
+@test
+fn zeroIterationsStopAtTheFirstRung() {
+    // No ARAP, no repair: LSCM alone, which the developable cylinder passes.
+    let mesh = ShapeCorpus.cylinderSlit()
+    let (islands, report) = flattened(mesh, ShapeCorpus.oneChart(mesh), UvSettings(flattenIterations: 0, solverIterations: 0))
+    expect(islands.count + report.warnings.count >= 1)
+    expect(report.isInjective)
+}
+
+@test
+fn aNaNPositionIsATriangleWithNoArea() {
+    let mesh = ShapeCorpus.twoTriangles()
+    let bad = mesh.addPosition(Vector3(F32.nan, 0, 0))
+    _ = try! mesh.addFace([1, bad, 2])
+    let (islands, report) = flattened(mesh, ShapeCorpus.oneChart(mesh))
+    require(islands.count == 1)
+    expect(islands[0].triangleCount == 3 && report.isInjective)
+    var named = false
+    for warning in report.warnings {
+        named = named || warning.contains("1 triangles with no area in three")
+    }
+
+    expect(named, "\(report.warnings)")
+    expect(sameTo(1, report.distortion.stretchL2, 4), line("square and NaN", report.distortion))
+}
+
+@test
+fn aChartOfOnlyNaNsIsRefusedAsEmpty() {
+    let mesh = EditMesh()
+    let a = mesh.addPosition(Vector3(F32.nan, 0, 0))
+    let b = mesh.addPosition(Vector3(F32.infinity, 0, 0))
+    let c = mesh.addPosition(Vector3(0, F32.nan, 1))
+    _ = try! mesh.addFace([a, b, c])
+    let detail = try! UvUnwrap.detail(mesh, charts: [0])
+    expect(detail.islands.isEmpty)
+    require(detail.refused.count == 1)
+    expect(detail.refused[0].reason == ChartRefusal.Empty)
+    expect(detail.report.warnings[0].contains("not one of them has any area"))
+}
+
+@test
+fn coincidentPositionsThatAreNotWeldedAreTwoVertices() {
+    // Two triangles sharing a side by position but not by index: two
+    // pieces, refused as Disconnected rather than flattened as one.
+    let mesh = EditMesh()
+    for (x, z) in [(0, 0), (1, 0), (1, 1), (0, 0), (1, 1), (0, 1)] {
+        _ = mesh.addPosition(Vector3(F32(x), 0, F32(z)))
+    }
+
+    _ = try! mesh.addFace([0, 1, 2])
+    _ = try! mesh.addFace([3, 4, 5])
+    let detail = try! UvUnwrap.detail(mesh, charts: [0, 0])
+    require(detail.refused.count == 1)
+    expect(detail.refused[0].reason == ChartRefusal.Disconnected)
+    expect(detail.report.warnings[0].contains("falls into pieces"))
+
+    // Each on its own flattens.
+    expect((try! UvUnwrap.flatten(mesh, charts: [0, 1])).count == 2)
+}
+
+@test
+fn aFaceThatVisitsAPositionTwiceDoesNotCrash() {
+    // A quad whose last corner repeats its first: one of its triangles has
+    // no area, and its edge to itself is a boundary edge, so the chart is
+    // not a disk; what matters is that nothing traps or loops.
+    let mesh = EditMesh()
+    for (x, z) in [(0, 0), (1, 0), (1, 1)] {
+        _ = mesh.addPosition(Vector3(F32(x), 0, F32(z)))
+    }
+
+    _ = try! mesh.addFace([0, 1, 2, 0])
+    let detail = try! UvUnwrap.detail(mesh, charts: [0])
+    expect(detail.islands.count + detail.refused.count == 1)
+    expect(detail.report.isInjective)
+}
+
+@test
+fn anEdgeInThreeTrianglesIsRefusedByName() {
+    let mesh = EditMesh()
+    for point in [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0.5, 0, 1), Vector3(0.5, 1, -1), Vector3(0.5, -1, -1)] {
+        _ = mesh.addPosition(point)
+    }
+
+    _ = try! mesh.addFace([0, 1, 2])
+    _ = try! mesh.addFace([1, 0, 3])
+    _ = try! mesh.addFace([1, 0, 4])
+    let detail = try! UvUnwrap.detail(mesh, charts: [0, 0, 0])
+    require(detail.refused.count == 1)
+    expect(detail.refused[0].reason == ChartRefusal.NonManifoldEdge)
+    expect(detail.report.warnings[0].contains("three or more of its own triangles"))
+}
+
+@test
+fn theObtuseClampIsNamedWithItsWorstCotangent() {
+    let mesh = ShapeCorpus.obtuseGrid()
+    let (_, report) = flattened(mesh, ShapeCorpus.oneChart(mesh))
+    var clamp = ""
+    for warning in report.warnings {
+        if warning.contains("obtuse triangle corners") {
+            clamp = warning
+        }
+    }
+
+    expect(clamp.hasPrefix("Chart 0 has ") && clamp.contains("the most so at -"), clamp)
+}
+
+// --- Vixen's answers ---
+
+// What tools/oracle/Uv.cs wrote of one flattening, beside the mesh
+// (`{name}.txt`'s `mesh input`, Vixen's own positions): the settings, the
+// assignment, and what came back, every float as its bits in hex.
+struct VixenFlatten {
+    var settings = UvSettings()
+    var charts: Int[>..] = []
+    var islands: UvIsland[>..] = []
+    var chartOfIsland: Int[>..] = []
+    var distortion: UvDistortion[>..] = []
+    var refused: ChartRefused[>..] = []
+    var report = UvDistortion()
+    var chartCount = 0
+    var triangles = 0
+    var warnings: String[>..] = []
+}
+
+fn bitsOf(_ field: String) throws -> F32 => F32.fromBits(try U32.parse(field, radix: 16))
+
+fn distortionOf(_ fields: String[:]) throws -> UvDistortion {
+    return UvDistortion(angular: try bitsOf(fields[0]), area: try bitsOf(fields[1]), stretchL2: try bitsOf(fields[2]), stretchLInf: try bitsOf(fields[3]), flipped: try Int.parse(fields[4]))
+}
+
+// Vixen's ChartRefusal as its byte, which is this port's order too.
+fn refusalOf(_ field: String) throws -> ChartRefusal {
+    let reasons = [ChartRefusal.None, ChartRefusal.Empty, ChartRefusal.Disconnected, ChartRefusal.NonManifoldEdge, ChartRefusal.NonManifoldVertex, ChartRefusal.Closed, ChartRefusal.NotADisk, ChartRefusal.Folded]
+    return reasons[try Int.parse(field)]
+}
+
+fn readFlatten(_ path: String) throws -> VixenFlatten {
+    var read = VixenFlatten()
+    for line in (try File.read(path)).lines() {
+        if line.isEmpty || line.hasPrefix("#") {
+            continue
+        }
+
+        let fields = line.split(separator: ' ')
+        let keyword = fields[0]
+        if keyword == "settings" {
+            read.settings = UvSettings(distortionThreshold: try bitsOf(fields[1]), flattenIterations: try Int.parse(fields[2]), solverIterations: try Int.parse(fields[3]))
+        } else if keyword == "charts" {
+            for field in fields[1...] {
+                read.charts.append(try Int.parse(field))
+            }
+        } else if keyword == "island" {
+            read.chartOfIsland.append(try Int.parse(fields[1]))
+            read.islands.append(UvIsland(minimum: Vector2(try bitsOf(fields[2]), try bitsOf(fields[3])), maximum: Vector2(try bitsOf(fields[4]), try bitsOf(fields[5])), scale: try bitsOf(fields[6])))
+        } else if keyword == "corner" {
+            read.islands[read.islands.count - 1].corners.append(try Int.parse(fields[1]))
+            read.islands[read.islands.count - 1].coordinates.append(Vector2(try bitsOf(fields[2]), try bitsOf(fields[3])))
+        } else if keyword == "island-distortion" {
+            read.distortion.append(try distortionOf(fields[1...]))
+        } else if keyword == "refused" {
+            read.refused.append(ChartRefused(chart: try Int.parse(fields[1]), reason: try refusalOf(fields[2]), flipped: try Int.parse(fields[3])))
+        } else if keyword == "report" {
+            read.chartCount = try Int.parse(fields[1])
+            read.triangles = try Int.parse(fields[2])
+            read.report = try distortionOf(fields[3...])
+        } else if keyword == "warning" {
+            read.warnings.append(String(line.dropFirst(8)))
+        }
+    }
+
+    return read
+}
+
+// Vixen's warnings cite its design notes; this port's drop the citations
+// and keep the rest (#24), so Vixen's are read without them.
+fn withoutCitations(_ warning: String) -> String {
+    return warning.replacing(" docs/plan/42 § D5.", with: "").replacing(" It needs another cut, which is docs/plan/42 § D3's recursion.", with: " It needs another cut.").replacing(" docs/plan/42 § D5 — a flipped", with: " A flipped")
+}
+
+// Flattens Vixen's own mesh with Vixen's settings and assignment, and holds
+// the islands, their distortion, the refusals and the report to what
+// Vixen's gave: every coordinate, bound and scale the same bits.
+fn flattensAsVixenDid(_ directory: String, _ name: String) throws {
+    let path = "\(directory)/uv/flatten/\(name).txt"
+    let islandsPath = "\(directory)/uv/flatten/\(name)-islands.txt"
+    try skip(if: !File.exists(path) || !File.exists(islandsPath), "\(path) is not there: run tools/oracle/export.sh")
+    let data = try OracleData.read(path)
+    let mesh = require(data.mesh(named: "input")).editMesh()
+    let vixen = try readFlatten(islandsPath)
+    let detail = try UvUnwrap.detail(mesh, charts: vixen.charts, settings: vixen.settings)
+    expect(detail.chartOfIsland == vixen.chartOfIsland, "\(name): islands of charts \(detail.chartOfIsland), Vixen's \(vixen.chartOfIsland)")
+    expect(detail.refused == vixen.refused, "\(name): refused \(detail.refused), Vixen's \(vixen.refused)")
+    require(detail.islands.count == vixen.islands.count)
+    var differing = 0
+    var first = ""
+    for island in 0..<vixen.islands.count {
+        let ours = detail.islands[island]
+        let theirs = vixen.islands[island]
+        require(ours.corners == theirs.corners, "\(name): island \(island)'s corners differ")
+        for corner in 0..<theirs.coordinates.count {
+            let a = ours.coordinates[corner]
+            let b = theirs.coordinates[corner]
+            if a.x.bits != b.x.bits || a.y.bits != b.y.bits {
+                if differing == 0 {
+                    first = "island \(island) corner \(corner): \(a) against \(b)"
+                }
+
+                differing += 1
+            }
+        }
+
+        expect(ours.minimum.x.bits == theirs.minimum.x.bits && ours.minimum.y.bits == theirs.minimum.y.bits && ours.maximum.x.bits == theirs.maximum.x.bits && ours.maximum.y.bits == theirs.maximum.y.bits, "\(name): island \(island)'s bounds differ")
+        expect(ours.scale.bits == theirs.scale.bits, "\(name): island \(island)'s scale is \(ours.scale) against \(theirs.scale)")
+    }
+
+    expect(differing == 0, "\(name): \(differing) coordinates differ from Vixen's, the first \(first)")
+    expect(detail.distortion == vixen.distortion, "\(name): \(detail.distortion) against \(vixen.distortion)")
+    expect(detail.report.distortion == vixen.report, "\(name): \(detail.report.distortion) against \(vixen.report)")
+    expect(detail.report.chartCount == vixen.chartCount && detail.report.stages[0].elements == vixen.triangles)
+    var warnings: String[>..] = []
+    for warning in vixen.warnings {
+        warnings.append(withoutCitations(warning))
+    }
+
+    expect(detail.report.warnings == warnings, "\(name): \(detail.report.warnings) against \(warnings)")
+}
+
+@test(arguments: ["cylinder-slit", "strip", "one-triangle", "two-triangles", "with-degenerate-triangle", "two-islands", "bowtie", "cylinder-closed", "cylinder-closed-patch", "obtuse-grid", "obtuse-grid-tight"])
+fn flattensAsVixenDidOnTheFixtures(_ name: String) throws {
+    try flattensAsVixenDid("tests/data", name)
+}
+
+// The larger meshes, too large to commit: in tools/oracle/data.
+@test(arguments: ["sphere-cut-open", "sphere-cut-open-lscm", "sphere-cut-open-48", "torus-slit", "torus-slit-16", "hemisphere", "hemisphere-24", "saddle", "saddle-sparse", "saddle-half", "sphere-nearly-closed", "torus-closed-slit", "torus-closed", "sphere-cut-open-0.0009765625", "torus-slit-0.0009765625", "sphere-cut-open-1024", "torus-slit-1024", "sphere-cut-open-0.001", "torus-slit-0.001", "sphere-cut-open-1000", "torus-slit-1000"], tags: ["nightly"])
+fn flattensAsVixenDidOnTheCorpus(_ name: String) throws {
+    try flattensAsVixenDid("tools/oracle/data", name)
+}
