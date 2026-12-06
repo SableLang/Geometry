@@ -1,0 +1,318 @@
+module QuantizerTests
+
+// Quantizer (#40): Vixen's RemesherTests.The_exact_flow_is_never_worse_than_the_approximate_one
+// (four fixtures), RemesherTests.A_side_may_collapse_and_a_patch_may_not
+// (four) and FacetedSurfaceTests.A_quantization_that_cannot_open_every_patch_is_still_an_answer
+// (four), each named after its C# original and run over RemesherFixtures,
+// Sable's own stages end to end; then the quantizer's own cases on
+// hand-built layouts — a square, a fan, a pinned arc, the warnings, broken
+// input — and the comparison with what Vixen quantized on its own layouts
+// (tests/data/quantize, tools/oracle/Quantizations.cs).
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.IO
+import Sable.Testing
+
+// A side's counts, summed.
+fn total(_ side: ArcUse[:], _ counts: Int[:]) -> Int {
+    var sum = 0
+    for use in side {
+        sum += counts[use.arc]
+    }
+
+    return sum
+}
+
+// One use of each arc, forwards.
+fn side(_ arcs: Int...) -> ArcUse[>..] {
+    var uses: ArcUse[>..] = []
+    for arc in arcs {
+        uses.append(ArcUse(arc: arc, reversed: false))
+    }
+
+    return uses
+}
+
+// An arc of a target between two vertices.
+fn arc(_ from: Int, _ to: Int, _ target: F32, feature: Bool = false) -> LayoutArc => LayoutArc(vertices: [from, to], isFeature: feature, length: 1, target: target)
+
+// --- RemesherTests ---
+
+@test(arguments: ["box", "sphere", "cylinder", "stairs"])
+fn theExactFlowIsNeverWorseThanTheApproximateOne(_ name: String) {
+    let (layout, _, _) = RemesherFixtures.layout(name)
+    require(layout.isUsable, "\(layout.warnings)")
+    let exact = Quantizer.solve(layout)
+    let rough = Quantizer.solve(layout, mode: QuantizeMode.Approximate)
+    require(exact.isFeasible, "\(exact.warnings)")
+    if !rough.isFeasible {
+        return
+    }
+
+    expect(exact.deviation <= rough.deviation, "\(name): the exact router scored \(exact.deviation) against the approximate one's \(rough.deviation).")
+}
+
+@test(arguments: ["box", "sphere", "cylinder", "plate"])
+fn aSideMayCollapseAndAPatchMayNot(_ name: String) {
+    let (layout, _, _) = RemesherFixtures.layout(name)
+    let quantization = Quantizer.solve(layout)
+    require(quantization.isFeasible, "\(quantization.warnings)")
+    for count in quantization.counts {
+        expect(count >= 0, "A side quantized to a negative number of quads.")
+    }
+
+    for index in 0..<layout.patches.count {
+        let patch = layout.patches[index]
+        let counts = quantization.counts
+        if patch.isFan {
+            let spokes = quantization.spokes[index]
+            expect(spokes.a > 0 && spokes.b > 0 && spokes.c > 0, "\(name): a fan quantized to spokes \(spokes.a), \(spokes.b), \(spokes.c).")
+            let wanted = [spokes.a + spokes.c, spokes.a + spokes.b, spokes.b + spokes.c]
+            for at in 0..<3 {
+                expect(total(patch.sides[at], counts) == wanted[at])
+            }
+
+            continue
+        }
+
+        let wide = total(patch.sides[0], counts)
+        let tall = total(patch.sides[1], counts)
+        expect(wide > 0 && tall > 0, "\(name): a patch quantized to \(wide) by \(tall).")
+        expect(total(patch.sides[2], counts) == wide)
+        expect(total(patch.sides[3], counts) == tall)
+    }
+}
+
+// --- FacetedSurfaceTests ---
+
+@test(arguments: ["box", "cylinder", "sphere", "union"])
+fn aQuantizationThatCannotOpenEveryPatchIsStillAnAnswer(_ name: String) {
+    let (layout, _, _) = RemesherFixtures.layout(name)
+    let quantization = Quantizer.solve(layout, mode: QuantizeMode.Exact, scale: 0.001)
+    require(quantization.isFeasible, "\(quantization.warnings)")
+    expect(quantization.counts.count == layout.arcs.count)
+}
+
+// --- The quantizer's own ---
+
+// A square patch whose opposite sides want 2.5 and 3.5: the two agree.
+@test(arguments: [QuantizeMode.Exact, QuantizeMode.Approximate])
+fn oppositeSidesOfASquareAgree(_ mode: QuantizeMode) {
+    let arcs = [arc(0, 1, 2.5), arc(1, 2, 3.5), arc(3, 2, 2.5), arc(0, 3, 3.5)]
+    let patch = LayoutPatch(triangles: [0, 1], sides: [side(0), side(1), side(2), side(3)])
+    let solved = Quantizer.solve(arcs, [patch], mode: mode)
+    expect(solved.isFeasible && solved.warnings.isEmpty, "\(solved.warnings)")
+    expect(solved.counts[0] == solved.counts[2] && solved.counts[1] == solved.counts[3], "\(solved.counts)")
+    expect(solved.counts[0] >= 2 && solved.counts[0] <= 3 && solved.counts[1] >= 3 && solved.counts[1] <= 4)
+    expect(solved.spokes.count == 1 && solved.spokes[0].a == 0 && solved.spokes[0].b == 0 && solved.spokes[0].c == 0)
+    expect(Quantizer.quadCount([patch], solved) == I64(solved.counts[0] * solved.counts[1]))
+}
+
+// The exact answer: 2.5 and 3.5 rounded both ways cost the same, so the
+// first augmentation decides; either way the deviation is a half.
+@test
+fn theSquaresDeviationIsHalf() {
+    let arcs = [arc(0, 1, 2.5), arc(1, 2, 3.5), arc(3, 2, 2.5), arc(0, 3, 3.5)]
+    let solved = Quantizer.solve(arcs, [LayoutPatch(triangles: [0], sides: [side(0), side(1), side(2), side(3)])])
+    expect(solved.deviation == 1.0, "\(solved.deviation) \(solved.counts)")
+}
+
+// A fan with sides of 2, 3 and 4: spokes that sum to each side and are
+// at least one.
+@test(arguments: [QuantizeMode.Exact, QuantizeMode.Approximate])
+fn aFanGetsThreeSpokes(_ mode: QuantizeMode) {
+    let arcs = [arc(0, 1, 2), arc(1, 2, 3), arc(2, 0, 4)]
+    let patch = LayoutPatch(triangles: [0], sides: [side(0), side(1), side(2)])
+    let solved = Quantizer.solve(arcs, [patch], mode: mode)
+    let spokes = solved.spokes[0]
+    expect(solved.isFeasible, "\(solved.warnings)")
+    expect(spokes.a >= 1 && spokes.b >= 1 && spokes.c >= 1)
+    expect(solved.counts[0] == spokes.a + spokes.c && solved.counts[1] == spokes.a + spokes.b && solved.counts[2] == spokes.b + spokes.c, "\(solved.counts) \(spokes)")
+    expect(Quantizer.quadCount([patch], solved) == I64(spokes.a * spokes.b + spokes.b * spokes.c + spokes.c * spokes.a))
+}
+
+// An arc in three equations is no edge of the graph and keeps its rounded
+// target whatever the rest does.
+@test
+fn aPinnedArcNeverMoves() {
+    // Arc 0 is on sides 0 and 1 of the first patch and side 0 of the second.
+    let arcs = [arc(0, 1, 3.4), arc(1, 2, 1.2), arc(2, 3, 5.1), arc(4, 5, 2), arc(5, 6, 7.7), arc(6, 7, 1)]
+    let patches = [LayoutPatch(triangles: [0], sides: [side(0), side(0), side(1), side(2)]), LayoutPatch(triangles: [1], sides: [side(0), side(3), side(4), side(5)])]
+    let graph = QuantizerGraph.build(patches, variables: 6, arcs: 6, fanOf: [-1, -1])
+    for node in 0..<graph.nodes {
+        expect(!graph.at(node).contains { $0.variable == 0 }, "node \(node) routes the pinned arc")
+    }
+
+    expect(graph.incidence(0, 0) == 0 && graph.residuals([3, 0, 0, 0, 0, 0])[0] == 3)
+    let solved = Quantizer.solve(arcs, patches)
+    expect(solved.counts[0] == 3, "\(solved.counts)")
+}
+
+// A variable that enters one node twice is pinned too, and a pinned
+// imbalance nothing can route is refused, in words.
+@test(arguments: [QuantizeMode.Exact, QuantizeMode.Approximate])
+fn anUnroutableImbalanceIsRefused(_ mode: QuantizeMode) {
+    let arcs = [arc(0, 1, 1), arc(1, 2, 1), arc(2, 3, 1)]
+    let patch = LayoutPatch(triangles: [0], sides: [side(0, 0), side(1), [], side(2)])
+    let solved = Quantizer.solve(arcs, [patch], mode: mode)
+    expect(!solved.isFeasible)
+    expect(solved.warnings == ["A feature arc had to be allowed to collapse for the layout to quantize.", "The consistency system could not be satisfied, so the layout was refused."], "\(solved.warnings)")
+    expect(solved.counts.count == 3)
+}
+
+@test
+fn theReliefWarningSaysOneAndAHalf() {
+    expect(Quantizer.reliefWarning(1.5) == "The budget was multiplied by 1.5 so that no feature arc had to collapse.")
+    expect(Quantizer.reliefWarning(3) == "The budget was multiplied by 3 so that no feature arc had to collapse.")
+}
+
+// A feature arc held to one quad against an opposite side that wants
+// none: the budget is raised before the feature is let go.
+@test
+fn aFeatureArcIsReliefRatherThanCollapsed() {
+    // Side 0 a feature arc wanting 0.3, side 2 a plain arc wanting 0.6.
+    let arcs = [arc(0, 1, 0.3, feature: true), arc(1, 2, 2), arc(3, 2, 0.6), arc(0, 3, 2)]
+    let patch = LayoutPatch(triangles: [0], sides: [side(0), side(1), side(2), side(3)])
+    let solved = Quantizer.solve(arcs, [patch])
+    expect(solved.isFeasible && solved.counts[0] >= 1 && solved.counts[0] == solved.counts[2], "\(solved.counts) \(solved.warnings)")
+}
+
+// A patch whose width rounds to nothing is forced open, and says so.
+@test
+fn aCollapsedPatchIsForcedOpen() {
+    let arcs = [arc(0, 1, 0.2), arc(1, 2, 3), arc(3, 2, 0.4), arc(0, 3, 3)]
+    let patch = LayoutPatch(triangles: [0], sides: [side(0), side(1), side(2), side(3)])
+    let solved = Quantizer.solve(arcs, [patch])
+    expect(solved.isFeasible, "\(solved.warnings)")
+    expect(solved.warnings == ["1 patches quantized to zero in one direction and were forced open."], "\(solved.warnings)")
+    expect(solved.counts[0] == 1 && solved.counts[2] == 1 && solved.counts[1] == 3, "\(solved.counts)")
+}
+
+// Nothing to quantize is a feasible nothing.
+@test
+fn anEmptyLayoutQuantizesToNothing() {
+    let solved = Quantizer.solve([], [])
+    expect(solved.isFeasible && solved.counts.isEmpty && solved.spokes.isEmpty && solved.warnings.isEmpty && solved.deviation == 0)
+    let arcsAlone = Quantizer.solve([arc(0, 1, 2.6)], [])
+    expect(arcsAlone.isFeasible && arcsAlone.counts == [3])
+}
+
+// A layout no equation can be read from is refused with the reason, never
+// a trap.
+@test(arguments: [0, 1, 2, 3])
+fn aMalformedLayoutIsRefused(_ kind: Int) {
+    var arcs = [arc(0, 1, 2), arc(1, 2, 2), arc(3, 2, 2), arc(0, 3, 2)]
+    var patch = LayoutPatch(triangles: [0], sides: [side(0), side(1), side(2), side(3)])
+    var reason = ""
+    if kind == 0 {
+        patch = LayoutPatch(triangles: [0], sides: [side(0), side(1), side(2), side(7)])
+        reason = "patch 0 uses arc 7, which does not exist"
+    } else if kind == 1 {
+        patch = LayoutPatch(triangles: [0], sides: [side(0), side(1)])
+        reason = "patch 0 has 2 sides"
+    } else if kind == 2 {
+        arcs[1] = LayoutArc(vertices: [], isFeature: false, length: 0, target: 2)
+        reason = "arc 1 has no vertices"
+    } else {
+        patch = LayoutPatch(triangles: [0], sides: [side(0), side(1), side(2), [ArcUse(arc: -1, reversed: true)]])
+        reason = "patch 0 uses arc -1, which does not exist"
+    }
+
+    let solved = Quantizer.solve(arcs, [patch])
+    expect(!solved.isFeasible && solved.counts == [0, 0, 0, 0] && solved.spokes.count == 1)
+    expect(solved.warnings == ["The layout could not be read, so it was refused: \(reason)."], "\(solved.warnings)")
+    expect(Quantizer.quadCount([patch], solved) == 0)
+}
+
+// NaN, infinite, negative and zero targets, and a NaN scale: an answer,
+// never a trap or a hang (Vixen's never returns on the NaN and infinite
+// ones).
+@test(arguments: [0, 1, 2, 3, 4, 5])
+fn brokenTargetsStillReturn(_ kind: Int) {
+    let bad: F32 = kind == 0 ? F32.nan : kind == 1 ? F32.infinity : kind == 2 ? -F32.infinity : kind == 4 ? -5 : 0
+    let arcs = [arc(0, 1, kind == 3 ? 2 : bad), arc(1, 2, 3), arc(2, 0, 4), arc(0, 3, 2), arc(3, 1, 2)]
+    let patches = [LayoutPatch(triangles: [0], sides: [side(0), side(1), side(2)]), LayoutPatch(triangles: [1], sides: [side(0), side(4), side(3), side(1)])]
+    let solved = Quantizer.solve(arcs, patches, scale: kind == 3 ? F32.nan : 1)
+    expect(solved.counts.count == 5 && solved.spokes.count == 2)
+    for count in solved.counts {
+        expect(count >= 0 && count <= 2147483647)
+    }
+}
+
+// The same layout, the same answer, bit for bit.
+@test
+fn theQuantizationIsDeterministic() {
+    let (layout, _, _) = RemesherFixtures.layout("union")
+    for mode in [QuantizeMode.Exact, QuantizeMode.Approximate] {
+        let one = Quantizer.solve(layout, mode: mode)
+        let two = Quantizer.solve(layout, mode: mode)
+        expect(one.counts == two.counts && one.deviation == two.deviation && one.warnings == two.warnings && one.isFeasible == two.isFeasible)
+        for at in 0..<one.spokes.count {
+            expect(one.spokes[at].a == two.spokes[at].a && one.spokes[at].b == two.spokes[at].b && one.spokes[at].c == two.spokes[at].c)
+        }
+    }
+}
+
+@test
+fn energyIsTheSquaredDistance() {
+    expect(Quantizer.energy([1, 4, 0], [1.5, 3, 0.25]) == 0.25 + 1 + 0.0625)
+    expect(Quantizer.energy([], []) == 0)
+}
+
+// The flow's rounding is .NET's '(int)Math.Round(x, AwayFromZero)'.
+@test
+fn theFlowRoundsAsDotNetDoes() {
+    expect(QuantizerFlow.rounded(0.5) == 1 && QuantizerFlow.rounded(-0.5) == -1 && QuantizerFlow.rounded(1.49999) == 1)
+    expect(QuantizerFlow.rounded(F64.nan) == 0 && QuantizerFlow.rounded(F64.infinity) == 2147483647 && QuantizerFlow.rounded(-3e9) == -2147483648)
+}
+
+// --- Against Vixen ---
+
+let oracleNames: String[>..] = ["box-angle-180", "box-no-groups", "box-nothing", "box", "broken-disconnected-pile", "broken-duplicate-faces", "broken-empty", "broken-inconsistent-winding", "broken-mobius", "broken-non-manifold-edge", "broken-open-surface", "broken-self-intersecting", "broken-single-triangle", "broken-single-vertex", "broken-slivers", "broken-specks", "broken-staircase-sphere", "broken-two-components-40-percent", "broken-two-components-hundredth-of-a-percent", "broken-unwelded", "broken-zero-area-triangle", "broken-zero-length-edge", "crease-seam", "cylinder", "faceted", "halved-assigned", "halved-coplanarity", "plane-crease", "plane-guide", "plane-rim", "remesher-box", "remesher-plate", "remesher-sphere", "remesher-stairs", "remesher-union", "sphere-crease", "sphere-guides", "sphere", "staircase-bare", "staircase", "two-boxes"]
+
+// Given Vixen's layout, every solve is Vixen's: counts, spokes,
+// feasibility, warnings word for word and the planned quads exactly, the
+// deviation within 1e-9 relative.
+fn expectSameQuantization(_ name: String, _ layout: OracleLayout, _ oracle: OracleQuantization) {
+    expect(oracle.layout == name && !oracle.solves.isEmpty, "\(name): the record is of \(oracle.layout)")
+    for solve in oracle.solves {
+        let label = "\(name) \(solve.mode) at \(solve.scale)"
+        let theirs = solve.quantization
+        let mine = Quantizer.solve(layout.arcs, layout.patches, mode: solve.mode, scale: solve.scale)
+        expect(mine.counts == theirs.counts, "\(label): counts \(mine.counts) where Vixen's are \(theirs.counts)")
+        expect(mine.spokes.count == theirs.spokes.count, "\(label): \(mine.spokes.count) spokes where Vixen has \(theirs.spokes.count)")
+        for at in 0..<mine.spokes.count.min(theirs.spokes.count) {
+            let (one, two) = (mine.spokes[at], theirs.spokes[at])
+            if one.a != two.a || one.b != two.b || one.c != two.c {
+                expect(false, "\(label): patch \(at)'s spokes are \(one) where Vixen's are \(two)")
+                break
+            }
+        }
+
+        expect(mine.isFeasible == theirs.isFeasible, "\(label): feasible \(mine.isFeasible)")
+        expect(mine.warnings == theirs.warnings, "\(label): warned \(mine.warnings) where Vixen warned \(theirs.warnings)")
+        expect((mine.deviation - theirs.deviation).abs() <= 1e-9 * theirs.deviation.abs().maximum(1), "\(label): deviation \(mine.deviation) where Vixen's is \(theirs.deviation)")
+        expect(Quantizer.quadCount(layout.patches, mine) == solve.quads, "\(label): plans \(Quantizer.quadCount(layout.patches, mine)) quads where Vixen plans \(solve.quads)")
+    }
+}
+
+@test(arguments: oracleNames)
+fn quantizesAsVixenDidOnItsLayout(_ name: String) throws {
+    expectSameQuantization(name, try OracleLayout.read("tests/data/layout/\(name).txt"), try OracleQuantization.read("tests/data/quantize/\(name).txt"))
+}
+
+// The two layouts whose twelve-odd solves take seconds unoptimised: the
+// cylinder's and the difference's, nightly.
+@test(tags: ["nightly"], arguments: ["remesher-cylinder", "remesher-difference"])
+fn quantizesAsVixenDidOnItsLargerLayouts(_ name: String) throws {
+    expectSameQuantization(name, try OracleLayout.read("tests/data/layout/\(name).txt"), try OracleQuantization.read("tests/data/quantize/\(name).txt"))
+}
+
+@test(tags: ["nightly"])
+fn quantizesAsVixenDidOnTheStairs() throws {
+    let path = "tools/oracle/data/quantize/stairs.txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    expectSameQuantization("stairs", try OracleLayout.read("tools/oracle/data/layout/stairs.txt"), try OracleQuantization.read(path))
+}

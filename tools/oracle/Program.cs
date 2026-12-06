@@ -68,6 +68,7 @@ static class Program {
         Fields.Export(commit, files, sweep);
         Transfer.Export(commit, files);
         Layouts.Export(commit, files, sweep);
+        Quantizations.Export(commit, files, sweep);
 
         Write(output, files);
         Write(large, sweep);
