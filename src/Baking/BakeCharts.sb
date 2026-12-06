@@ -17,16 +17,13 @@ import Sable.Math.Geometry
 /// packing defect, and a bake that blended them would hide it; one that
 /// let the later win would depend on the order work was done in.
 ///
-/// **The same at every thread count.** Vixen rasterised triangles in
-/// parallel and took each texel's minimum and maximum with atomic
-/// compare-exchange loops. Sable has no atomics on array elements yet
-/// (#10), so here the triangles are first bucketed by the rows their boxes
-/// touch, serially, and then the rows are rasterised in parallel, each row
-/// one thread's, taking minimum and maximum with plain stores. Minimum and
-/// maximum do not depend on order, so the owners and others are Vixen's to
-/// the bit at any `degree`. The bucketing costs four bytes per row of
-/// every triangle's box, plus four per row of the atlas. A row's flag is
-/// read off its owners afterwards rather than stored by the rasteriser.
+/// **The same at every thread count.** As Vixen's, the triangles are
+/// rasterised in parallel, each texel they touch claimed with an atomic
+/// minimum (the owner) and maximum (the other), and its row flagged as it
+/// goes (`AtomicArray`). Minimum and maximum do not depend on order, so the
+/// owners and others are Vixen's to the bit at any `degree`. The claims are
+/// kept in the atomic arrays they were made in, and read from them, rather
+/// than copied out.
 ///
 /// Each texel's owner and other are 32-bit, as Vixen's were: a target of
 /// `I32.max` triangles or more traps.
@@ -72,14 +69,16 @@ package final class BakeCharts: Sendable {
     package let rows: Int
 
     private let chartTriangles: ChartTriangle[>..]
-    private let claims: TexelClaim[>..]
+    private let owners: AtomicArray<I32>
+    private let others: AtomicArray<I32>
     private let rowHasContent: Bool[>..]
 
-    private init(resolution: Int, rows: Int, triangles: ChartTriangle[>..], claims: TexelClaim[>..], rowHasContent: Bool[>..]) {
+    private init(resolution: Int, rows: Int, triangles: ChartTriangle[>..], owners: AtomicArray<I32>, others: AtomicArray<I32>, rowHasContent: Bool[>..]) {
         self.resolution = resolution
         self.rows = rows
         self.chartTriangles = triangles
-        self.claims = claims
+        self.owners = owners
+        self.others = others
         self.rowHasContent = rowHasContent
     }
 
@@ -89,23 +88,22 @@ package final class BakeCharts: Sendable {
 
     /// The triangle owning a texel, or `none` where none touches it.
     package fn owner(_ index: Int) -> ChartTriangle? {
-        let claim = claims[index]
-        return claim.owner == I32.max ? none : chartTriangles[Int(claim.owner)]
+        let owner = owners.load(at: index, ordering: .Relaxed)
+        return owner == I32.max ? none : chartTriangles[Int(owner)]
     }
 
     /// A second triangle touching a texel, for a sample that falls off the
     /// owner: the highest one touching it, or `none` where the owner is the
     /// only one.
     package fn other(_ index: Int) -> ChartTriangle? {
-        let claim = claims[index]
-        return claim.other < 0 || claim.other == claim.owner ? none : chartTriangles[Int(claim.other)]
+        let other = others.load(at: index, ordering: .Relaxed)
+        return other < 0 || other == owners.load(at: index, ordering: .Relaxed) ? none : chartTriangles[Int(other)]
     }
 
     /// A texel's owner and other as numbers, as Vixen held them: the owner
     /// `unclaimed` and the other -1 where no triangle touches it.
     package fn claim(_ index: Int) -> (owner: Int, other: Int) {
-        let claim = claims[index]
-        return (owner: Int(claim.owner), other: Int(claim.other))
+        return (owner: Int(owners.load(at: index, ordering: .Relaxed)), other: Int(others.load(at: index, ordering: .Relaxed)))
     }
 
     /// Whether a row of the atlas holds no chart at all, so can be skipped.
@@ -127,10 +125,10 @@ package final class BakeCharts: Sendable {
     /// Writes into `coverage`, one per texel, which texels are chart
     /// content, and gives how many are.
     package fn claimCoverage(_ coverage: inout Bool[:]) -> Int {
-        precondition(coverage.count == claims.count, "coverage of \(coverage.count) texels for an atlas of \(claims.count)")
+        precondition(coverage.count == owners.count, "coverage of \(coverage.count) texels for an atlas of \(owners.count)")
         var covered = 0
-        for index in 0..<claims.count {
-            let claimed = claims[index].owner != I32.max
+        for index in 0..<owners.count {
+            let claimed = owners.load(at: index, ordering: .Relaxed) != I32.max
             coverage[index] = claimed
             if claimed {
                 covered += 1
@@ -149,7 +147,7 @@ package final class BakeCharts: Sendable {
     /// the borders or the bounds); the `cage`, laid out as the target,
     /// which gives each triangle its cage corners; and the `parts`' target,
     /// one per target face, which gives each its part. A cancelled build
-    /// stops claiming rows, and leaves the charts incomplete.
+    /// begins no more triangles, and leaves the charts incomplete.
     package static fn build(_ target: EditMesh, _ settings: BakeSettings, cancel: CancellationToken = .never) -> BakeCharts {
         let resolution = settings.resolution
         let rows = settings.rows
@@ -165,25 +163,11 @@ package final class BakeCharts: Sendable {
         let averaged = averaged(target, shading)
         let triangles = chartTriangles(target, resolution, rows, maps, cage, parts, shading, averaged)
         precondition(triangles.count < Int(I32.max), "\(triangles.count) triangles are too many for a 32-bit claim")
-        let claims = raster(triangles, resolution, rows, degree, cancel)
-
-        // A row has content when a texel in it is claimed: what Vixen's
-        // rasteriser flagged as it went, read off the owners after.
-        var flags = Bool[>..](repeating: false, count: rows)
-        for row in 0..<rows {
-            var at = row * resolution
-            let end = at + resolution
-            while at < end {
-                if claims[at].owner != I32.max {
-                    flags[row] = true
-                    break
-                }
-
-                at += 1
-            }
-        }
-
-        return BakeCharts(resolution: resolution, rows: rows, triangles: triangles, claims: claims, rowHasContent: flags)
+        let owners = AtomicArray<I32>(count: resolution * rows, repeating: I32.max)
+        let others = AtomicArray<I32>(count: resolution * rows, repeating: -1)
+        let flags = AtomicArray<Bool>(count: rows, repeating: false)
+        raster(triangles, resolution, rows, degree, cancel, owners, others, flags)
+        return BakeCharts(resolution: resolution, rows: rows, triangles: triangles, owners: owners, others: others, rowHasContent: flags.toArray())
     }
 
     /// One normal per corner for a target that has none: its face's flat
@@ -379,96 +363,49 @@ package final class BakeCharts: Sendable {
         return made
     }
 
-    // Claims every texel each triangle touches: owner the lowest, other the
-    // highest. WORKAROUND (#10): Vixen ran over triangles in parallel with
-    // atomic minimum and maximum per texel; with no atomics on array
-    // elements in Sable, the triangles are bucketed by row and the rows run
-    // in parallel, each row's texels one thread's. To undo: run over
-    // triangles with 'AtomicArray<I32>.min'/'max' and drop the buckets.
-    private static fn raster(_ triangles: ChartTriangle[:], _ resolution: Int, _ rows: Int, _ degree: Int, _ cancel: CancellationToken) -> TexelClaim[>..] {
-        var claims = TexelClaim[>..](repeating: TexelClaim(owner: I32.max, other: -1), count: resolution * rows)
-        if claims.isEmpty || triangles.isEmpty {
-            return claims
-        }
-
-        // The atlas corners, three a triangle, and the rows each triangle's
-        // box touches, as runs of one array: 'starts[row]' up to
-        // 'starts[row + 1]' in 'members', each run in triangle order.
-        var corners = Vector2[>..](repeating: Vector2.zero, count: triangles.count * 3)
-        var starts = I32[>..](repeating: 0, count: rows + 1)
-        for triangle in 0..<triangles.count {
-            let scaled = triangles[triangle].scaled
-            corners[triangle * 3] = scaled[0]
-            corners[triangle * 3 + 1] = scaled[1]
-            corners[triangle * 3 + 2] = scaled[2]
-            if let box = texelBox(scaled[0], scaled[1], scaled[2], resolution, rows) {
-                for row in box.y0...box.y1 {
-                    starts[row + 1] += 1
-                }
-            }
-        }
-
-        var total = 0
-        for row in 0..<rows {
-            total += Int(starts[row + 1])
-            precondition(total < Int(I32.max), "the triangles' boxes cover \(total) rows, too many to bucket")
-            starts[row + 1] = I32(total)
-        }
-
-        var members = I32[>..](repeating: 0, count: total)
-        var cursor = starts.map { Int($0) }
-        for triangle in 0..<triangles.count {
-            let scaled = triangles[triangle].scaled
-            if let box = texelBox(scaled[0], scaled[1], scaled[2], resolution, rows) {
-                for row in box.y0...box.y1 {
-                    members[cursor[row]] = I32(triangle)
-                    cursor[row] += 1
-                }
-            }
+    // Claims every texel each triangle touches, the triangles in parallel:
+    // owner the lowest, other the highest, and the texel's row flagged
+    // (BakeCharts.cs:127-199). A cancelled build begins no more triangles.
+    private static fn raster(_ triangles: ChartTriangle[>..], _ resolution: Int, _ rows: Int, _ degree: Int, _ cancel: CancellationToken, _ owners: AtomicArray<I32>, _ others: AtomicArray<I32>, _ flags: AtomicArray<Bool>) {
+        if owners.count == 0 || triangles.isEmpty {
+            return
         }
 
         let width = resolution
         let height = rows
-        let runs = starts
-        let bucketed = members
-        let atlas = corners
-        claims.parallelModifyChunks(of: width, degree: degree) { (chunk: ArrayChunk<TexelClaim>) -> Void in
+        let chart = triangles
+        parallelFor(0..<chart.count, degree: degree) { (triangle: Int) -> Void in
             if cancel.isCancellationRequested {
                 return
             }
 
-            let y = chunk.startIndex / width
-            let low = F32(y)
-            let high = F32(y + 1)
-            var at = Int(runs[y])
-            let end = Int(runs[y + 1])
-            while at < end {
-                let triangle = bucketed[at]
-                let index = Int(triangle) * 3
-                let a = atlas[index]
-                let b = atlas[index + 1]
-                let c = atlas[index + 2]
-                let box = texelBox(a, b, c, width, height)!
+            let scaled = chart[triangle].scaled
+            let a = scaled[0]
+            let b = scaled[1]
+            let c = scaled[2]
+            guard let box = texelBox(a, b, c, width, height) else {
+                return
+            }
+
+            let claim = I32(triangle)
+            for y in box.y0...box.y1 {
+                let low = F32(y)
+                let high = F32(y + 1)
+                var touched = false
                 for x in box.x0...box.x1 {
                     if AtlasRaster.overlaps(a, b, c, Vector2(F32(x), low), Vector2(F32(x + 1), high)) {
-                        var claim = chunk[x]
-                        if triangle < claim.owner {
-                            claim.owner = triangle
-                        }
-
-                        if triangle > claim.other {
-                            claim.other = triangle
-                        }
-
-                        chunk[x] = claim
+                        let index = y * width + x
+                        _ = owners.min(claim, at: index, ordering: .Relaxed)
+                        _ = others.max(claim, at: index, ordering: .Relaxed)
+                        touched = true
                     }
                 }
 
-                at += 1
+                if touched {
+                    flags.store(true, at: y, ordering: .Relaxed)
+                }
             }
         }
-
-        return claims
     }
 
     // The texels a triangle could touch, or none where it lies off the atlas
@@ -499,13 +436,6 @@ package final class BakeCharts: Sendable {
         let y1 = (Int(maximum.y.minimum(tall).ceiling()) + 1).clamped(to: 0...(height - 1))
         return (x0: x0, y0: y0, x1: x1, y1: y1)
     }
-}
-
-// A texel's owner and other, side by side so that one row of the atlas is
-// one run of one array, which a thread changes where it is.
-private struct TexelClaim: Sendable {
-    var owner: I32
-    var other: I32
 }
 
 // A point as .NET's dictionary keyed it: its coordinates' bits, with −0 as
