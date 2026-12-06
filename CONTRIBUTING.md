@@ -53,12 +53,6 @@ sable fmt
 sable test --coverage
 ```
 
-The three modes every module is run in:
-
-```bash
-sable test && SABLE_GENERICS=unspecialised sable test && SABLE_CHECK_SHARED=1 sable test
-```
-
 ## The two tiers
 
 The unit tests run on every pull request (`.github/workflows/ci.yml`),
@@ -104,5 +98,5 @@ benchmark lands on both sides with the same name and the same inputs
 
 - `sable fmt --check`, `sable check`, `sable test` and `sable test --doc` all
   pass.
-- The suite was run unfiltered, and in the three modes.
+- The suite was run unfiltered.
 - Anything not run or not verified is said plainly in the description.

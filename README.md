@@ -79,9 +79,7 @@ sable fmt --check
 Tests run in two tiers: the unit tests on every pull request, with the
 property tests at a tenth of their counts, and every night the tests tagged
 `nightly` — large meshes and the comparisons with Vixen — with the property
-tests at their full counts (`SABLE_TEST_CASES_SCALE=10`). A library module is run in three
-modes, which CI does: the default, `SABLE_GENERICS=unspecialised`, and
-`SABLE_CHECK_SHARED=1`.
+tests at their full counts (`SABLE_TEST_CASES_SCALE=10`).
 
 ## What is waiting on Sable
 

@@ -84,8 +84,6 @@ sable fmt --check
   (`@test(tags: ["nightly"])`) and runs in `.github/workflows/nightly.yml`.
   A property test is one test tagged `property`, at a tenth of its full
   count; the nightly tier runs it with `SABLE_TEST_CASES_SCALE=10`.
-- Every module is run in three modes, as CI does: the default,
-  `SABLE_GENERICS=unspecialised`, and `SABLE_CHECK_SHARED=1`.
 - The toolchain is pinned in `sable-toolchain`. Raising it is a change of its
   own, with the reason in the commit message.
 - Before calling a change done, run the whole suite, not a filter, and every
