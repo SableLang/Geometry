@@ -1,0 +1,401 @@
+module PatchExtractorTests
+
+// PatchExtractor (#41): Vixen's RemesherTests.A_shared_side_is_one_set_of_vertices
+// (three fixtures), run over RemesherFixtures, Sable's own stages end to
+// end; then the extractor's own cases on hand-built layouts — a flat
+// square, a fan, a collapsed arc, every skip reason, broken input — and the
+// comparison with what Vixen extracted from its own layouts and counts
+// (tests/data/extract, tools/oracle/Extractions.cs).
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+// --- RemesherTests ---
+
+@test(arguments: ["sphere", "box", "union"])
+fn aSharedSideIsOneSetOfVertices(_ name: String) {
+    let (layout, mesh, features) = RemesherFixtures.layout(name)
+    let quantization = Quantizer.solve(layout)
+    let projector = SurfaceProjector.build(positions: mesh.positions, triangles: mesh.triangles)
+    let extraction = PatchExtractor.extract(mesh, features, layout, quantization, projector)
+    var uses = (patch: Int, reversed: Bool)[>..][>..](repeating: [], count: layout.arcs.count)
+    for patch in 0..<layout.patches.count {
+        for side in layout.patches[patch].sides {
+            for use in side {
+                uses[use.arc].append((patch: patch, reversed: use.reversed))
+            }
+        }
+    }
+
+    var shared = 0
+    for arc in 0..<uses.count {
+        let list = uses[arc]
+        if list.count != 2 || list[0].patch == list[1].patch {
+            continue
+        }
+
+        shared += 1
+
+        // One array, read forwards by one patch and backwards by the other.
+        expect(list[0].reversed != list[1].reversed, "\(name): arc \(arc) is walked the same way by both its patches")
+        expect(quantization.counts[arc] + 1 == extraction.samples[arc].count, "\(name): arc \(arc) has \(extraction.samples[arc].count) samples for a count of \(quantization.counts[arc])")
+        for position in extraction.samples[arc] {
+            expect(position >= 0 && position < extraction.mesh.positionCount, "\(name): arc \(arc) samples position \(position)")
+        }
+    }
+
+    expect(shared > 0, "\(name): no arc is shared between two patches, so nothing was tested.")
+}
+
+// --- Against Vixen ---
+
+// Where a record is: committed under tests/data, or in the sweep.
+fn recordPath(_ folder: String, _ name: String) -> String {
+    let committed = "tests/data/\(folder)/\(name).txt"
+    return File.exists(committed) ? committed : "tools/oracle/data/\(folder)/\(name).txt"
+}
+
+// Given Vixen's conditioned mesh, graph, layout and counts, the extraction
+// is Vixen's: topology, groups, bookkeeping, samples, grids and warnings
+// exactly, every position within 1e-4 of the conditioned mesh's diagonal.
+fn expectSameExtraction(_ name: String) throws {
+    let oracle = try OracleExtraction.read(recordPath("extract", name))
+    let layout = try OracleLayout.read(recordPath("layout", name))
+    let quantize = try OracleQuantization.read(recordPath("quantize", name))
+    let input = try OracleFeatures.read(recordPath("features", layout.input))
+    let view = input.view()
+    let counts = quantize.solves[0].quantization
+    require(quantize.solves[0].mode == QuantizeMode.Exact && quantize.solves[0].scale == 1, "\(name): the first solve is not the exact one at scale 1")
+    let projector = SurfaceProjector.build(positions: view.positions, triangles: view.triangles)
+    let extraction = PatchExtractor.extract(view, input.graph(), layout.arcs, layout.patches, counts, projector)
+    let mesh = extraction.mesh
+    expect(extraction.warnings == oracle.warnings, "\(name): warned \(extraction.warnings) where Vixen warned \(oracle.warnings)")
+    expect(mesh.groupSource == oracle.groupSource, "\(name): group source \(mesh.groupSource)")
+    expect(mesh.faceCount == oracle.faces.count, "\(name): \(mesh.faceCount) faces where Vixen has \(oracle.faces.count)")
+    for face in 0..<mesh.faceCount.min(oracle.faces.count) {
+        if mesh.corners(of: face).toArray() != oracle.faces[face].corners || mesh.faces[face].group != oracle.faces[face].group {
+            expect(false, "\(name): face \(face) is \(mesh.corners(of: face).toArray()) in group \(mesh.faces[face].group) where Vixen's is \(oracle.faces[face].corners) in \(oracle.faces[face].group)")
+            break
+        }
+    }
+
+    expect(extraction.arcOf == oracle.arcOf, "\(name): arcOf differs")
+    expect(extraction.sourceOf == oracle.sourceOf, "\(name): sourceOf differs")
+    expect(extraction.pinned == oracle.pinned, "\(name): pinned differs")
+    expect(extraction.samples == oracle.samples, "\(name): samples differ")
+    expect(extraction.grids.count == oracle.grids.count, "\(name): \(extraction.grids.count) grids where Vixen has \(oracle.grids.count)")
+    for at in 0..<extraction.grids.count.min(oracle.grids.count) {
+        let (mine, theirs) = (extraction.grids[at], oracle.grids[at])
+        var cells: Int[>..] = []
+        for column in mine.vertices {
+            cells.append(contentsOf: column)
+        }
+
+        let same = mine.patch == theirs.patch && mine.wide == theirs.wide && mine.tall == theirs.tall && mine.firstFace == theirs.firstFace && mine.isFeature == theirs.isFeature && cells == theirs.cells && mine.blended == theirs.blended
+        if !same {
+            expect(false, "\(name): grid \(at) is patch \(mine.patch) \(mine.wide)×\(mine.tall) from face \(mine.firstFace), \(mine.isFeature), blended \(mine.blended) where Vixen's is patch \(theirs.patch) \(theirs.wide)×\(theirs.tall) from \(theirs.firstFace), \(theirs.isFeature), blended \(theirs.blended)")
+            break
+        }
+    }
+
+    expect(mesh.positionCount == oracle.positions.count, "\(name): \(mesh.positionCount) positions where Vixen has \(oracle.positions.count)")
+    let allowed = 1e-4 * view.diagonal
+    var worst: F32 = 0
+    var worstAt = -1
+    var exact = 0
+    for at in 0..<mesh.positionCount.min(oracle.positions.count) {
+        let off = mesh.positions[at].distance(to: oracle.positions[at])
+        if mesh.positions[at] == oracle.positions[at] {
+            exact += 1
+        }
+
+        if !(off <= worst) {
+            worst = off
+            worstAt = at
+        }
+    }
+
+    expect(worst <= allowed, "\(name): position \(worstAt) is \(worst) from Vixen's, over \(allowed) (\(exact) of \(mesh.positionCount) exact)")
+}
+
+let oracleNames: String[>..] = ["remesher-box", "remesher-cylinder", "remesher-difference", "remesher-plate", "remesher-sphere", "remesher-stairs", "remesher-union"]
+
+@test(arguments: oracleNames)
+fn extractsAsVixenDidOnItsLayout(_ name: String) throws {
+    try expectSameExtraction(name)
+}
+
+// Every other conditioned mesh of the features records, from the sweep.
+let sweepNames: String[>..] = ["box-angle-180", "box-no-groups", "box-nothing", "box", "broken-disconnected-pile", "broken-duplicate-faces", "broken-inconsistent-winding", "broken-mobius", "broken-non-manifold-edge", "broken-open-surface", "broken-self-intersecting", "broken-single-triangle", "broken-specks", "broken-staircase-sphere", "broken-two-components-40-percent", "broken-two-components-hundredth-of-a-percent", "broken-unwelded", "broken-zero-length-edge", "crease-seam", "cylinder", "faceted", "halved-assigned", "halved-coplanarity", "plane-crease", "plane-guide", "plane-rim", "sphere-crease", "sphere-guides", "sphere", "staircase-bare", "staircase", "stairs", "two-boxes"]
+
+@test(tags: ["nightly"], arguments: sweepNames)
+fn extractsAsVixenDidOnTheSweep(_ name: String) throws {
+    let path = "tools/oracle/data/extract/\(name).txt"
+    try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
+    try expectSameExtraction(name)
+}
+
+// --- Hand-built layouts ---
+
+// A flat n × n square of unit cells, (n + 1)² vertices row by row, each
+// cell cut along its (a + 1, a + n + 1) diagonal.
+fn flat(_ n: Int) -> ManifoldMesh {
+    var points: Vector3[>..] = []
+    for y in 0...n {
+        for x in 0...n {
+            points.append(Vector3(F32(x), F32(y), 0))
+        }
+    }
+
+    var indices: Int[>..] = []
+    for y in 0..<n {
+        for x in 0..<n {
+            let a = y * (n + 1) + x
+            indices.append(contentsOf: [a, a + 1, a + n + 1, a + 1, a + n + 2, a + n + 1])
+        }
+    }
+
+    return ManifoldMesh.build(points: points, indices: indices)
+}
+
+// An arc over a chain.
+fn arc(_ chain: Int[:], feature: Bool = false) -> LayoutArc => LayoutArc(vertices: chain, isFeature: feature, length: 1, target: 1)
+
+// The uses of arcs, each forwards, or backwards for -(arc + 1).
+fn uses(_ arcs: Int...) -> ArcUse[>..] {
+    var walked: ArcUse[>..] = []
+    for arc in arcs {
+        walked.append(arc < 0 ? ArcUse(arc: -arc - 1, reversed: true) : ArcUse(arc: arc, reversed: false))
+    }
+
+    return walked
+}
+
+// Every triangle of a mesh, in order.
+fn everyTriangle(_ mesh: ManifoldMesh) -> Int[>..] {
+    var all: Int[>..] = []
+    for triangle in 0..<mesh.triangleCount {
+        all.append(triangle)
+    }
+
+    return all
+}
+
+// The extraction of hand-built arcs and patches over a mesh, with these
+// counts and fan spokes.
+fn run(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ patches: LayoutPatch[:], _ counts: Int[:], spokes: (a: Int, b: Int, c: Int)[>..] = []) -> Extraction {
+    var all = spokes
+    while all.count < patches.count {
+        all.append((a: 0, b: 0, c: 0))
+    }
+
+    let quantization = Quantization(counts: counts, spokes: all, deviation: 0, isFeasible: true, warnings: [])
+    let features = FeatureDetector.detect(mesh, RemeshSettings())
+    let projector = SurfaceProjector.build(positions: mesh.positions, triangles: mesh.triangles)
+    return PatchExtractor.extract(mesh, features, arcs, patches, quantization, projector)
+}
+
+// The 3 × 3 square's four sides: bottom, right, top, left.
+let squareArcs: LayoutArc[>..] = [arc([0, 1, 2, 3]), arc([3, 7, 11, 15]), arc([12, 13, 14, 15]), arc([0, 4, 8, 12])]
+
+// The 3 × 3 square as one patch.
+fn squarePatch(_ mesh: ManifoldMesh) -> LayoutPatch => LayoutPatch(triangles: everyTriangle(mesh), sides: [uses(0), uses(1), uses(-3), uses(-4)])
+
+@test
+fn aFlatSquareIsAGridOfUnfoldedQuads() {
+    let mesh = flat(3)
+    let extraction = run(mesh, squareArcs, [squarePatch(mesh)], [3, 3, 3, 3])
+    expect(extraction.warnings.isEmpty, "\(extraction.warnings)")
+    expect(extraction.mesh.faceCount == 9 && extraction.mesh.positionCount == 16)
+    expect(extraction.pinned[0..<4].toArray() == [true, true, true, true] && !extraction.pinned[4] && extraction.sourceOf[0..<4].toArray() == [0, 3, 12, 15])
+    let grid = extraction.grids[0]
+    expect(grid.wide == 3 && grid.tall == 3 && grid.firstFace == 0 && grid.blended == none && grid.isFeature == [false, false, false, false])
+    expect(grid.sides[0] == extraction.samples[0] && grid.faces == 0..<9)
+    // Unfolded, though not square: with no feature on the rim, its corners
+    // and samples are smoothed along the surface like any other position.
+    expect(RemeshMetrics.scaledJacobian(extraction.mesh) > 0, "\(RemeshMetrics.scaledJacobian(extraction.mesh))")
+    for vertex in 0..<extraction.mesh.positionCount {
+        expect(extraction.mesh.positions[vertex].z == 0)
+    }
+
+    // The same input, the same bits.
+    let again = run(mesh, squareArcs, [squarePatch(mesh)], [3, 3, 3, 3])
+    expect(again.mesh.positions.toArray() == extraction.mesh.positions.toArray() && again.mesh.corners.toArray() == extraction.mesh.corners.toArray())
+}
+
+// A feature side: its samples slide along the arc, its ends are held, and
+// the grid says the side is a crease.
+@test
+fn aFeatureSideSlidesAlongItsArc() {
+    let mesh = flat(3)
+    var arcs = squareArcs
+    arcs[0] = arc([0, 1, 2, 3], feature: true)
+    let extraction = run(mesh, arcs, [squarePatch(mesh)], [2, 2, 2, 2])
+    expect(extraction.grids[0].isFeature == [true, false, false, false])
+    for sample in extraction.samples[0] {
+        expect(extraction.mesh.positions[sample].y == 0, "a feature sample left its arc: \(extraction.mesh.positions[sample])")
+    }
+
+    expect(extraction.mesh.positions[extraction.samples[0][0]] == Vector3(0, 0, 0) && extraction.mesh.positions[extraction.samples[0][2]] == Vector3(3, 0, 0))
+}
+
+// An arc that quantized to zero is one position: its two ends merge, onto
+// the lower, or onto the end of a feature arc where only one is.
+@test(arguments: [false, true])
+fn aCollapsedArcMergesItsEnds(_ creased: Bool) {
+    let mesh = flat(3)
+    let arcs = [arc([0, 1]), arc([1, 2, 3], feature: creased), arc([3, 7, 11, 15]), arc([12, 13, 14, 15]), arc([0, 4, 8, 12])]
+    let patch = LayoutPatch(triangles: everyTriangle(mesh), sides: [uses(0, 1), uses(2), uses(-4), uses(-5)])
+    let extraction = run(mesh, arcs, [patch], [0, 2, 2, 2, 2])
+    expect(extraction.warnings.isEmpty, "\(extraction.warnings)")
+    expect(extraction.samples[0].count == 1 && extraction.samples[1][0] == extraction.samples[0][0])
+    expect(extraction.sourceOf[extraction.samples[0][0]] == (creased ? 1 : 0))
+    expect(extraction.mesh.faceCount == 4 && extraction.pinned.filter({ $0 }).count == 4)
+}
+
+// Each reason a four-sided patch is skipped, in Vixen's words.
+@test
+fn aPatchThatMakesNoGridIsSkippedAndSaysWhy() {
+    let mesh = flat(3)
+    let all = everyTriangle(mesh)
+    let square = squarePatch(mesh)
+    expect(run(mesh, squareArcs, [square], [0, 3, 0, 3]).warnings == ["1 patches were skipped: a side quantized away entirely."])
+    expect(run(mesh, squareArcs, [square], [3, 3, 2, 3]).warnings == ["1 patches were skipped: two opposite sides disagreed on their length."])
+    let twice = LayoutPatch(triangles: all, sides: [uses(0, -1), uses(1), uses(-3), uses(-4)])
+    expect(run(mesh, squareArcs, [twice], [2, 2, 2, 2]).warnings == ["1 patches were skipped: a side walked the same vertex twice."])
+    let apart = LayoutPatch(triangles: all, sides: [uses(0), uses(1), uses(-3), uses(3)])
+    expect(run(mesh, squareArcs, [apart], [3, 3, 3, 3]).warnings == ["1 patches were skipped: the four sides did not join up at a corner."])
+
+    // Sides 0 and 2 both pass through vertex 5, so the middle of the grid's
+    // bottom row is the middle of its top row.
+    let folded = [arc([0, 5]), arc([5, 10]), arc([10, 15]), arc([15, 5]), arc([5, 12]), arc([12, 0])]
+    let bowTie = LayoutPatch(triangles: all, sides: [uses(0, 1), uses(2), uses(3, 4), uses(5)])
+    expect(run(mesh, folded, [bowTie], [1, 1, 2, 1, 1, 2]).warnings == ["1 patches were skipped: the grid folded onto itself at its boundary."])
+
+    // Two skips of two reasons: a warning each, in ordinal order.
+    let skipped = run(mesh, squareArcs, [square, twice, square], [3, 3, 2, 3]).warnings
+    expect(skipped == ["1 patches were skipped: a side walked the same vertex twice.", "2 patches were skipped: two opposite sides disagreed on their length."], "\(skipped)")
+}
+
+// A flat 3 × 3 square cut along its anti-diagonals, and the fan of its
+// lower-left half: the bottom, the anti-diagonal, the left side down.
+fn fanMesh() -> (mesh: ManifoldMesh, arcs: LayoutArc[>..], patch: LayoutPatch) {
+    var points: Vector3[>..] = []
+    for y in 0...3 {
+        for x in 0...3 {
+            points.append(Vector3(F32(x), F32(y), 0))
+        }
+    }
+
+    var indices: Int[>..] = []
+    for y in 0..<3 {
+        for x in 0..<3 {
+            let a = y * 4 + x
+            if x + y <= 2 {
+                indices.append(contentsOf: [a, a + 1, a + 4])
+            }
+
+            if x + y < 2 {
+                indices.append(contentsOf: [a + 1, a + 5, a + 4])
+            }
+        }
+    }
+
+    let mesh = ManifoldMesh.build(points: points, indices: indices)
+    let arcs: LayoutArc[>..] = [arc([0, 1, 2, 3]), arc([3, 6, 9, 12]), arc([12, 8, 4, 0])]
+    return (mesh: mesh, arcs: arcs, patch: LayoutPatch(triangles: everyTriangle(mesh), sides: [uses(0), uses(1), uses(2)]))
+}
+
+@test
+fn aFanIsThreeBlocksRoundACentre() {
+    let (mesh, arcs, patch) = fanMesh()
+
+    // a = 2, b = 1, c = 2: sides of 4, 3 and 3; blocks 2 × 1, 1 × 2 and 2 × 2.
+    let extraction = run(mesh, arcs, [patch], [4, 3, 3], spokes: [(a: 2, b: 1, c: 2)])
+    expect(extraction.warnings.isEmpty, "\(extraction.warnings)")
+    expect(extraction.grids.count == 3 && extraction.mesh.faceCount == 8)
+    expect(extraction.grids[0].wide == 2 && extraction.grids[0].tall == 1 && extraction.grids[2].wide == 2 && extraction.grids[2].tall == 2)
+    expect(extraction.grids[0].firstFace == 0 && extraction.grids[1].firstFace == 2 && extraction.grids[2].firstFace == 4)
+    expect(extraction.grids.allSatisfy { $0.blended == none && $0.patch == 0 })
+    let hub = extraction.grids[0].vertices[2][1]
+    expect(hub == extraction.grids[1].vertices[1][2] && hub == extraction.grids[2].vertices[2][2], "the three blocks do not meet at one centre")
+    expect(RemeshMetrics.scaledJacobian(extraction.mesh) > 0, "\(RemeshMetrics.scaledJacobian(extraction.mesh))")
+}
+
+// A fan whose triangles do not hold its rim cannot be embedded: it is
+// blended round the rim's mean, and its grids say so.
+@test
+fn aFanThatCannotBeEmbeddedIsBlended() {
+    let (mesh, arcs, _) = fanMesh()
+    let patch = LayoutPatch(triangles: [0], sides: [uses(0), uses(1), uses(2)])
+    let extraction = run(mesh, arcs, [patch], [4, 3, 3], spokes: [(a: 2, b: 1, c: 2)])
+    expect(extraction.warnings.isEmpty && extraction.mesh.faceCount == 8)
+    expect(extraction.grids.allSatisfy { $0.blended == "the fan could not be embedded on a triangle" })
+}
+
+// Each reason a fan is skipped.
+@test
+fn aFanThatMakesNoBlocksIsSkippedAndSaysWhy() {
+    let (mesh, arcs, patch) = fanMesh()
+    expect(run(mesh, arcs, [patch], [2, 2, 2], spokes: [(a: 0, b: 1, c: 1)]).warnings == ["1 patches were skipped: a three-sided patch had no centre to fan round."])
+    expect(run(mesh, arcs, [patch], [2, 2, 3], spokes: [(a: 1, b: 1, c: 1)]).warnings == ["1 patches were skipped: a three-sided patch's sides disagreed with its centre."])
+    let apart = LayoutPatch(triangles: patch.triangles, sides: [uses(0), uses(1), uses(-3)])
+    expect(run(mesh, arcs, [apart], [2, 2, 2], spokes: [(a: 1, b: 1, c: 1)]).warnings == ["1 patches were skipped: the three sides did not join up at a corner."])
+
+    // Side 1 passes through vertex 0, where side 0 starts.
+    let through: LayoutArc[>..] = [arc([0, 1, 2, 3]), arc([3, 0]), arc([0, 4, 8, 12]), arc([12, 0])]
+    let loop = LayoutPatch(triangles: patch.triangles, sides: [uses(0), uses(1, 2), uses(3)])
+    expect(run(mesh, through, [loop], [2, 1, 1, 2], spokes: [(a: 1, b: 1, c: 1)]).warnings == ["1 patches were skipped: a side walked the same vertex twice."])
+}
+
+// Input that names what does not exist is refused whole, with a warning.
+@test
+fn aLayoutThatCannotBeReadIsRefused() {
+    let mesh = flat(3)
+    let square = squarePatch(mesh)
+    let cases: (arcs: LayoutArc[>..], patch: LayoutPatch, counts: Int[>..], problem: String)[>..] = [
+        (arcs: squareArcs, patch: square, counts: [3, 3, 3], problem: "the quantization has 3 counts for 4 arcs"),
+        (arcs: [arc([0, 1, 2, 3]), arc([3, 7, 11, 99]), arc([12, 13, 14, 15]), arc([0, 4, 8, 12])], patch: square, counts: [3, 3, 3, 3], problem: "arc 1 names vertex 99 of 16"),
+        (arcs: [arc([0, 1, 2, 3]), arc([]), arc([12, 13, 14, 15]), arc([0, 4, 8, 12])], patch: square, counts: [3, 3, 3, 3], problem: "arc 1 has no vertices"),
+        (arcs: squareArcs, patch: LayoutPatch(triangles: [0], sides: [uses(0), uses(1), uses(-3), uses(-5)]), counts: [3, 3, 3, 3], problem: "patch 0 uses arc 4 of 4"),
+        (arcs: squareArcs, patch: LayoutPatch(triangles: [18], sides: square.sides), counts: [3, 3, 3, 3], problem: "patch 0 names triangle 18 of 18"),
+        (arcs: squareArcs, patch: LayoutPatch(triangles: [0], sides: [uses(0), uses(1)]), counts: [3, 3, 3, 3], problem: "patch 0 has 2 sides"),
+    ]
+    for each in cases {
+        let extraction = run(mesh, each.arcs, [each.patch], each.counts)
+        expect(extraction.mesh.positionCount == 0 && extraction.mesh.faceCount == 0 && extraction.samples.isEmpty)
+        expect(extraction.warnings == ["The layout could not be extracted: \(each.problem)."], "\(extraction.warnings)")
+    }
+
+    let spokeless = Quantization(counts: [3, 3, 3, 3], spokes: [], deviation: 0, isFeasible: true, warnings: [])
+    let projector = SurfaceProjector.build(positions: mesh.positions, triangles: mesh.triangles)
+    let refused = PatchExtractor.extract(mesh, FeatureDetector.detect(mesh, RemeshSettings()), squareArcs, [square], spokeless, projector)
+    expect(refused.warnings == ["The layout could not be extracted: the quantization has 0 spokes for 1 patches."], "\(refused.warnings)")
+}
+
+// A NaN vertex spoils the positions round it and stops nothing; an empty
+// layout extracts to nothing.
+@test
+fn aNaNVertexAndAnEmptyLayoutStillReturn() {
+    let clean = flat(3)
+    var points = clean.positions.toArray()
+    points[5] = Vector3(F32.nan, 0, 0)
+    let mesh = ManifoldMesh.build(points: points, indices: clean.triangles)
+    let extraction = run(mesh, squareArcs, [squarePatch(mesh)], [3, 3, 3, 3])
+    expect(extraction.mesh.faceCount == 9 && extraction.warnings.isEmpty)
+    let empty = run(mesh, [], [], [])
+    expect(empty.mesh.positionCount == 0 && empty.grids.isEmpty && empty.warnings.isEmpty)
+}
+
+// A patch with no triangles still fills, by the blend, in group 0.
+@test
+fn aPatchWithNoTrianglesIsBlendedInGroupZero() {
+    let mesh = flat(3)
+    let patch = LayoutPatch(triangles: [], sides: squarePatch(mesh).sides)
+    let extraction = run(mesh, squareArcs, [patch], [3, 3, 3, 3])
+    expect(extraction.mesh.faceCount == 9 && extraction.grids[0].blended == "the patch has no triangles" && extraction.mesh.faces[0].group == 0)
+}

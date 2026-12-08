@@ -1,0 +1,144 @@
+module QuadQualityTests
+
+// The characterisation of extraction's known defect (#41): Vixen's
+// QuadQualityTests — the worst quad of every fixture recorded even where it
+// is degenerate (seven fixtures), the inverted quads clustering on the
+// creases (six) and the guard that some fixture is still degenerate — each
+// named after its C# original. ADegenerateFaceDoesNotHideAWorseOneBehindIt
+// is RemeshMetricsTests'.
+//
+// These numbers are a defect, not a target: a negative scaled Jacobian is a
+// quad folded over itself, and every hard-surface fixture still has them,
+// on its creases. Vixen measured them through Remesher.Remesh (#42) at a
+// 400-quad budget; here the stages run directly — RemesherFixtures.layout,
+// the exact quantization, the extraction — which is what Remesh does at
+// that budget (its brake is far off, and the transfer moves no position).
+// Positions are not bit-identical to Vixen's through the earlier stages, so
+// each bound is Vixen's less 0.05.
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Testing
+
+// A fixture's quads, through the stages at the 400-quad budget.
+fn quads(_ name: String) -> EditMesh {
+    let (layout, mesh, features) = RemesherFixtures.layout(name)
+    let quantization = Quantizer.solve(layout)
+    let projector = SurfaceProjector.build(positions: mesh.positions, triangles: mesh.triangles)
+    return PatchExtractor.extract(mesh, features, layout, quantization, projector).mesh
+}
+
+// The worst quad, with Vixen's bound less 0.05.
+@test(arguments: [("box", F32(-0.89)), ("cylinder", F32(-0.99)), ("stairs", F32(-0.92)), ("plate", F32(-0.45)), ("union", F32(-0.82)), ("difference", F32(-0.99)), ("sphere", F32(-0.06))])
+fn theWorstQuadIsRecordedEvenWhereItIsDegenerate(_ name: String, _ bound: F32) {
+    let output = quads(name)
+    require(output.faceCount > 0, "\(name): no quads")
+
+    // A cosine-like ratio cannot leave [-1, 1]; outside it is an arithmetic bug.
+    let worst = RemeshMetrics.scaledJacobian(output)
+    expect(worst >= -1 && worst <= 1, "\(name): scaled Jacobian \(worst)")
+    expect(worst >= bound - 0.05, "\(name): the worst quad's scaled Jacobian is \(worst) against a recorded \(bound) (less 0.05). Below -0.5 is a quad folded most of the way back on itself.")
+}
+
+// How sharp an output edge has to be to count as a crease, in degrees.
+let sharp: F32 = 40
+
+// An edge as one key, its positions ascending.
+fn edge(_ one: Int, _ two: Int) -> I64 => (I64(one.min(two)) << 32) | I64(one.max(two))
+
+// Every output edge whose two quads meet at 'sharp' or more, and every
+// open or non-manifold one.
+fn creases(_ mesh: EditMesh) -> Set<I64> {
+    var faces: [I64: Int[>..]] = [:]
+    for face in 0..<mesh.faceCount {
+        let loop = mesh.corners(of: face)
+        for at in 0..<loop.count {
+            let key = edge(loop[at], loop[(at + 1) % loop.count])
+            var found = faces[key] ?? []
+            found.append(face)
+            faces[key] = found
+        }
+    }
+
+    var creased = Set<I64>()
+    let limit = F32.cos(sharp * F32.pi / 180)
+    for (key, found) in faces {
+        if found.count != 2 {
+            creased.insert(key)
+            continue
+        }
+
+        let one = ScaleSafe.unit(mesh.normal(found[0]))
+        let two = ScaleSafe.unit(mesh.normal(found[1]))
+        if one.lengthSquared > 0 && two.lengthSquared > 0 && one.dot(two) < limit {
+            creased.insert(key)
+        }
+    }
+
+    return creased
+}
+
+// An inverted quad is more than twice as likely to touch a crease as not:
+// a crease is a patch boundary, and the boundary row, built against the
+// rim, is where the folds are. A ratio, not a count, so a moved patch
+// boundary does not break it.
+@test(arguments: ["box", "cylinder", "stairs", "plate", "union", "difference"])
+fn invertedQuadsClusterOnTheCreases(_ name: String) {
+    let output = quads(name)
+    require(output.faceCount > 0, "\(name): no quads")
+    let creased = creases(output)
+    var (onBad, onAll, offBad, offAll) = (0, 0, 0, 0)
+    for face in 0..<output.faceCount {
+        let loop = output.corners(of: face)
+        let normal = ScaleSafe.unit(output.normal(face))
+        if normal.lengthSquared <= 0 {
+            continue
+        }
+
+        var touches = false
+        var folded = false
+        for at in 0..<loop.count {
+            let here = output.positions[loop[at]]
+            let next = loop[(at + 1) % loop.count]
+            let previous = loop[(at + loop.count - 1) % loop.count]
+            touches = touches || creased.contains(edge(loop[at], next))
+            let ahead = ScaleSafe.unit(output.positions[next] - here)
+            let behind = ScaleSafe.unit(output.positions[previous] - here)
+            folded = folded || (ahead.lengthSquared > 0 && behind.lengthSquared > 0 && ahead.cross(behind).dot(normal) < 0)
+        }
+
+        if touches {
+            onBad += folded ? 1 : 0
+            onAll += 1
+        } else {
+            offBad += folded ? 1 : 0
+            offAll += 1
+        }
+    }
+
+    require(onAll > 0 && offAll > 0, "\(name): the fixture has no crease to compare against.")
+    let onCrease = F32(onBad) / F32(onAll)
+    let away = F32(offBad) / F32(offAll)
+    expect(onCrease > away * 2, "\(name): \(onCrease) of the quads on a crease are inverted against \(away) away from any: the inversions are no longer concentrated on the boundary row. Re-attribute before loosening this.")
+}
+
+// The guard that keeps the file honest: when every fixture's worst quad is
+// positive, the defect is fixed — tighten the bounds above and delete this.
+@test
+fn someFixtureStillHasADegenerateQuad() {
+    var worst: F32 = 1
+    var offender = ""
+    for name in RemesherFixtures.names {
+        let output = quads(name)
+        let score = RemeshMetrics.scaledJacobian(output)
+        if output.faceCount > 0 && score < worst {
+            worst = score
+            offender = name
+        }
+    }
+
+    expect(worst <= 0, "Every fixture now has a positive scaled Jacobian — the worst is \(offender) at \(worst). The defect this file characterises is fixed: tighten theWorstQuadIsRecordedEvenWhereItIsDegenerate's bounds and delete this test.")
+}

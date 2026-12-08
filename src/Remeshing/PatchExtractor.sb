@@ -1,0 +1,955 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Stage ⑥ of the remesher: the all-quad mesh, built off a `PatchLayout`
+/// and its `Quantization` — per-patch grids stitched by index, then
+/// relaxed.
+///
+/// **Corners.** One output position per arc end, at the end's conditioned
+/// position, `pinned`. An arc that quantized to zero has no length, so its
+/// two ends are one position: a union-find over the ends, transitive, the
+/// class placed on an end of a feature arc where exactly one of the two
+/// roots is one (else the lower index), so a collapse never moves a crease.
+///
+/// **Samples.** `count − 1` positions along each arc's chain — on the chain,
+/// not its chord — at equal steps of its length; with the two corners, the
+/// arc's `samples`, which every patch using the arc reads (a reversed use
+/// backwards). A shared side is one set of output positions, so the mesh is
+/// conforming by construction.
+///
+/// **Grids.** A four-sided patch whose sides walk `wide` and `tall` quads
+/// (opposite sides equal) is a `wide × tall` grid: its rim the sides'
+/// samples, its interior lifted through `PatchParameterization`'s
+/// embedding of the patch's triangles, or a Coons blend of the rim
+/// projected onto the surface, whichever folds less (the embedding takes
+/// every tie). A fan (three sides, spokes `a, b, c` from the quantization)
+/// is three blocks round a centre, `a × b`, `b × c` and `c × a`, lifted
+/// through the embedding onto an equilateral triangle, or blended round the
+/// rim's mean when that is refused. Quads take the group of the patch's
+/// first triangle (group 0 for a patch with none). A patch whose sides do
+/// not make a grid is skipped — a hole, which is honest, rather than a
+/// folded row — and the skips are counted, one warning per reason, sorted
+/// ordinally: `"{n} patches were skipped: {reason}."`.
+///
+/// **Relaxation.** `relaxIterations` Gauss–Seidel rounds, ascending, each
+/// position moved in place `relaxRate` of the way to its neighbours' mean:
+/// a sample of a feature arc slides along the arc's chain; anything else is
+/// projected onto the conditioned surface. The ends of every feature arc,
+/// and corners on a feature vertex, are held. A move that adds a folded
+/// face round the position, or keeps their number and deepens the worst
+/// corner of a neighbourhood that already folds, is refused.
+///
+/// **Known defect, reproduced.** On creases the result still holds
+/// inverted and zero-area quads — folds no single-position move can undo
+/// (`QuadQualityTests`). Fixing them is a later issue.
+///
+/// **Untrusted input**: a quantization whose counts do not match the arcs,
+/// whose spokes do not match the patches, or a layout naming a vertex,
+/// triangle or arc that does not exist, gives an empty extraction with one
+/// warning, `"The layout could not be extracted: {problem}."` (Vixen
+/// traps). A NaN position propagates into the positions round it and
+/// stops nothing; every loop is bounded by the layout's size.
+///
+/// Single-threaded; every loop ascending, every map's order sorted away or
+/// read only for membership, so the same input gives the same bits.
+///
+/// Ported from Vixen's `PatchExtractor` (`PatchExtractor.cs:141`). Its
+/// relaxation comment says a round is judged against the round's start;
+/// the code reads live positions, and this ports the code.
+///
+/// ```sable
+/// // A flat 3 × 3 square of eighteen triangles, one patch of four one-edge-per-step arcs, two quads a side.
+/// var points: Vector3[>..] = []
+/// for y in 0..<4 {
+///     for x in 0..<4 {
+///         points.append(Vector3(F32(x), F32(y), 0))
+///     }
+/// }
+///
+/// var indices: Int[>..] = []
+/// for y in 0..<3 {
+///     for x in 0..<3 {
+///         let a = y * 4 + x
+///         indices.append(contentsOf: [a, a + 1, a + 5, a, a + 5, a + 4])
+///     }
+/// }
+///
+/// let mesh = ManifoldMesh.build(points: points, indices: indices)
+/// let arcs = [
+///     LayoutArc(vertices: [0, 1, 2, 3], isFeature: false, length: 3, target: 2),
+///     LayoutArc(vertices: [3, 7, 11, 15], isFeature: false, length: 3, target: 2),
+///     LayoutArc(vertices: [12, 13, 14, 15], isFeature: false, length: 3, target: 2),
+///     LayoutArc(vertices: [0, 4, 8, 12], isFeature: false, length: 3, target: 2),
+/// ]
+/// var triangles: Int[>..] = []
+/// for triangle in 0..<18 {
+///     triangles.append(triangle)
+/// }
+///
+/// let patch = LayoutPatch(triangles: triangles, sides: [[ArcUse(arc: 0, reversed: false)], [ArcUse(arc: 1, reversed: false)], [ArcUse(arc: 2, reversed: true)], [ArcUse(arc: 3, reversed: true)]])
+/// let quantization = Quantization(counts: [2, 2, 2, 2], spokes: [(a: 0, b: 0, c: 0)], deviation: 0, isFeasible: true, warnings: [])
+/// let features = FeatureDetector.detect(mesh, RemeshSettings())
+/// let projector = SurfaceProjector.build(positions: mesh.positions, triangles: mesh.triangles)
+/// let extraction = PatchExtractor.extract(mesh, features, arcs, [patch], quantization, projector)
+/// assert(extraction.mesh.faceCount == 4 && extraction.mesh.positionCount == 9 && extraction.warnings.isEmpty)
+/// assert(extraction.grids.count == 1 && extraction.grids[0].wide == 2 && extraction.samples[0].count == 3)
+/// assert(extraction.mesh.positions[extraction.grids[0].vertices[1][1]].distance(to: Vector3(1.5, 1.5, 0)) < 1e-4)
+/// ```
+package enum PatchExtractor {
+    /// How many rounds of relaxation the result gets: a fixed count, not a
+    /// tolerance, and enough that the guarded sweep has stopped moving.
+    package static let relaxIterations: Int = 32
+
+    /// How far a position moves toward its neighbours' mean each round.
+    package static let relaxRate: F32 = 0.5
+
+    /// The quads of a layout: `mesh` the conditioned surface, `features`
+    /// its graph (what may slide and what is held), `quantization` each
+    /// arc's count, `projector` the surface the relaxation projects onto.
+    package static fn extract(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ layout: PatchLayout, _ quantization: Quantization, _ projector: SurfaceProjector) -> Extraction {
+        return PatchExtractor.extract(mesh, features, layout.arcs, layout.patches, quantization, projector)
+    }
+
+    /// `extract` over a layout's parts, so a test can hand it Vixen's
+    /// (`OracleLayout`) or build one.
+    package static fn extract(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ arcs: LayoutArc[:], _ patches: LayoutPatch[:], _ quantization: Quantization, _ projector: SurfaceProjector) -> Extraction {
+        let output = EditMesh()
+        output.groupSource = mesh.groupSource
+        if let problem = PatchExtractor.malformed(mesh, arcs, patches, quantization) {
+            return Extraction(mesh: output, arcOf: [], sourceOf: [], pinned: [], samples: [], grids: [], warnings: ["The layout could not be extracted: \(problem)."])
+        }
+
+        var build = ExtractionBuild(mesh: mesh, arcs: arcs, output: output, projector: projector)
+        let corners = build.corners(quantization)
+        var samples: Int[>..][>..] = []
+        samples.reserveCapacity(arcs.count)
+        for arc in 0..<arcs.count {
+            samples.append(build.sample(arc, quantization.counts[arc], corners))
+        }
+
+        var skipped: [String: Int] = [:]
+        var grids: PatchGrid[>..] = []
+        for index in 0..<patches.count {
+            let patch = patches[index]
+            let refused = patch.isFan ? build.fan(samples, quantization.spokes[index], patch, index, &grids) : build.fill(samples, patch, index, &grids)
+            if let reason = refused {
+                skipped[reason] = (skipped[reason] ?? 0) + 1
+            }
+        }
+
+        var reasons: String[>..] = []
+        for (reason, _) in skipped {
+            reasons.append(reason)
+        }
+
+        reasons.sort()
+        var warnings: String[>..] = []
+        for reason in reasons {
+            warnings.append("\(skipped[reason]!) patches were skipped: \(reason).")
+        }
+
+        let extraction = Extraction(mesh: output, arcOf: build.arcOf, sourceOf: build.sourceOf, pinned: build.pinned, samples: samples, grids: grids, warnings: warnings)
+        PatchExtractor.relax(mesh, features, arcs, extraction, projector)
+        return extraction
+    }
+
+    /// Every position's neighbours across the faces' edges, ascending.
+    ///
+    /// ```sable
+    /// let quad = EditMesh()
+    /// for _ in 0..<5 {
+    ///     _ = quad.addPosition(Vector3.zero)
+    /// }
+    ///
+    /// _ = try! quad.addFace([0, 1, 2, 3])
+    /// assert(PatchExtractor.adjacency(quad) == [[1, 3], [0, 2], [1, 3], [0, 2], []])
+    /// ```
+    package static fn adjacency(_ output: EditMesh) -> Int[>..][>..] {
+        var neighbours = Int[>..][>..](repeating: [], count: output.positionCount)
+        for face in 0..<output.faceCount {
+            let loop = output.corners(of: face)
+            for at in 0..<loop.count {
+                let a = loop[at]
+                let b = loop[(at + 1) % loop.count]
+                neighbours[a].append(b)
+                neighbours[b].append(a)
+            }
+        }
+
+        for vertex in 0..<neighbours.count {
+            neighbours[vertex].sort()
+            var kept = 0
+            for at in 0..<neighbours[vertex].count {
+                if kept == 0 || neighbours[vertex][kept - 1] != neighbours[vertex][at] {
+                    neighbours[vertex][kept] = neighbours[vertex][at]
+                    kept += 1
+                }
+            }
+
+            while neighbours[vertex].count > kept {
+                _ = neighbours[vertex].removeLast()
+            }
+        }
+
+        return neighbours
+    }
+
+    // What makes the input one this cannot extract, or none.
+    private static fn malformed(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ patches: LayoutPatch[:], _ quantization: Quantization) -> String? {
+        if quantization.counts.count != arcs.count {
+            return "the quantization has \(quantization.counts.count) counts for \(arcs.count) arcs"
+        }
+
+        if quantization.spokes.count != patches.count {
+            return "the quantization has \(quantization.spokes.count) spokes for \(patches.count) patches"
+        }
+
+        for arc in 0..<arcs.count {
+            if arcs[arc].vertices.isEmpty {
+                return "arc \(arc) has no vertices"
+            }
+
+            for vertex in arcs[arc].vertices {
+                if vertex < 0 || vertex >= mesh.vertexCount {
+                    return "arc \(arc) names vertex \(vertex) of \(mesh.vertexCount)"
+                }
+            }
+        }
+
+        for patch in 0..<patches.count {
+            let sides = patches[patch].sides
+            if sides.count != 3 && sides.count != 4 {
+                return "patch \(patch) has \(sides.count) sides"
+            }
+
+            for side in sides {
+                for use in side {
+                    if use.arc < 0 || use.arc >= arcs.count {
+                        return "patch \(patch) uses arc \(use.arc) of \(arcs.count)"
+                    }
+                }
+            }
+
+            for triangle in patches[patch].triangles {
+                if triangle < 0 || triangle >= mesh.triangleCount {
+                    return "patch \(patch) names triangle \(triangle) of \(mesh.triangleCount)"
+                }
+            }
+        }
+
+        return none
+    }
+
+    // The relaxation ('PatchExtractor.cs:1157'): in place, ascending, each
+    // accepted move written at once, so no accepted move adds a folded face
+    // anywhere.
+    private static fn relax(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ arcs: LayoutArc[:], _ extraction: Extraction, _ projector: SurfaceProjector) {
+        let output = extraction.mesh
+        if output.faceCount == 0 {
+            return
+        }
+
+        let count = output.positionCount
+        let neighbours = PatchExtractor.adjacency(output)
+        let faces = PatchExtractor.incident(output)
+        var held = Bool[>..](repeating: false, count: count)
+        for arc in 0..<arcs.count {
+            if !arcs[arc].isFeature {
+                continue
+            }
+
+            let run = extraction.samples[arc]
+            for end in [run[0], run[run.count - 1]] {
+                if end >= 0 && end < count {
+                    held[end] = true
+                }
+            }
+        }
+
+        for _ in 0..<PatchExtractor.relaxIterations {
+            for vertex in 0..<count {
+                let source = extraction.sourceOf[vertex]
+                if held[vertex] || (extraction.pinned[vertex] && source >= 0 && features.isFeatureVertex(source)) {
+                    continue
+                }
+
+                let ring = neighbours[vertex]
+                if ring.isEmpty {
+                    continue
+                }
+
+                var sum = Vector3.zero
+                for neighbour in ring {
+                    sum += output.positions[neighbour]
+                }
+
+                // Vixen's division by a scalar multiplies by its reciprocal.
+                let here = output.positions[vertex]
+                let wanted = here.lerp(to: sum * (1 / F32(ring.count)), by: PatchExtractor.relaxRate)
+                let arc = extraction.arcOf[vertex]
+                let candidate = arc >= 0 && arcs[arc].isFeature ? PatchExtractor.slide(mesh, arcs[arc], wanted) : projector.project(wanted)
+                let was = PatchExtractor.around(output, faces[vertex], vertex, here)
+                let now = PatchExtractor.around(output, faces[vertex], vertex, candidate)
+                if now.folded > was.folded || (now.folded == was.folded && was.folded > 0 && now.worst < was.worst) {
+                    continue
+                }
+
+                output.movePosition(vertex, to: candidate)
+            }
+        }
+    }
+
+    // Every face each position is a corner of, ascending, each once.
+    private static fn incident(_ output: EditMesh) -> Int[>..][>..] {
+        var faces = Int[>..][>..](repeating: [], count: output.positionCount)
+        for face in 0..<output.faceCount {
+            for corner in output.corners(of: face) {
+                if faces[corner].isEmpty || faces[corner][faces[corner].count - 1] != face {
+                    faces[corner].append(face)
+                }
+            }
+        }
+
+        return faces
+    }
+
+    // How many of a position's faces fold with it moved to a candidate —
+    // no normal, a corner with a missing direction, or a corner wound
+    // against the face's normal — and the worst corner seen
+    // ('PatchExtractor.cs:1266').
+    private static fn around(_ output: EditMesh, _ faces: Int[:], _ vertex: Int, _ candidate: Vector3) -> (folded: Int, worst: F32) {
+        var folded = 0
+        var worst: F32 = 1
+        for face in faces {
+            let loop = output.corners(of: face)
+            var normal = Vector3.zero
+            for at in 0..<loop.count {
+                let here = loop[at] == vertex ? candidate : output.positions[loop[at]]
+                let next = loop[(at + 1) % loop.count] == vertex ? candidate : output.positions[loop[(at + 1) % loop.count]]
+                normal += PatchExtractor.newell(here, next)
+            }
+
+            normal = ScaleSafe.unit(normal)
+            if normal.lengthSquared <= 0 {
+                folded += 1
+                continue
+            }
+
+            var bad = false
+            for at in 0..<loop.count {
+                let here = loop[at] == vertex ? candidate : output.positions[loop[at]]
+                let one = loop[(at + 1) % loop.count]
+                let two = loop[(at + loop.count - 1) % loop.count]
+                let ahead = ScaleSafe.unit((one == vertex ? candidate : output.positions[one]) - here)
+                let behind = ScaleSafe.unit((two == vertex ? candidate : output.positions[two]) - here)
+
+                // A corner whose edges do not both have a direction is bad
+                // rather than skipped, so the smoothing cannot weld the
+                // mesh shut.
+                if ahead.lengthSquared <= 0 || behind.lengthSquared <= 0 {
+                    bad = true
+                    continue
+                }
+
+                let corner = ahead.cross(behind).dot(normal)
+                worst = worst.minimum(corner)
+                bad = bad || corner < 0
+            }
+
+            if bad {
+                folded += 1
+            }
+        }
+
+        return (folded: folded, worst: worst)
+    }
+
+    // The nearest point of an arc's own chain, the first of equals.
+    private static fn slide(_ mesh: ManifoldMesh, _ arc: LayoutArc, _ wanted: Vector3) -> Vector3 {
+        var best = wanted
+        var distance = F32.infinity
+        var at = 0
+        while at + 1 < arc.vertices.count {
+            let a = mesh.positions[arc.vertices[at]]
+            let b = mesh.positions[arc.vertices[at + 1]]
+            let along = b - a
+            let span = along.lengthSquared
+            let fraction = span > 0 ? PatchExtractor.clamp((wanted - a).dot(along) / span) : 0
+            let point = a + along * fraction
+            let away = point.distanceSquared(to: wanted)
+            if away < distance {
+                distance = away
+                best = point
+            }
+
+            at += 1
+        }
+
+        return best
+    }
+
+    // One edge's term of a polygon's Newell normal.
+    package static fn newell(_ here: Vector3, _ next: Vector3) -> Vector3 => Vector3((here.y - next.y) * (here.z + next.z), (here.z - next.z) * (here.x + next.x), (here.x - next.x) * (here.y + next.y))
+
+    // .NET's Math.Clamp to [0, 1]: NaN stays NaN.
+    package static fn clamp(_ value: F32) -> F32 {
+        if value < 0 {
+            return 0
+        }
+
+        return value > 1 ? 1 : value
+    }
+}
+
+// The extraction under construction: the output and its three per-position
+// tables, and the construction of corners, samples, grids and fans.
+private struct ExtractionBuild {
+    let mesh: ManifoldMesh
+    let arcs: LayoutArc[:]
+    let output: EditMesh
+    let projector: SurfaceProjector
+    var arcOf: Int[>..] = []
+    var sourceOf: Int[>..] = []
+    var pinned: Bool[>..] = []
+
+    init(mesh: ManifoldMesh, arcs: LayoutArc[:], output: EditMesh, projector: SurfaceProjector) {
+        self.mesh = mesh
+        self.arcs = arcs
+        self.output = output
+        self.projector = projector
+    }
+
+    // One output position per arc end, the ends of a collapsed arc sharing
+    // one ('PatchExtractor.cs:311'): each end's output position.
+    mutating fn corners(_ quantization: Quantization) -> [Int: Int] {
+        var parent: [Int: Int] = [:]
+        var creased: [Int: Bool] = [:]
+        for arc in arcs {
+            let first = arc.vertices[0]
+            let last = arc.vertices[arc.vertices.count - 1]
+            if parent[first] == none {
+                parent[first] = first
+            }
+
+            if parent[last] == none {
+                parent[last] = last
+            }
+
+            if arc.isFeature {
+                creased[first] = true
+                creased[last] = true
+            }
+        }
+
+        for arc in 0..<arcs.count {
+            if quantization.counts[arc] > 0 {
+                continue
+            }
+
+            let one = ExtractionBuild.root(&parent, arcs[arc].vertices[0])
+            let two = ExtractionBuild.root(&parent, arcs[arc].vertices[arcs[arc].vertices.count - 1])
+            if one == two {
+                continue
+            }
+
+            // An end of a feature arc wins outright; otherwise the lower
+            // index, so the visiting order decides nothing.
+            let oneCreased = creased[one] != none
+            let twoCreased = creased[two] != none
+            let winner = oneCreased != twoCreased ? (oneCreased ? one : two) : one.min(two)
+            parent[one == winner ? two : one] = winner
+        }
+
+        var ends: Int[>..] = []
+        for (end, _) in parent {
+            ends.append(end)
+        }
+
+        ends.sort()
+        var placed: [Int: Int] = [:]
+        for end in ends {
+            let root = ExtractionBuild.root(&parent, end)
+            if placed[root] != none {
+                continue
+            }
+
+            placed[root] = output.addPosition(mesh.positions[root])
+            arcOf.append(-1)
+            sourceOf.append(root)
+            pinned.append(true)
+        }
+
+        var corners: [Int: Int] = [:]
+        for end in ends {
+            corners[end] = placed[ExtractionBuild.root(&parent, end)]!
+        }
+
+        return corners
+    }
+
+    // A union-find root, halving the path on the way.
+    static fn root(_ parent: inout [Int: Int], _ start: Int) -> Int {
+        var vertex = start
+        while parent[vertex]! != vertex {
+            let grand = parent[parent[vertex]!]!
+            parent[vertex] = grand
+            vertex = grand
+        }
+
+        return vertex
+    }
+
+    // One arc's output positions along its chain, by arc length
+    // ('PatchExtractor.cs:403').
+    mutating fn sample(_ index: Int, _ count: Int, _ corners: [Int: Int]) -> Int[>..] {
+        let chain = arcs[index].vertices
+        var placed = Int[>..](repeating: 0, count: count.max(0) + 1)
+        placed[0] = corners[chain[0]]!
+        placed[placed.count - 1] = corners[chain[chain.count - 1]]!
+        if count <= 1 {
+            return placed
+        }
+
+        var lengths = F32[>..](repeating: 0, count: chain.count)
+        for at in 1..<chain.count.max(1) {
+            lengths[at] = lengths[at - 1] + mesh.positions[chain[at - 1]].distance(to: mesh.positions[chain[at]])
+        }
+
+        let total = lengths[lengths.count - 1]
+        for step in 1..<count {
+            let wanted = total * F32(step) / F32(count)
+            var at = 1
+            while at < chain.count - 1 && lengths[at] < wanted {
+                at += 1
+            }
+
+            // A one-vertex chain has no segment; its samples sit on it
+            // (Vixen reads past the chain).
+            let from = chain[at - 1]
+            let to = at < chain.count ? chain[at] : chain[at - 1]
+            let span = at < chain.count ? lengths[at] - lengths[at - 1] : 0
+            let fraction = span > 0 ? (wanted - lengths[at - 1]) / span : 0
+            placed[step] = output.addPosition(mesh.positions[from].lerp(to: mesh.positions[to], by: PatchExtractor.clamp(fraction)))
+            arcOf.append(index)
+            sourceOf.append(-1)
+            pinned.append(false)
+        }
+
+        return placed
+    }
+
+    // Fills one four-sided patch with its grid, or names why it could not
+    // be ('PatchExtractor.cs:471').
+    mutating fn fill(_ samples: Int[>..][:], _ patch: LayoutPatch, _ index: Int, _ grids: inout PatchGrid[>..]) -> String? {
+        var side: Int[>..][>..] = []
+        for at in 0..<4 {
+            let chain = ExtractionBuild.chain(samples, patch.sides[at])
+            if chain.count < 2 {
+                return "a side quantized away entirely"
+            }
+
+            var distinct = Set<Int>()
+            for vertex in chain {
+                distinct.insert(vertex)
+            }
+
+            if distinct.count != chain.count {
+                return "a side walked the same vertex twice"
+            }
+
+            side.append(chain)
+        }
+
+        let wide = side[0].count - 1
+        let tall = side[1].count - 1
+        if side[2].count - 1 != wide || side[3].count - 1 != tall {
+            return "two opposite sides disagreed on their length"
+        }
+
+        for at in 0..<4 {
+            if side[at][side[at].count - 1] != side[(at + 1) % 4][0] {
+                return "the four sides did not join up at a corner"
+            }
+        }
+
+        var grid = ExtractionBuild.rim(side, wide, tall)
+
+        // A patch whose boundary walks one arc in two sides puts one run of
+        // positions on two edges of the grid; where they meet a quad has
+        // two equal corners. Refused: a hole keeps the rest manifold.
+        for i in 0..<wide {
+            if grid[i][0] == grid[i + 1][0] || grid[i][tall] == grid[i + 1][tall] {
+                return "the grid folded onto itself at its boundary"
+            }
+        }
+
+        for j in 0..<tall {
+            if grid[0][j] == grid[0][j + 1] || grid[wide][j] == grid[wide][j + 1] {
+                return "the grid folded onto itself at its boundary"
+            }
+        }
+
+        if wide > 1 && tall > 1 {
+            for i in 1..<wide {
+                if grid[i][0] == grid[i][tall] {
+                    return "the grid folded onto itself at its boundary"
+                }
+            }
+
+            for j in 1..<tall {
+                if grid[0][j] == grid[wide][j] {
+                    return "the grid folded onto itself at its boundary"
+                }
+            }
+        }
+
+        // A lifted point is already on the surface; only the blend is
+        // projected.
+        let (embedded, refused) = PatchParameterization.interior(mesh, arcs, patch, samples, output, side, wide: wide, tall: tall)
+        let (interior, blended) = self.chosen(grid, embedded, wide, tall, refused)
+        for i in 1..<wide {
+            for j in 1..<tall {
+                grid[i][j] = self.placed(interior[i - 1][j - 1])
+            }
+        }
+
+        let first = self.quads(grid, wide, tall, patch)
+        var feature: Bool[>..] = []
+        for at in 0..<4 {
+            feature.append(!patch.sides[at].isEmpty && self.allFeature(patch.sides[at]))
+        }
+
+        grids.append(PatchGrid(patch: index, wide: wide, tall: tall, vertices: grid, firstFace: first, sides: side, isFeature: feature, blended: blended))
+        return none
+    }
+
+    // Fills a three-sided patch as three quad blocks round a centre, or
+    // names why it could not ('PatchExtractor.cs:665').
+    mutating fn fan(_ samples: Int[>..][:], _ spokes: (a: Int, b: Int, c: Int), _ patch: LayoutPatch, _ index: Int, _ grids: inout PatchGrid[>..]) -> String? {
+        let (a, b, c) = (spokes.a, spokes.b, spokes.c)
+        if a < 1 || b < 1 || c < 1 {
+            return "a three-sided patch had no centre to fan round"
+        }
+
+        // Where the spoke leaves side k, in quads from its first corner; how
+        // many quads the side has; how many the spoke out of side k has.
+        let split = [a, b, c]
+        let along = [a + c, a + b, b + c]
+        let lengths = [b, c, a]
+        var side: Int[>..][>..] = []
+        var rim: [Int: Bool] = [:]
+        var walked = 0
+        for at in 0..<3 {
+            let chain = ExtractionBuild.chain(samples, patch.sides[at])
+            if chain.count - 1 != along[at] {
+                return "a three-sided patch's sides disagreed with its centre"
+            }
+
+            // Every rim position once, each corner counted with the side it
+            // starts.
+            for step in 0..<chain.count - 1 {
+                walked += 1
+                rim[chain[step]] = true
+            }
+
+            side.append(chain)
+        }
+
+        for at in 0..<3 {
+            if side[at][side[at].count - 1] != side[(at + 1) % 3][0] {
+                return "the three sides did not join up at a corner"
+            }
+        }
+
+        if rim.count != walked {
+            return "a side walked the same vertex twice"
+        }
+
+        let lifted = self.lifted(samples, patch, side, split, along, lengths)
+        let blended: String? = lifted == none ? "the fan could not be embedded on a triangle" : none
+        let middle = lifted?[0] ?? projector.project(ExtractionBuild.middle(output, side))
+        let hub = self.placed(middle)
+        var spoke: Int[>..][>..] = []
+        var cursor = 1
+        for at in 0..<3 {
+            var chain = Int[>..](repeating: 0, count: lengths[at] + 1)
+            chain[0] = side[at][split[at]]
+            chain[chain.count - 1] = hub
+            for step in 1..<lengths[at] {
+                let position = lifted?[cursor + step - 1] ?? projector.project(output.positions[chain[0]].lerp(to: middle, by: F32(step) / F32(lengths[at])))
+                chain[step] = self.placed(position)
+            }
+
+            cursor += lengths[at] - 1
+            spoke.append(chain)
+        }
+
+        for block in 0..<3 {
+            let wide = split[block]
+            let tall = lengths[block]
+            let back = (block + 2) % 3
+
+            // Corner → this side's middle → centre → the side before's
+            // middle → corner: the patch's own walk, two sides taken through
+            // the middle.
+            let chains: Int[>..][>..] = [side[block][0...wide].toArray(), spoke[block], ExtractionBuild.reversed(spoke[back]), side[back][split[back]...].toArray()]
+            var grid = ExtractionBuild.rim(chains, wide, tall)
+            var embedded: Vector3[>..][>..]? = none
+            if let points = lifted {
+                var rows: Vector3[>..][>..] = []
+                for _ in 1..<wide {
+                    var column: Vector3[>..] = []
+                    for _ in 1..<tall {
+                        column.append(points[cursor])
+                        cursor += 1
+                    }
+
+                    rows.append(column)
+                }
+
+                embedded = rows
+            }
+
+            let (interior, reason) = self.chosen(grid, embedded, wide, tall, blended)
+            for i in 1..<wide {
+                for j in 1..<tall {
+                    grid[i][j] = self.placed(interior[i - 1][j - 1])
+                }
+            }
+
+            let first = self.quads(grid, wide, tall, patch)
+
+            // Only the halves on the patch's own boundary can be a crease;
+            // the spokes are inside the fan.
+            let feature = [self.allFeature(patch.sides[block]), false, false, self.allFeature(patch.sides[back])]
+            grids.append(PatchGrid(patch: index, wide: wide, tall: tall, vertices: grid, firstFace: first, sides: chains, isFeature: feature, blended: reason))
+        }
+
+        return none
+    }
+
+    // The fan's centre, spokes and block interiors in the reference
+    // triangle, lifted through the embedding: the centroid, each spoke's
+    // interior from its side's middle inwards, each block's interior
+    // i-major ('PatchExtractor.cs:840').
+    fn lifted(_ samples: Int[>..][:], _ patch: LayoutPatch, _ side: Int[>..][:], _ split: Int[:], _ along: Int[:], _ lengths: Int[:]) -> Vector3[>..]? {
+        var corner: Vector2[>..] = []
+        var middle: Vector2[>..] = []
+        for at in 0..<3 {
+            corner.append(PatchParameterization.corner(3, at))
+        }
+
+        for at in 0..<3 {
+            middle.append(corner[at].lerp(to: PatchParameterization.corner(3, at + 1), by: F32(split[at]) / F32(along[at])))
+        }
+
+        let centroid = (corner[0] + corner[1] + corner[2]) * (1 / F32(3))
+        var wanted: Vector2[>..] = [centroid]
+        for at in 0..<3 {
+            for step in 1..<lengths[at] {
+                wanted.append(middle[at].lerp(to: centroid, by: F32(step) / F32(lengths[at])))
+            }
+        }
+
+        for block in 0..<3 {
+            let wide = split[block]
+            let tall = lengths[block]
+            let back = (block + 2) % 3
+            for i in 1..<wide {
+                for j in 1..<tall {
+                    wanted.append(ExtractionBuild.bilinear(corner[block], middle[block], centroid, middle[back], F32(i) / F32(wide), F32(j) / F32(tall)))
+                }
+            }
+        }
+
+        let (found, _) = PatchParameterization.fan(mesh, arcs, patch, samples, output, side, quads: along, wanted: wanted)
+        return found
+    }
+
+    // The bilinear point of a parameter quadrilateral, corners anticlockwise.
+    static fn bilinear(_ c00: Vector2, _ c10: Vector2, _ c11: Vector2, _ c01: Vector2, _ s: F32, _ t: F32) -> Vector2 => c00 * (1 - s) * (1 - t) + c10 * s * (1 - t) + c11 * s * t + c01 * (1 - s) * t
+
+    // The mean of a fan's rim, each corner once: where its centre goes when
+    // the embedding refuses.
+    static fn middle(_ output: EditMesh, _ side: Int[>..][:]) -> Vector3 {
+        var sum = Vector3.zero
+        var count = 0
+        for chain in side {
+            for step in 0..<chain.count - 1 {
+                sum += output.positions[chain[step]]
+                count += 1
+            }
+        }
+
+        return count > 0 ? sum * (1 / F32(count)) : Vector3.zero
+    }
+
+    // A grid of '(wide + 1) × (tall + 1)' with its rim laid from four
+    // chains walked anticlockwise; the interior left at zero.
+    static fn rim(_ side: Int[>..][:], _ wide: Int, _ tall: Int) -> Int[>..][>..] {
+        var grid = Int[>..][>..](repeating: Int[>..](repeating: 0, count: tall + 1), count: wide + 1)
+        for i in 0...wide {
+            grid[i][0] = side[0][i]
+            grid[i][tall] = side[2][wide - i]
+        }
+
+        for j in 0...tall {
+            grid[wide][j] = side[1][j]
+            grid[0][j] = side[3][tall - j]
+        }
+
+        return grid
+    }
+
+    // Adds a grid's quads, in the group of the patch's first triangle (0 for
+    // none), and gives the first one's index.
+    fn quads(_ grid: Int[>..][:], _ wide: Int, _ tall: Int, _ patch: LayoutPatch) -> Int {
+        let group = patch.triangles.isEmpty ? 0 : mesh.group(of: patch.triangles[0])
+        let first = output.faceCount
+        for i in 0..<wide {
+            for j in 0..<tall {
+                _ = try! output.addFace([grid[i][j], grid[i + 1][j], grid[i + 1][j + 1], grid[i][j + 1]], group: group)
+            }
+        }
+
+        return first
+    }
+
+    // Whether every arc of a side is a feature arc (true of none).
+    fn allFeature(_ side: ArcUse[:]) -> Bool {
+        for use in side {
+            if !arcs[use.arc].isFeature {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // Adds one interior output position.
+    mutating fn placed(_ position: Vector3) -> Int {
+        arcOf.append(-1)
+        sourceOf.append(-1)
+        pinned.append(false)
+        return output.addPosition(position)
+    }
+
+    // The interior that folds least, of the embedding and the projected
+    // Coons blend, the embedding winning every tie ('PatchExtractor.cs:980'),
+    // and why the blend was taken: 'refused' unless it was taken over the
+    // embedding.
+    fn chosen(_ grid: Int[>..][:], _ embedded: Vector3[>..][>..]?, _ wide: Int, _ tall: Int, _ refused: String?) -> (interior: Vector3[>..][>..], blended: String?) {
+        var coons: Vector3[>..][>..] = []
+        for i in 1..<wide {
+            var column: Vector3[>..] = []
+            for j in 1..<tall {
+                column.append(projector.project(ExtractionBuild.coons(output, grid, i, j, wide, tall, F32(i) / F32(wide), F32(j) / F32(tall))))
+            }
+
+            coons.append(column)
+        }
+
+        guard let interior = embedded else {
+            return (interior: coons, blended: refused)
+        }
+
+        let folds = ExtractionBuild.folds(output, grid, interior, wide, tall)
+        if folds == 0 || folds <= ExtractionBuild.folds(output, grid, coons, wide, tall) {
+            return (interior: interior, blended: refused)
+        }
+
+        return (interior: coons, blended: "the blend folded less than the embedding")
+    }
+
+    // How many of a candidate grid's cells have a corner wound against the
+    // cell's own normal; a degenerate corner or cell counts nothing
+    // ('PatchExtractor.cs:1025').
+    static fn folds(_ output: EditMesh, _ grid: Int[>..][:], _ interior: Vector3[>..][:], _ wide: Int, _ tall: Int) -> Int {
+        var corner: Vector3[>..][>..] = []
+        for i in 0...wide {
+            var column: Vector3[>..] = []
+            for j in 0...tall {
+                column.append(i > 0 && j > 0 && i < wide && j < tall ? interior[i - 1][j - 1] : output.positions[grid[i][j]])
+            }
+
+            corner.append(column)
+        }
+
+        var folded = 0
+        for i in 0..<wide {
+            for j in 0..<tall {
+                let loop = [corner[i][j], corner[i + 1][j], corner[i + 1][j + 1], corner[i][j + 1]]
+                var normal = Vector3.zero
+                for at in 0..<4 {
+                    normal += PatchExtractor.newell(loop[at], loop[(at + 1) % 4])
+                }
+
+                normal = ScaleSafe.unit(normal)
+                if normal.lengthSquared <= 0 {
+                    continue
+                }
+
+                for at in 0..<4 {
+                    let here = loop[at]
+                    let ahead = ScaleSafe.unit(loop[(at + 1) % 4] - here)
+                    let behind = ScaleSafe.unit(loop[(at + 3) % 4] - here)
+                    if ahead.lengthSquared > 0 && behind.lengthSquared > 0 && ahead.cross(behind).dot(normal) < 0 {
+                        folded += 1
+                        break
+                    }
+                }
+            }
+        }
+
+        return folded
+    }
+
+    // The Coons point of a grid's rim at (u, v): the two linear
+    // interpolations between opposite sides, less the corners' bilinear one.
+    static fn coons(_ output: EditMesh, _ grid: Int[>..][:], _ i: Int, _ j: Int, _ wide: Int, _ tall: Int, _ u: F32, _ v: F32) -> Vector3 {
+        let left = output.positions[grid[0][j]]
+        let right = output.positions[grid[wide][j]]
+        let bottom = output.positions[grid[i][0]]
+        let top = output.positions[grid[i][tall]]
+        let c00 = output.positions[grid[0][0]]
+        let c10 = output.positions[grid[wide][0]]
+        let c01 = output.positions[grid[0][tall]]
+        let c11 = output.positions[grid[wide][tall]]
+        let along = left * (1 - u) + right * u
+        let across = bottom * (1 - v) + top * v
+        let blend = c00 * (1 - u) * (1 - v) + c10 * u * (1 - v) + c01 * (1 - u) * v + c11 * u * v
+        return along + across - blend
+    }
+
+    // A chain walked the other way.
+    static fn reversed(_ chain: Int[:]) -> Int[>..] {
+        var walked: Int[>..] = []
+        var at = chain.count
+        while at > 0 {
+            at -= 1
+            walked.append(chain[at])
+        }
+
+        return walked
+    }
+
+    // One side's output positions: its arcs' samples in use direction,
+    // consecutive repeats dropped.
+    static fn chain(_ samples: Int[>..][:], _ side: ArcUse[:]) -> Int[>..] {
+        var chain: Int[>..] = []
+        for use in side {
+            let run = samples[use.arc]
+            for at in 0..<run.count {
+                let vertex = use.reversed ? run[run.count - 1 - at] : run[at]
+                if chain.isEmpty || chain[chain.count - 1] != vertex {
+                    chain.append(vertex)
+                }
+            }
+        }
+
+        return chain
+    }
+}
