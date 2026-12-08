@@ -1,0 +1,147 @@
+module HemisphereSamplerTests
+
+// HemisphereSampler (#32): MeshMapTests.The_hemisphere_sample_set_is_
+// cosine_weighted_rather_than_uniform and BakeSettingsTests.The_cone_and_
+// uniform_samplers_draw_from_their_densities (Core/Vixen.Geometry.
+// Remeshing.Tests), then the issue's own: the turn, the samples and the
+// frame against Vixen's (tools/oracle/Occlusion.cs), and the frame
+// orthonormal.
+
+import Geometry.Baking
+import Geometry.Testing
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// ---- MeshMapTests ----
+
+@test
+fn theHemisphereSampleSetIsCosineWeightedRatherThanUniform() {
+    let count = 4096
+    var mean: F32 = 0
+    var sum = Vector3.zero
+    for sample in 0..<count {
+        let direction = HemisphereSampler.local(sample, count, 0.37)
+        expect(direction.length >= 0.999 && direction.length <= 1.001)
+        expect(direction.z >= 0, "Sample \(sample) points below the tangent plane at \(direction).")
+        mean += direction.z / F32(count)
+        sum = sum + direction / F32(count)
+    }
+
+    // 2/3 for the cosine density, 1/2 for a uniform one.
+    expect(mean >= 0.66 && mean <= 0.674, "\(mean)")
+    expect(sum.x >= -0.01 && sum.x <= 0.01 && sum.y >= -0.01 && sum.y <= 0.01, "\(sum)")
+    expect(sum.z >= 0.66 && sum.z <= 0.674, "\(sum)")
+}
+
+// ---- BakeSettingsTests ----
+
+@test
+fn theConeAndUniformSamplersDrawFromTheirDensities() {
+    let count = 4096
+    let spread = pow(sin(F32.pi / 6), 2)
+    var cosine: F32 = 0
+    var uniform: F32 = 0
+    for index in 0..<count {
+        cosine += HemisphereSampler.local(index, count, 0, spread: 1, uniform: false).z
+        let even = HemisphereSampler.local(index, count, 0, spread: 1, uniform: true)
+        uniform += even.z
+        expect((even.length - 1).abs() < 0.00005, "\(even)")
+        let cone = HemisphereSampler.local(index, count, 0.3, spread: spread, uniform: false)
+        expect(cone.z >= cos(F32.pi / 6) - 0.00001, "\(cone)")
+    }
+
+    expect((cosine / F32(count) - 2 / 3).abs() < 0.0005, "\(cosine / F32(count))")
+    expect((uniform / F32(count) - 0.5).abs() < 0.0005, "\(uniform / F32(count))")
+    for index in 0..<64 {
+        expect(HemisphereSampler.local(index, 64, 0.25) == HemisphereSampler.local(index, 64, 0.25, spread: 1, uniform: false))
+    }
+}
+
+// ---- The issue's own ----
+
+@test
+fn aFrameIsOrthonormalForEitherPoleNegativeZeroAndAnyNormal() {
+    var normals: Vector3[>..] = [Vector3.unitZ, -Vector3.unitZ, Vector3(0, 0, -0.0), Vector3(1, 0, 0), Vector3(0, -1, 0)]
+    for index in 0..<64 {
+        let unit = Vector3(TransferFixtures.wobble(index, 1, 0) - 0.5, TransferFixtures.wobble(index, 2, 1) - 0.5, TransferFixtures.wobble(index, 3, 2) - 0.5).normalized()
+        if unit.lengthSquared > 0 {
+            normals.append(unit)
+        }
+    }
+
+    for normal in normals {
+        let (tangent, bitangent) = HemisphereSampler.basis(normal)
+        let length = normal.length
+        if length == 0 {
+            // −0 is a pole, and its frame is the negative pole's.
+            expect(tangent == HemisphereSampler.basis(-Vector3.unitZ).tangent && bitangent == HemisphereSampler.basis(-Vector3.unitZ).bitangent)
+            continue
+        }
+
+        expect((tangent.length - 1).abs() < 0.00001 && (bitangent.length - 1).abs() < 0.00001, "\(normal): \(tangent) \(bitangent)")
+        expect(tangent.dot(bitangent).abs() < 0.00001 && tangent.dot(normal).abs() < 0.00001 && bitangent.dot(normal).abs() < 0.00001, "\(normal): \(tangent) \(bitangent)")
+        expect(tangent.cross(bitangent).dot(normal) > 0.9999, "\(normal): a left-handed frame")
+    }
+}
+
+@test
+fn theTurnOfATexelIsAHashOfItsIndexInTurns() {
+    expect(HemisphereSampler.turn(0) == 0)
+    for texel in [1, 2, 1000, 2147483647, -1] {
+        let turn = HemisphereSampler.turn(texel)
+        expect(turn >= 0 && turn < 1, "\(texel): \(turn)")
+    }
+
+    // Past 32 bits the index wraps, as Vixen's int did.
+    expect(HemisphereSampler.turn(4294967296 + 5) == HemisphereSampler.turn(5))
+    expect(HemisphereSampler.turn(texel: 8192 * 8192, samples: 64, at: 3) == HemisphereSampler.turn(Int(I32.truncating(8192 * 8192 * 64 + 3))))
+}
+
+// The turns, samples and frames tools/oracle/Occlusion.cs wrote to
+// tests/data/occlusion/sampler.txt, a record a line: `turn TEXEL T`,
+// `product TEXEL SAMPLES AT T`, `local INDEX COUNT TURN SPREAD UNIFORM X Y
+// Z` and `basis NX NY NZ TX TY TZ BX BY BZ`. The turns and the frames
+// exactly, the samples within 1e-6: sin and cos may differ from .NET's in
+// the last ulp.
+@test
+fn theSamplerIsVixens() throws {
+    var turns = 0
+    var products = 0
+    var locals = 0
+    var bases = 0
+    var worst: F32 = 0
+    for line in (try File.read("tests/data/occlusion/sampler.txt")).lines() {
+        let fields = line.split(separator: ' ').map { String($0) }
+        if fields.isEmpty || fields[0].hasPrefix("#") {
+            continue
+        }
+
+        if fields[0] == "turn" {
+            let texel = try Int.parse(fields[1])
+            let wanted = try F32.parse(fields[2])
+            expect(HemisphereSampler.turn(texel) == wanted, "turn(\(texel)) is \(HemisphereSampler.turn(texel)), Vixen's \(wanted)")
+            turns += 1
+        } else if fields[0] == "product" {
+            let made = HemisphereSampler.turn(texel: try Int.parse(fields[1]), samples: try Int.parse(fields[2]), at: try Int.parse(fields[3]))
+            let wanted = try F32.parse(fields[4])
+            expect(made == wanted, "\(line): \(made)")
+            products += 1
+        } else if fields[0] == "local" {
+            let made = HemisphereSampler.local(try Int.parse(fields[1]), try Int.parse(fields[2]), try F32.parse(fields[3]), spread: try F32.parse(fields[4]), uniform: fields[5] == "1")
+            let wanted = Vector3(try F32.parse(fields[6]), try F32.parse(fields[7]), try F32.parse(fields[8]))
+            worst = worst.maximum(made.distance(to: wanted))
+            locals += 1
+        } else if fields[0] == "basis" {
+            let (tangent, bitangent) = HemisphereSampler.basis(Vector3(try F32.parse(fields[1]), try F32.parse(fields[2]), try F32.parse(fields[3])))
+            let wantedTangent = Vector3(try F32.parse(fields[4]), try F32.parse(fields[5]), try F32.parse(fields[6]))
+            let wantedBitangent = Vector3(try F32.parse(fields[7]), try F32.parse(fields[8]), try F32.parse(fields[9]))
+            expect(tangent == wantedTangent && bitangent == wantedBitangent, "\(line): \(tangent) \(bitangent)")
+            bases += 1
+        }
+    }
+
+    require(turns > 0 && products > 0 && locals > 0 && bases > 0, "\(turns) turns, \(products) products, \(locals) samples and \(bases) frames")
+    expect(worst <= 0.000001, "a sample is \(worst) off Vixen's")
+}

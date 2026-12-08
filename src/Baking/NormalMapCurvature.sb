@@ -1,0 +1,137 @@
+module Geometry.Baking
+
+import Geometry
+import Sable.Math.Geometry
+
+/// A curvature map from the baked normals, as `CurvatureSource.NormalMap`
+/// asks: half the divergence of the tangent-space normal across the atlas,
+/// over one texel's length on the model.
+///
+/// **Half the divergence**: how fast the normal's x turns along the rows
+/// plus how fast its y turns up the image, which is minus its slope down
+/// the rows, since the bitangent points up while the rows run down. A
+/// dome bakes normals leaning away from its middle, so it reads positive
+/// and a groove negative, the sign `MeanCurvature` gives; half, since the
+/// divergence of a unit normal is the sum of the principal curvatures and
+/// the map holds their mean.
+///
+/// **Per texel, then over a texel's length**, the square root of the
+/// target's area over the texels its charts cover: right where the
+/// layout's texel density is even, which a layout means it to be.
+///
+/// **Only between covered texels.** A slope is central where both
+/// neighbours are covered, one-sided where one is, and nothing where
+/// neither is, so a difference never reaches across the gutter into
+/// another chart. The normals read are the tangent-space ones the bake
+/// keeps for an object-space bake, else the normal map itself.
+///
+/// None of the target's own shape: a tangent-space normal is the source
+/// against the target, so a sphere baked onto a sphere is flat.
+///
+/// Ported from Vixen's `NormalMapCurvature` (`Core/Vixen.Geometry.
+/// Remeshing/Transfer/NormalMapCurvature.cs`). After the casting and
+/// before the gutter, on one thread. The target's area is summed in
+/// `F64`, as Vixen's was.
+///
+/// ```sable
+/// let target = EditMesh()
+/// for (x, y) in [(F32(0), F32(0)), (F32(1), F32(0)), (F32(1), F32(1)), (F32(0), F32(1))] {
+///     _ = target.addPosition(Vector3(x, y, 0))
+/// }
+/// _ = try! target.addFace([0, 1, 2, 3])
+/// var settings = BakeSettings(resolution: 2, height: 1)
+/// settings.maps = .Curvature
+/// settings.curvatureSource = .NormalMap
+/// let buffers = BakeBuffers(settings)
+/// buffers.coverage = [true, true]
+/// buffers.covered = 2
+/// buffers.normals = [Vector3(-0.1, 0, 1), Vector3(0.1, 0, 1)]
+/// var curvature = F32[>..](repeating: 0, count: 2)
+/// let sharpest = NormalMapCurvature.fill(&curvature, buffers, settings, target)
+/// // A texel is √(1/2) long, and the normal turns 0.2 over it.
+/// assert((curvature[0] - 0.1 / F32(0.5).squareRoot()).abs() < 1e-6 && curvature[1] == curvature[0] && sharpest == curvature[0])
+/// ```
+package enum NormalMapCurvature {
+    /// Writes the curvature of the baked normals into `curvature` at every
+    /// covered texel, and gives the largest magnitude written; clears it
+    /// and gives nothing where a texel has no length.
+    package static fn fill(_ curvature: inout F32[>..], _ buffers: BakeBuffers, _ settings: BakeSettings, _ target: EditMesh) -> F32 {
+        let normals = buffers.tangentNormals ?? buffers.normals
+        let coverage = buffers.coverage
+        let width = settings.resolution
+        let rows = settings.rows
+        let texel = NormalMapCurvature.texelLength(target, buffers.covered)
+        if texel <= 0 {
+            for index in 0..<curvature.count {
+                curvature[index] = 0
+            }
+
+            return 0
+        }
+
+        var sharpest: F32 = 0
+        for y in 0..<rows {
+            for x in 0..<width {
+                let index = y * width + x
+                if !coverage[index] {
+                    continue
+                }
+
+                let across = NormalMapCurvature.slope(normals, coverage, index, x > 0 ? index - 1 : -1, x + 1 < width ? index + 1 : -1)
+                let down = NormalMapCurvature.slope(normals, coverage, index, y > 0 ? index - width : -1, y + 1 < rows ? index + width : -1)
+                // Minus the slope down the rows: v runs down the image and
+                // the bitangent up it (MikkTSpace).
+                let value = 0.5 * (across.x - down.y) / texel
+                curvature[index] = value
+                sharpest = sharpest.maximum(value.abs())
+            }
+        }
+
+        return sharpest
+    }
+
+    // How the normal turns a texel through `index`, from its covered
+    // neighbours.
+    private static fn slope(_ normals: Vector3[:], _ coverage: Bool[:], _ index: Int, _ before: Int, _ after: Int) -> Vector3 {
+        let hasBefore = before >= 0 && coverage[before]
+        let hasAfter = after >= 0 && coverage[after]
+        if hasBefore && hasAfter {
+            return (normals[after] - normals[before]) * 0.5
+        }
+
+        if hasBefore {
+            return normals[index] - normals[before]
+        }
+
+        if hasAfter {
+            return normals[after] - normals[index]
+        }
+
+        return Vector3.zero
+    }
+
+    // A texel's side on the model: the root of the target's area over the
+    // texels it covers, its faces fanned from their first corner.
+    private static fn texelLength(_ target: EditMesh, _ covered: Int) -> F32 {
+        if covered <= 0 {
+            return 0
+        }
+
+        let positions = target.positions
+        var area: F64 = 0
+        for face in 0..<target.faceCount {
+            let loop = target.corners(of: face)
+            if loop.count < 3 {
+                continue
+            }
+
+            let first = positions[loop[0]]
+            for corner in 1..<loop.count - 1 {
+                let edge = (positions[loop[corner]] - first).cross(positions[loop[corner + 1]] - first)
+                area += 0.5 * F64(edge.length)
+            }
+        }
+
+        return F32((area / F64(covered)).squareRoot())
+    }
+}
