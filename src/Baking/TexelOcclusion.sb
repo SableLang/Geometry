@@ -1,0 +1,201 @@
+module Geometry.Baking
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A sample's share of one hemisphere, which answers the ambient
+/// occlusion, the bent normal and the thickness of a texel at once: the
+/// texel bake's `occlude`, with what it needs read out of the settings
+/// before the threads start.
+///
+/// **One loop, three accumulators, and the second cast is the first one
+/// mirrored.** The bent normal is the mean of the unoccluded directions of
+/// the same rays the occlusion casts, and the thickness casts each
+/// direction reflected through the tangent plane, into the surface; a
+/// second set of rays would cost twice as much and answer about other
+/// directions.
+///
+/// **Dealt across the supersamples.** Sample `at` of a texel's `samples`
+/// takes directions `at`, `at + samples`, … of the one set, so a texel
+/// casts `occlusionSamples` rays however finely it is divided, and the
+/// directions do not depend on the division. The set's turn is the
+/// texel's (`HemisphereSampler.turn`).
+///
+/// **The mean carries no `cos θ` weight**, since the directions are drawn
+/// from the cosine density (or, `.Uniform`, are meant to be the uniform
+/// mean). A ray leaves a bias off the surface along the normal it was
+/// built about, the bias `TexelBake.bias`, so it does not strike the
+/// triangle it left.
+///
+/// **A ray (`blocked`)** starts `occlusionMinimum` out along itself, so a
+/// nearer occluder is never seen, and reaches to `occlusionRadius`; with no
+/// falloff it is the any-hit query and counts one if anything is struck,
+/// with one the nearest hit's distance `d` from the surface counts
+/// `1 − d/radius` (`.Linear`) or its smoothstep (`.Smooth`). A ground
+/// plane, Y up at the source's lowest point plus `groundOffset`, is struck
+/// by a ray going down from above it within the same reach. Ignoring
+/// backfaces, a ray stops at front faces only.
+///
+/// **Depth (`depth`)** is how far the mirrored ray finds the surface, as
+/// a fraction of the radius, or nothing where it escapes: an open sheet
+/// is as thin as a surface gets. The far wall is met from inside, so
+/// ignoring backfaces keeps only back faces there. The thickness texel is
+/// the mean depth over the rays cast.
+///
+/// Ported from Vixen's `TexelBake.Occlude`, `Blocked` and `Depth`
+/// (`Core/Vixen.Geometry.Remeshing/Transfer/TexelBake.cs:694–812`) and the
+/// fields of its own they read (`:133–154`). A class of its own here
+/// rather than methods of `TexelBake`, which is otherwise the probe.
+///
+/// ```sable
+/// // A floor under a ceiling a tenth up, the rays reaching 5: every ray
+/// // is blocked, even the most grazing, and there is nothing under the
+/// // floor to be thick.
+/// let floor = EditMesh()
+/// for z in [F32(0), 0.1] {
+///     for (x, y) in [(F32(-4), F32(-4)), (F32(4), F32(-4)), (F32(4), F32(4)), (F32(-4), F32(4))] {
+///         _ = floor.addPosition(Vector3(x, y, z))
+///     }
+/// }
+/// _ = try! floor.addFace([0, 1, 2, 3])
+/// _ = try! floor.addFace([4, 5, 6, 7])
+/// var settings = BakeSettings(resolution: 1)
+/// settings.maps = [.AmbientOcclusion, .Thickness]
+/// let surface = SourceSurface.from(floor)
+/// var warnings: String[>..] = []
+/// let rays = BakeRays.build(surface, floor, none, &warnings)
+/// let occlusion = TexelOcclusion(surface, settings, BakeReach(front: 1, rear: 1, unit: 10))
+/// var cast = 0
+/// var clear: F32 = 0
+/// var enclosed: F32 = 0
+/// let bent = occlusion.occlude(rays, texel: 0, at: 0, samples: 1, part: 0, Vector3.zero, Vector3.unitZ, &cast, &clear, &enclosed)
+/// assert(cast == 64 && clear == 0 && enclosed == 0 && bent == Vector3.unitZ)
+/// ```
+@immutable
+package final class TexelOcclusion: Sendable {
+    // The settings, read out of them once.
+    private let count: Int
+    private let uniform: Bool
+    private let withinPart: Bool
+    private let thicknessWanted: Bool
+    private let falloff: OcclusionFalloff
+    private let groundPlane: Bool
+    private let blocking: RayFacing
+    private let backs: RayFacing
+
+    // As lengths: how far a ray reaches, where it starts, and the ground.
+    private let reach: F32
+    private let minimum: F32
+    private let ground: F32
+    private let bias: F32
+
+    // The square of the sine of the cone's half-angle, exactly one for the
+    // hemisphere.
+    private let spread: F32
+
+    /// The occlusion of a source as the settings ask, at the lengths of
+    /// `distances`.
+    package init(_ surface: SourceSurface, _ settings: BakeSettings, _ distances: BakeReach) {
+        count = settings.occlusionSamples
+        uniform = settings.occlusionDistribution == .Uniform
+        withinPart = settings.occlusionWithinPart
+        thicknessWanted = settings.maps.contains(.Thickness)
+        falloff = settings.occlusionFalloff
+        groundPlane = settings.groundPlane
+        blocking = settings.occlusionIgnoresBackfaces ? .Front : .Any
+        backs = settings.occlusionIgnoresBackfaces ? .Back : .Any
+        reach = distances.unit * settings.occlusionRadius.maximum(0)
+        minimum = distances.unit * settings.occlusionMinimum
+        ground = surface.bounds.minimum.y + distances.unit * settings.groundOffset
+        bias = surface.diagonal * TexelBake.selfHitBias
+        spread = settings.occlusionSpread >= 90 ? 1 : pow(sin(settings.occlusionSpread * (F32.pi / 180)), 2)
+    }
+
+    /// Casts the directions sample `at` of a texel's `samples` deals from
+    /// the texel's set, from `point` about the unit `normal`, against the
+    /// part's tree or the whole source: adds the rays to `cast`, their
+    /// open shares to `clear` and, for the thickness, their depths to
+    /// `enclosed`. Gives the mean unoccluded direction, or the normal
+    /// where every ray is blocked.
+    package fn occlude(_ rays: BakeRays, texel: Int, at: Int, samples: Int, part: Int, _ point: Vector3, _ normal: Vector3, _ cast: inout Int, _ clear: inout F32, _ enclosed: inout F32) -> Vector3 {
+        let tree = withinPart ? rays.tree(for: part) : rays.whole
+        let (tangent, bitangent) = HemisphereSampler.basis(normal)
+        let turn = HemisphereSampler.turn(texel)
+        let span = reach - minimum
+        var total = Vector3.zero
+        var sample = at
+        while sample < count {
+            let local = HemisphereSampler.local(sample, count, turn, spread: spread, uniform: uniform)
+            let direction = tangent * local.x + bitangent * local.y + normal * local.z
+            cast += 1
+            let unblocked = 1 - blocked(tree, point + normal * bias, direction, span)
+            clear += unblocked
+            total = total + direction * unblocked
+            if thicknessWanted {
+                // The same direction reflected through the tangent plane:
+                // the same hemisphere seen from the other side.
+                let inward = direction - normal * (2 * local.z)
+                enclosed += depth(tree, point - normal * bias, inward)
+            }
+
+            sample += samples
+        }
+
+        let unit = ScaleSafe.unit(total)
+        return unit.lengthSquared > 0 ? unit : normal
+    }
+
+    /// How much one occlusion ray from `origin` along the unit `direction`
+    /// is blocked, from nothing to all of it, reaching `span` past the
+    /// minimum distance.
+    package fn blocked(_ tree: BakeTree, _ origin: Vector3, _ direction: Vector3, _ span: F32) -> F32 {
+        if span <= 0 {
+            return 0
+        }
+
+        let start = origin + direction * minimum
+        var distance = F32.infinity
+        if falloff == .None {
+            if tree.occluded(from: start, along: direction * span, facing: blocking) {
+                return 1
+            }
+        } else if let hit = tree.raycast(from: start, along: direction * span, facing: blocking) {
+            distance = minimum + hit.distance * span
+        }
+
+        if groundPlane && direction.y < 0 && origin.y > ground {
+            let down = (origin.y - ground) / -direction.y
+            if down >= minimum && down < reach {
+                distance = distance.minimum(down)
+            }
+        }
+
+        if distance == F32.infinity {
+            return 0
+        }
+
+        // Clamped as .NET's Math.Clamp is, which keeps a NaN.
+        let share = distance / reach
+        let near = 1 - (share < 0 ? 0 : share > 1 ? 1 : share)
+        return match falloff {
+            case .Linear => near
+            case .Smooth => near * near * (3 - 2 * near)
+            case .None   => 1
+        }
+    }
+
+    /// How deep the surface is along `inward` from `origin`, as a fraction
+    /// of the reach; nothing where the ray finds no far wall.
+    package fn depth(_ tree: BakeTree, _ origin: Vector3, _ inward: Vector3) -> F32 {
+        if reach <= 0 {
+            return 0
+        }
+
+        if let hit = tree.raycast(from: origin, along: inward * reach, facing: backs) {
+            return hit.distance
+        }
+
+        return 0
+    }
+}

@@ -1,0 +1,256 @@
+module RayCurvatureTests
+
+// RayCurvature (#32): Vixen's RayCurvatureTests (Core/Vixen.Geometry.
+// Remeshing.Tests), through MapBaker.Bake; then the issue's own: one
+// probe's directions, and the map held to Vixen's bake of the ridge
+// (tools/oracle/Occlusion.cs).
+
+import Geometry
+import Geometry.Baking
+import Geometry.Testing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+let sampling: F32 = 0.05
+
+fn given(_ change: (inout BakeSettings) -> Void = { _ in }) -> BakeSettings {
+    var made = BakeSettings(resolution: 64)
+    made.gutter = 2
+    made.units = .Absolute
+    made.searchRadius = 0.6
+    made.rearDistance = 0.1
+    made.maps = .Curvature
+    made.curvatureSource = .Rays
+    made.curvatureSampling = sampling
+    change(&made)
+    return made
+}
+
+// The mean over a few texels round a place on the atlas, in UV.
+fn around(_ maps: BakedMaps, _ u: F32, _ v: F32) -> F32 {
+    let x = Int(u * F32(maps.resolution))
+    let y = Int(v * F32(maps.resolution))
+    var sum: F32 = 0
+    var count = 0
+    for dy in -2...2 {
+        for dx in -2...2 {
+            let index = (y + dy) * maps.resolution + x + dx
+            if maps.coverage[index] {
+                sum += require(maps.curvature)[index]
+                count += 1
+            }
+        }
+    }
+
+    require(count > 0, "Some texel there is covered.")
+    return sum / F32(count)
+}
+
+// The mean over a row's covered texels, which a ridge running across the
+// rows makes all alike.
+fn row(_ maps: BakedMaps, _ row: Int) -> F32 {
+    var sum: F32 = 0
+    var count = 0
+    for x in 0..<maps.resolution {
+        let index = row * maps.resolution + x
+        if maps.coverage[index] {
+            sum += require(maps.curvature)[index]
+            count += 1
+        }
+    }
+
+    require(count > 0, "Some texel in the row is covered.")
+    return sum / F32(count)
+}
+
+fn highest(_ maps: BakedMaps, _ rows: Range<Int>) -> F32 {
+    var best = -F32.infinity
+    for at in rows {
+        best = best.maximum(row(maps, at))
+    }
+
+    return best
+}
+
+fn lowest(_ maps: BakedMaps, _ rows: Range<Int>) -> F32 {
+    var best = F32.infinity
+    for at in rows {
+        best = best.minimum(row(maps, at))
+    }
+
+    return best
+}
+
+// ---- RayCurvatureTests ----
+
+@test
+fn aDomeReadsOneOverItsRadiusAndTheFlatReadsNothing() throws {
+    let maps = try MapBaker.bake(CurvatureFixtures.domed(), onto: CurvatureFixtures.low(), given())
+    let top = around(maps, 0.5, 0.5)
+    let flat = around(maps, 0.1, 0.12)
+    expect(top >= 0.8 && top <= 1.2, "\(top)")
+    expect(flat >= -0.05 && flat <= 0.05, "\(flat)")
+    expect(maps.curvatureRange > 0, "The map has a scale.")
+}
+
+@test
+fn aHollowReadsNegative() throws {
+    let maps = try MapBaker.bake(CurvatureFixtures.domed(side: -1), onto: CurvatureFixtures.low(), given {
+        $0.rearDistance = 0.6
+        $0.searchRadius = 0.1
+    })
+
+    let middle = around(maps, 0.5, 0.5)
+    expect(middle >= -1.2 && middle <= -0.8, "\(middle)")
+}
+
+@test
+fn aHardEdgeReadsABendAtTheSamplingRadiusAndItsFootTheOtherWay() throws {
+    let maps = try MapBaker.bake(CurvatureFixtures.ridge(), onto: CurvatureFixtures.low(), given { $0.resolution = 128 })
+    // The ridge's wall crosses row 41 of 128.
+    let rim = highest(maps, 41..<46)
+    let foot = lowest(maps, 36..<41)
+    expect(rim >= 0.3 / sampling && rim <= 2 / sampling, "\(rim)")
+    expect(foot >= -2 / sampling && foot <= -0.1 / sampling, "\(foot)")
+    let middle = row(maps, 64)
+    expect(middle >= -0.05 && middle <= 0.05, "\(middle)")
+}
+
+@test
+fn withinItsPartTheFloorReadsNoCreaseWhereAnotherPartStands() throws {
+    let ridge = CurvatureFixtures.ridge()
+    // 1 for a face that rises off the floor, the ridge's walls and top.
+    var raised: Int[>..] = []
+    for face in 0..<ridge.faceCount {
+        raised.append(ridge.corners(of: face).contains { ridge.positions[$0].z > 0 } ? 1 : 0)
+    }
+
+    let parts = BakeParts(source: raised, target: Int[>..](repeating: 0, count: CurvatureFixtures.low().faceCount))
+    let whole = try MapBaker.bake(ridge, onto: CurvatureFixtures.low(), given {
+        $0.resolution = 128
+        $0.parts = parts
+    })
+
+    let within = try MapBaker.bake(ridge, onto: CurvatureFixtures.low(), given {
+        $0.resolution = 128
+        $0.parts = parts
+        $0.curvatureWithinPart = true
+    })
+
+    let unmatched = try MapBaker.bake(ridge, onto: CurvatureFixtures.low(), given {
+        $0.resolution = 128
+        $0.curvatureWithinPart = true
+    })
+
+    let crease = lowest(whole, 36..<41)
+    expect(crease >= -2 / sampling && crease <= -0.1 / sampling, "\(crease)")
+    for at in 20..<39 {
+        let value = row(within, at)
+        expect(value >= -0.05 && value <= 0.05, "row \(at): \(value)")
+    }
+
+    let alone = lowest(unmatched, 36..<41)
+    expect(alone >= -2 / sampling && alone <= -0.1 / sampling, "\(alone)")
+}
+
+@test
+fn aSamplingRadiusOfNothingIsRefused() {
+    for change in [{ (made: inout BakeSettings) -> Void in made.curvatureSampling = 0 }, { (made: inout BakeSettings) -> Void in made.curvatureRays = 0 }] {
+        let thrown = expectThrows(BakeError.self) {
+            _ = try MapBaker.bake(CurvatureFixtures.domed(), onto: CurvatureFixtures.low(), given(change))
+        }
+
+        if case .InvalidSetting(let name, _) = require(thrown) {
+            expect(name == "curvatureSampling")
+        } else {
+            expect(false, "refused as \(require(thrown))")
+        }
+    }
+}
+
+// ---- The issue's own ----
+
+// On a flat sheet every direction reads level; at the top of a step a
+// direction off the edge reads a drop of the radius, and one with nothing
+// at all that way is left out; at the foot of a wall the wall reads high.
+@test
+fn eachDirectionReadsTheHeightOfTheSurfaceARadiusAway() {
+    let ridge = CurvatureFixtures.ridge()
+    let surface = SourceSurface.from(ridge)
+    let tree = surface.rayTree()
+    let bias: F32 = 0.0001
+    // The middle of the ridge's top and of the floor: flat.
+    expect(RayCurvature.at(tree, surface, Vector3(0.0031, 0.0013, 0.2), Vector3.unitZ, radius: sampling, bias: bias, count: 16, turn: 0.3).abs() < 0.0001)
+    expect(RayCurvature.at(tree, surface, Vector3(0.0031, 0.7013, 0), Vector3.unitZ, radius: sampling, bias: bias, count: 16, turn: 0.3).abs() < 0.0001)
+    // On the top a hair in from the rim: convex.
+    expect(RayCurvature.at(tree, surface, Vector3(0.0031, 0.39, 0.2), Vector3.unitZ, radius: sampling, bias: bias, count: 16, turn: 0.3) > 1)
+    // On the floor a hair out from the wall's foot: concave.
+    expect(RayCurvature.at(tree, surface, Vector3(0.0031, 0.43, 0), Vector3.unitZ, radius: sampling, bias: bias, count: 16, turn: 0.3) < -1)
+    // At the edge of an open sheet, half the directions find nothing and
+    // are left out, and the rest read level.
+    let sheet = TransferFixtures.grid(cells: 4, size: 2, group: { _ in 0 })
+    let edge = SourceSurface.from(sheet)
+    expect(RayCurvature.at(edge.rayTree(), edge, Vector3(0.999, 0.0013, 0), Vector3.unitZ, radius: sampling, bias: bias, count: 8, turn: 0.1).abs() < 0.001)
+    // Nothing to measure: no radius, no directions, no surface round.
+    expect(RayCurvature.at(tree, surface, Vector3.zero, Vector3.unitZ, radius: F32.nan, bias: bias, count: 8, turn: 0) == 0)
+    expect(RayCurvature.at(tree, surface, Vector3.zero, Vector3.unitZ, radius: sampling, bias: bias, count: 0, turn: 0) == 0)
+    expect(RayCurvature.at(tree, surface, Vector3(0, 0, 50), Vector3.unitZ, radius: sampling, bias: bias, count: 8, turn: 0) == 0)
+}
+
+// The ridge's bake of tools/oracle/Occlusion.cs, by rays with 16
+// occlusion rays beside it: the curvature and its range within 1e-4 of
+// Vixen's, relative to the largest, and the occlusion within 2/16.
+fn heldToVixensRidge(_ folder: String, _ size: Int) throws {
+    let path = "\(folder)/occlusion/ridge-rays-\(size)x\(size).txt"
+    let maps = try MapBaker.bake(CurvatureFixtures.ridge(), onto: CurvatureFixtures.low(), given {
+        $0.resolution = size
+        $0.maps = MeshMaps.Curvature | .AmbientOcclusion
+        $0.occlusionSamples = 16
+    })
+
+    var range: F32 = 0
+    var curvature: F32[>..] = []
+    var occlusion: F32[>..] = []
+    for line in (try File.read(path)).lines() {
+        let fields = line.split(separator: ' ')
+        if fields[0] == "bake" {
+            range = try F32.parse(fields[5])
+        } else if fields.count > 2 && fields[0] == "f32" && (fields[1] == "curvature" || fields[1] == "occlusion") {
+            for field in fields[3..<fields.count] {
+                if fields[1] == "curvature" {
+                    curvature.append(try F32.parse(field))
+                } else {
+                    occlusion.append(try F32.parse(field))
+                }
+            }
+        }
+    }
+
+    let ours = require(maps.curvature)
+    let shade = require(maps.ambientOcclusion)
+    require(ours.count == curvature.count && shade.count == occlusion.count && range > 0, "\(path): \(ours.count) texels against \(curvature.count), a range of \(range)")
+    var largest: F32 = 0
+    var worst: F32 = 0
+    var dark: F32 = 0
+    for index in 0..<ours.count {
+        largest = largest.maximum(curvature[index].abs())
+        worst = worst.maximum((ours[index] - curvature[index]).abs())
+        dark = dark.maximum((shade[index] - occlusion[index]).abs())
+    }
+
+    expect(worst <= 0.0001 * largest, "\(path): the curvature is \(worst) off Vixen's, whose largest is \(largest)")
+    expect((maps.curvatureRange - range).abs() <= 0.0001 * range, "\(path): a range of \(maps.curvatureRange) against \(range)")
+    expect(dark <= 2 / 16, "\(path): the occlusion is \(dark) off Vixen's")
+}
+
+@test
+fn theCurvatureIsVixensOnTheRidge() throws {
+    try heldToVixensRidge("tests/data", 32)
+}
+
+@test(tags: ["nightly"])
+fn theCurvatureIsVixensOnTheRidgeAtFullSize() throws {
+    try skip(if: !File.exists("tools/oracle/data/occlusion/ridge-rays-128x128.txt"), "the 128² bake is in the uncommitted sweep: run tools/oracle/export.sh")
+    try heldToVixensRidge("tools/oracle/data", 128)
+}

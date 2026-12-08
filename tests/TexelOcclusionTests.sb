@@ -1,0 +1,568 @@
+module TexelOcclusionTests
+
+// TexelOcclusion (#32): the occlusion, bent normal and thickness. Vixen
+// tests them through MapBaker.Bake: MeshMapTests' four (the convex sphere,
+// the sealed floor, the sphere's thickness, the bent normal), BakeSettings
+// Tests' seven of the occlusion settings, and HardEdgeBakeTests.
+// Supersampling_does_not_multiply_the_occlusion_rays (Core/Vixen.Geometry.
+// Remeshing.Tests), each under a heading naming its class. Then the
+// issue's own: one ray and one depth, and the maps held to Vixen's bakes
+// (tools/oracle/Encoding.cs and Occlusion.cs).
+
+import Geometry
+import Geometry.Baking
+import Geometry.Testing
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// ---- Fixtures ----
+
+fn covered(_ maps: BakedMaps) -> Int[>..] {
+    var made: Int[>..] = []
+    for index in 0..<maps.coverage.count {
+        if maps.coverage[index] {
+            made.append(index)
+        }
+    }
+
+    return made
+}
+
+fn flatGrid(_ cells: Int, _ size: F32) -> EditMesh => TransferFixtures.grid(cells: cells, size: size, group: { _ in 0 })
+
+fn settings(_ maps: MeshMaps, _ change: (inout BakeSettings) -> Void = { _ in }) -> BakeSettings {
+    var made = BakeSettings(resolution: 24)
+    made.maps = maps
+    change(&made)
+    made.resolution = 24
+    made.gutter = 2
+    made.space = .Object
+    return made
+}
+
+// MeshMapTests.Sealed and BakeSettingsTests.Sealed: the floor under a
+// ceiling a tenth up and far wider than it.
+fn sealedFloor(_ given: BakeSettings) throws -> BakedMaps {
+    var made = given
+    made.searchRadius = 0.001
+    return try MapBaker.bake(BakeFixtures.roofed(low: -20, high: 20, height: 0.1), onto: BakeFixtures.unwrapped(flatGrid(4, 4), lift: 0.01), made)
+}
+
+// MeshMapTests.Overhung: the floor under a ceiling two units up over +x.
+fn overhung(_ given: BakeSettings) throws -> BakedMaps {
+    var made = given
+    made.searchRadius = 0.001
+    return try MapBaker.bake(BakeFixtures.roofed(low: 0, high: 20, height: 2), onto: BakeFixtures.unwrapped(flatGrid(4, 4), lift: 0.01), made)
+}
+
+// MeshMapTests.Sphere and BakeSettingsTests.SphereOcclusion: a cap of an
+// icosphere a hundredth out, against the whole sphere.
+fn sphere(_ given: BakeSettings, radius: F32 = 1) throws -> BakedMaps {
+    let source = BakeFixtures.icosphere(subdivisions: 3, radius: radius)
+    let target = BakeFixtures.unwrapped(BakeFixtures.cap(BakeFixtures.icosphere(subdivisions: 3, radius: radius * 1.01), height: radius * 0.5), lift: 0)
+    return try MapBaker.bake(source, onto: target, given)
+}
+
+// MeshMapTests.Plane: a flat sheet onto itself, lifted so the rays travel.
+fn plane(_ given: BakeSettings) throws -> BakedMaps {
+    var made = given
+    made.searchRadius = 0.05
+    return try MapBaker.bake(flatGrid(8, 2), onto: BakeFixtures.unwrapped(flatGrid(4, 2), lift: 0.01), made)
+}
+
+// ---- MeshMapTests ----
+
+@test
+fn ambientOcclusionOnAConvexSphereIsTheOpenHemisphere() throws {
+    let maps = try sphere(settings(.AmbientOcclusion))
+    let occlusion = require(maps.ambientOcclusion)
+    var seen = 0
+    for index in covered(maps) {
+        expect(occlusion[index] == 1, "\(index): \(occlusion[index])")
+        seen += 1
+    }
+
+    expect(seen > 0, maps.warnings.joined(separator: " · "))
+}
+
+@test
+fn aSheetUnderAnOverhangingCeilingBakesToNoAmbientOcclusion() throws {
+    let maps = try sealedFloor(settings(MeshMaps.AmbientOcclusion | .Thickness))
+    let occlusion = require(maps.ambientOcclusion)
+    let thickness = require(maps.thickness)
+    var seen = 0
+    for index in covered(maps) {
+        expect(occlusion[index] == 0, "\(index): \(occlusion[index])")
+        // The same rays turned through the floor, a single sheet with
+        // nothing under it.
+        expect(thickness[index] == 0, "\(index): \(thickness[index])")
+        seen += 1
+    }
+
+    expect(seen > 0, maps.warnings.joined(separator: " · "))
+}
+
+@test
+fn thicknessInsideASphereIsItsMeanChordAndZeroUnderASheet() throws {
+    let round = try sphere(settings(.Thickness) { $0.occlusionRadius = 1 })
+    let thickness = require(round.thickness)
+    // The icosphere's box is the cube about the unit sphere, so the reach,
+    // one diagonal, is 2√3; the mean chord is 4r/3.
+    let wanted: F32 = 4 / 3 / (2 * F32(3).squareRoot())
+    var seen = 0
+    for index in covered(round) {
+        expect(thickness[index] >= wanted * 0.97 && thickness[index] <= wanted * 1.03, "\(index): \(thickness[index]) against \(wanted)")
+        seen += 1
+    }
+
+    expect(seen > 0, round.warnings.joined(separator: " · "))
+    let flat = try plane(settings(.Thickness))
+    let sheet = require(flat.thickness)
+    for index in covered(flat) {
+        expect(sheet[index] == 0, "\(index): \(sheet[index])")
+    }
+}
+
+@test
+fn theBentNormalIsTheNormalWhenOpenAndLeansAwayFromAnOccluder() throws {
+    let unshaded = try plane(settings(MeshMaps.AmbientOcclusion | .BentNormal))
+    let occlusion = require(unshaded.ambientOcclusion)
+    let bent = require(unshaded.bentNormal)
+    for index in covered(unshaded) {
+        expect(occlusion[index] == 1)
+        expect(bent[index].z > 0.99, "An unoccluded texel's bent normal is \(bent[index]).")
+    }
+
+    let half = try overhung(settings(MeshMaps.AmbientOcclusion | .BentNormal))
+    let shaded = require(half.ambientOcclusion)
+    let leaning = require(half.bentNormal)
+    var mean = Vector3.zero
+    var partial = 0
+    var seen = 0
+    for index in covered(half) {
+        partial += shaded[index] > 0.05 && shaded[index] < 0.95 ? 1 : 0
+        mean = mean + leaning[index]
+        seen += 1
+    }
+
+    require(seen > 0, half.warnings.joined(separator: " · "))
+    expect(partial * 2 > seen, "Only \(partial) of \(seen) texels were partly occluded.")
+    // The ceiling covers +x, so what is left to see is −x.
+    expect((mean / F32(seen)).x < -0.05, "The mean bent normal is \(mean / F32(seen)) under a +x ceiling.")
+}
+
+// ---- BakeSettingsTests ----
+
+@test
+fn aNarrowOcclusionConeMissesACeilingOffToTheSide() throws {
+    let wide = try overhung(settings(.AmbientOcclusion))
+    let narrow = try overhung(settings(.AmbientOcclusion) { $0.occlusionSpread = 20 })
+    var seen = 0
+    for index in covered(wide) {
+        if index % wide.resolution >= 6 {
+            continue
+        }
+
+        expect(require(wide.ambientOcclusion)[index] < 1, "Texel \(index) saw the whole hemisphere.")
+        expect(require(narrow.ambientOcclusion)[index] == 1)
+        seen += 1
+    }
+
+    expect(seen > 0, "No texel lay clear of the ceiling, so the test proves nothing.")
+}
+
+@test
+fn aLinearFalloffLetsADistantOccluderCountForLess() throws {
+    let hard = try sealedFloor(settings(.AmbientOcclusion))
+    let linear = try sealedFloor(settings(.AmbientOcclusion) { $0.occlusionFalloff = .Linear })
+    let smooth = try sealedFloor(settings(.AmbientOcclusion) { $0.occlusionFalloff = .Smooth })
+    // A cosine-distributed ray meets a ceiling h up at h / cos θ, whose
+    // mean is 2h: the open share is 2h / R.
+    let reach = 0.5 * Vector3(-20, -20, 0).distance(to: Vector3(20, 20, 0.1))
+    let wanted: F32 = 2 * 0.1 / reach
+    var seen = 0
+    for index in covered(hard) {
+        expect(require(hard.ambientOcclusion)[index] == 0)
+        let unshaded = require(linear.ambientOcclusion)[index]
+        expect(unshaded >= wanted * 0.85 && unshaded <= wanted * 1.05, "\(index): \(unshaded) against \(wanted)")
+        // A smoothstep stays near one for a near hit.
+        expect(require(smooth.ambientOcclusion)[index] < unshaded)
+        seen += 1
+    }
+
+    expect(seen > 0, hard.warnings.joined(separator: " · "))
+}
+
+@test
+fn aMinimumOccluderDistanceSkipsWhatIsNearer() throws {
+    let reach = Vector3(-20, -20, 0).distance(to: Vector3(20, 20, 0.1))
+    let skipped = try sealedFloor(settings(.AmbientOcclusion) { $0.occlusionMinimum = 1 / reach })
+    var seen = 0
+    for index in covered(skipped) {
+        // Of 64 cosine samples exactly one is low enough to pass under.
+        expect((require(skipped.ambientOcclusion)[index] - 63 / 64).abs() < 0.00005, "\(index): \(require(skipped.ambientOcclusion)[index])")
+        seen += 1
+    }
+
+    expect(seen > 0, skipped.warnings.joined(separator: " · "))
+}
+
+@test
+fn anOcclusionRayIgnoringBackfacesSeesThroughACeilingFromBehind() throws {
+    let culled = try sealedFloor(settings(.AmbientOcclusion) { $0.occlusionIgnoresBackfaces = true })
+    require(!covered(culled).isEmpty)
+    for index in covered(culled) {
+        expect(require(culled.ambientOcclusion)[index] == 1)
+    }
+}
+
+@test
+fn occlusionWithinAPartLeavesOutEveryOtherPart() throws {
+    // The floor's sixteen faces come first in the source, then the
+    // ceiling's sixteen.
+    var sides = Int[>..](repeating: 0, count: 16)
+    sides.append(contentsOf: Int[>..](repeating: 1, count: 16))
+    let parts = BakeParts(source: sides, target: Int[>..](repeating: 0, count: 16))
+    let whole = try sealedFloor(settings(.AmbientOcclusion) { $0.parts = parts })
+    let within = try sealedFloor(settings(.AmbientOcclusion) {
+        $0.parts = parts
+        $0.occlusionWithinPart = true
+    })
+
+    require(!covered(whole).isEmpty)
+    for index in covered(whole) {
+        expect(require(whole.ambientOcclusion)[index] == 0)
+    }
+
+    for index in covered(within) {
+        expect(require(within.ambientOcclusion)[index] == 1)
+    }
+}
+
+@test
+fn aGroundPlaneOccludesAndOneOutOfReachDoesNot() throws {
+    let unshaded = try sphere(settings(.AmbientOcclusion))
+    let grounded = try sphere(settings(.AmbientOcclusion) { $0.groundPlane = true })
+    let far = try sphere(settings(.AmbientOcclusion) {
+        $0.groundPlane = true
+        $0.groundOffset = -10
+    })
+
+    for index in covered(unshaded) {
+        expect(require(unshaded.ambientOcclusion)[index] == 1)
+    }
+
+    expect(covered(grounded).contains { require(grounded.ambientOcclusion)[$0] < 0.9 })
+    for index in covered(far) {
+        expect(require(far.ambientOcclusion)[index] == 1)
+    }
+}
+
+@test
+fn normalisedThicknessIsOneAtItsThickest() throws {
+    let plain = try sphere(settings(.Thickness) { $0.occlusionRadius = 1 })
+    let normalised = try sphere(settings(.Thickness) {
+        $0.occlusionRadius = 1
+        $0.thicknessNormalised = true
+    })
+
+    var largest: F32 = 0
+    var biggest: F32 = 0
+    for index in covered(plain) {
+        largest = largest.maximum(require(plain.thickness)[index])
+        biggest = biggest.maximum(require(normalised.thickness)[index])
+    }
+
+    expect(largest > 0.3 && largest < 0.5, "The plain map's largest value is \(largest).")
+    expect(biggest == 1)
+    for index in covered(plain) {
+        expect((require(plain.thickness)[index] / largest - require(normalised.thickness)[index]).abs() < 0.000005)
+    }
+}
+
+// ---- HardEdgeBakeTests ----
+
+@test
+fn supersamplingDoesNotMultiplyTheOcclusionRays() throws {
+    let source = BakeFixtures.roundedBox(cells: 16)
+    let target = BakeFixtures.hardBox(half: 1.02)
+    fn bake(_ side: Int) throws -> F32[>..] {
+        var given = BakeSettings(resolution: 32)
+        given.searchRadius = 0.2
+        given.maps = .AmbientOcclusion
+        given.occlusionSamples = 16
+        given.supersampling = side
+        return require(try MapBaker.bake(source, onto: target, given).ambientOcclusion)
+    }
+
+    let one = try bake(1)
+    let two = try bake(2)
+    // A sum over 16 rays is a whole number of sixteenths either way.
+    for value in two {
+        expect(((value * 16).rounded() - value * 16).abs() < 0.0005, "\(value)")
+    }
+
+    var first: F32 = 0
+    var second: F32 = 0
+    for index in 0..<one.count {
+        first += one[index]
+        second += two[index]
+    }
+
+    expect((first / F32(one.count) - second / F32(two.count)).abs() < 0.05, "\(first / F32(one.count)) against \(second / F32(two.count))")
+}
+
+// ---- The issue's own ----
+
+// One ray from the floor of the sealed scene: blocked straight up, open
+// along the floor, and with a ground plane blocked going down.
+@test
+fn aRayIsBlockedByWhatItMeetsWithinItsReach() {
+    let source = BakeFixtures.roofed(low: -20, high: 20, height: 0.1)
+    let surface = SourceSurface.from(source)
+    let tree = surface.rayTree()
+    var given = BakeSettings(resolution: 1)
+    given.maps = .AmbientOcclusion
+    let unit = BakeReach(front: 0, rear: 0, unit: 1)
+    let plain = TexelOcclusion(surface, given, unit)
+    expect(plain.blocked(tree, Vector3(0, 0, 0.01), Vector3.unitZ, 0.5) == 1)
+    expect(plain.blocked(tree, Vector3(0, 0, 0.01), Vector3.unitZ, 0.05) == 0)
+    expect(plain.blocked(tree, Vector3(0, 0, 0.01), Vector3.unitZ, 0) == 0)
+    expect(plain.blocked(tree, Vector3(0, 0, 0.01), Vector3.unitX, 0.5) == 0)
+    given.occlusionFalloff = .Linear
+    let linear = TexelOcclusion(surface, given, unit)
+    // 0.09 to the ceiling over a reach of 0.5.
+    expect((linear.blocked(tree, Vector3(0, 0, 0.01), Vector3.unitZ, 0.5) - (1 - 0.09 / 0.5)).abs() < 0.00001)
+    given.occlusionFalloff = .Smooth
+    let smooth = TexelOcclusion(surface, given, unit)
+    let near: F32 = 1 - 0.09 / 0.5
+    expect((smooth.blocked(tree, Vector3(0, 0, 0.01), Vector3.unitZ, 0.5) - near * near * (3 - 2 * near)).abs() < 0.00001)
+    given.groundPlane = true
+    given.occlusionFalloff = .None
+    let grounded = TexelOcclusion(surface, given, unit)
+    let down = Vector3(0, -1, 0)
+    // The ground is y = −20; from y = −19.8 it is 0.2 below.
+    expect(grounded.blocked(tree, Vector3(0, -19.8, 0.05), down, 0.5) == 1)
+    expect(grounded.blocked(tree, Vector3(0, -19, 0.05), down, 0.5) == 0)
+    expect(grounded.blocked(tree, Vector3(0, -21, 0.05), down, 0.5) == 0)
+}
+
+// The depth is the far wall's distance as a fraction of the reach, and
+// nothing where the ray escapes; ignoring backfaces keeps the back faces.
+@test
+fn aDepthIsTheFarWallsShareOfTheReach() {
+    let ball = BakeFixtures.icosphere(subdivisions: 3, radius: 1)
+    let surface = SourceSurface.from(ball)
+    let tree = surface.rayTree()
+    var given = BakeSettings(resolution: 1)
+    given.maps = .Thickness
+    given.occlusionRadius = 1
+    let unit = BakeReach(front: 0, rear: 0, unit: 4)
+    let depth = TexelOcclusion(surface, given, unit)
+    let through = depth.depth(tree, Vector3(0, 0, 0.999), -Vector3.unitZ)
+    expect((through - 1.999 / 4).abs() < 0.01, "\(through)")
+    expect(depth.depth(tree, Vector3(0, 0, 1.5), Vector3.unitZ) == 0)
+    given.occlusionIgnoresBackfaces = true
+    let culled = TexelOcclusion(surface, given, unit)
+    expect((culled.depth(tree, Vector3(0, 0, 0.999), -Vector3.unitZ) - through).abs() < 0.000001)
+    // From outside, the near wall is a front face, and is passed.
+    expect(culled.depth(tree, Vector3(0, 0, 1.5), -Vector3.unitZ) > 2 / 4)
+    given.occlusionRadius = 0
+    expect(TexelOcclusion(surface, given, unit).depth(tree, Vector3.zero, Vector3.unitZ) == 0)
+}
+
+// Every sample of a texel's set is cast once, however the supersamples
+// deal them; a texel whose every ray is unshaded bends nowhere.
+@test
+fn theSamplesAreDealtAcrossASupersampledTexel() {
+    let surface = SourceSurface.from(BakeFixtures.icosphere(subdivisions: 2, radius: 1))
+    var warnings: String[>..] = []
+    let rays = BakeRays.build(surface, EditMesh(), none, &warnings)
+    var given = BakeSettings(resolution: 1)
+    given.maps = MeshMaps.AmbientOcclusion | .BentNormal
+    given.occlusionSamples = 10
+    let occlusion = TexelOcclusion(surface, given, BakeReach(front: 0, rear: 0, unit: 1))
+    let top = Vector3(0, 0, 1.0001)
+    for samples in [1, 4, 9, 16] {
+        var cast = 0
+        var clear: F32 = 0
+        var enclosed: F32 = 0
+        var total = Vector3.zero
+        for at in 0..<samples {
+            total = total + occlusion.occlude(rays, texel: 5, at: at, samples: samples, part: 0, top, Vector3.unitZ, &cast, &clear, &enclosed)
+        }
+
+        expect(cast == 10 && clear == 10 && enclosed == 0, "\(samples): \(cast) \(clear) \(enclosed)")
+    }
+}
+
+// The values of one channel of a bake Vixen wrote, `f32 NAME ROW v ...`.
+fn vixen(_ path: String, _ name: String) throws -> F32[>..] {
+    var values: F32[>..] = []
+    for line in (try File.read(path)).lines() {
+        let fields = line.split(separator: ' ')
+        if fields.count > 2 && (fields[0] == "f32" || fields[0] == "i32") && fields[1] == name {
+            for field in fields[3..<fields.count] {
+                values.append(try F32.parse(field))
+            }
+        }
+    }
+
+    return values
+}
+
+fn flattened(_ values: Vector3[:]) -> F32[>..] {
+    var made: F32[>..] = []
+    for value in values {
+        made.append(value.x)
+        made.append(value.y)
+        made.append(value.z)
+    }
+
+    return made
+}
+
+// A scalar channel held to Vixen's: within `tolerance` everywhere, and
+// within `same` of it in at least 99% of the texels (0: the same bits).
+// The occlusion is a count of rays blocked, and is the same bits. The
+// thickness is a sum of depths, which on the hard box differs from
+// Vixen's in its last bit or two (1e-7) in 66 texels of 1024 at 32²,
+// though the directions are Vixen's to the bit (HemisphereSamplerTests):
+// the probe's hit point and normal are the bake's (#31), held to Vixen's
+// within 1e-5 and not to the bit, and which operation rounds differently
+// was not established; so it is held within 1e-6 there.
+fn heldTo(_ label: String, _ ours: F32[:], _ theirs: F32[:], _ tolerance: F32, same: F32 = 0) {
+    require(ours.count == theirs.count, "\(label): \(ours.count) values against Vixen's \(theirs.count)")
+    var worst: F32 = 0
+    var differ = 0
+    for index in 0..<ours.count {
+        let off = (ours[index] - theirs[index]).abs()
+        worst = worst.maximum(off)
+        differ += off <= same ? 0 : 1
+    }
+
+    expect(worst <= tolerance, "\(label): \(worst) off Vixen's")
+    expect(differ * 100 <= ours.count, "\(label): \(differ) of \(ours.count) more than \(same) off Vixen's")
+}
+
+// The bent normals held to Vixen's within 1e-3.
+fn bentHeldTo(_ label: String, _ ours: Vector3[:], _ theirs: F32[:]) {
+    require(ours.count * 3 == theirs.count, "\(label): \(ours.count) texels against Vixen's \(theirs.count / 3)")
+    var worst: F32 = 0
+    for index in 0..<ours.count {
+        worst = worst.maximum(ours[index].distance(to: Vector3(theirs[3 * index], theirs[3 * index + 1], theirs[3 * index + 2])))
+    }
+
+    expect(worst <= 0.001, "\(label): bent normals \(worst) off Vixen's")
+}
+
+// The sphere's and the hard box's bakes of tools/oracle/Encoding.cs, made
+// here from the same meshes and settings (16 occlusion samples): the
+// occlusion and the thickness within 2/16 and the same in 99% of texels,
+// the bent normals within 1e-3 (the issue's tolerances; heldTo says what
+// "the same" is).
+fn heldToVixensEncodedBake(_ folder: String, _ name: String, _ width: Int, _ rows: Int) throws {
+    let path = "\(folder)/encoding/\(name)-\(width)x\(rows).txt"
+    var given = BakeSettings(resolution: width, height: rows == width ? none : rows)
+    given.maps = MeshMaps.AmbientOcclusion | .BentNormal | .Thickness
+    given.occlusionSamples = 16
+    given.gutter = 2
+    var source: EditMesh
+    var target: EditMesh
+    if name == "sphere" {
+        source = BakeFixtures.icosphere(subdivisions: 5, radius: 1)
+        target = require((try OracleData.read("tests/data/baking/sphere.txt")).mesh(named: "target")).editMesh()
+    } else {
+        source = BakeFixtures.icosphere(subdivisions: 4, radius: 1.2)
+        target = require((try OracleData.read("tests/data/baking/hard-box.txt")).mesh(named: "target")).editMesh()
+        given.space = .Object
+        given.searchRadius = 0.5
+    }
+
+    let maps = try MapBaker.bake(source, onto: target, given)
+    heldTo("\(path) occlusion", require(maps.ambientOcclusion), try vixen(path, "occlusion"), 2 / 16)
+    heldTo("\(path) thickness", require(maps.thickness), try vixen(path, "thickness"), 2 / 16, same: 0.000001)
+    bentHeldTo(path, require(maps.bentNormal), try vixen(path, "bent"))
+}
+
+@test(arguments: [("sphere", 32, 32), ("hard-box", 32, 32), ("hard-box", 32, 16)])
+fn theOcclusionIsVixensOnItsEncodedBakes(_ name: String, _ width: Int, _ rows: Int) throws {
+    try heldToVixensEncodedBake("tests/data", name, width, rows)
+}
+
+@test(tags: ["nightly"], arguments: [("sphere", 256, 256), ("hard-box", 256, 256), ("hard-box", 256, 128)])
+fn theOcclusionIsVixensOnItsEncodedBakesAtFullSize(_ name: String, _ width: Int, _ rows: Int) throws {
+    try skip(if: !File.exists("tools/oracle/data/encoding/\(name)-\(width)x\(rows).txt"), "the 256² bakes are in the uncommitted sweep: run tools/oracle/export.sh")
+    try heldToVixensEncodedBake("tools/oracle/data", name, width, rows)
+}
+
+// The roofed floor's bakes of tools/oracle/Occlusion.cs: plain; with a
+// smooth falloff, the uniform density in a 60° cone and a ground plane;
+// and with a linear falloff, a minimum distance, backfaces ignored and
+// 2 × 2 supersamples of 16 rays in tangent space.
+fn roofedCase(_ name: String, _ size: Int) -> BakeSettings {
+    var given = BakeSettings(resolution: size)
+    given.gutter = 2
+    given.space = .Object
+    given.searchRadius = 0.001
+    given.maps = MeshMaps.AmbientOcclusion | .BentNormal | .Thickness
+    if name == "roofed-smooth" {
+        given.occlusionFalloff = .Smooth
+        given.occlusionDistribution = .Uniform
+        given.occlusionSpread = 60
+        given.groundPlane = true
+        given.groundOffset = 0.01
+    } else if name == "roofed-linear" {
+        given.space = .Tangent
+        given.occlusionFalloff = .Linear
+        given.occlusionMinimum = 0.01
+        given.occlusionIgnoresBackfaces = true
+        given.occlusionSamples = 16
+        given.supersampling = 2
+    }
+
+    return given
+}
+
+fn heldToVixensRoofedBake(_ folder: String, _ name: String, _ size: Int) throws {
+    let path = "\(folder)/occlusion/\(name)-\(size)x\(size).txt"
+    let given = roofedCase(name, size)
+    let maps = try MapBaker.bake(BakeFixtures.roofed(low: 0, high: 20, height: 2), onto: BakeFixtures.unwrapped(flatGrid(4, 4), lift: 0.01), given)
+    let header = (try File.read(path)).lines().filter { $0.hasPrefix("bake ") }
+    require(header.count == 1)
+    let fields = header[0].split(separator: ' ')
+    expect(maps.covered == (try Int.parse(fields[3])) && maps.missed == (try Int.parse(fields[4])), "\(path): covered \(maps.covered), missed \(maps.missed) against \(header[0])")
+    expect(maps.coverage.map { $0 ? F32(1) : 0 } == (try vixen(path, "coverage")), "\(path): the coverage differs")
+    let tolerance = 2 / F32(given.occlusionSamples)
+    heldTo("\(path) occlusion", require(maps.ambientOcclusion), try vixen(path, "occlusion"), tolerance)
+    heldTo("\(path) thickness", require(maps.thickness), try vixen(path, "thickness"), tolerance, same: 0.000001)
+    bentHeldTo(path, require(maps.bentNormal), try vixen(path, "bent"))
+}
+
+@test(arguments: ["roofed", "roofed-smooth", "roofed-linear"])
+fn theOcclusionIsVixensUnderACeiling(_ name: String) throws {
+    try heldToVixensRoofedBake("tests/data", name, 32)
+}
+
+@test(tags: ["nightly"], arguments: ["roofed", "roofed-smooth", "roofed-linear"])
+fn theOcclusionIsVixensUnderACeilingAtFullSize(_ name: String) throws {
+    try skip(if: !File.exists("tools/oracle/data/occlusion/\(name)-128x128.txt"), "the 128² bakes are in the uncommitted sweep: run tools/oracle/export.sh")
+    try heldToVixensRoofedBake("tools/oracle/data", name, 128)
+}
+
+// The occlusion, bent normal and thickness are the same bytes at any
+// thread count, supersampled and with every setting of the ray on.
+@test(arguments: [2, 0])
+fn theOcclusionIsTheSameAtAnyThreadCount(_ degree: Int) throws {
+    var given = roofedCase("roofed-linear", 32)
+    given.groundPlane = true
+    given.threads = 1
+    let source = BakeFixtures.roofed(low: 0, high: 20, height: 2)
+    let target = BakeFixtures.unwrapped(flatGrid(4, 4), lift: 0.01)
+    let one = try MapBaker.bake(source, onto: target, given)
+    given.threads = degree
+    let many = try MapBaker.bake(source, onto: target, given)
+    expect(one == many)
+}
