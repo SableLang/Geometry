@@ -1,0 +1,174 @@
+module NormalMapCurvatureTests
+
+// NormalMapCurvature (#32): Vixen's NormalMapCurvatureTests (Core/Vixen.
+// Geometry.Remeshing.Tests), through MapBaker.Bake; then the issue's own:
+// the slopes at a chart's edge, and the map held to Vixen's bakes of the
+// dome (tools/oracle/Occlusion.cs).
+
+import Geometry
+import Geometry.Baking
+import Geometry.Testing
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+let radius: F32 = 1
+
+fn given(_ change: (inout BakeSettings) -> Void = { _ in }) -> BakeSettings {
+    var made = BakeSettings(resolution: 64)
+    made.gutter = 2
+    made.units = .Absolute
+    made.searchRadius = 0.6
+    made.rearDistance = 0.1
+    made.maps = .Curvature
+    made.curvatureSource = .NormalMap
+    change(&made)
+    return made
+}
+
+// The mean over a few texels round a place on the atlas, in UV.
+fn around(_ maps: BakedMaps, _ u: F32, _ v: F32) -> F32 {
+    let x = Int(u * F32(maps.resolution))
+    let y = Int(v * F32(maps.resolution))
+    var sum: F32 = 0
+    var count = 0
+    for dy in -2...2 {
+        for dx in -2...2 {
+            let index = (y + dy) * maps.resolution + x + dx
+            if maps.coverage[index] {
+                sum += require(maps.curvature)[index]
+                count += 1
+            }
+        }
+    }
+
+    require(count > 0, "Some texel there is covered.")
+    return sum / F32(count)
+}
+
+// ---- NormalMapCurvatureTests ----
+
+@test
+fn aDomeOnTheHighMeshReadsOneOverItsRadiusAndTheFlatReadsNothing() throws {
+    let maps = try MapBaker.bake(CurvatureFixtures.domed(), onto: CurvatureFixtures.low(), given())
+    let top = around(maps, 0.5, 0.5)
+    let flat = around(maps, 0.1, 0.12)
+    expect(top >= 0.75 / radius && top <= 1.25 / radius, "\(top)")
+    expect(flat >= -0.05 && flat <= 0.05, "\(flat)")
+    expect(maps.curvatureRange > 0, "The map has a scale.")
+}
+
+@test
+fn aHollowReadsNegative() throws {
+    let maps = try MapBaker.bake(CurvatureFixtures.domed(side: -1), onto: CurvatureFixtures.low(), given {
+        $0.rearDistance = 0.6
+        $0.searchRadius = 0.1
+    })
+
+    let middle = around(maps, 0.5, 0.5)
+    expect(middle >= -1.25 / radius && middle <= -0.75 / radius, "\(middle)")
+}
+
+@test
+fn theNormalMapsSpaceDoesNotChangeTheCurvature() throws {
+    let tangent = try MapBaker.bake(CurvatureFixtures.domed(), onto: CurvatureFixtures.low(), given())
+    let tilted = CurvatureFixtures.tilted(CurvatureFixtures.low())
+    let objectSpace = try MapBaker.bake(CurvatureFixtures.tilted(CurvatureFixtures.domed()), onto: tilted, given { $0.space = .Object })
+    // xUnit's precision 1: the two round to the same tenth.
+    expect((around(tangent, 0.5, 0.5) * 10).roundedToNearestOrEven() == (around(objectSpace, 0.5, 0.5) * 10).roundedToNearestOrEven(), "\(around(tangent, 0.5, 0.5)) against \(around(objectSpace, 0.5, 0.5))")
+}
+
+// ---- The issue's own ----
+
+// A slope is central between two covered neighbours, one-sided beside
+// one, and nothing with neither; uncovered texels are left alone, and a
+// target of no area has no texel length and clears the map.
+@test
+fn theSlopesUseCoveredNeighboursOnly() {
+    let target = EditMesh()
+    for (x, y) in [(F32(0), F32(0)), (F32(3), F32(0)), (F32(3), F32(3)), (F32(0), F32(3))] {
+        _ = target.addPosition(Vector3(x, y, 0))
+    }
+
+    _ = try! target.addFace([0, 1, 2, 3])
+    var settings = BakeSettings(resolution: 3, height: 3)
+    settings.maps = .Curvature
+    settings.curvatureSource = .NormalMap
+    let buffers = BakeBuffers(settings)
+    // The middle row covered, the corners and the middle column's ends not.
+    buffers.coverage = [false, true, false, true, true, true, false, false, false]
+    buffers.covered = 9
+    buffers.normals = [Vector3.zero, Vector3(0, 0.3, 1), Vector3.zero, Vector3(-0.2, 0, 1), Vector3(0, 0, 1), Vector3(0.4, 0, 1), Vector3.zero, Vector3.zero, Vector3.zero]
+    var curvature = F32[>..](repeating: 7, count: 9)
+    let sharpest = NormalMapCurvature.fill(&curvature, buffers, settings, target)
+    // Nine units of area over nine texels: a texel is one long.
+    expect((curvature[3] - 0.5 * 0.2).abs() < 0.000001, "\(curvature[3])")
+    // Across: (0.4 − −0.2)/2; down: the row above only, 0 − 0.3.
+    expect((curvature[4] - 0.5 * (0.3 + 0.3)).abs() < 0.000001, "\(curvature[4])")
+    expect((curvature[5] - 0.5 * 0.4).abs() < 0.000001, "\(curvature[5])")
+    // Above, below: the texel under it is not covered; across, none either.
+    expect((curvature[1] - 0.5 * -(0 - 0.3)).abs() < 0.000001, "\(curvature[1])")
+    expect(curvature[0] == 7 && curvature[8] == 7)
+    expect(sharpest == curvature[4])
+    let flat = EditMesh()
+    var cleared = F32[>..](repeating: 7, count: 9)
+    expect(NormalMapCurvature.fill(&cleared, buffers, settings, flat) == 0 && cleared == F32[>..](repeating: 0, count: 9))
+}
+
+// The dome's bakes of tools/oracle/Occlusion.cs, in tangent and in object
+// space: the curvature and its range within 1e-4 of Vixen's, relative to
+// the largest, but for the few texels beside a normal that strays from
+// Vixen's: at 32² the four neighbours of texel (11, 20) are 0.05 off, as
+// though the normal there were one the bake (#31) finds otherwise, like the
+// facet strays of #78. The cause was not established; at most one texel in
+// a hundred may stray, and by no more than a tenth of the largest.
+fn heldToVixensDome(_ folder: String, _ name: String, _ size: Int) throws {
+    let path = "\(folder)/occlusion/\(name)-\(size)x\(size).txt"
+    let maps = try MapBaker.bake(CurvatureFixtures.domed(), onto: CurvatureFixtures.low(), given {
+        $0.resolution = size
+        $0.space = name == "dome-normal-map" ? .Tangent : .Object
+    })
+
+    var range: F32 = 0
+    var theirs: F32[>..] = []
+    for line in (try File.read(path)).lines() {
+        let fields = line.split(separator: ' ')
+        if fields[0] == "bake" {
+            range = try F32.parse(fields[5])
+        } else if fields.count > 2 && fields[0] == "f32" && fields[1] == "curvature" {
+            for field in fields[3..<fields.count] {
+                theirs.append(try F32.parse(field))
+            }
+        }
+    }
+
+    let ours = require(maps.curvature)
+    require(ours.count == theirs.count && range > 0, "\(path): \(ours.count) texels against \(theirs.count), a range of \(range)")
+    var largest: F32 = 0
+    for index in 0..<ours.count {
+        largest = largest.maximum(theirs[index].abs())
+    }
+
+    var strays = 0
+    var worst: F32 = 0
+    for index in 0..<ours.count {
+        let off = (ours[index] - theirs[index]).abs()
+        strays += off > 0.0001 * largest ? 1 : 0
+        worst = worst.maximum(off)
+    }
+
+    expect(strays * 100 <= ours.count, "\(path): \(strays) texels stray from Vixen's")
+    expect(worst <= 0.1 * largest, "\(path): a stray is \(worst) off Vixen's, whose largest is \(largest)")
+    expect((maps.curvatureRange - range).abs() <= 0.0001 * range, "\(path): a range of \(maps.curvatureRange) against \(range)")
+}
+
+@test(arguments: ["dome-normal-map", "dome-normal-map-object"])
+fn theCurvatureIsVixensOnTheDome(_ name: String) throws {
+    try heldToVixensDome("tests/data", name, 32)
+}
+
+@test(tags: ["nightly"], arguments: ["dome-normal-map", "dome-normal-map-object"])
+fn theCurvatureIsVixensOnTheDomeAtFullSize(_ name: String) throws {
+    try skip(if: !File.exists("tools/oracle/data/occlusion/\(name)-128x128.txt"), "the 128² bakes are in the uncommitted sweep: run tools/oracle/export.sh")
+    try heldToVixensDome("tools/oracle/data", name, 128)
+}

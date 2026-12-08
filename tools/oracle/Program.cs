@@ -65,6 +65,7 @@ static class Program {
         Baking.Export(commit, files, sweep);
         Encoding.Export(commit, files, sweep);
         Bakes.Export(commit, files, sweep);
+        Occlusion.Export(commit, files, sweep);
         Features.Export(commit, files, sweep);
         Fields.Export(commit, files, sweep);
         Transfer.Export(commit, files);

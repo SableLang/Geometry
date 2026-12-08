@@ -1,0 +1,149 @@
+module Geometry.Baking
+
+import Geometry
+import Sable.Math.Geometry
+
+/// The mean curvature at every position of a source, from the cotangent
+/// Laplacian: what a curvature map from the mesh (`CurvatureSource.Mesh`)
+/// blends where each ray lands.
+///
+/// Meyer et al.'s operator, `K(v) = (1/2A) · Σ (cot α + cot β)(v − v_j)`
+/// over the one-ring, with the mixed Voronoi area `A` (a triangle obtuse at
+/// some corner gives that corner half its area and the others a quarter):
+/// `|K|` is twice the mean curvature and its direction the normal, so
+/// `H = ½|K|`, negative where `K` points against the area-weighted normal.
+/// A sphere of radius `r` reads `1/r`, and is meant to: a curvature is one
+/// over a length and is not normalised.
+///
+/// What it does with odd input: a triangle whose cross product is at most
+/// `1e-6` of the product of its two edges' lengths (degenerate relative to
+/// its own size, so a millimetre model is not all degenerate) adds
+/// nothing. **A position on an edge used by other than two triangles reads
+/// zero** — an open rim, and a non-manifold edge too — since the operator
+/// wants a closed ring and an open one reads a large value pointing into
+/// the mesh; so does a position with no area, and one no triangle uses.
+///
+/// Ported from Vixen's `MeanCurvature` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/MeanCurvature.cs`). One pass, on one thread; Vixen counted the
+/// edges in a dictionary, whose order changed nothing, and so does this.
+///
+/// ```sable
+/// // A tetrahedron's corners all bend outward the same way.
+/// let mesh = EditMesh()
+/// for point in [Vector3(1, 1, 1), Vector3(1, -1, -1), Vector3(-1, 1, -1), Vector3(-1, -1, 1)] {
+///     _ = mesh.addPosition(point)
+/// }
+/// for face in [[0, 1, 2], [0, 3, 1], [0, 2, 3], [1, 3, 2]] {
+///     _ = try! mesh.addFace(face)
+/// }
+/// let curvature = MeanCurvature.build(SourceSurface.from(mesh))
+/// assert(curvature.count == 4 && curvature[0] > 0 && curvature.allSatisfy { $0 == curvature[0] })
+/// ```
+package enum MeanCurvature {
+    // Vixen's MathUtil.ZeroTolerance.
+    private static let degenerate: F32 = 0.000001
+
+    /// The signed mean curvature at each of the source's positions, in
+    /// reciprocal model units.
+    package static fn build(_ surface: SourceSurface) -> F32[>..] {
+        let positions = surface.positions
+        let count = positions.count
+        var laplacian = Vector3[>..](repeating: Vector3.zero, count: count)
+        var area = F32[>..](repeating: 0, count: count)
+        var normals = Vector3[>..](repeating: Vector3.zero, count: count)
+        let boundary = MeanCurvature.boundary(surface, count)
+        for triangle in 0..<surface.triangleCount {
+            let slots = surface.positionsOf(triangle)
+            let a = positions[slots[0]]
+            let b = positions[slots[1]]
+            let c = positions[slots[2]]
+            let cross = (b - a).cross(c - a)
+            let twice = cross.length
+            if twice <= MeanCurvature.degenerate * (b - a).length * (c - a).length {
+                continue
+            }
+
+            // Divided as Vixen's Vector3 / float divides: by the reciprocal.
+            let face = cross * (1 / twice)
+            let weight = twice * 0.5
+            let cotangents: F32[3] = [MeanCurvature.cotangent(b - a, c - a), MeanCurvature.cotangent(c - b, a - b), MeanCurvature.cotangent(a - c, b - c)]
+
+            // The angle at a corner weights the edge opposite it.
+            MeanCurvature.accumulate(&laplacian, positions, slots[1], slots[2], cotangents[0])
+            MeanCurvature.accumulate(&laplacian, positions, slots[2], slots[0], cotangents[1])
+            MeanCurvature.accumulate(&laplacian, positions, slots[0], slots[1], cotangents[2])
+            let obtuse = cotangents[0] < 0 ? 0 : cotangents[1] < 0 ? 1 : cotangents[2] < 0 ? 2 : -1
+            for corner in 0..<3 {
+                normals[slots[corner]] = normals[slots[corner]] + face * weight
+                area[slots[corner]] += obtuse >= 0 ? weight * (corner == obtuse ? 0.5 : 0.25) : MeanCurvature.voronoi(positions, slots, cotangents, corner)
+            }
+        }
+
+        var curvature = F32[>..](repeating: 0, count: count)
+        for vertex in 0..<count {
+            if boundary[vertex] || area[vertex] <= 0 {
+                continue
+            }
+
+            let operated = laplacian[vertex] * (1 / (2 * area[vertex]))
+            let magnitude = operated.length
+            if magnitude <= 0 {
+                continue
+            }
+
+            // Half, as |K| is twice the mean curvature; signed by the side
+            // it points to, as a dent is not a bump.
+            curvature[vertex] = magnitude * 0.5 * (operated.dot(normals[vertex]) < 0 ? -1 : 1)
+        }
+
+        return curvature
+    }
+
+    // Adds one cotangent-weighted edge to both its ends.
+    private static fn accumulate(_ laplacian: inout Vector3[>..], _ positions: Vector3[:], _ i: Int, _ j: Int, _ cotangent: F32) {
+        let edge = (positions[i] - positions[j]) * cotangent
+        laplacian[i] = laplacian[i] + edge
+        laplacian[j] = laplacian[j] - edge
+    }
+
+    // The cotangent of the angle between two edges leaving a corner, or
+    // nothing where they are parallel: scale-free, as both products carry
+    // the model's units squared.
+    private static fn cotangent(_ one: Vector3, _ two: Vector3) -> F32 {
+        let cross = one.cross(two).length
+        return cross > 0 ? one.dot(two) / cross : 0
+    }
+
+    // The Voronoi area a triangle obtuse nowhere gives a corner.
+    private static fn voronoi(_ positions: Vector3[:], _ slots: Int[:], _ cotangents: F32[3], _ corner: Int) -> F32 {
+        let next = (corner + 1) % 3
+        let previous = (corner + 2) % 3
+        let toNext = (positions[slots[corner]] - positions[slots[next]]).lengthSquared
+        let toPrevious = (positions[slots[corner]] - positions[slots[previous]]).lengthSquared
+        return (toNext * cotangents[previous] + toPrevious * cotangents[next]) / 8
+    }
+
+    // The positions on an edge used by other than two triangles.
+    private static fn boundary(_ surface: SourceSurface, _ count: Int) -> Bool[>..] {
+        var counts: [Int: Int] = [:]
+        for triangle in 0..<surface.triangleCount {
+            let slots = surface.positionsOf(triangle)
+            for corner in 0..<3 {
+                let a = slots[corner]
+                let b = slots[(corner + 1) % 3]
+                let key = a < b ? a * count + b : b * count + a
+                counts[key] = (counts[key] ?? 0) + 1
+            }
+        }
+
+        var boundary = Bool[>..](repeating: false, count: count)
+        for (key, seen) in counts {
+            if seen != 2 {
+                boundary[key / count] = true
+                boundary[key % count] = true
+            }
+        }
+
+        return boundary
+    }
+}
