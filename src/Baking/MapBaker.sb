@@ -1,0 +1,955 @@
+module Geometry.Baking
+
+import Geometry
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// Bakes a high-resolution source onto a target's UV atlas: for every
+/// texel a chart covers, and every supersample of it, the point on the
+/// target, a ray along its smoothed normal (or from a cage) to the source,
+/// and what the maps ask for where it landed — the normal in tangent or
+/// object space, the signed height, the position, the world normal, the
+/// colour — and then a gutter grown round the charts, and, if asked, the
+/// rest of the atlas diffused. Meshes in, arrays out (`BakedMaps`).
+///
+/// **Claiming comes before casting, and the bake is the same at any thread
+/// count.** Every chart triangle claims the texels it touches first, the
+/// lowest winning (`BakeCharts`); then each row is baked on whichever
+/// thread reaches it, into its own texels, and the totals are merged in
+/// row order. So the atlas is the same bytes at any `threads`, which a
+/// content hash needs.
+///
+/// **A texel that finds nothing falls back to the closest point** rather
+/// than to a default, and `BakedMaps.missed` says how often it happened: a
+/// default normal in the middle of a chart is a flat patch that reads as a
+/// modelling error.
+///
+/// **Content is rasterised before anything is dilated, in two full
+/// passes,** and the gutter writes only where `BakedMaps.coverage` is
+/// false: two charts whose texels abut are the common case, and a gutter
+/// interleaved with the casting would let one chart bleed over the next.
+/// The gutter grows a texel a round for `gutter` rounds, four neighbours
+/// at a time (left, right, up, down), each round reading the last one's
+/// texels, so it reaches as far left as right: the labels (ids, islands)
+/// copy the first filled neighbour, every other channel is their mean,
+/// directions made unit again.
+///
+/// **Progress is a fraction of the rows holding chart content**, reported
+/// from whichever thread finished one, one call at a time, rising, at
+/// least every half a percent, and nothing once cancelled; the casting ends
+/// by reporting exactly one. The dilation and the diffusion are outside it
+/// and cannot be cancelled. **A cancelled bake throws
+/// `BakeError.Cancelled`**, checked per chart triangle and per row, and
+/// returns nothing partial.
+///
+/// Every distance in the settings is a fraction of the source's diagonal,
+/// or a length (`BakeUnits.Absolute`), decided once here. What could not
+/// be baked is in `BakedMaps.warnings`: a source with no triangles, rays
+/// that reach nothing, a colour map with no colours, target faces of no
+/// part, no texel covered.
+///
+/// What it does with odd input: settings out of range, a target with no
+/// coordinates, a cage, colours or parts not laid out as their meshes are
+/// refused (`BakeError`). An occlusion radius of NaN is let through, as
+/// Vixen's check let a NaN through (one with its sign bit clear: .NET's
+/// `float.NaN` has it set and was refused); every other distance or share
+/// that is NaN is refused. A source of no triangles bakes nothing, with a
+/// warning. Target triangles with corners off the atlas or not finite are
+/// `BakeCharts`'; a degenerate source triangle is never struck but may be
+/// closest.
+///
+/// **Not baked yet**: ambient occlusion, bent normals, thickness and
+/// curvature (#32), and ids, edges, edge rounding, borders, bounds and
+/// density (#33). Asked for, their channels are allocated and keep their
+/// starting values, and a warning names them.
+///
+/// Ported from Vixen's `MapBaker` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/MapBaker.cs:982–1500, 1562–1616, 1781–2056`): `Bake` (both
+/// overloads, one function here), `Reach`, `Leans`, `Leaned` and the rest.
+/// Vixen's rows wrote every channel in place from `Parallel.For`; here a
+/// batch of rows is baked in parallel into rows of their own and copied in
+/// row order (#7), and the gutter's rounds the same way.
+///
+/// ```sable
+/// // A square sheet baked onto one 0.02 above it, with a whole-atlas chart.
+/// let source = EditMesh()
+/// let target = EditMesh()
+/// for (x, y) in [(F32(0), F32(0)), (F32(1), F32(0)), (F32(1), F32(1)), (F32(0), F32(1))] {
+///     _ = source.addPosition(Vector3(x, y, 0))
+///     _ = target.addPosition(Vector3(x, y, 0.02))
+/// }
+/// _ = try! source.addFace([0, 1, 2, 3])
+/// _ = try! target.addFace([0, 1, 2, 3])
+/// try! target.setTexCoords([Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 1)])
+/// var settings = BakeSettings(resolution: 8)
+/// settings.space = .Object
+/// let maps = try! MapBaker.bake(source, onto: target, settings)
+/// assert(maps.covered == 64 && maps.missed == 0 && maps.warnings.isEmpty)
+/// assert(maps.normals[27] == Vector3.unitZ && (maps.displacement[27] + 0.02).abs() < 1e-6)
+/// ```
+public enum MapBaker {
+    /// Bakes the source onto the target's atlas, as the settings say,
+    /// telling `progress` what share of the casting is done and stopping
+    /// when `cancel` is. The meshes are read, never changed.
+    ///
+    /// Throws `BakeError` for settings out of range, a target with no
+    /// texture coordinate per corner, a cage, colours or parts not laid
+    /// out as their meshes, or a cancellation.
+    public static fn bake(_ source: EditMesh, onto target: EditMesh, _ settings: BakeSettings, progress: @escaping @Sendable (F32) -> Void = { (_: F32) -> Void in }, cancel: CancellationToken = .never) throws(BakeError) -> BakedMaps {
+        try MapBaker.validate(source, target, settings)
+        let buffers = BakeBuffers(settings)
+        var warnings: String[>..] = []
+        let surface = SourceSurface.from(source)
+        if surface.triangleCount == 0 {
+            warnings.append("The source triangulated to nothing, so there was nothing to bake.")
+            return MapBaker.assemble(settings, buffers, 0, warnings, surface.bounds)
+        }
+
+        // #33: the id of each source face, when the ids are asked for
+        // (Vixen's Labels: groups or shells), into buffers.labels and
+        // buffers.labelsAreColours.
+
+        // One length for every distance in the settings, so the units are
+        // decided in one place.
+        let unit = settings.units == .Absolute ? 1 : surface.diagonal
+        let radius = unit * settings.searchRadius.maximum(0)
+        let rear = unit * (settings.rearDistance ?? settings.searchRadius).maximum(0)
+        if radius <= 0 && rear <= 0 {
+            warnings.append("The source has no extent, so the search radius is zero and every ray misses.")
+        }
+
+        // #32: the source's mean curvature per position, once, when the
+        // curvature is asked for from the mesh (Vixen's MeanCurvature).
+        let rays = BakeRays.build(surface, target, settings.parts, &warnings)
+
+        // #33: the source's edge rounding (Vixen's EdgeRounding.Build), with
+        // its warning when nothing is sharp enough to round.
+
+        if buffers.colour != none && settings.colours == none {
+            warnings.append("The colour map was asked for with no colours to carry, so it is white.")
+        }
+
+        // #33: the edges the edge map marks (Vixen's Marked).
+
+        MapBaker.pending(settings, &warnings)
+        let bake = TexelBake(surface, rays, settings, BakeReach(front: radius, rear: rear, unit: unit), labels: buffers.labels)
+        let charts = BakeCharts.build(target, settings, cancel: cancel)
+        if cancel.isCancellationRequested {
+            throw BakeError.Cancelled
+        }
+
+        buffers.covered = charts.claimCoverage(&buffers.coverage)
+        let casting = BakeCasting(progress, charts.rowsWithContent(), cancel)
+        try MapBaker.cast(bake, charts, buffers, settings, casting, cancel)
+        casting.done()
+
+        // Before the gutter, so it grows from the normalised values.
+        if settings.thicknessNormalised {
+            if var thickness = buffers.thickness {
+                buffers.thickness = none
+                MapBaker.normalise(&thickness, buffers.coverage)
+                buffers.thickness = thickness
+            }
+        }
+
+        // #32: the curvature from the normal map (Vixen's
+        // NormalMapCurvature.Fill) and the curvature's range (CurvatureScale).
+        // #33: the borders, measured from the islands before the gutter
+        // spreads them (Vixen's UvBorders.Of).
+
+        let dilation = MapBaker.dilate(settings, buffers)
+
+        // #33: the island bounds, after the gutter (Vixen's IslandBounds.Of),
+        // and the mean texel density (TexelDensity.Relative).
+
+        let diffused = settings.diffusion ? BakeDiffusion.fill(buffers, dilation.reached, settings.resolution, settings.rows) : 0
+        if buffers.covered == 0 {
+            warnings.append("No chart covered any texel — the target's coordinates are outside the unit square.")
+        }
+
+        if settings.heightRange == .RayDistance {
+            buffers.displacementRange = radius.maximum(rear)
+        } else if settings.heightRange == .Custom && settings.heightScale > 0 {
+            buffers.displacementRange = settings.heightScale * unit
+        }
+
+        var maps = MapBaker.assemble(settings, buffers, dilation.grown, warnings, surface.bounds)
+        maps.diffused = diffused
+        return maps
+    }
+
+    // Refuses what Vixen's Bake refused (MapBaker.cs:1060–1148), in its
+    // order.
+    private static fn validate(_ source: EditMesh, _ target: EditMesh, _ settings: BakeSettings) throws(BakeError) {
+        if settings.resolution <= 0 {
+            throw BakeError.InvalidSetting(name: "resolution", reason: "must be at least 1, and is \(settings.resolution)")
+        }
+
+        if settings.rows <= 0 {
+            throw BakeError.InvalidSetting(name: "height", reason: "must be at least 1, and is \(settings.rows)")
+        }
+
+        if settings.gutter < 0 {
+            throw BakeError.InvalidSetting(name: "gutter", reason: "cannot be negative, and is \(settings.gutter)")
+        }
+
+        if settings.occlusionSamples <= 0 {
+            throw BakeError.InvalidSetting(name: "occlusionSamples", reason: "must be at least 1, and is \(settings.occlusionSamples)")
+        }
+
+        // A NaN radius passes, as it passed Vixen's check.
+        if settings.occlusionRadius < 0 {
+            throw BakeError.InvalidSetting(name: "occlusionRadius", reason: "cannot be negative, and is \(settings.occlusionRadius)")
+        }
+
+        if settings.supersampling <= 0 || settings.supersampling > BakeSettings.maxSupersampling {
+            throw BakeError.InvalidSetting(name: "supersampling", reason: "must be 1 to \(BakeSettings.maxSupersampling), and is \(settings.supersampling)")
+        }
+
+        if settings.maps.contains(.Borders) && !(settings.borderWidth > 0) {
+            throw BakeError.InvalidSetting(name: "borderWidth", reason: "must be more than nothing for the borders map, and is \(settings.borderWidth)")
+        }
+
+        if settings.curvatureSource == .Rays && settings.maps.contains(.Curvature) && !(settings.curvatureSampling > 0 && settings.curvatureRays > 0) {
+            throw BakeError.InvalidSetting(name: "curvatureSampling", reason: "curvature by rays needs a sampling radius more than nothing and at least one ray")
+        }
+
+        if settings.threads < 0 {
+            throw BakeError.InvalidSetting(name: "threads", reason: "cannot be negative, and is \(settings.threads)")
+        }
+
+        if !(settings.skew >= 0 && settings.skew <= 1) {
+            throw BakeError.InvalidSetting(name: "skew", reason: "must be 0 to 1, and is \(settings.skew)")
+        }
+
+        if let rear = settings.rearDistance {
+            if !(rear >= 0) {
+                throw BakeError.InvalidSetting(name: "rearDistance", reason: "cannot be negative, and is \(rear)")
+            }
+        }
+
+        if !(settings.occlusionSpread > 0 && settings.occlusionSpread <= 90) {
+            throw BakeError.InvalidSetting(name: "occlusionSpread", reason: "must be more than 0 and at most 90 degrees, and is \(settings.occlusionSpread)")
+        }
+
+        if !(settings.occlusionMinimum >= 0) {
+            throw BakeError.InvalidSetting(name: "occlusionMinimum", reason: "cannot be negative, and is \(settings.occlusionMinimum)")
+        }
+
+        if !(settings.heightScale >= 0) {
+            throw BakeError.InvalidSetting(name: "heightScale", reason: "cannot be negative, and is \(settings.heightScale)")
+        }
+
+        // A ray that starts at or past its own reach sees nothing; thickness
+        // reads the radius alone.
+        if (settings.maps.contains(.AmbientOcclusion) || settings.maps.contains(.BentNormal)) && settings.occlusionMinimum >= settings.occlusionRadius {
+            throw BakeError.InvalidSetting(name: "occlusionMinimum", reason: "must be less than the occlusion radius, or every ray starts past its reach")
+        }
+
+        if target.texCoords.count != target.cornerCount {
+            throw BakeError.NoAtlas
+        }
+
+        if let cage = settings.cage {
+            if !MapBaker.sameLayout(cage, target) {
+                throw BakeError.CageLayout
+            }
+        }
+
+        if let colours = settings.colours {
+            let corners = if let given = colours.corners { given.count != source.cornerCount } else { false }
+            let faces = if let given = colours.faceImages { given.count != source.faceCount } else { false }
+            if corners || faces {
+                throw BakeError.ColourCounts
+            }
+        }
+
+        try MapBaker.validRounding(settings.rounding, "rounding")
+        try MapBaker.validRounding(settings.edgeMap, "edgeMap")
+        if let parts = settings.parts {
+            if parts.source.count != source.faceCount || parts.target.count != target.faceCount {
+                throw BakeError.PartCounts
+            }
+        }
+    }
+
+    // A rounded or marked edge's width cannot be negative (nor NaN), and its
+    // angle is 0 to 180 degrees (a NaN angle passes, as in Vixen).
+    private static fn validRounding(_ rounding: BakeRounding?, _ name: String) throws(BakeError) {
+        guard let round = rounding else {
+            return
+        }
+
+        if !(round.width >= 0) || round.angle < 0 || round.angle > 180 {
+            throw BakeError.InvalidSetting(name: name, reason: "needs a width that is not negative and an angle of 0 to 180 degrees")
+        }
+    }
+
+    /// Whether two meshes have the same faces in the same order: as many
+    /// faces and corners, and as many corners a face.
+    ///
+    /// ```sable
+    /// let one = EditMesh()
+    /// for point in [Vector3.zero, Vector3.unitX, Vector3.unitY] {
+    ///     _ = one.addPosition(point)
+    /// }
+    /// _ = try! one.addFace([0, 1, 2])
+    /// assert(MapBaker.sameLayout(one, EditMesh(copying: one)) && !MapBaker.sameLayout(one, EditMesh()))
+    /// ```
+    package static fn sameLayout(_ one: EditMesh, _ other: EditMesh) -> Bool {
+        if one.faceCount != other.faceCount || one.cornerCount != other.cornerCount {
+            return false
+        }
+
+        for face in 0..<one.faceCount {
+            if one.faces[face].count != other.faces[face].count {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // The warning for every map asked for whose measurement has not landed:
+    // its channel is there and holds its starting values.
+    private static fn pending(_ settings: BakeSettings, _ warnings: inout String[>..]) {
+        let maps = settings.maps
+        var later: String[>..] = []
+        if maps.contains(.AmbientOcclusion) {
+            later.append("ambient occlusion (#32)")
+        }
+
+        if maps.contains(.BentNormal) {
+            later.append("bent normal (#32)")
+        }
+
+        if maps.contains(.Thickness) {
+            later.append("thickness (#32)")
+        }
+
+        if maps.contains(.Curvature) {
+            later.append("curvature (#32)")
+        }
+
+        if maps.contains(.Id) {
+            later.append("ids (#33)")
+        }
+
+        if maps.contains(.Edges) {
+            later.append("edges (#33)")
+        }
+
+        if maps.contains(.Borders) {
+            later.append("borders (#33)")
+        }
+
+        if maps.contains(.Bounds) {
+            later.append("bounds (#33)")
+        }
+
+        if maps.contains(.Density) {
+            later.append("density (#33)")
+        }
+
+        if settings.rounding != none {
+            later.append("edge rounding (#33)")
+        }
+
+        if !later.isEmpty {
+            warnings.append("Not baked yet, so left at their starting values: \(later.joined(separator: ", ")).")
+        }
+    }
+
+    // The rows, a batch at a time: each batch's rows baked in parallel into
+    // rows of their own, then copied in, in row order (#7). A batch is
+    // about a quarter of a million texels, so the copies cost little memory.
+    private static fn cast(_ bake: TexelBake, _ charts: BakeCharts, _ buffers: BakeBuffers, _ settings: BakeSettings, _ casting: BakeCasting, _ cancel: CancellationToken) throws(BakeError) {
+        let rows = settings.rows
+        let resolution = settings.resolution
+        let degree = settings.threads
+        let shape = TexelRow(0, 0, buffers)
+        let batch = (262_144 / resolution).max(1)
+        var start = 0
+        while start < rows {
+            let end = (start + batch).min(rows)
+            let made = (start..<end).parallel.withDegree(degree).map { (row: Int) -> TexelRow? in
+                if cancel.isCancellationRequested || charts.rowIsEmpty(row) {
+                    return none
+                }
+
+                let baked = bake.row(row, charts, shape)
+                casting.row()
+                return baked
+            }
+
+            if cancel.isCancellationRequested {
+                throw BakeError.Cancelled
+            }
+
+            for row in made {
+                if let row = row {
+                    row.write(into: buffers)
+                }
+            }
+
+            start = end
+        }
+    }
+
+    // Divides a channel by its largest covered value, so that one reads
+    // one; a channel that is zero everywhere stays so.
+    private static fn normalise(_ channel: inout F32[>..], _ coverage: Bool[:]) {
+        var largest: F32 = 0
+        for index in 0..<channel.count {
+            if coverage[index] {
+                largest = largest.maximum(channel[index])
+            }
+        }
+
+        if largest <= 0 {
+            return
+        }
+
+        for index in 0..<channel.count {
+            channel[index] /= largest
+        }
+    }
+
+    // Grows the charts outward into the background, never over another
+    // chart's content: `gutter` rounds, each reading the texels the last
+    // one held and writing only empty ones, committed after the round. The
+    // texels it grew, and which the charts and the gutter hold at the end.
+    private static fn dilate(_ settings: BakeSettings, _ buffers: BakeBuffers) -> (grown: Int, reached: Bool[>..]) {
+        var filled = buffers.coverage.toArray()
+        var total = 0
+        for _ in 0..<settings.gutter {
+            let rows = MapBaker.grow(buffers, filled, settings.resolution, settings.rows, settings.threads)
+            for row in rows {
+                for texel in row {
+                    texel.write(into: buffers)
+                    filled[texel.index] = true
+                    total += 1
+                }
+            }
+        }
+
+        return (grown: total, reached: filled)
+    }
+
+    // One round of the gutter, rows in parallel, every row's grown texels
+    // in row order. The channels are read through a view that is gone when
+    // this returns, so the writes after it copy nothing.
+    private static fn grow(_ buffers: BakeBuffers, _ filled: Bool[>..], _ resolution: Int, _ rows: Int, _ degree: Int) -> GrownTexel[>..][>..] {
+        let view = GutterView(buffers, filled)
+        return (0..<rows).parallel.withDegree(degree).map { (y: Int) -> GrownTexel[>..] in
+            view.row(y, resolution, rows)
+        }
+    }
+
+    /// Where a bake's rays start and end, per target corner: what to draw
+    /// so a person sees the bake's reach. The same directions and lengths
+    /// the bake casts — the corner normal averaged over every corner on the
+    /// point, the front and rear distances in the bake's units, stretched
+    /// by the distance map where the corner lies on the atlas — and with a
+    /// cage, the cage's own corner, past which a ray runs the rear distance
+    /// behind the target. Exact at the corners, and a straight line between
+    /// them; the skew leans rays inside a face (`leans`).
+    ///
+    /// Throws `BakeError.CageLayout` for a cage not laid out as the target.
+    ///
+    /// ```sable
+    /// let quad = EditMesh()
+    /// for point in [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 1, 0), Vector3(0, 1, 0)] {
+    ///     _ = quad.addPosition(point)
+    /// }
+    /// _ = try! quad.addFace([0, 1, 2, 3])
+    /// var settings = BakeSettings(resolution: 16)
+    /// settings.units = .Absolute
+    /// settings.searchRadius = 0.25
+    /// settings.rearDistance = 0.5
+    /// let shell = try! MapBaker.reach(quad, onto: quad, settings)
+    /// assert(shell.outer[0] == Vector3(0, 0, 0.25) && shell.inner[2] == Vector3(1, 1, -0.5))
+    /// ```
+    public static fn reach(_ source: EditMesh, onto target: EditMesh, _ settings: BakeSettings) throws(BakeError) -> BakeReachShell {
+        let distances = try MapBaker.reaching(source, target, settings)
+        let flat: Vector3[>..] = target.normals.count == target.cornerCount ? [] : BakeCharts.geometric(target)
+        let shading: Vector3[:] = flat.isEmpty ? target.normals : flat
+        let along = BakeCharts.averaged(target, shading)
+        let mapped = target.texCoords.count == target.cornerCount
+        var outer = Vector3[>..](repeating: Vector3.zero, count: target.cornerCount)
+        var inner = Vector3[>..](repeating: Vector3.zero, count: target.cornerCount)
+        for face in 0..<target.faceCount {
+            let entry = target.faces[face]
+            let loop = target.corners(of: face)
+            for at in 0..<entry.count {
+                let corner = entry.start + at
+                let point = target.positions[loop[at]]
+                var stretch: F32 = 1
+                if let map = settings.distanceMap {
+                    if mapped {
+                        stretch = 2 * map.at(target.texCoords[corner])
+                    }
+                }
+
+                let direction = ScaleSafe.unit(along[corner])
+                if let shell = settings.cage {
+                    let start = point + (shell.positions[shell.corners(of: face)[at]] - point) * stretch
+                    let inward = ScaleSafe.unit(point - start)
+                    outer[corner] = start
+                    inner[corner] = point + (inward.lengthSquared > 0 ? inward : -direction) * (distances.rear * stretch)
+                } else {
+                    outer[corner] = point + direction * (distances.front * stretch)
+                    inner[corner] = point - direction * (distances.rear * stretch)
+                }
+            }
+        }
+
+        return BakeReachShell(outer: outer, inner: inner)
+    }
+
+    /// Rays inside the target's faces as the skew leans them: what a
+    /// preview draws so a person sees the skew, and its map, where they
+    /// apply. Each triangle of a face's fan is sampled at the points of a
+    /// triangular grid of `divisions` steps a side that lie inside it — one
+    /// at three, three at four, six at five — and each ray is the direction
+    /// the bake casts there (`leaned`), from the same blends, as long as
+    /// the front distance (or the way to the cage) stretched by the
+    /// distance map. None when nothing leans.
+    ///
+    /// Throws `BakeError.CageLayout` for a cage not laid out as the target,
+    /// and `BakeError.InvalidSetting` for fewer than three divisions.
+    ///
+    /// ```sable
+    /// let quad = EditMesh()
+    /// for point in [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 1, 0), Vector3(0, 1, 0)] {
+    ///     _ = quad.addPosition(point)
+    /// }
+    /// _ = try! quad.addFace([0, 1, 2, 3])
+    /// var settings = BakeSettings(resolution: 16)
+    /// assert(try! MapBaker.leans(quad, onto: quad, settings, divisions: 4).isEmpty)
+    /// settings.skew = 1
+    /// assert(try! MapBaker.leans(quad, onto: quad, settings, divisions: 4).count == 6)
+    /// ```
+    public static fn leans(_ source: EditMesh, onto target: EditMesh, _ settings: BakeSettings, divisions: Int) throws(BakeError) -> BakeLeanRay[>..] {
+        let front = (try MapBaker.reaching(source, target, settings)).front
+        if divisions < 3 {
+            throw BakeError.InvalidSetting(name: "divisions", reason: "must be at least 3, and is \(divisions)")
+        }
+
+        if settings.skew <= 0 {
+            return []
+        }
+
+        let flat: Vector3[>..] = target.normals.count == target.cornerCount ? [] : BakeCharts.geometric(target)
+        let shading: Vector3[:] = flat.isEmpty ? target.normals : flat
+        let along = BakeCharts.averaged(target, shading)
+        let mapped = target.texCoords.count == target.cornerCount
+        var rays: BakeLeanRay[>..] = []
+        for face in 0..<target.faceCount {
+            let entry = target.faces[face]
+            let loop = target.corners(of: face)
+            var at = 2
+            while at < entry.count {
+                let fan: Int[3] = [0, at - 1, at]
+                var points: Vector3[3] = [Vector3.zero, Vector3.zero, Vector3.zero]
+                var smooth: Vector3[3] = [Vector3.zero, Vector3.zero, Vector3.zero]
+                var normals: Vector3[3] = [Vector3.zero, Vector3.zero, Vector3.zero]
+                var places: Vector3[3] = [Vector3.zero, Vector3.zero, Vector3.zero]
+                var cage: Vector3[3] = [Vector3.zero, Vector3.zero, Vector3.zero]
+                for k in 0..<3 {
+                    points[k] = target.positions[loop[fan[k]]]
+                    smooth[k] = along[entry.start + fan[k]]
+                    normals[k] = shading[entry.start + fan[k]]
+                    if mapped {
+                        let uv = target.texCoords[entry.start + fan[k]]
+                        places[k] = Vector3(uv.x, uv.y, 0)
+                    }
+
+                    if let shell = settings.cage {
+                        cage[k] = shell.positions[shell.corners(of: face)[fan[k]]]
+                    }
+                }
+
+                let facing = ScaleSafe.unit((points[1] - points[0]).cross(points[2] - points[0]))
+                for i in 1..<(divisions - 1) {
+                    var j = 1
+                    while i + j < divisions {
+                        let weights = Vector3(F32(i), F32(j), F32(divisions - i - j)) * (1 / F32(divisions))
+                        let point = TexelBake.blend(points, weights)
+                        let ray = ScaleSafe.unit(TexelBake.blend(smooth, weights))
+                        let normal = ScaleSafe.unit(TexelBake.blend(normals, weights))
+                        let uv = TexelBake.blend(places, weights)
+                        let place = Vector2(uv.x, uv.y)
+                        var mappedSkew: F32 = 1
+                        var stretch: F32 = 1
+                        if mapped {
+                            if let map = settings.skewMap {
+                                mappedSkew = map.at(place)
+                            }
+
+                            if let map = settings.distanceMap {
+                                stretch = 2 * map.at(place)
+                            }
+                        }
+
+                        let direction = MapBaker.leaned(ray.lengthSquared > 0 ? ray : facing, normal.lengthSquared > 0 ? normal : facing, settings.skew * mappedSkew)
+                        let reach = settings.cage == none ? front : (TexelBake.blend(cage, weights) - point).length
+                        rays.append(BakeLeanRay(point: point, outer: point + direction * (reach * stretch)))
+                        j += 1
+                    }
+                }
+
+                at += 1
+            }
+        }
+
+        return rays
+    }
+
+    /// A ray's direction once the skew leans it: from the smoothed
+    /// direction towards the target's own normal by `lean`, at most all
+    /// the way, made unit (the normal itself where the blend cancels). No
+    /// lean leaves the smoothed direction.
+    ///
+    /// ```sable
+    /// assert(MapBaker.leaned(Vector3.unitX, Vector3.unitZ, 0) == Vector3.unitX)
+    /// assert(MapBaker.leaned(Vector3.unitX, Vector3.unitZ, 2) == Vector3.unitZ)
+    /// assert(MapBaker.leaned(Vector3.unitX, -Vector3.unitX, 0.5) == -Vector3.unitX)
+    /// ```
+    package static fn leaned(_ smooth: Vector3, _ along: Vector3, _ lean: F32) -> Vector3 {
+        if lean <= 0 {
+            return smooth
+        }
+
+        let leaned = ScaleSafe.unit(smooth.lerp(to: along, by: lean.minimum(1)))
+        return leaned.lengthSquared > 0 ? leaned : along
+    }
+
+    // The front and rear distances in the bake's units, once the cage is
+    // checked: the unit is the source's diagonal, as the bake's is.
+    private static fn reaching(_ source: EditMesh, _ target: EditMesh, _ settings: BakeSettings) throws(BakeError) -> BakeReach {
+        if let cage = settings.cage {
+            if !MapBaker.sameLayout(cage, target) {
+                throw BakeError.CageLayout
+            }
+        }
+
+        let bounds = source.bounds
+        let diagonal = source.positionCount > 0 ? (bounds.minimum - bounds.maximum).length : 0
+        let unit = settings.units == .Absolute ? 1 : diagonal
+        return BakeReach(front: unit * settings.searchRadius.maximum(0), rear: unit * (settings.rearDistance ?? settings.searchRadius).maximum(0), unit: unit)
+    }
+
+    // The buffers as a result, including a bake that found nothing to do.
+    // The islands are measured for the borders and the bounds too, and
+    // given only when they were asked for.
+    private static fn assemble(_ settings: BakeSettings, _ buffers: BakeBuffers, _ dilated: Int, _ warnings: String[>..], _ bounds: BoundingBox) -> BakedMaps {
+        var maps = BakedMaps(resolution: settings.resolution, height: settings.height, normals: buffers.normals, displacement: buffers.displacement, coverage: buffers.coverage, space: settings.space, covered: buffers.covered, dilated: dilated, missed: buffers.missed, displacementRange: buffers.displacementRange)
+        maps.ambientOcclusion = buffers.occlusion
+        maps.bentNormal = buffers.bent
+        maps.curvature = buffers.curvature
+        maps.thickness = buffers.thickness
+        maps.position = buffers.position
+        maps.positionBox = TexelBake.spanned(bounds, settings.positionRange)
+        maps.worldNormal = buffers.worldNormal
+        maps.ids = buffers.ids
+        maps.colour = buffers.colour
+        maps.opacity = buffers.opacity
+        maps.edges = buffers.edges
+        maps.islands = settings.maps.contains(.Islands) ? buffers.islands : none
+        maps.borders = buffers.borders
+        maps.bounds = buffers.bounds
+        maps.density = buffers.density
+        maps.meanDensity = buffers.meanDensity
+        maps.idsAreColours = buffers.ids != none && buffers.labelsAreColours
+        maps.idPalette = settings.idPalette
+        maps.curvatureRange = buffers.curvatureRange
+        maps.warnings = warnings
+        return maps
+    }
+}
+
+// How far through the casting the bake is (Vixen's Casting): a count of
+// the rows done under a lock, reported as a share of the rows with content
+// whenever it has risen by a step since the last report, and never once
+// cancelled; the callback runs under the lock, so a caller sees it rise.
+@immutable
+private final class BakeCasting: Sendable {
+    // How much the fraction must move before it is worth saying again.
+    static let step: F32 = 0.005
+
+    let rows: Int
+    let cancel: CancellationToken
+    let state: Mutex<CastingState>
+
+    init(_ progress: @escaping @Sendable (F32) -> Void, _ rows: Int, _ cancel: CancellationToken) {
+        self.rows = rows
+        self.cancel = cancel
+        state = Mutex<CastingState>(CastingState(progress))
+    }
+
+    // Counts a finished row.
+    fn row() {
+        let rows = self.rows
+        let cancel = self.cancel
+        state.withLock { (counted: inout CastingState) -> Void in
+            counted.done += 1
+            if rows <= 0 || cancel.isCancellationRequested {
+                return
+            }
+
+            let fraction = F32(F64(counted.done) / F64(rows)).minimum(1)
+            if fraction - counted.said < BakeCasting.step {
+                return
+            }
+
+            counted.said = fraction
+            counted.report(fraction)
+        }
+    }
+
+    // Says the casting is over, whatever the last step reported.
+    fn done() {
+        state.withLock { (counted: inout CastingState) -> Void in
+            counted.report(1)
+        }
+    }
+}
+
+// The rows counted, the last fraction said, and whom to tell, which only
+// the lock's holder reaches.
+private struct CastingState {
+    var done: Int = 0
+    var said: F32 = -1
+    let report: (F32) -> Void
+
+    init(_ report: @escaping (F32) -> Void) {
+        self.report = report
+    }
+}
+
+// The channels as one round of the gutter reads them, and which texels are
+// filled: a snapshot, shared by the round's threads.
+private struct GutterView: Sendable {
+    let filled: Bool[>..]
+    let normals: Vector3[>..]
+    let displacement: F32[>..]
+    let occlusion: F32[>..]?
+    let bent: Vector3[>..]?
+    let curvature: F32[>..]?
+    let thickness: F32[>..]?
+    let position: Vector3[>..]?
+    let world: Vector3[>..]?
+    let colour: Vector4[>..]?
+    let opacity: F32[>..]?
+    let edges: F32[>..]?
+    let density: F32[>..]?
+    let ids: Int[>..]?
+    let islands: Int[>..]?
+
+    init(_ buffers: BakeBuffers, _ filled: Bool[>..]) {
+        self.filled = filled
+        normals = buffers.normals
+        displacement = buffers.displacement
+        occlusion = buffers.occlusion
+        bent = buffers.bent
+        curvature = buffers.curvature
+        thickness = buffers.thickness
+        position = buffers.position
+        world = buffers.worldNormal
+        colour = buffers.colour
+        opacity = buffers.opacity
+        edges = buffers.edges
+        density = buffers.density
+        ids = buffers.ids
+        islands = buffers.islands
+    }
+
+    // The texels of a row the round grows: each empty one with a filled
+    // neighbour, left, right, up and down in that order.
+    fn row(_ y: Int, _ resolution: Int, _ rows: Int) -> GrownTexel[>..] {
+        var grown: GrownTexel[>..] = []
+        for x in 0..<resolution {
+            let index = y * resolution + x
+            if filled[index] {
+                continue
+            }
+
+            let offsets: Int[4] = [x > 0 ? index - 1 : -1, x + 1 < resolution ? index + 1 : -1, y > 0 ? index - resolution : -1, y + 1 < rows ? index + resolution : -1]
+            var texel = GrownTexel(index)
+            var normal = Vector3.zero
+            var height: F32 = 0
+            var unblocked: F32 = 0
+            var unoccluded = Vector3.zero
+            var curve: F32 = 0
+            var inside: F32 = 0
+            var point = Vector3.zero
+            var source = Vector3.zero
+            var tint = Vector4.zero
+            var clear: F32 = 0
+            var edge: F32 = 0
+            var dense: F32 = 0
+            var found = 0
+            for neighbour in offsets {
+                if neighbour < 0 || !filled[neighbour] {
+                    continue
+                }
+
+                // Labels copy the first filled neighbour: the mean of ids 0
+                // and 2 is id 1, a material that exists nowhere.
+                if found == 0 {
+                    if let ids = ids {
+                        texel.id = ids[neighbour]
+                    }
+
+                    if let islands = islands {
+                        texel.island = islands[neighbour]
+                    }
+                }
+
+                normal = normal + normals[neighbour]
+                height += displacement[neighbour]
+                found += 1
+                if let values = occlusion {
+                    unblocked += values[neighbour]
+                }
+
+                if let values = bent {
+                    unoccluded = unoccluded + values[neighbour]
+                }
+
+                if let values = curvature {
+                    curve += values[neighbour]
+                }
+
+                if let values = thickness {
+                    inside += values[neighbour]
+                }
+
+                if let values = position {
+                    point = point + values[neighbour]
+                }
+
+                if let values = world {
+                    source = source + values[neighbour]
+                }
+
+                if let values = colour {
+                    tint = tint + values[neighbour]
+                }
+
+                if let values = opacity {
+                    clear += values[neighbour]
+                }
+
+                if let values = edges {
+                    edge += values[neighbour]
+                }
+
+                if let values = density {
+                    dense += values[neighbour]
+                }
+            }
+
+            if found == 0 {
+                continue
+            }
+
+            // Vixen's Vector3 divided by a number is a multiply by its
+            // reciprocal; its floats and Vector4s divide.
+            let count = F32(found)
+            let share = 1 / count
+            texel.normal = TexelBake.unit(normal * share)
+            texel.height = height / count
+            texel.occlusion = unblocked / count
+            texel.curvature = curve / count
+            texel.thickness = inside / count
+            texel.position = point * share
+            texel.bent = TexelBake.unit(unoccluded * share)
+            texel.world = TexelBake.unit(source * share)
+            texel.colour = tint / count
+            texel.opacity = clear / count
+            texel.edge = edge / count
+            texel.density = dense / count
+            grown.append(texel)
+        }
+
+        return grown
+    }
+}
+
+// A texel one round of the gutter grew, with the value of every channel.
+private struct GrownTexel: Sendable {
+    let index: Int
+    var normal: Vector3 = Vector3.zero
+    var height: F32 = 0
+    var occlusion: F32 = 0
+    var bent: Vector3 = Vector3.zero
+    var curvature: F32 = 0
+    var thickness: F32 = 0
+    var position: Vector3 = Vector3.zero
+    var world: Vector3 = Vector3.zero
+    var colour: Vector4 = Vector4.zero
+    var opacity: F32 = 0
+    var edge: F32 = 0
+    var density: F32 = 0
+    var id: Int = -1
+    var island: Int = -1
+
+    init(_ index: Int) {
+        self.index = index
+    }
+
+    // Writes the texel into every channel the buffers have.
+    fn write(into buffers: BakeBuffers) {
+        buffers.normals[index] = normal
+        buffers.displacement[index] = height
+        if buffers.occlusion != none {
+            buffers.occlusion![index] = occlusion
+        }
+
+        if buffers.bent != none {
+            buffers.bent![index] = bent
+        }
+
+        if buffers.curvature != none {
+            buffers.curvature![index] = curvature
+        }
+
+        if buffers.thickness != none {
+            buffers.thickness![index] = thickness
+        }
+
+        if buffers.position != none {
+            buffers.position![index] = position
+        }
+
+        if buffers.worldNormal != none {
+            buffers.worldNormal![index] = world
+        }
+
+        if buffers.colour != none {
+            buffers.colour![index] = colour
+        }
+
+        if buffers.opacity != none {
+            buffers.opacity![index] = opacity
+        }
+
+        if buffers.edges != none {
+            buffers.edges![index] = edge
+        }
+
+        if buffers.density != none {
+            buffers.density![index] = density
+        }
+
+        if buffers.ids != none {
+            buffers.ids![index] = id
+        }
+
+        if buffers.islands != none {
+            buffers.islands![index] = island
+        }
+    }
+}

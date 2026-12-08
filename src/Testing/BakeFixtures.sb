@@ -1,0 +1,339 @@
+module Geometry.Testing
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The meshes the bake's tests bake from and onto: Vixen's `MeshMapTests`
+/// fixtures (`icosphere`, `cap`, `unwrapped`, `strips`, `roofed`,
+/// `Core/Vixen.Geometry.Remeshing.Tests/MeshMapTests.cs:666–947`), the hard
+/// and the rounded box of `HardEdgeBakeTests` (`:21–110`) and the band of
+/// `TangentBakeTests` (`:19`), here so that the bake's tests, its oracle
+/// and its benchmarks (#31, #32, #33, #53) share them.
+///
+/// Every generator is Vixen's arithmetic step for step, so where it uses
+/// only `+`, `−`, `×`, `÷` and a square root the meshes are Vixen's to the
+/// bit (`BakeFixturesTests` holds the icosphere and the hard box to the
+/// oracle's); the rounded box and the band go through `pow`, `sin` and
+/// `cos`, whose last bits are the maths library's.
+///
+/// ```sable
+/// let sphere = BakeFixtures.icosphere(subdivisions: 1, radius: 2)
+/// assert(sphere.positionCount == 42 && sphere.faceCount == 80)
+/// assert((sphere.positions[0].length - 2).abs() < 1e-6)
+/// let cap = BakeFixtures.cap(sphere, height: 1)
+/// assert(cap.faceCount > 0 && cap.faceCount < 80)
+/// let mapped = BakeFixtures.unwrapped(cap, lift: 0)
+/// assert(mapped.texCoords.count == mapped.cornerCount)
+/// let box = BakeFixtures.hardBox()
+/// assert(box.faceCount == 6 && box.normals.count == 24 && box.texCoords.count == 24)
+/// ```
+package enum BakeFixtures {
+    /// A subdivided icosahedron, welded, at a radius: every subdivision
+    /// splits each triangle in four at its edges' shared midpoints, and
+    /// the points are pushed out onto the sphere at the end.
+    package static fn icosphere(subdivisions: Int, radius: F32) -> EditMesh {
+        let t = (1 + (5 as F32).squareRoot()) / 2
+        var points: Vector3[>..] = [Vector3(-1, t, 0), Vector3(1, t, 0), Vector3(-1, -t, 0), Vector3(1, -t, 0), Vector3(0, -1, t), Vector3(0, 1, t), Vector3(0, -1, -t), Vector3(0, 1, -t), Vector3(t, 0, -1), Vector3(t, 0, 1), Vector3(-t, 0, -1), Vector3(-t, 0, 1)]
+        var faces: Int[>..] = [0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8, 3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1]
+        for _ in 0..<subdivisions {
+            var middles: [Int: Int] = [:]
+            var split: Int[>..] = []
+            split.reserveCapacity(faces.count * 4)
+            var at = 0
+            while at < faces.count {
+                let a = faces[at]
+                let b = faces[at + 1]
+                let c = faces[at + 2]
+                let ab = BakeFixtures.middle(&points, &middles, a, b)
+                let bc = BakeFixtures.middle(&points, &middles, b, c)
+                let ca = BakeFixtures.middle(&points, &middles, c, a)
+                split.append(contentsOf: [a, ab, ca, b, bc, ab, c, ca, bc, ab, bc, ca])
+                at += 3
+            }
+
+            faces = split
+        }
+
+        let mesh = EditMesh()
+        for point in points {
+            _ = mesh.addPosition(point.normalized() * radius)
+        }
+
+        var at = 0
+        while at < faces.count {
+            _ = try! mesh.addFace([faces[at], faces[at + 1], faces[at + 2]])
+            at += 3
+        }
+
+        return mesh
+    }
+
+    // The shared midpoint of an edge, added once however many faces ask for
+    // it; Vixen's dictionary of (low, high) pairs, keyed here by one number.
+    private static fn middle(_ points: inout Vector3[>..], _ middles: inout [Int: Int], _ a: Int, _ b: Int) -> Int {
+        let key = a.min(b) * (1 << 32) + a.max(b)
+        if let at = middles[key] {
+            return at
+        }
+
+        points.append((points[a] + points[b]) * 0.5)
+        middles[key] = points.count - 1
+        return points.count - 1
+    }
+
+    /// The faces of a mesh whose corners all stand above a height in `z`,
+    /// as a mesh of their own, their groups kept and their positions
+    /// renumbered in the order they are first met.
+    package static fn cap(_ mesh: EditMesh, height: F32) -> EditMesh {
+        let kept = EditMesh()
+        var moved = Int[>..](repeating: -1, count: mesh.positionCount)
+        for face in 0..<mesh.faceCount {
+            let loop = mesh.corners(of: face)
+            var above = true
+            for corner in loop {
+                above = above && mesh.positions[corner].z > height
+            }
+
+            if !above {
+                continue
+            }
+
+            var remapped: Int[>..] = []
+            for corner in loop {
+                if moved[corner] < 0 {
+                    moved[corner] = kept.addPosition(mesh.positions[corner])
+                }
+
+                remapped.append(moved[corner])
+            }
+
+            _ = try! kept.addFace(remapped, group: mesh.faces[face].group)
+        }
+
+        return kept
+    }
+
+    /// Gives a mesh texture coordinates by projecting its own `xy` bounds,
+    /// and lifts it `lift` along `z`; the mesh itself, changed.
+    ///
+    /// Together (`apart` false) the projection fills `[0.05, 0.95]` of the
+    /// atlas, and `v` a hair less. `apart`, a face on the `−x` side of the
+    /// middle goes to a left chart and one on the `+x` side to a right
+    /// one, each normalised against its own extent and placed to leave
+    /// exactly one empty column between them at 24 texels: an odd gap, so
+    /// a four-neighbour gutter's two fronts meet in it.
+    package static fn unwrapped(_ mesh: EditMesh, lift: F32, apart: Bool = false) -> EditMesh {
+        let bounds = mesh.bounds
+        let size = bounds.maximum - bounds.minimum
+        let tall: F32 = size.y > 0 ? size.y : 1
+        let split = (bounds.minimum.x + bounds.maximum.x) * 0.5
+        var left = Vector2(F32.greatestFiniteMagnitude, -F32.greatestFiniteMagnitude)
+        var right = Vector2(F32.greatestFiniteMagnitude, -F32.greatestFiniteMagnitude)
+        for vertex in 0..<mesh.positionCount {
+            let x = mesh.positions[vertex].x
+            if x > split {
+                right = Vector2(right.x.minimum(x), right.y.maximum(x))
+            } else {
+                left = Vector2(left.x.minimum(x), left.y.maximum(x))
+            }
+        }
+
+        var coordinates = Vector2[>..](repeating: Vector2.zero, count: mesh.cornerCount)
+        for face in 0..<mesh.faceCount {
+            let entry = mesh.faces[face]
+            let loop = mesh.corners(of: face)
+            for index in 0..<loop.count {
+                let point = mesh.positions[loop[index]]
+                let v = 0.02 + (point.y - bounds.minimum.y) / tall * 0.96
+                if !apart {
+                    let whole = (point.x - bounds.minimum.x) / (size.x > 0 ? size.x : 1)
+                    coordinates[entry.start + index] = Vector2(0.05 + whole * 0.9, 0.05 + v * 0.9)
+                    continue
+                }
+
+                let side = point.x > split ? right : left
+                let along = (point.x - side.x) / (side.y - side.x)
+                coordinates[entry.start + index] = Vector2(point.x > split ? 0.505 + along * 0.475 : 0.02 + along * 0.45, v)
+            }
+        }
+
+        try! mesh.setTexCoords(coordinates)
+        if lift != 0 {
+            for vertex in 0..<mesh.positionCount {
+                mesh.movePosition(vertex, to: mesh.positions[vertex] + Vector3(0, 0, lift))
+            }
+        }
+
+        return mesh
+    }
+
+    /// Two coplanar sheets with a gap between them, two quads by two each,
+    /// in the assigned face groups 0 and 2: two charts an artist gave two
+    /// materials, with no group 1 for a gutter to invent.
+    package static fn strips() -> EditMesh {
+        let mesh = EditMesh()
+        mesh.groupSource = .Assigned
+        for strip in 0..<2 {
+            var corners = Int[>..](repeating: 0, count: 9)
+            let origin: F32 = strip == 0 ? -1 : 0.1
+            for i in 0..<3 {
+                for j in 0..<3 {
+                    corners[i * 3 + j] = mesh.addPosition(Vector3(origin + 0.45 * F32(i), -1 + F32(j), 0))
+                }
+            }
+
+            for i in 0..<2 {
+                for j in 0..<2 {
+                    _ = try! mesh.addFace([corners[i * 3 + j], corners[(i + 1) * 3 + j], corners[(i + 1) * 3 + j + 1], corners[i * 3 + j + 1]], group: strip * 2)
+                }
+            }
+        }
+
+        return mesh
+    }
+
+    /// A four-unit floor (`TransferFixtures.grid` of 4 cells) with a sheet
+    /// spanning `[low, high]` in `x` and `[−20, 20]` in `y` at `height`
+    /// above it, facing up, in group 1.
+    package static fn roofed(low: F32, high: F32, height: F32) -> EditMesh {
+        let mesh = TransferFixtures.grid(cells: 4, size: 4, group: { (_: Vector2) -> Int in 0 })
+        var corners = Int[>..](repeating: 0, count: 25)
+        for i in 0..<5 {
+            for j in 0..<5 {
+                corners[i * 5 + j] = mesh.addPosition(Vector3(low + (high - low) * F32(i) / 4, -20 + 10 * F32(j), height))
+            }
+        }
+
+        for i in 0..<4 {
+            for j in 0..<4 {
+                _ = try! mesh.addFace([corners[i * 5 + j], corners[(i + 1) * 5 + j], corners[(i + 1) * 5 + j + 1], corners[i * 5 + j + 1]], group: 1)
+            }
+        }
+
+        return mesh
+    }
+
+    /// A box `half` from the origin each way: six flat quads with hard
+    /// edges, which share positions and not normals, each its own chart in
+    /// a 3 × 2 atlas (`chart`).
+    package static fn hardBox(half: F32 = 1) -> EditMesh {
+        let mesh = EditMesh()
+        var corners = Int[>..](repeating: 0, count: 8)
+        for at in 0..<8 {
+            corners[at] = mesh.addPosition(Vector3((at & 1) == 0 ? -half : half, (at & 2) == 0 ? -half : half, (at & 4) == 0 ? -half : half))
+        }
+
+        let faces: Int[>..] = [0, 4, 6, 2, 1, 3, 7, 5, 0, 1, 5, 4, 2, 6, 7, 3, 0, 2, 3, 1, 4, 5, 7, 6]
+        var uvs: Vector2[>..] = []
+        var normals: Vector3[>..] = []
+        for face in 0..<6 {
+            _ = try! mesh.addFace([corners[faces[face * 4]], corners[faces[face * 4 + 1]], corners[faces[face * 4 + 2]], corners[faces[face * 4 + 3]]])
+            let normal = mesh.normal(face).normalized()
+            let u = face % 3
+            let v = face / 3
+            for _ in 0..<4 {
+                normals.append(normal)
+            }
+
+            uvs.append(chart(u, v, 0, 0))
+            uvs.append(chart(u, v, 1, 0))
+            uvs.append(chart(u, v, 1, 1))
+            uvs.append(chart(u, v, 0, 1))
+        }
+
+        try! mesh.setNormals(normals)
+        try! mesh.setTexCoords(uvs)
+        return mesh
+    }
+
+    /// Where the point `(x, y)` of chart `(u, v)` of the hard box's 3 × 2
+    /// atlas lies: each chart inset a twentieth of its cell.
+    package static fn chart(_ u: Int, _ v: Int, _ x: F32, _ y: F32) -> Vector2 => Vector2((F32(u) + 0.05 + x * 0.9) / 3, (F32(v) + 0.05 + y * 0.9) / 2)
+
+    /// A box with round edges, `half` from the origin: each side a grid of
+    /// `cells` × `cells`, pulled in along a superellipse of power 8, and
+    /// welded (`EditMesh.fromTriangles`).
+    package static fn roundedBox(cells: Int = 48, half: F32 = 1) -> EditMesh {
+        var positions: Vector3[>..] = []
+        var indices: Int[>..] = []
+        for side in 0..<6 {
+            let first = positions.count
+            let axis = side / 2
+            let sign: F32 = side % 2 == 0 ? 1 : -1
+            for i in 0...cells {
+                for j in 0...cells {
+                    let a = 2 * F32(i) / F32(cells) - 1
+                    let b = 2 * F32(j) / F32(cells) - 1
+                    let cube = axis == 0 ? Vector3(sign, a, b) : axis == 1 ? Vector3(b, sign, a) : Vector3(a, b, sign)
+                    let length = pow(pow(cube.x.abs(), 8) + pow(cube.y.abs(), 8) + pow(cube.z.abs(), 8), 1 / 8 as F32)
+                    positions.append(cube * (1 / length) * half)
+                }
+            }
+
+            for i in 0..<cells {
+                for j in 0..<cells {
+                    let p = first + i * (cells + 1) + j
+                    let q = first + i * (cells + 1) + j + 1
+                    let r = first + (i + 1) * (cells + 1) + j
+                    let s = first + (i + 1) * (cells + 1) + j + 1
+                    if sign > 0 {
+                        indices.append(contentsOf: [p, r, q, q, r, s])
+                    } else {
+                        indices.append(contentsOf: [p, q, r, q, s, r])
+                    }
+                }
+            }
+        }
+
+        return EditMesh.fromTriangles(positions, indices)
+    }
+
+    /// A band round the `y` axis, `sides` around and `rows` up, a bulge of
+    /// a sphere 1.1 radians tall: two triangles a cell, every triangle with
+    /// its own three positions, its corner normals the sphere's and its
+    /// coordinates a strip across the atlas, `mirrored` left to right.
+    package static fn band(sides: Int, rows: Int, mirrored: Bool = false) -> EditMesh {
+        let mesh = EditMesh()
+        var normals: Vector3[>..] = []
+        var uvs: Vector2[>..] = []
+        fn on(_ side: Int, _ row: Int) -> Vector3 {
+            let around = F32.tau * F32(side) / F32(sides)
+            let up = 1.1 * (F32(row) / F32(rows) - 0.5)
+            return Vector3(cos(around) * cos(up), sin(up), sin(around) * cos(up))
+        }
+
+        fn uv(_ side: Int, _ row: Int) -> Vector2 {
+            let along = F32(side) / F32(sides)
+            return Vector2(0.05 + 0.9 * (mirrored ? 1 - along : along), 0.1 + 0.8 * F32(row) / F32(rows))
+        }
+
+        fn triangle(_ corners: Int[:]) {
+            var loop: Int[>..] = []
+            var at = 0
+            while at < corners.count {
+                loop.append(mesh.addPosition(on(corners[at], corners[at + 1])))
+                at += 2
+            }
+
+            _ = try! mesh.addFace(loop)
+            at = 0
+            while at < corners.count {
+                normals.append(on(corners[at], corners[at + 1]))
+                uvs.append(uv(corners[at], corners[at + 1]))
+                at += 2
+            }
+        }
+
+        for side in 0..<sides {
+            for row in 0..<rows {
+                triangle([side, row, side, row + 1, side + 1, row])
+                triangle([side + 1, row, side, row + 1, side + 1, row + 1])
+            }
+        }
+
+        try! mesh.setNormals(normals)
+        try! mesh.setTexCoords(uvs)
+        return mesh
+    }
+}

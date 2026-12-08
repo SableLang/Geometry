@@ -1,0 +1,640 @@
+module Geometry.Baking
+
+import Geometry
+import Sable.Math.Geometry
+
+/// What one texel's bake does, which is all the work that runs on many
+/// threads: for every sample of a texel, find the point on the target,
+/// cast to the source along the smoothed normal (or from a cage), and
+/// measure what the maps ask for where the ray landed.
+///
+/// **Every value here is a function of the texel.** Nothing carries from
+/// one texel to the next and every shared thing is read-only, so a row can
+/// run on any thread at any time; a row comes back as a `TexelRow`, which
+/// the bake copies in, in row order.
+///
+/// **Supersamples** sit at `(x + (c + ½)/side, y + (l + ½)/side)`, sample
+/// `l · side + c`, each on the owner of the texel unless the owner does not
+/// hold it and the texel's other triangle does. The directions are summed
+/// and made unit once there is more than one sample (a sum that cancels is
+/// kept); the heights, points, colours, edges and curvatures are means; the
+/// ids the commonest, the first to reach the highest count winning; the
+/// opacity the share of samples that struck.
+///
+/// **A ray**: with a cage (or an automatic one, the target pushed out by
+/// the front distance), from the cage along the line to the target and the
+/// rear distance on past it, the first hit winning; with none, a short ray
+/// through the point first (a mesh baked onto itself lies on its source),
+/// then both ways along the direction, the nearer hit **by length**
+/// winning. Where nothing is struck the closest point answers, and the
+/// texel counts as missed. A distance map stretches every length by twice
+/// its value, so a half leaves them as set.
+///
+/// What is left to the measurements of #32 and #33 is marked here as a
+/// seam, each where Vixen made it: the occlusion, bent normal and thickness
+/// (`occlude`, Vixen's `Occlude`, `Blocked` and `Depth`), the curvature by
+/// rays, the edge rounding and the edge map, and the texel density. Until
+/// they land those channels keep their starting values, and the bake says
+/// so in a warning.
+///
+/// Ported from Vixen's `TexelBake` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/TexelBake.cs:122–693, 813–941`). Where Vixen divided a vector
+/// by a number it multiplied by the reciprocal, and so does this.
+@immutable
+package final class TexelBake: Sendable {
+    /// How far off the surface a probe's short ray and an occlusion ray
+    /// start, as a fraction of the source's diagonal: relative, because an
+    /// absolute nudge is a claim about the model's size.
+    package static let selfHitBias: F32 = 0.0001
+
+    // The weight every corner is pulled to at least, so a sample is never on
+    // its triangle's outline (Inside).
+    private static let least: F32 = 0.001
+
+    private let surface: SourceSurface
+    private let rays: BakeRays
+    private let distances: BakeReach
+
+    // The settings, read out of them before the threads start.
+    private let side: Int
+    private let samples: Int
+    private let resolution: Int
+    private let size: Vector2
+    private let maps: MeshMaps
+    private let space: BakeSpace
+    private let skew: F32
+    private let skewMap: BakeMask?
+    private let distanceMap: BakeMask?
+    private let automaticCage: Bool
+    private let culling: Bool
+    private let positionRange: PositionRange
+    private let colours: BakeColours?
+    private let wantsRays: Bool
+    private let curvatureRays: Bool
+
+    // The source's curvature per position (#32's MeanCurvature), and the id
+    // of each source face (#33's labels), or none.
+    private let curvature: F32[>..]?
+    private let labels: Int[>..]?
+
+    /// How far off the surface a short ray starts: the diagonal times
+    /// `selfHitBias`.
+    package let bias: F32
+
+    /// The bake of a source through its trees, with its settings and its
+    /// distances as lengths. `curvature` is a curvature per source
+    /// position, blended where a ray lands, and `labels` an id per source
+    /// face for the id map; either may be `none`.
+    package init(_ surface: SourceSurface, _ rays: BakeRays, _ settings: BakeSettings, _ distances: BakeReach, curvature: F32[>..]? = none, labels: Int[>..]? = none) {
+        self.surface = surface
+        self.rays = rays
+        self.distances = distances
+        side = settings.supersampling
+        samples = settings.supersampling * settings.supersampling
+        resolution = settings.resolution
+        size = Vector2(F32(settings.resolution), F32(settings.rows))
+        maps = settings.maps
+        space = settings.space
+        skew = settings.skew
+        skewMap = settings.skewMap
+        distanceMap = settings.distanceMap
+        automaticCage = settings.automaticCage
+        culling = settings.ignoreBackfaces
+        positionRange = settings.positionRange
+        colours = settings.colours
+        wantsRays = BakeBuffers.needsRays(settings.maps)
+        curvatureRays = settings.maps.contains(.Curvature) && settings.curvatureSource == .Rays
+        self.curvature = curvature
+        self.labels = labels
+        bias = surface.diagonal * TexelBake.selfHitBias
+    }
+
+    /// Bakes every texel of a row that a chart owns, into a row of the
+    /// channels `shape` has (a row of the bake's buffers, of no texels).
+    package fn row(_ row: Int, _ charts: BakeCharts, _ shape: TexelRow) -> TexelRow {
+        var made = TexelRow(row, resolution, like: shape)
+        let wantsIds = made.ids != none && labels != none
+        var ids = Int[>..](repeating: -1, count: wantsIds && samples > 1 ? samples : 0)
+        for x in 0..<resolution {
+            let index = row * resolution + x
+            guard let owner = charts.owner(index) else {
+                continue
+            }
+
+            texel(&made, x, row, owner, charts.other(index), &ids, wantsIds)
+        }
+
+        return made
+    }
+
+    private fn texel(_ made: inout TexelRow, _ x: Int, _ y: Int, _ owner: ChartTriangle, _ other: ChartTriangle?, _ ids: inout Int[>..], _ wantsIds: Bool) {
+        var sum = TexelSum()
+        for column in 0..<side {
+            for line in 0..<side {
+                let at = line * side + column
+                let place = Vector2(F32(x) + (F32(column) + 0.5) / F32(side), F32(y) + (F32(line) + 0.5) / F32(side))
+                var holder = owner
+                if let other = other {
+                    if !TexelBake.holds(owner, place) && TexelBake.holds(other, place) {
+                        holder = other
+                    }
+                }
+
+                sample(&made, x, at, place, holder, &ids, wantsIds, &sum)
+            }
+        }
+
+        let share = 1 / F32(samples)
+        made.normals[x] = samples == 1 ? sum.normal : TexelBake.unit(sum.normal)
+        if made.tangentNormals != none {
+            made.tangentNormals![x] = samples == 1 ? sum.tangent : TexelBake.unit(sum.tangent)
+        }
+
+        made.displacement[x] = sum.height * share
+        made.displacementRange = made.displacementRange.maximum((sum.height * share).abs())
+        made.missed += sum.struck == 0 ? 1 : 0
+        if made.position != none {
+            made.position![x] = sum.position * share
+        }
+
+        if made.world != none {
+            made.world![x] = samples == 1 ? sum.world : TexelBake.unit(sum.world)
+        }
+
+        if made.colour != none {
+            made.colour![x] = sum.colour * share
+        }
+
+        if wantsIds && samples > 1 {
+            made.ids![x] = TexelBake.mode(ids)
+        }
+
+        if made.opacity != none {
+            made.opacity![x] = F32(sum.struck) * share
+        }
+
+        if made.edges != none {
+            made.edges![x] = sum.edge * share
+        }
+
+        if made.islands != none {
+            // The owner's island: a texel on a chart border belongs to its
+            // lowest triangle, as its coverage does.
+            made.islands![x] = owner.island
+        }
+
+        // #33: the owner's texel density (Vixen's TexelDensity.Of), into
+        // made.density, measured against the layout's once every row is in.
+
+        if (curvature != none || curvatureRays) && made.curvature != none {
+            made.curvature![x] = sum.curve * share
+            made.sharpestCurvature = made.sharpestCurvature.maximum((sum.curve * share).abs())
+        }
+
+        if !wantsRays {
+            return
+        }
+
+        let cast = F32(sum.cast.max(1))
+        if made.occlusion != none {
+            made.occlusion![x] = sum.clear / cast
+        }
+
+        if made.bent != none {
+            made.bent![x] = samples == 1 ? sum.bent : TexelBake.unit(sum.bent)
+        }
+
+        if made.thickness != none {
+            made.thickness![x] = sum.enclosed / cast
+        }
+    }
+
+    /// Whether a point of the atlas is on a chart triangle, on either
+    /// winding: the signs of its three edge functions agree, zero counting
+    /// as either.
+    package static fn holds(_ triangle: ChartTriangle, _ place: Vector2) -> Bool {
+        let corners = triangle.scaled
+        let one = TexelBake.edgeSide(corners[0], corners[1], place)
+        let two = TexelBake.edgeSide(corners[1], corners[2], place)
+        let three = TexelBake.edgeSide(corners[2], corners[0], place)
+        return (one >= 0 && two >= 0 && three >= 0) || (one <= 0 && two <= 0 && three <= 0)
+    }
+
+    private static fn edgeSide(_ from: Vector2, _ to: Vector2, _ place: Vector2) -> F32 => (to.x - from.x) * (place.y - from.y) - (to.y - from.y) * (place.x - from.x)
+
+    /// The commonest id of a texel's samples, the first to reach the
+    /// highest count winning: an id is a label, so a texel takes one of its
+    /// samples' and never a blend of them.
+    package static fn mode(_ ids: Int[:]) -> Int {
+        var best = ids[0]
+        var most = 0
+        for id in ids {
+            var count = 0
+            for other in ids {
+                count += other == id ? 1 : 0
+            }
+
+            if count > most {
+                most = count
+                best = id
+            }
+        }
+
+        return best
+    }
+
+    private fn sample(_ made: inout TexelRow, _ x: Int, _ at: Int, _ place: Vector2, _ triangle: ChartTriangle, _ ids: inout Int[>..], _ wantsIds: Bool, _ sum: inout TexelSum) {
+        let scaled = triangle.scaled
+        let weights = TexelBake.inside(AtlasRaster.barycentric(place, scaled[0], scaled[1], scaled[2]))
+        let point = TexelBake.blend(triangle.points, weights)
+        var along = ScaleSafe.unit(TexelBake.blend(triangle.shading, weights))
+        if along.lengthSquared <= 0 {
+            along = triangle.normal
+        }
+
+        let basis = TexelBasis.at(triangle, weights, along)
+
+        // A share of the set distances, two at the most: one half of the
+        // map is the distances as set.
+        let stretch: F32 = if let map = distanceMap { 2 * map.at(place / size) } else { 1 }
+        let found = cast(triangle, weights, point, direction(triangle, weights, along, place), along, stretch)
+
+        // #33: with an edge rounding, a struck sample's normal is turned by
+        // it here (Vixen's rounding.Apply(point, NormalOf(triangle), normal)).
+
+        sum.struck += found.struck ? 1 : 0
+        sum.normal = sum.normal + (space == .Object ? found.normal : basis.measure(found.normal))
+        sum.height += found.distance
+        if made.tangentNormals != none {
+            sum.tangent = sum.tangent + basis.measure(found.normal)
+        }
+
+        // #33: an edge map of the target adds Edges.Nearness(point,
+        // triangle.normal) here.
+
+        if maps != .None {
+            measure(&made, x, at, triangle.part, found, basis, &ids, wantsIds, &sum)
+        }
+    }
+
+    /// Weights pulled a hair off the triangle's edges, a thousandth of the
+    /// way in, and made to sum to one again, so a sample is never exactly
+    /// on its triangle's outline: a texel a chart claims past its triangle
+    /// is sampled on the edge, where a ray through a mesh's outline hit or
+    /// missed by an ulp.
+    package static fn inside(_ weights: Vector3) -> Vector3 {
+        if weights.x >= least && weights.y >= least && weights.z >= least {
+            return weights
+        }
+
+        let pulled = weights.max(Vector3(repeating: least))
+        return pulled * (1 / (pulled.x + pulled.y + pulled.z))
+    }
+
+    /// Three corners' values blended by weights.
+    package static fn blend(_ corners: Vector3[3], _ weights: Vector3) -> Vector3 => corners[0] * weights.x + corners[1] * weights.y + corners[2] * weights.z
+
+    // Which way a sample's ray runs: the smoothed direction, leaning by the
+    // skew (times the skew map where there is one) towards the target's own.
+    private fn direction(_ triangle: ChartTriangle, _ weights: Vector3, _ along: Vector3, _ place: Vector2) -> Vector3 {
+        var smooth = ScaleSafe.unit(TexelBake.blend(triangle.rays, weights))
+        if smooth.lengthSquared <= 0 {
+            smooth = along
+        }
+
+        var lean = skew
+        if let map = skewMap {
+            lean *= map.at(place / size)
+        }
+
+        return MapBaker.leaned(smooth, along, lean)
+    }
+
+    private fn cast(_ triangle: ChartTriangle, _ weights: Vector3, _ point: Vector3, _ direction: Vector3, _ along: Vector3, _ stretch: F32) -> SourceSample {
+        let tree = rays.tree(for: triangle.part)
+
+        // A cage of the target itself is pushed out along the ray, so its
+        // line is the ray's and a leaned ray leans from it. A ray that
+        // reaches nowhere in front has no cage to start from.
+        var offset = Vector3.zero
+        if let cage = triangle.cage {
+            offset = (TexelBake.blend(cage, weights) - point) * stretch
+        } else if automaticCage {
+            offset = direction * (distances.front * stretch)
+        }
+
+        let gap = offset.length
+        if gap <= 0 {
+            return probe(tree, point, direction, stretch)
+        }
+
+        // From the cage, towards the target, and on past it by the rear
+        // distance: with no skew the line the pair of points defines, and a
+        // leaned ray from as far out at its own angle.
+        let inward = skew <= 0 ? offset * (1 / -gap) : -direction
+        let length = gap + distances.rear * stretch
+        if let hit = tree.raycast(from: point - inward * gap, along: inward * length, facing: culling ? .Front : .Any) {
+            return SourceSample(struck: true, triangle: hit.triangle, barycentric: hit.barycentric, point: hit.point, normal: surface.normalAt(hit.triangle, hit.barycentric), distance: gap - hit.distance * length)
+        }
+
+        return nearest(tree, point, along)
+    }
+
+    // Casts along the direction both ways and takes the nearer source
+    // surface. The direction handed to the tree has the distance as its
+    // length, so a hit is a fraction of it; the two hits are compared as
+    // lengths, since a fraction of a long front is longer than the same
+    // fraction of a short rear. Ignoring backfaces keeps only source faces
+    // turned the target's way: met from behind outward, from the front
+    // inward.
+    private fn probe(_ tree: BakeTree, _ point: Vector3, _ along: Vector3, _ stretch: F32) -> SourceSample {
+        if let touching = touching(tree, point, along) {
+            return touching
+        }
+
+        let front = distances.front * stretch
+        let rear = distances.rear * stretch
+        let outward = front > 0 ? tree.raycast(from: point, along: along * front, facing: culling ? .Back : .Any) : none
+        let inward = rear > 0 ? tree.raycast(from: point, along: -along * rear, facing: culling ? .Front : .Any) : none
+        if outward != none || inward != none {
+            var outer = inward == none
+            if let leaving = outward, let entering = inward {
+                outer = leaving.distance * front <= entering.distance * rear
+            }
+
+            let hit = outer ? outward! : inward!
+            let length = outer ? front : -rear
+            return SourceSample(struck: true, triangle: hit.triangle, barycentric: hit.barycentric, point: hit.point, normal: surface.normalAt(hit.triangle, hit.barycentric), distance: hit.distance * length)
+        }
+
+        return nearest(tree, point, along)
+    }
+
+    // The source surface the point lies on, within the bias either way: a
+    // short ray of its own, so the long rays are cast as they always were
+    // wherever no surface is that close.
+    private fn touching(_ tree: BakeTree, _ point: Vector3, _ along: Vector3) -> SourceSample? {
+        guard let hit = tree.raycast(from: point - along * bias, along: along * (2 * bias), facing: culling ? .Back : .Any) else {
+            return none
+        }
+
+        return SourceSample(struck: true, triangle: hit.triangle, barycentric: hit.barycentric, point: hit.point, normal: surface.normalAt(hit.triangle, hit.barycentric), distance: (hit.distance * 2 - 1) * bias)
+    }
+
+    // The closest point, the honest fallback when no ray found anything,
+    // signed by which side of the target it is on; with no source at all,
+    // the target's own point and normal, at no distance.
+    private fn nearest(_ tree: BakeTree, _ point: Vector3, _ along: Vector3) -> SourceSample {
+        guard let closest = tree.closest(to: point) else {
+            return SourceSample(struck: false, triangle: -1, barycentric: Vector3.zero, point: point, normal: along, distance: 0)
+        }
+
+        let offset = closest.point - point
+        let sign: F32 = offset.dot(along) < 0 ? -1 : 1
+        return SourceSample(struck: false, triangle: closest.triangle, barycentric: closest.barycentric, point: closest.point, normal: surface.normalAt(closest.triangle, closest.barycentric), distance: closest.distanceSquared.squareRoot() * sign)
+    }
+
+    // The further measurements at a sample whose source point the probe
+    // found: every one made at the source's point and about the source's
+    // normal, never the cage's.
+    private fn measure(_ made: inout TexelRow, _ x: Int, _ at: Int, _ part: Int, _ found: SourceSample, _ basis: TexelBasis, _ ids: inout Int[>..], _ wantsIds: Bool, _ sum: inout TexelSum) {
+        if made.position != none {
+            sum.position = sum.position + TexelBake.placed(surface.bounds, found.point, positionRange)
+        }
+
+        if made.world != none {
+            sum.world = sum.world + found.normal
+        }
+
+        if made.colour != none {
+            sum.colour = sum.colour + colourAt(found)
+        }
+
+        // #33: an edge map of the source adds Edges.Nearness(found.point,
+        // surface.normalOf(found.triangle)) here, for a struck triangle.
+
+        if wantsIds {
+            let id = found.triangle >= 0 ? labels![surface.faceOf(found.triangle)] : -1
+            if samples > 1 {
+                ids[at] = id
+            } else {
+                made.ids![x] = id
+            }
+        }
+
+        if let curvature = curvature {
+            if found.triangle >= 0 {
+                let slots = surface.positionsOf(found.triangle)
+                sum.curve += curvature[slots[0]] * found.barycentric.x + curvature[slots[1]] * found.barycentric.y + curvature[slots[2]] * found.barycentric.z
+            }
+        }
+
+        // #32: curvature by rays (Vixen's RayCurvature.At, on the part's tree
+        // or the whole one) adds to sum.curve here.
+        _ = part
+
+        if !wantsRays {
+            return
+        }
+
+        let unoccluded = occlude(found.point, found.normal, &sum)
+        if made.bent != none {
+            sum.bent = sum.bent + (space == .Object ? unoccluded : basis.measure(unoccluded))
+        }
+    }
+
+    // #32's seam: a sample's share of one hemisphere (Vixen's Occlude, with
+    // Blocked and Depth), adding its rays to sum.cast, the unblocked share
+    // to sum.clear and the depth to sum.enclosed, and giving the average
+    // unoccluded direction. Until it lands it casts nothing and gives the
+    // normal, which is what Vixen gives a texel that sees nothing.
+    private fn occlude(_ point: Vector3, _ normal: Vector3, _ sum: inout TexelSum) -> Vector3 {
+        _ = point
+        _ = sum
+        return normal
+    }
+
+    // The source's colour where a probe landed: its corners' blend times its
+    // face's picture; white with nothing to read or no source.
+    private fn colourAt(_ found: SourceSample) -> Vector4 {
+        guard let colours = colours else {
+            return Vector4.one
+        }
+
+        if found.triangle < 0 {
+            return Vector4.one
+        }
+
+        var colour = Vector4.one
+        if let corners = colours.corners {
+            let slots = surface.cornersOf(found.triangle)
+            colour = corners[slots[0]] * found.barycentric.x + corners[slots[1]] * found.barycentric.y + corners[slots[2]] * found.barycentric.z
+        }
+
+        let image = if let faces = colours.faceImages { faces[surface.faceOf(found.triangle)] } else { 0 }
+        if image >= 0 && image < colours.images.count {
+            colour = colour * colours.images[image].at(surface.texCoordAt(found.triangle, found.barycentric))
+        }
+
+        return colour
+    }
+
+    /// A point on the source as the position map stores it: placed in the
+    /// box (`Box`), from its least corner over its longest side (`Cube`),
+    /// from its middle over its diagonal and a half on (`Sphere`), or as it
+    /// is (`None`). An axis or a box with no extent places at 0, or a half
+    /// for the sphere.
+    ///
+    /// ```sable
+    /// let bounds = BoundingBox(Vector3(-2, -2, 0), Vector3(2, 2, 0))
+    /// assert(TexelBake.placed(bounds, Vector3(1, 0, 0), .Box) == Vector3(0.75, 0.5, 0))
+    /// assert(TexelBake.placed(bounds, Vector3(1, 0, 0), .Cube) == Vector3(0.75, 0.5, 0))
+    /// assert(TexelBake.placed(bounds, Vector3(1, 0, 0), .None) == Vector3(1, 0, 0))
+    /// ```
+    package static fn placed(_ bounds: BoundingBox, _ point: Vector3, _ range: PositionRange) -> Vector3 {
+        let extent = bounds.maximum - bounds.minimum
+        let longest = extent.x.maximum(extent.y.maximum(extent.z))
+        let diameter = extent.length
+        let centre = (bounds.minimum + bounds.maximum) * 0.5
+        return match range {
+            case .None   => point
+            case .Cube   => longest > 0 ? (point - bounds.minimum) * (1 / longest) : Vector3.zero
+            case .Sphere => diameter > 0 ? (point - centre) * (1 / diameter) + Vector3(repeating: 0.5) : Vector3(repeating: 0.5)
+            case .Box    => TexelBake.normalised(bounds, point)
+        }
+    }
+
+    /// The box a position map written with `range` spans, so that
+    /// `minimum + value · (maximum − minimum)` is the point again: the
+    /// unit box for `None`.
+    ///
+    /// ```sable
+    /// let bounds = BoundingBox(Vector3(-2, -2, 0), Vector3(2, 2, 0))
+    /// assert(TexelBake.spanned(bounds, .Cube) == BoundingBox(Vector3(-2, -2, 0), Vector3(2, 2, 4)))
+    /// assert(TexelBake.spanned(bounds, .None) == BoundingBox(Vector3.zero, Vector3.one))
+    /// ```
+    package static fn spanned(_ bounds: BoundingBox, _ range: PositionRange) -> BoundingBox {
+        let extent = bounds.maximum - bounds.minimum
+        let longest = extent.x.maximum(extent.y.maximum(extent.z))
+        let half = extent.length * 0.5
+        let centre = (bounds.minimum + bounds.maximum) * 0.5
+        return match range {
+            case .None   => BoundingBox(Vector3.zero, Vector3.one)
+            case .Cube   => BoundingBox(bounds.minimum, bounds.minimum + Vector3(repeating: longest))
+            case .Sphere => BoundingBox(centre - Vector3(repeating: half), centre + Vector3(repeating: half))
+            case .Box    => bounds
+        }
+    }
+
+    // A point as a fraction of the box, on each axis; 0 on an axis with no
+    // extent.
+    private static fn normalised(_ bounds: BoundingBox, _ point: Vector3) -> Vector3 {
+        let size = bounds.maximum - bounds.minimum
+        let offset = point - bounds.minimum
+        return Vector3(size.x > 0 ? offset.x / size.x : 0, size.y > 0 ? offset.y / size.y : 0, size.z > 0 ? offset.z / size.z : 0)
+    }
+
+    /// A direction, or the value itself when it is a sum that cancelled
+    /// and left nothing.
+    package static fn unit(_ value: Vector3) -> Vector3 {
+        let unit = ScaleSafe.unit(value)
+        return unit.lengthSquared > 0 ? unit : value
+    }
+}
+
+// Everything a texel adds up over its samples (Vixen's Sum).
+private struct TexelSum {
+    var normal: Vector3 = Vector3.zero
+    var tangent: Vector3 = Vector3.zero
+    var height: F32 = 0
+    var struck: Int = 0
+    var curve: F32 = 0
+    var position: Vector3 = Vector3.zero
+    var world: Vector3 = Vector3.zero
+    var clear: F32 = 0
+    var enclosed: F32 = 0
+    var cast: Int = 0
+    var bent: Vector3 = Vector3.zero
+    var colour: Vector4 = Vector4.zero
+    var edge: F32 = 0
+
+    init() { }
+}
+
+// What one probe found: whether a ray struck (rather than the closest
+// point answering), the source triangle (-1 with no source at all), where
+// on it, its point and interpolated normal, and the signed distance,
+// positive where the source stands proud of the target.
+private struct SourceSample {
+    let struck: Bool
+    let triangle: Int
+    let barycentric: Vector3
+    let point: Vector3
+    let normal: Vector3
+    let distance: F32
+
+    init(struck: Bool, triangle: Int, barycentric: Vector3, point: Vector3, normal: Vector3, distance: F32) {
+        self.struck = struck
+        self.triangle = triangle
+        self.barycentric = barycentric
+        self.point = point
+        self.normal = normal
+        self.distance = distance
+    }
+}
+
+// The tangent frame at one point of a triangle as a renderer's pixel shader
+// builds it, inverted (Vixen's Basis): a shader interpolates the corners'
+// tangent and normal, leaves them unnormalised, makes b = sign · n × t per
+// pixel and takes normalize(x·t + y·b + z·n). That frame is not
+// orthonormal, so these rows are its true inverse, as mikktspace.h sets
+// them out. A triangle with no texture area has no tangent and gets any
+// frame about the normal.
+private struct TexelBasis {
+    let row0: Vector3
+    let row1: Vector3
+    let row2: Vector3
+
+    init(_ row0: Vector3, _ row1: Vector3, _ row2: Vector3) {
+        self.row0 = row0
+        self.row1 = row1
+        self.row2 = row2
+    }
+
+    static fn at(_ triangle: ChartTriangle, _ weights: Vector3, _ along: Vector3) -> TexelBasis {
+        let corners = triangle.tangents
+        var n = TexelBake.blend(triangle.shading, weights)
+        let w = corners[0] * weights.x + corners[1] * weights.y + corners[2] * weights.z
+        var t = Vector3(w.x, w.y, w.z)
+        if n.lengthSquared <= 0 {
+            n = along
+        }
+
+        let flip: F32 = w.w < 0 ? -1 : 1
+        var b = n.cross(t) * flip
+        let row2 = t.cross(b)
+        // Vixen's MathUtil.ZeroTolerance squared, in F32 as it squared it.
+        let tolerance: F32 = 0.000001
+        if row2.lengthSquared <= tolerance * tolerance {
+            t = TexelBasis.fallback(along)
+            b = along.cross(t)
+            return TexelBasis(t, b, along)
+        }
+
+        let row0 = b.cross(n)
+        let side: F32 = t.dot(row0) < 0 ? -1 : 1
+        return TexelBasis(row0 * side, n.cross(t) * side, row2 * side)
+    }
+
+    // Any unit vector perpendicular to another, for a chart whose gradient
+    // said nothing.
+    static fn fallback(_ normal: Vector3) -> Vector3 {
+        let axis = normal.x.abs() < 0.9 ? Vector3.unitX : Vector3.unitY
+        let perpendicular = ScaleSafe.unit(normal.cross(axis))
+        return perpendicular.lengthSquared > 0 ? perpendicular : Vector3.unitX
+    }
+
+    // A direction on the source, as the numbers that put it back through
+    // the frame.
+    fn measure(_ direction: Vector3) -> Vector3 => TexelBake.unit(Vector3(direction.dot(row0), direction.dot(row1), direction.dot(row2)))
+}

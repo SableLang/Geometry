@@ -1,0 +1,1626 @@
+module MapBakerTests
+
+// MapBaker (#31): Vixen's tests of the bake, which are spread over its
+// MapBakerTests, HardEdgeBakeTests, BakeEdgeHitTests (the bake of a mesh
+// onto itself), TangentBakeTests, MeshMapTests, BakeSettingsTests,
+// BakeCorrectionTests and BakeMarkingTests (Core/Vixen.Geometry.Remeshing.
+// Tests), each under a heading naming its class. Those that measure
+// ambient occlusion, bent normals, thickness or curvature are #32's, and
+// those of ids, edges, edge rounding, borders, bounds, density and part
+// names #33's: they are not here, and where a test here asks for one of
+// those maps on the way, the comment says what was left out. Then the
+// issue's own: the refusals, the same bytes at every thread count, the
+// cancellation, and the maps held to Vixen's own bakes of the sphere and
+// the hard box (tools/oracle/Encoding.cs and Bakes.cs).
+
+import Geometry
+import Geometry.Baking
+import Geometry.Testing
+import Sable.Concurrency
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// ---- Fixtures ----
+
+fn flatGrid(_ cells: Int, _ size: F32) -> EditMesh => TransferFixtures.grid(cells: cells, size: size, group: { _ in 0 })
+
+fn baked(_ source: EditMesh, _ target: EditMesh, _ settings: BakeSettings) throws -> BakedMaps => try MapBaker.bake(source, onto: target, settings)
+
+fn changed(_ settings: BakeSettings, _ change: (inout BakeSettings) -> Void) -> BakeSettings {
+    var copy = settings
+    change(&copy)
+    return copy
+}
+
+fn settings(_ resolution: Int, gutter: Int = 4, space: BakeSpace = .Tangent, radius: F32 = 0.05, maps: MeshMaps = .None) -> BakeSettings {
+    var made = BakeSettings(resolution: resolution)
+    made.gutter = gutter
+    made.space = space
+    made.searchRadius = radius
+    made.maps = maps
+    return made
+}
+
+fn covered(_ maps: BakedMaps) -> Int[>..] {
+    var made: Int[>..] = []
+    for index in 0..<maps.coverage.count {
+        if maps.coverage[index] {
+            made.append(index)
+        }
+    }
+
+    return made
+}
+
+// MapBakerTests.Halves: coordinates from the mesh's own bounds, the whole
+// unit square, or two charts side by side by height.
+fn halves(_ mesh: EditMesh, whole: Bool = false) {
+    var coordinates = Vector2[>..](repeating: Vector2.zero, count: mesh.cornerCount)
+    let bounds = mesh.bounds
+    let size = bounds.maximum - bounds.minimum
+    let wide: F32 = size.x > 0 ? size.x : 1
+    let tall: F32 = size.y > 0 ? size.y : 1
+    for face in 0..<mesh.faceCount {
+        let start = mesh.faces[face].start
+        let loop = mesh.corners(of: face)
+        for index in 0..<loop.count {
+            let point = mesh.positions[loop[index]]
+            let u = (point.x - bounds.minimum.x) / wide
+            let v = (point.y - bounds.minimum.y) / tall
+            if whole {
+                coordinates[start + index] = Vector2(u * 0.9 + 0.05, v * 0.9 + 0.05)
+            } else {
+                let left: F32 = point.z > (bounds.minimum.z + bounds.maximum.z) * 0.5 ? 0.52 : 0.02
+                coordinates[start + index] = Vector2(left + u * 0.46, v * 0.9 + 0.05)
+            }
+        }
+    }
+
+    try! mesh.setTexCoords(coordinates)
+}
+
+// MapBakerTests.Facing: two sheets, one at z = 0 facing up and one at
+// z = 1 facing down.
+fn facing() -> EditMesh {
+    let mesh = EditMesh()
+    for sheet in 0..<2 {
+        let z = F32(sheet)
+        var indices = Int[>..](repeating: 0, count: 25)
+        for i in 0..<5 {
+            for j in 0..<5 {
+                indices[i * 5 + j] = mesh.addPosition(Vector3(F32(i) / 2 - 1, F32(j) / 2 - 1, z))
+            }
+        }
+
+        for i in 0..<4 {
+            for j in 0..<4 {
+                let a = indices[i * 5 + j]
+                let b = indices[(i + 1) * 5 + j]
+                let c = indices[(i + 1) * 5 + j + 1]
+                let d = indices[i * 5 + j + 1]
+                _ = try! mesh.addFace(sheet == 0 ? [a, b, c, d] : [a, d, c, b], group: sheet)
+            }
+        }
+    }
+
+    return mesh
+}
+
+// MapBakerTests.Lifted: a sheet moved along z.
+fn lifted(_ mesh: EditMesh, _ height: F32) -> EditMesh {
+    for vertex in 0..<mesh.positionCount {
+        mesh.movePosition(vertex, to: mesh.positions[vertex] + Vector3(0, 0, height))
+    }
+
+    return mesh
+}
+
+// MapBakerTests.Cone: a sheet with a cone standing on it, its normals
+// smoothed.
+fn cone(_ cells: Int, _ size: F32, _ height: F32) -> EditMesh {
+    let mesh = flatGrid(cells, size)
+    for vertex in 0..<mesh.positionCount {
+        let point = mesh.positions[vertex]
+        let raised = (height * (1 - Vector2(point.x, point.y).length / (size * 0.35))).maximum(0)
+        mesh.movePosition(vertex, to: Vector3(point.x, point.y, point.z + raised))
+    }
+
+    return smoothed(mesh)
+}
+
+// MapBakerTests.Smoothed: area-weighted vertex normals, one per corner.
+fn smoothed(_ mesh: EditMesh) -> EditMesh {
+    var accumulated = Vector3[>..](repeating: Vector3.zero, count: mesh.positionCount)
+    for face in 0..<mesh.faceCount {
+        let normal = mesh.normal(face) * mesh.area(face)
+        for corner in mesh.corners(of: face) {
+            accumulated[corner] = accumulated[corner] + normal
+        }
+    }
+
+    var normals = Vector3[>..](repeating: Vector3.zero, count: mesh.cornerCount)
+    for face in 0..<mesh.faceCount {
+        let start = mesh.faces[face].start
+        let loop = mesh.corners(of: face)
+        for index in 0..<loop.count {
+            normals[start + index] = accumulated[loop[index]].normalized()
+        }
+    }
+
+    try! mesh.setNormals(normals)
+    return mesh
+}
+
+// MapBakerTests.Edge: twice the signed area, what a half-space rule tests.
+fn edge(_ a: Vector2, _ b: Vector2, _ point: Vector2) -> F32 => (b.x - a.x) * (point.y - a.y) - (b.y - a.y) * (point.x - a.x)
+
+// MapBakerTests.Contains: the pixel-centre rule.
+fn contains(_ a: Vector2, _ b: Vector2, _ c: Vector2, _ point: Vector2) -> Bool {
+    let one = edge(a, b, point)
+    let two = edge(b, c, point)
+    let three = edge(c, a, point)
+    return (one >= 0 && two >= 0 && three >= 0) || (one <= 0 && two <= 0 && three <= 0)
+}
+
+// HardEdgeBakeTests.Shifted: a copy moved.
+fn shifted(_ mesh: EditMesh, _ by: Vector3) -> EditMesh {
+    let moved = EditMesh()
+    var points = Int[>..](repeating: 0, count: mesh.positionCount)
+    for at in 0..<points.count {
+        points[at] = moved.addPosition(mesh.positions[at] + by)
+    }
+
+    for face in 0..<mesh.faceCount {
+        _ = try! moved.addFace(mesh.corners(of: face).map { points[$0] })
+    }
+
+    return moved
+}
+
+// HardEdgeBakeTests.Merge: two meshes as one, the first's faces first.
+fn merged(_ one: EditMesh, _ two: EditMesh) -> EditMesh {
+    let made = shifted(one, Vector3.zero)
+    var points = Int[>..](repeating: 0, count: two.positionCount)
+    for at in 0..<points.count {
+        points[at] = made.addPosition(two.positions[at])
+    }
+
+    for face in 0..<two.faceCount {
+        _ = try! made.addFace(two.corners(of: face).map { points[$0] })
+    }
+
+    return made
+}
+
+// HardEdgeBakeTests.Sheet: a two-unit grid of two cells from the origin.
+fn sheet(_ z: F32) -> EditMesh => shifted(flatGrid(2, 2), Vector3(1, 1, z))
+
+// HardEdgeBakeTests.Atlas: a sheet of side two at the origin corner onto
+// the whole atlas.
+fn atlas(_ mesh: EditMesh) {
+    var coordinates = Vector2[>..](repeating: Vector2.zero, count: mesh.cornerCount)
+    for face in 0..<mesh.faceCount {
+        let start = mesh.faces[face].start
+        let loop = mesh.corners(of: face)
+        for at in 0..<loop.count {
+            let point = mesh.positions[loop[at]]
+            coordinates[start + at] = Vector2(point.x / 2, point.y / 2)
+        }
+    }
+
+    try! mesh.setTexCoords(coordinates)
+}
+
+// BakeSettingsTests.Sheets: four-unit sheets at heights, facing up or
+// down.
+fn sheets(_ layers: (F32, Bool)[:]) -> EditMesh {
+    let mesh = EditMesh()
+    for (z, up) in layers {
+        var corners = Int[>..](repeating: 0, count: 25)
+        for i in 0..<5 {
+            for j in 0..<5 {
+                corners[i * 5 + j] = mesh.addPosition(Vector3(F32(i) - 2, F32(j) - 2, z))
+            }
+        }
+
+        for i in 0..<4 {
+            for j in 0..<4 {
+                let a = corners[i * 5 + j]
+                let b = corners[(i + 1) * 5 + j]
+                let c = corners[(i + 1) * 5 + j + 1]
+                let d = corners[i * 5 + j + 1]
+                _ = try! mesh.addFace(up ? [a, b, c, d] : [a, d, c, b])
+            }
+        }
+    }
+
+    return mesh
+}
+
+// The four-cell two-unit grid unwrapped flat, every settings test's target.
+fn gridTarget() -> EditMesh => BakeFixtures.unwrapped(flatGrid(4, 2), lift: 0)
+
+// BakeCorrectionTests.Quad: a unit quad at a height with the given
+// coordinates.
+fn quad(_ z: F32, _ uvs: Vector2[:]) -> EditMesh {
+    let mesh = EditMesh()
+    for point in [Vector3(0, 0, z), Vector3(1, 0, z), Vector3(1, 1, z), Vector3(0, 1, z)] {
+        _ = mesh.addPosition(point)
+    }
+
+    _ = try! mesh.addFace([0, 1, 2, 3])
+    try! mesh.setTexCoords(uvs)
+    return mesh
+}
+
+fn unitSquare() -> Vector2[>..] => [Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 1)]
+
+// BakeCorrectionTests.Ramp: a picture whose pixel is its own coordinate.
+fn ramp(_ side: Int) -> BakeImage {
+    var pixels: Vector4[>..] = []
+    for y in 0..<side {
+        for x in 0..<side {
+            pixels.append(Vector4((F32(x) + 0.5) / F32(side), (F32(y) + 0.5) / F32(side), 0, 1))
+        }
+    }
+
+    return BakeImage(width: side, height: side, pixels: pixels)
+}
+
+// BakeMarkingTests.Quad: a quad from x0 to x1 at a height, with
+// coordinates if given.
+fn strip(_ x0: F32, _ x1: F32, _ z: F32, _ uvs: Vector2[:] = []) -> EditMesh {
+    let mesh = EditMesh()
+    for point in [Vector3(x0, 0, z), Vector3(x1, 0, z), Vector3(x1, 1, z), Vector3(x0, 1, z)] {
+        _ = mesh.addPosition(point)
+    }
+
+    _ = try! mesh.addFace([0, 1, 2, 3])
+    if !uvs.isEmpty {
+        try! mesh.setTexCoords(uvs)
+    }
+
+    return mesh
+}
+
+// ---- MapBakerTests ----
+
+@test
+fn aSliverThinnerThanATexelIsCoveredConservativelyAndNotByPixelCentres() {
+    let a = Vector2(0.1, 0.1)
+    let b = Vector2(3.9, 0.15)
+    let c = Vector2(0.1, 0.2)
+    var conservative = 0
+    var centres = 0
+    for x in 0..<4 {
+        for y in 0..<4 {
+            if AtlasRaster.overlaps(a, b, c, Vector2(F32(x), F32(y)), Vector2(F32(x + 1), F32(y + 1))) {
+                conservative += 1
+            }
+
+            if contains(a, b, c, Vector2(F32(x) + 0.5, F32(y) + 0.5)) {
+                centres += 1
+            }
+        }
+    }
+
+    expect(centres == 0)
+    expect(conservative >= 4, "Conservative coverage found only \(conservative) texels for the sliver.")
+}
+
+@test
+fn aChartTriangleWithNoAreaCoversNothing() {
+    let point = Vector2(2, 2)
+    expect(!AtlasRaster.overlaps(point, point, point, Vector2(0, 0), Vector2(1, 1)))
+    let weights = AtlasRaster.barycentric(Vector2(0.5, 0.5), point, point, point)
+    expect((weights.x + weights.y + weights.z - 1).abs() < 0.00005)
+}
+
+@test
+fn aGutterNeverWritesOverTheChartBesideIt() throws {
+    let target = facing()
+    halves(target)
+    let maps = try baked(facing(), target, settings(64, gutter: 6, space: .Object))
+    require(maps.covered > 0, maps.warnings.joined(separator: " · "))
+    require(maps.dilated > 0, "Nothing was dilated, so the test proves nothing about the gutter.")
+    var wrong = 0
+    for index in covered(maps) {
+        // The left half is the +Z sheet and the right half the −Z one.
+        let wanted: F32 = index % maps.resolution < maps.resolution / 2 ? 1 : -1
+        wrong += maps.normals[index].z * wanted > 0.5 ? 0 : 1
+    }
+
+    expect(wrong == 0, "\(wrong) texels of chart content carry the normal of the chart next to them")
+}
+
+@test
+fn aFlatBakeOfTheSameSurfaceIsTheIdentityNormal() throws {
+    let target = lifted(flatGrid(4, 2), 0.02)
+    halves(target, whole: true)
+    let maps = try baked(flatGrid(16, 2), target, settings(32, gutter: 2))
+    require(maps.covered > 0, maps.warnings.joined(separator: " · "))
+    expect(maps.missed == 0)
+    for index in covered(maps) {
+        expect(maps.normals[index].z >= 0.99 && maps.normals[index].z <= 1.01)
+        expect(maps.displacement[index] >= -0.031 && maps.displacement[index] <= -0.009)
+    }
+}
+
+fn coneBake() -> (source: EditMesh, target: EditMesh, settings: BakeSettings) {
+    let target = flatGrid(4, 2)
+    halves(target, whole: true)
+    return (source: cone(32, 2, 0.25), target: target, settings: settings(64, gutter: 2, radius: 0.4))
+}
+
+@test
+fn theDisplacementMapCarriesAFeatureTheCageHasNoVerticesFor() throws {
+    let (source, target, given) = coneBake()
+    let maps = try baked(source, target, given)
+    require(maps.covered > 0, maps.warnings.joined(separator: " · "))
+    expect(maps.displacementRange > 0.1, "The cone is 0.25 tall and the bake found \(maps.displacementRange).")
+    let centre = maps.resolution / 2 * maps.resolution + maps.resolution / 2
+    expect(maps.displacement[centre] > 0.15, "The cone's apex baked to \(maps.displacement[centre]) rather than about 0.25.")
+}
+
+// MapBakerTests.Baked: the cone at a scale, its atlas given before the
+// scaling.
+fn scaledCone(_ scale: F32) throws -> BakedMaps {
+    let target = lifted(flatGrid(4, 2), 0.05)
+    halves(target, whole: true)
+    return try baked(TransferFixtures.scaled(cone(24, 2, 0.25), scale), TransferFixtures.scaled(target, scale), settings(24, gutter: 2, radius: 0.4))
+}
+
+@test
+fn theBakeAnswersTheSameAtAThousandthAndAThousandTimesScale() throws {
+    let baseline = try scaledCone(1)
+    expect(baseline.missed == 0)
+    for scale in [F32(0.001), 1000] {
+        let scaled = try scaledCone(scale)
+        expect(baseline.covered == scaled.covered)
+        expect(baseline.missed == scaled.missed)
+        // A hundredth of a unit normal, as Vixen's: the ray-triangle
+        // intersection's barycentric rounding on the cone's steepest part.
+        var moved = 0
+        for index in 0..<baseline.normals.count {
+            moved += baseline.normals[index].distance(to: scaled.normals[index]) < 0.01 ? 0 : 1
+        }
+
+        expect(moved == 0, "\(moved) normals moved by a hundredth at \(scale)×")
+        let wanted = baseline.displacementRange * scale
+        expect(scaled.displacementRange >= wanted * 0.99 && scaled.displacementRange <= wanted * 1.01)
+    }
+}
+
+@test
+fn aCancelledBakeStopsCastingRatherThanFinishingFirst() throws {
+    var (source, target, given) = coneBake()
+    // One thread, so the reports after the cancellation are the rows
+    // already started: none (Vixen's ran on every thread, its bound the
+    // same).
+    given.threads = 1
+    let whole = Atomic<Int>(0)
+    _ = try MapBaker.bake(source, onto: target, given, progress: { (_: F32) -> Void in _ = whole.add(1) })
+    require(whole.load() > 8, "The uncancelled bake reported \(whole.load()) times, which is too few to compare against.")
+
+    let cancellation = CancellationTokenSource()
+    let reports = Atomic<Int>(0)
+    expectThrows(BakeError.Cancelled) {
+        _ = try MapBaker.bake(source, onto: target, given, progress: { (_: F32) -> Void in
+            if reports.add(1) + 1 == 2 {
+                cancellation.cancel()
+            }
+        }, cancel: cancellation.token)
+    }
+
+    expect(reports.load() < 4, "The bake went on for \(reports.load()) reports after being cancelled at the second.")
+}
+
+// At every thread count the bake stops: what it reported before is no
+// more than the uncancelled bake's, and it never says one.
+@test(arguments: [0, 2, 8])
+fn aCancelledBakeOnManyThreadsThrowsAndNeverFinishes(_ degree: Int) throws {
+    var (source, target, given) = coneBake()
+    given.threads = degree
+    let cancellation = CancellationTokenSource()
+    let said = Mutex<F32[>..]>([])
+    expectThrows(BakeError.Cancelled) {
+        _ = try MapBaker.bake(source, onto: target, given, progress: { (fraction: F32) -> Void in
+            let count = said.withLock { (values: inout F32[>..]) -> Int in
+                values.append(fraction)
+                return values.count
+            }
+
+            if count == 2 {
+                cancellation.cancel()
+            }
+        }, cancel: cancellation.token)
+    }
+
+    let values = said.withLock { (values: inout F32[>..]) -> F32[>..] in values }
+    expect(!values.contains(1), "A cancelled bake said it had finished: \(values)")
+}
+
+@test
+fn aBakeCancelledBeforeItStartsCastsNothing() throws {
+    let (source, target, given) = coneBake()
+    let cancellation = CancellationTokenSource()
+    cancellation.cancel()
+    let reports = Atomic<Int>(0)
+    expectThrows(BakeError.Cancelled) {
+        _ = try MapBaker.bake(source, onto: target, given, progress: { (_: F32) -> Void in _ = reports.add(1) }, cancel: cancellation.token)
+    }
+
+    expect(reports.load() == 0)
+}
+
+@test
+fn progressRisesThroughTheCastingAndEndsAtOne() throws {
+    let (source, target, given) = coneBake()
+    let said = Mutex<F32[>..]>([])
+    _ = try MapBaker.bake(source, onto: target, given, progress: { (fraction: F32) -> Void in
+        said.withLock { (values: inout F32[>..]) -> Void in values.append(fraction) }
+    })
+
+    let values = said.withLock { (values: inout F32[>..]) -> F32[>..] in values }
+    require(values.count > 2, "The bake reported \(values.count) times, which is not a bar.")
+    expect(values[values.count - 1] == 1)
+    for at in 1..<values.count {
+        expect(values[at] >= values[at - 1] && values[at] <= 1)
+    }
+}
+
+@test
+fn aTargetWithNoAtlasIsRefused() {
+    expectThrows(BakeError.NoAtlas) {
+        _ = try MapBaker.bake(flatGrid(4, 2), onto: flatGrid(2, 2), BakeSettings(resolution: 8))
+    }
+}
+
+// ---- HardEdgeBakeTests ----
+
+// HardEdgeBakeTests.Texel: the texel of the box's atlas at a point of a
+// face, as the face's own two parameters.
+fn boxTexel(_ size: Int, _ face: Int, _ x: F32, _ y: F32) -> Int {
+    let uv = BakeFixtures.chart(face % 3, face / 3, x, y) * F32(size)
+    return Int(uv.y.floor()) * size + Int(uv.x.floor())
+}
+
+// HardEdgeBakeTests.WorstAcrossEdge: the worst disagreement between faces
+// 0 (−X) and 2 (−Y) along the edge they share, a texel and a half in.
+fn worstAcrossEdge(_ maps: BakedMaps) -> F32 {
+    let size = maps.resolution
+    let inset = F32(1.5) * 3 / (F32(0.9) * F32(size))
+    var worst: F32 = 0
+    var along: F32 = 0.1
+    while along <= 0.9 {
+        let left = maps.normals[boxTexel(size, 0, along, inset)]
+        let right = maps.normals[boxTexel(size, 2, inset, along)]
+        worst = worst.maximum(left.distance(to: right))
+        along += 0.02
+    }
+
+    return worst
+}
+
+fn hardEdge(_ source: EditMesh, _ size: Int, _ skew: F32) throws -> BakedMaps {
+    var given = settings(size, space: .Object, radius: 0.2)
+    given.skew = skew
+    return try baked(source, BakeFixtures.hardBox(half: 0.97), given)
+}
+
+// Vixen's sizes, 256² against 1024², from a rounded box of 96 cells.
+@test(tags: ["nightly"])
+fn aHardEdgeBakesTheSameSurfaceOnBothSidesAndCastingAlongCornerNormalsDoesNot() throws {
+    let (gap, coarse, seam) = try acrossAHardEdge(256, 1024)
+    expect(gap < coarse * 0.5, "From \(coarse) to \(gap) at four times the size.")
+    // Not nearer nothing: the source has no normal layer, so what is
+    // compared is one facet against the next.
+    expect(gap < 0.15, "The two sides of the edge disagree by \(gap).")
+    expect(seam > 5 * gap, "Corner normals gave \(seam), against \(gap) when averaged.")
+}
+
+// The same at half the size, on a pull request. The texels compared are a
+// texel and a half off the edge, so the gap is twice Vixen's here: 0.24 at
+// 512² against 0.44 at 128², less than halved (the bound is loosened to
+// 0.6 for that), and the seam is held to three times it rather than five.
+// The 0.15 bound is the nightly test's alone.
+@test
+fn aHardEdgeBakesTheSameSurfaceOnBothSidesAtHalfTheSize() throws {
+    let (gap, coarse, seam) = try acrossAHardEdge(128, 512)
+    expect(gap < coarse * 0.6, "From \(coarse) to \(gap) at four times the size.")
+    expect(seam > 3 * gap, "Corner normals gave \(seam), against \(gap) when averaged.")
+}
+
+// The worst gap across the box's edge at the larger size and at the
+// smaller, and casting along the corners' own normals at the larger; from
+// inside the source, where a seam cannot hide.
+fn acrossAHardEdge(_ small: Int, _ large: Int) throws -> (F32, F32, F32) {
+    let source = BakeFixtures.roundedBox(cells: 96)
+    let coarse = try hardEdge(source, small, 0)
+    let fine = try hardEdge(source, large, 0)
+    let seamed = try hardEdge(source, large, 1)
+    expect(fine.missed * 1000 < fine.covered, "\(fine.missed) of \(fine.covered) texels found nothing.")
+    return (worstAcrossEdge(fine), worstAcrossEdge(coarse), worstAcrossEdge(seamed))
+}
+
+@test
+fn aCageDecidesWhatARayCanReach() throws {
+    let source = merged(sheet(-0.05), sheet(0.02))
+    let target = sheet(0)
+    let cage = sheet(0.01)
+    atlas(target)
+    atlas(cage)
+    let bare = try baked(source, target, settings(16, gutter: 0, radius: 0.5))
+    var given = settings(16, gutter: 0, radius: 0.5)
+    given.cage = cage
+    let caged = try baked(source, target, given)
+    let middle = 8 * 16 + 8
+    expect((bare.displacement[middle] - 0.02).abs() < 0.0005)
+    expect((caged.displacement[middle] + 0.05).abs() < 0.0005)
+}
+
+@test
+fn aCageWithAnotherLayoutIsRefused() {
+    let target = sheet(0)
+    atlas(target)
+    var given = BakeSettings(resolution: 8)
+    given.cage = flatGrid(3, 2)
+    expectThrows(BakeError.CageLayout) {
+        _ = try MapBaker.bake(target, onto: target, given)
+    }
+}
+
+@test
+fn aSkewMapAppliesTheSkewWhereItSays() throws {
+    let source = BakeFixtures.roundedBox()
+    let target = BakeFixtures.hardBox(half: 1.02)
+    fn bake(_ skew: F32, _ mapped: F32) throws -> Vector3[>..] {
+        var given = settings(48, space: .Object, radius: 0.2)
+        given.skew = skew
+        given.skewMap = mapped < 0 ? none : BakeMask(resolution: 1, values: [mapped])
+        return try baked(source, target, given).normals
+    }
+
+    expect(try bake(0, -1) == try bake(1, 0))
+    expect(try bake(1, -1) == try bake(1, 1))
+}
+
+// HardEdgeBakeTests.Parts_keep_a_neighbours_surface_out_of_the_normal_map:
+// the parts as numbers, since their names are #33's (BakeParts.ByName),
+// and without the occlusion, #32's.
+@test
+fn partsKeepANeighboursSurfaceOutOfTheNormalMap() throws {
+    let near = sheet(0.02)
+    let own = sheet(-0.05)
+    let source = merged(own, near)
+    let target = sheet(0)
+    atlas(target)
+    var given = settings(16, gutter: 0, radius: 0.5)
+    let unmatched = try baked(source, target, given)
+    var parts = Int[>..](repeating: 0, count: own.faceCount)
+    for _ in 0..<near.faceCount {
+        parts.append(1)
+    }
+
+    given.parts = BakeParts(source: parts, target: Int[>..](repeating: 0, count: target.faceCount))
+    let matched = try baked(source, target, given)
+    let middle = 8 * 16 + 8
+    expect((matched.displacement[middle] + 0.05).abs() < 0.0005)
+    expect((unmatched.displacement[middle] - 0.02).abs() < 0.0005)
+}
+
+@test
+fn anUnmatchedPartIsWarnedAboutAndBakedAgainstEverything() throws {
+    let source = sheet(0.02)
+    let target = sheet(0)
+    atlas(target)
+    var given = settings(8, radius: 0.5)
+    given.parts = BakeParts(source: Int[>..](repeating: 3, count: source.faceCount), target: Int[>..](repeating: 7, count: target.faceCount))
+    let maps = try baked(source, target, given)
+    expect(maps.warnings.contains { $0.contains("matched no part") })
+    expect((maps.displacement[4 * 8 + 4] - 0.02).abs() < 0.0005)
+}
+
+@test
+fn partsNotLaidOutAsTheMeshesAreRefused() {
+    let target = sheet(0)
+    atlas(target)
+    var given = BakeSettings(resolution: 8)
+    given.parts = BakeParts(source: [0], target: Int[>..](repeating: 0, count: target.faceCount))
+    expectThrows(BakeError.PartCounts) {
+        _ = try MapBaker.bake(target, onto: target, given)
+    }
+}
+
+@test
+fn supersamplingResolvesAFeatureNarrowerThanATexel() throws {
+    let mesh = EditMesh()
+    for texel in 0..<4 {
+        let x = F32(texel) / 4 * 2
+        let a = mesh.addPosition(Vector3(x, 0, 0.1))
+        let b = mesh.addPosition(Vector3(x + 0.125, 0, 0.1))
+        let c = mesh.addPosition(Vector3(x + 0.125, 2, 0.1))
+        let d = mesh.addPosition(Vector3(x, 2, 0.1))
+        _ = try! mesh.addFace([a, b, c, d])
+    }
+
+    let source = merged(mesh, shifted(flatGrid(4, 2), Vector3(1, 1, 0)))
+    let target = shifted(flatGrid(1, 2), Vector3(1, 1, 0.05))
+    atlas(target)
+    fn bake(_ side: Int) throws -> BakedMaps {
+        var given = settings(4, gutter: 0, radius: 0.5)
+        given.supersampling = side
+        return try baked(source, target, given)
+    }
+
+    let one = try bake(1)
+    let four = try bake(4)
+    expect((one.displacement[5] + 0.05).abs() < 0.0005)
+    expect((four.displacement[5] - (0.05 * 1 - 0.05 * 3) / 4).abs() < 0.0005)
+}
+
+// HardEdgeBakeTests.A_bake_is_identical_at_any_thread_count, at every
+// degree, every map #31 bakes and the rest that are allocated, with the
+// colours and the diffusion: the whole BakedMaps, compared.
+@test(arguments: [2, 8, 0])
+fn aBakeIsIdenticalAtAnyThreadCount(_ degree: Int) throws {
+    let source = BakeFixtures.roundedBox(cells: 24)
+    let target = BakeFixtures.hardBox(half: 1.02)
+    var given = settings(64, gutter: 1, radius: 0.2, maps: MeshMaps.All | .Colour | .Opacity | .Islands)
+    given.occlusionSamples = 16
+    given.occlusionRadius = 1
+    given.supersampling = 2
+    given.diffusion = true
+    given.automaticCage = true
+    given.skew = 0.5
+    var corners: Vector4[>..] = []
+    for corner in 0..<source.cornerCount {
+        let point = source.positions[source.corners[corner]]
+        corners.append(Vector4(point.x.abs(), point.y.abs(), point.z.abs(), 1))
+    }
+
+    given.colours = BakeColours(corners: corners, images: [])
+    given.threads = 1
+    let one = try baked(source, target, given)
+    given.threads = degree
+    let many = try baked(source, target, given)
+    expect(one == many)
+    expect(one.covered > 0 && one.dilated > 0 && one.diffused > 0)
+}
+
+// ---- BakeEdgeHitTests ----
+
+// BakeEdgeHitTests.Sheet: a jittered sheet turned off every axis and moved
+// off the origin, over most of the atlas.
+fn turnedSheet(_ scale: F32) -> EditMesh {
+    let sheet = TransferFixtures.grid(cells: 9, size: 2, group: { _ in 0 }, jitter: 0.3)
+    let turn = Matrix4x4(rotationX: 0.61) * Matrix4x4(rotationY: 0.37) * Matrix4x4(rotationZ: 0.23)
+    var coordinates = Vector2[>..](repeating: Vector2.zero, count: sheet.cornerCount)
+    for face in 0..<sheet.faceCount {
+        let loop = sheet.corners(of: face)
+        for index in 0..<loop.count {
+            let point = sheet.positions[loop[index]]
+            coordinates[sheet.faces[face].start + index] = Vector2(point.x * 0.45 + 0.5, point.y * 0.45 + 0.5)
+        }
+    }
+
+    for vertex in 0..<sheet.positionCount {
+        let moved = turn.transformPosition(sheet.positions[vertex]) + Vector3(0.71, -0.33, 0.19)
+        sheet.movePosition(vertex, to: moved * scale)
+    }
+
+    try! sheet.setTexCoords(coordinates)
+    return sheet
+}
+
+@test(arguments: [F32(1), 0.001, 1000, 37.7])
+fn aMeshBakedOntoItselfMissesNothingOnItsOutline(_ scale: F32) throws {
+    for mesh in [turnedSheet(scale), TransferFixtures.scaled(BakeFixtures.hardBox(half: 0.83), scale)] {
+        var given = settings(96, gutter: 0, maps: .Opacity)
+        given.supersampling = 2
+        let maps = try baked(mesh, EditMesh(copying: mesh), given)
+        expect(maps.covered > 0)
+        expect(maps.missed == 0, "\(maps.missed) texels missed at \(scale)×")
+    }
+}
+
+// ---- TangentBakeTests ----
+
+// Weights well inside a triangle, or none.
+fn inside(_ place: Vector2, _ a: Vector2, _ b: Vector2, _ c: Vector2) -> Vector3? {
+    let area = (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+    let one = ((b.x - place.x) * (c.y - place.y) - (b.y - place.y) * (c.x - place.x)) / area
+    let two = ((c.x - place.x) * (a.y - place.y) - (c.y - place.y) * (a.x - place.x)) / area
+    let three = 1 - one - two
+    return one > 0.12 && two > 0.12 && three > 0.12 ? Vector3(one, two, three) : none
+}
+
+// TangentBakeTests.WorstError: the largest sine between the normal a
+// renderer rebuilds from the tangent bake, through MikkTSpace, and the
+// bake's world normal.
+fn worstError(_ low: EditMesh, _ high: EditMesh) throws -> F32 {
+    let size = 96
+    let maps = try baked(high, low, settings(size, gutter: 0, radius: 0.2, maps: .WorldNormal))
+    let world = require(maps.worldNormal)
+    let count = low.faceCount * 3
+    var points: Vector3[>..] = []
+    for face in 0..<low.faceCount {
+        for corner in low.corners(of: face) {
+            points.append(low.positions[corner])
+        }
+    }
+
+    let normals = low.normals
+    let uvs = low.texCoords
+    let tangents = try MikkTSpace.generate(points, normals, uvs)
+    require(tangents.count == count)
+    var worst: F32 = 0
+    var looked = 0
+    for y in 0..<size {
+        for x in 0..<size {
+            let place = Vector2(F32(x) + 0.5, F32(y) + 0.5) / F32(size)
+            for triangle in 0..<low.faceCount {
+                let at = triangle * 3
+                guard let weights = inside(place, uvs[at], uvs[at + 1], uvs[at + 2]) else {
+                    continue
+                }
+
+                let n = normals[at] * weights.x + normals[at + 1] * weights.y + normals[at + 2] * weights.z
+                let blended = tangents[at] * weights.x + tangents[at + 1] * weights.y + tangents[at + 2] * weights.z
+                let t = Vector3(blended.x, blended.y, blended.z)
+                let b = n.cross(t) * tangents[at].w
+                let stored = maps.normals[y * size + x]
+                let shaded = (t * stored.x + b * stored.y + n * stored.z).normalized()
+                worst = worst.maximum(shaded.cross(world[y * size + x]).length)
+                looked += 1
+                break
+            }
+        }
+    }
+
+    require(looked > size * size / 20, "only \(looked) texels were looked at")
+    return worst
+}
+
+@test
+fn whatARendererRebuildsFromATangentBakeIsTheSurfaceThatWasBaked() throws {
+    let worst = try worstError(BakeFixtures.band(sides: 6, rows: 3), BakeFixtures.band(sides: 256, rows: 128))
+    expect(worst >= 0 && worst <= 0.00002, "\(worst)")
+}
+
+@test
+fn aMirroredAtlasReadsBackAsWellAsAPlainOne() throws {
+    let worst = try worstError(BakeFixtures.band(sides: 6, rows: 3, mirrored: true), BakeFixtures.band(sides: 256, rows: 128))
+    expect(worst >= 0 && worst <= 0.00002, "\(worst)")
+}
+
+// ---- MeshMapTests ----
+
+// MeshMapTests.Plane: a flat sheet onto itself, lifted so the rays travel.
+fn plane(_ maps: MeshMaps, _ radius: F32 = 0.05) throws -> BakedMaps => try baked(flatGrid(8, 2), BakeFixtures.unwrapped(flatGrid(4, 2), lift: 0.01), settings(24, gutter: 2, space: .Object, radius: radius, maps: maps))
+
+// MeshMapTests.Sphere: a cap of an icosphere a hundredth out, against the
+// whole sphere.
+fn sphere(_ maps: MeshMaps, _ radius: F32 = 1) throws -> BakedMaps {
+    let source = BakeFixtures.icosphere(subdivisions: 3, radius: radius)
+    let target = BakeFixtures.unwrapped(BakeFixtures.cap(BakeFixtures.icosphere(subdivisions: 3, radius: radius * 1.01), height: radius * 0.5), lift: 0)
+    return try baked(source, target, settings(24, gutter: 2, space: .Object, maps: maps))
+}
+
+@test
+fn positionAndWorldNormalOnAPlaneAreExact() throws {
+    let maps = try plane(MeshMaps.Position | .WorldNormal)
+    let position = require(maps.position)
+    let world = require(maps.worldNormal)
+    var seen = 0
+    for index in covered(maps) {
+        expect(position[index].x >= 0 && position[index].x <= 1)
+        expect(position[index].y >= 0 && position[index].y <= 1)
+        expect(position[index].z == 0)
+        expect(world[index].x.abs() < 0.000005 && world[index].y.abs() < 0.000005 && (world[index].z - 1).abs() < 0.000005)
+        seen += 1
+    }
+
+    expect(seen > 0, maps.warnings.joined(separator: " · "))
+}
+
+@test
+fn positionAndWorldNormalAgreeOnASphere() throws {
+    let maps = try sphere(MeshMaps.Position | .WorldNormal)
+    let position = require(maps.position)
+    let world = require(maps.worldNormal)
+    var seen = 0
+    for index in covered(maps) {
+        let point = position[index] * 2 - Vector3.one
+        expect(point.length >= 0.99 && point.length <= 1.01)
+        let along = point.normalized().dot(world[index])
+        expect(along >= 0.99 && along <= 1.01)
+        seen += 1
+    }
+
+    expect(seen > 0, maps.warnings.joined(separator: " · "))
+}
+
+@test
+fn aShortSearchRadiusMovesTexelsFromCoveredIntoMissed() throws {
+    let reaching = try plane(.None, 0.4)
+    let cramped = try plane(.None, 0.0005)
+    require(reaching.covered > 0, reaching.warnings.joined(separator: " · "))
+    expect(reaching.covered == cramped.covered)
+    expect(reaching.missed * 8 < reaching.covered, "\(reaching.missed) of \(reaching.covered) missed even at a radius that reaches.")
+    expect(cramped.covered == cramped.missed)
+}
+
+@test
+fn aMapThatWasNotAskedForIsNull() throws {
+    let plain = try plane(.None)
+    expect(plain.ambientOcclusion == none && plain.bentNormal == none && plain.curvature == none && plain.thickness == none)
+    expect(plain.position == none && plain.worldNormal == none && plain.ids == none)
+    let all = try plane(.All)
+    expect(all.ambientOcclusion != none && all.bentNormal != none && all.curvature != none && all.thickness != none)
+    expect(all.position != none && all.worldNormal != none && all.ids != none)
+}
+
+@test
+fn theWholeBakeIsTheSameTwice() throws {
+    expect(try sphere(.All) == try sphere(.All))
+}
+
+// ---- BakeSettingsTests ----
+
+fn sheetSettings(_ resolution: Int = 16, gutter: Int = 1, radius: F32, rear: F32? = none, absolute: Bool = true) -> BakeSettings {
+    var made = settings(resolution, gutter: gutter, space: .Object, radius: radius)
+    made.units = absolute ? .Absolute : .Relative
+    made.rearDistance = rear
+    return made
+}
+
+@test
+fn ignoringBackfacesPassesASourceFaceTurnedAwayAndFindsTheOneBehind() throws {
+    let source = sheets([(-0.02, false), (0.05, true)])
+    let target = gridTarget()
+    let given = sheetSettings(radius: 0.1, absolute: false)
+    let nearer = try baked(source, target, given)
+    let culled = try baked(source, target, changed(given) { $0.ignoreBackfaces = true })
+    var seen = (0, 0)
+    for index in covered(nearer) {
+        expect(nearer.normals[index].z < -0.99, "Texel \(index) baked \(nearer.normals[index]).")
+        seen.0 += 1
+    }
+
+    for index in covered(culled) {
+        expect(culled.normals[index].z > 0.99, "Texel \(index) baked \(culled.normals[index]).")
+        expect(culled.displacement[index] >= 0.049 && culled.displacement[index] <= 0.051)
+        seen.1 += 1
+    }
+
+    expect(seen.0 > 0 && seen.1 > 0, culled.warnings.joined(separator: " · "))
+}
+
+@test
+fn anAutomaticCageTakesTheOuterSurfaceAndTheNearerOneWinsWithoutIt() throws {
+    let source = sheets([(-0.01, true), (0.03, true)])
+    let target = gridTarget()
+    let given = sheetSettings(radius: 0.05, rear: 0.05)
+    let nearer = try baked(source, target, given)
+    let caged = try baked(source, target, changed(given) { $0.automaticCage = true })
+    let short = try baked(source, target, changed(given) {
+        $0.automaticCage = true
+        $0.searchRadius = 0
+    })
+
+    require(nearer.covered > 0, nearer.warnings.joined(separator: " · "))
+    expect(caged.missed == 0)
+    for index in covered(nearer) {
+        expect(nearer.displacement[index] >= -0.0101 && nearer.displacement[index] <= -0.0099)
+        expect(caged.displacement[index] >= 0.0299 && caged.displacement[index] <= 0.0301)
+        expect(short.displacement[index] >= -0.0101 && short.displacement[index] <= -0.0099)
+    }
+}
+
+@test
+fn frontAndRearDistancesReachApartAndTheNearerSurfaceWinsByLength() throws {
+    let target = gridTarget()
+    let given = sheetSettings(radius: 0.5, rear: 0.1)
+    let short = try baked(sheets([(-0.2, true)]), target, given)
+    require(short.covered > 0, short.warnings.joined(separator: " · "))
+    expect(short.covered == short.missed)
+    let reaching = try baked(sheets([(-0.2, true), (0.3, true)]), target, changed(given) { $0.rearDistance = 0.25 })
+    expect(reaching.missed == 0)
+    for index in covered(reaching) {
+        expect(reaching.displacement[index] >= -0.201 && reaching.displacement[index] <= -0.199)
+    }
+}
+
+@test
+fn anAbsoluteDistanceIsALengthAndDoesNotGrowWithTheModel() throws {
+    let given = sheetSettings(radius: 0.3)
+    let near = try baked(sheets([(0.2, true)]), gridTarget(), given)
+    let far = try baked(TransferFixtures.scaled(sheets([(0.2, true)]), 10), TransferFixtures.scaled(gridTarget(), 10), given)
+    expect(near.missed == 0)
+    require(far.covered > 0, far.warnings.joined(separator: " · "))
+    expect(far.covered == far.missed)
+    let relative = changed(given) {
+        $0.units = .Relative
+        $0.searchRadius = 0.1
+    }
+
+    expect(try baked(TransferFixtures.scaled(sheets([(0.2, true)]), 10), TransferFixtures.scaled(gridTarget(), 10), relative).missed == 0)
+}
+
+@test
+fn theHeightRangeIsMeasuredTheRayDistanceOrCustom() throws {
+    var given = sheetSettings(radius: 0.5, rear: 0.3)
+    given.space = .Tangent
+    let source = sheets([(0.1, true)])
+    let measured = try baked(source, gridTarget(), given)
+    let rays = try baked(source, gridTarget(), changed(given) { $0.heightRange = .RayDistance })
+    let custom = try baked(source, gridTarget(), changed(given) {
+        $0.heightRange = .Custom
+        $0.heightScale = 2
+    })
+
+    expect((measured.displacementRange - 0.1).abs() < 0.0005)
+    expect((rays.displacementRange - 0.5).abs() < 0.000005)
+    expect((custom.displacementRange - 2).abs() < 0.000005)
+}
+
+@test
+fn aBakeWiderThanItIsTallHoldsWhatASquareOneDoesAtTheSamePlace() throws {
+    let source = sheets([(0.05, true)])
+    let given = settings(48, gutter: 0, space: .Object, radius: 0.1, maps: .Position)
+    let square = try baked(source, gridTarget(), given)
+    let wide = try baked(source, gridTarget(), changed(given) { $0.height = 16 })
+    expect(wide.rows == 16)
+    expect(wide.coverage.count == 48 * 16 && wide.normals.count == 48 * 16 && require(wide.position).count == 48 * 16)
+    var compared = 0
+    var agreed = 0
+    for index in covered(wide) {
+        let same = (3 * (index / 48) + 1) * 48 + index % 48
+        if !square.coverage[same] {
+            continue
+        }
+
+        compared += 1
+        agreed += require(square.position)[same].distance(to: require(wide.position)[index]) < 0.03 ? 1 : 0
+    }
+
+    expect(compared > 100, "Only \(compared) texels were covered in both.")
+    expect(agreed >= compared * 9 / 10, "\(agreed) of \(compared) texels agree with the square bake.")
+}
+
+fn positions(_ range: PositionRange) throws -> BakedMaps {
+    var given = settings(16, gutter: 0, space: .Object, radius: 0.1, maps: .Position)
+    given.positionRange = range
+    return try baked(sheets([(0.05, true)]), gridTarget(), given)
+}
+
+@test
+fn thePositionRangePlacesAPointByTheBoxTheCubeTheSphereOrNotAtAll() throws {
+    let raw = try positions(.None)
+    let cube = require(try positions(.Cube).position)
+    let ball = require(try positions(.Sphere).position)
+    let diagonal = F32(32).squareRoot()
+    var seen = 0
+    for index in covered(raw) {
+        let point = require(raw.position)[index]
+        expect(point.z >= 0.049 && point.z <= 0.051)
+        expect(point.x >= -1.01 && point.x <= 1.01)
+        expect((cube[index].x - (point.x + 2) / 4).abs() <= 0.001)
+        expect(cube[index].z.abs() <= 0.001)
+        expect((ball[index].y - (point.y / diagonal + 0.5)).abs() <= 0.001)
+        expect((ball[index].z - 0.5).abs() <= 0.001)
+        seen += 1
+    }
+
+    expect(seen > 0, raw.warnings.joined(separator: " · "))
+}
+
+@test
+fn everyPositionRangeSaysTheBoxThatTurnsAValueBackIntoItsPoint() throws {
+    let raw = try positions(.None)
+    expect(raw.positionBox == BoundingBox(Vector3.zero, Vector3.one))
+    for range in [PositionRange.Box, .Cube, .Sphere, .None] {
+        let made = try positions(range)
+        let box = made.positionBox
+        var seen = 0
+        for index in covered(raw) {
+            let back = box.minimum + require(made.position)[index] * (box.maximum - box.minimum)
+            expect(back.distance(to: require(raw.position)[index]) < 0.001, "\(range): \(back) is not \(require(raw.position)[index]).")
+            seen += 1
+        }
+
+        expect(seen > 0, made.warnings.joined(separator: " · "))
+    }
+}
+
+// The refusals Vixen's Bake made (MapBaker.cs:1060–1148), in its order,
+// with the minimum occluder distance's (BakeSettingsTests.A_minimum_
+// occluder_distance_at_or_past_the_radius_is_refused) among them.
+@test(arguments: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20])
+fn aSettingOutOfItsRangeIsRefused(_ which: Int) {
+    let target = sheet(0)
+    atlas(target)
+    var given = BakeSettings(resolution: 8)
+    let names = ["resolution", "height", "gutter", "occlusionSamples", "occlusionRadius", "supersampling", "supersampling", "borderWidth", "curvatureSampling", "threads", "skew", "skew", "rearDistance", "occlusionSpread", "occlusionSpread", "occlusionMinimum", "heightScale", "occlusionMinimum", "occlusionMinimum", "rounding", "edgeMap"]
+    match which {
+        case 0 => {
+            given.resolution = 0
+        }
+        case 1 => {
+            given.height = 0
+        }
+        case 2 => {
+            given.gutter = -1
+        }
+        case 3 => {
+            given.occlusionSamples = 0
+        }
+        case 4 => {
+            given.occlusionRadius = -1
+        }
+        case 5 => {
+            given.supersampling = 0
+        }
+        case 6 => {
+            given.supersampling = BakeSettings.maxSupersampling + 1
+        }
+        case 7 => {
+            given.maps = .Borders
+            given.borderWidth = 0
+        }
+        case 8 => {
+            given.maps = .Curvature
+            given.curvatureSource = .Rays
+            given.curvatureRays = 0
+        }
+        case 9 => {
+            given.threads = -1
+        }
+        case 10 => {
+            given.skew = 1.5
+        }
+        case 11 => {
+            given.skew = F32.nan
+        }
+        case 12 => {
+            given.rearDistance = -0.1
+        }
+        case 13 => {
+            given.occlusionSpread = 0
+        }
+        case 14 => {
+            given.occlusionSpread = 91
+        }
+        case 15 => {
+            given.occlusionMinimum = F32.nan
+        }
+        case 16 => {
+            given.heightScale = -1
+        }
+        case 17 => {
+            given.maps = .AmbientOcclusion
+            given.occlusionMinimum = 0.5
+        }
+        case 18 => {
+            given.maps = .BentNormal
+            given.occlusionMinimum = 0.6
+        }
+        case 19 => {
+            given.rounding = BakeRounding(width: -1)
+        }
+        case _ => {
+            given.edgeMap = BakeRounding(width: 0.1, angle: 181)
+        }
+    }
+
+    let thrown = expectThrows(BakeError.self) {
+        _ = try MapBaker.bake(target, onto: target, given)
+    }
+
+    if case .InvalidSetting(let name, _) = require(thrown) {
+        expect(name == names[which], "\(which) was refused as \(name)")
+    } else {
+        expect(false, "\(which) was refused as \(require(thrown))")
+    }
+}
+
+// What Vixen let through, it lets through: a NaN occlusion radius (as a
+// NaN with its sign bit clear passed Vixen's check), a thickness asked for
+// with the minimum past the radius, and a NaN rounding angle.
+@test
+fn whatVixenLetThroughIsBaked() throws {
+    let target = sheet(0)
+    atlas(target)
+    var given = BakeSettings(resolution: 8)
+    given.occlusionRadius = F32.nan
+    expect(try baked(target, target, given).covered == 64)
+    given.occlusionRadius = 0.5
+    given.maps = .Thickness
+    given.occlusionMinimum = 1
+    expect(try baked(target, target, given).covered == 64)
+    given.maps = .None
+    given.rounding = BakeRounding(width: 0.1, angle: F32.nan)
+    expect(try baked(target, target, given).covered == 64)
+}
+
+// ---- BakeCorrectionTests ----
+
+@test
+fn aPictureMovesFromTheSourcesLayoutToTheTargets() throws {
+    let source = quad(0, unitSquare())
+    let target = quad(0, [Vector2(0.9, 0.1), Vector2(0.1, 0.1), Vector2(0.1, 0.9), Vector2(0.9, 0.9)])
+    var given = settings(64, gutter: 0, radius: 0.01, maps: .Colour)
+    given.colours = BakeColours(corners: none, images: [ramp(256)])
+    let maps = try baked(source, target, given)
+    let colour = require(maps.colour)
+    var seen = 0
+    for index in covered(maps) {
+        let u = (F32(index % 64) + 0.5) / 64
+        let v = (F32(index / 64) + 0.5) / 64
+        let x = (0.9 - u) / 0.8
+        let y = (v - 0.1) / 0.8
+        expect((colour[index].x - x).abs() < 0.004 && (colour[index].y - y).abs() < 0.004, "Texel (\(u), \(v)) carried \(colour[index]), and (\(x), \(y)) was the source's there.")
+        seen += 1
+    }
+
+    expect(seen > 1000, "Only \(seen) texels were covered.")
+}
+
+@test
+fn cornerColoursBlendAndNoColoursBakeWhiteWithAWarning() throws {
+    let source = quad(0, unitSquare())
+    let target = quad(0, unitSquare())
+    let given = settings(32, gutter: 0, radius: 0.01, maps: .Colour)
+    let red = Vector4(1, 0, 0, 1)
+    let blue = Vector4(0, 0, 1, 1)
+    let blended = try baked(source, target, changed(given) { $0.colours = BakeColours(corners: [red, blue, blue, red], images: []) })
+    let white = try baked(source, target, given)
+    let middle = 16 * 32 + 8
+    let u: F32 = (8 + 0.5) / 32
+    let colour = require(blended.colour)[middle]
+    expect(colour.x >= 1 - u - 0.01 && colour.x <= 1 - u + 0.01)
+    expect(colour.z >= u - 0.01 && colour.z <= u + 0.01)
+    expect(require(white.colour)[middle] == Vector4.one)
+    expect(white.warnings.contains { $0.contains("colour") })
+}
+
+@test
+fn coloursNotLaidOutAsTheSourceAreRefused() {
+    let mesh = quad(0, unitSquare())
+    var given = settings(8, maps: .Colour)
+    given.colours = BakeColours(corners: [Vector4.one], images: [])
+    expectThrows(BakeError.ColourCounts) {
+        _ = try MapBaker.bake(mesh, onto: mesh, given)
+    }
+
+    given.colours = BakeColours(corners: none, images: [ramp(2)], faceImages: [0, 0])
+    expectThrows(BakeError.ColourCounts) {
+        _ = try MapBaker.bake(mesh, onto: mesh, given)
+    }
+}
+
+@test
+fn theDistanceMapSendsTheRaysFurtherOrNearer() throws {
+    let source = quad(0.08, unitSquare())
+    let target = quad(0, unitSquare())
+    let given = changed(settings(16, gutter: 0, space: .Object, radius: 0.05)) { $0.units = .Absolute }
+    fn even(_ value: F32) -> BakeMask => BakeMask(resolution: 4, values: F32[>..](repeating: value, count: 16))
+    let asSet = try baked(source, target, changed(given) { $0.distanceMap = even(0.5) })
+    let further = try baked(source, target, changed(given) { $0.distanceMap = even(1) })
+    let nothing = try baked(source, target, changed(given) { $0.distanceMap = even(0) })
+    let plain = try baked(source, target, given)
+    expect(asSet.covered == asSet.missed)
+    expect(plain.missed == asSet.missed)
+    expect(further.missed == 0)
+    expect(nothing.covered == nothing.missed)
+    expect(further.displacement[8 * 16 + 8] >= 0.079 && further.displacement[8 * 16 + 8] <= 0.081)
+}
+
+@test
+fn theReachIsTheBakesOwnDistancesAndCage() throws {
+    let target = quad(0, unitSquare())
+    let up = target.normal(0).normalized()
+    var given = settings(16, radius: 0.2)
+    given.units = .Absolute
+    given.rearDistance = 0.1
+    let plain = try MapBaker.reach(target, onto: target, given)
+    let stretched = try MapBaker.reach(target, onto: target, changed(given) { $0.distanceMap = BakeMask(resolution: 1, values: [F32(1)]) })
+    let caged = try MapBaker.reach(target, onto: target, changed(given) { $0.cage = quad(0.3, unitSquare()) })
+    for corner in 0..<target.cornerCount {
+        let point = target.positions[target.corners[corner]]
+        expect(plain.outer[corner].distance(to: point + up * 0.2) < 0.00001)
+        expect(plain.inner[corner].distance(to: point - up * 0.1) < 0.00001)
+        expect(stretched.outer[corner].distance(to: point + up * 0.4) < 0.00001)
+        expect(caged.outer[corner].distance(to: point + Vector3(0, 0, 0.3)) < 0.00001)
+        expect(caged.inner[corner].distance(to: point - Vector3(0, 0, 0.1)) < 0.00001)
+    }
+}
+
+@test
+fn aReachWithACageOfAnotherLayoutIsRefused() {
+    let target = quad(0, unitSquare())
+    var given = BakeSettings(resolution: 8)
+    given.cage = flatGrid(2, 1)
+    expectThrows(BakeError.CageLayout) {
+        _ = try MapBaker.reach(target, onto: target, given)
+    }
+}
+
+@test
+fn theLeanInsideAFaceIsTheBakesOwnSkew() throws {
+    let fold = EditMesh()
+    let flat = [fold.addPosition(Vector3(0, 0, 0)), fold.addPosition(Vector3(1, 0, 0)), fold.addPosition(Vector3(1, 1, 0)), fold.addPosition(Vector3(0, 1, 0))]
+    let side = [flat[1], fold.addPosition(Vector3(1, 0, -1)), fold.addPosition(Vector3(1, 1, -1)), flat[2]]
+    _ = try! fold.addFace(flat)
+    _ = try! fold.addFace(side)
+    try! fold.setNormals([Vector3.unitZ, Vector3.unitZ, Vector3.unitZ, Vector3.unitZ, Vector3.unitX, Vector3.unitX, Vector3.unitX, Vector3.unitX])
+    try! fold.setTexCoords([Vector2(0, 0), Vector2(0.5, 0), Vector2(0.5, 1), Vector2(0, 1), Vector2(0.5, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0.5, 1)])
+    var given = settings(16, radius: 0.2)
+    given.units = .Absolute
+    fn along(_ ray: BakeLeanRay) -> Vector3 => (ray.outer - ray.point) / 0.2
+    fn onTop(_ ray: BakeLeanRay) -> Bool => ray.point.x < 0.999
+    expect(try MapBaker.leans(fold, onto: fold, given, divisions: 4).isEmpty)
+    let full = try MapBaker.leans(fold, onto: fold, changed(given) { $0.skew = 1 }, divisions: 4)
+    expect(full.count == 12)
+    for ray in full {
+        expect(along(ray).distance(to: onTop(ray) ? Vector3.unitZ : Vector3.unitX) < 0.0001)
+    }
+
+    let unmapped = try MapBaker.leans(fold, onto: fold, changed(given) {
+        $0.skew = 1
+        $0.skewMap = BakeMask(resolution: 1, values: [F32(0)])
+    }, divisions: 4)
+
+    expect(unmapped.count == 12)
+    expect(unmapped.contains { onTop($0) && along($0).x > 0.05 })
+    for ray in unmapped {
+        expect(along(ray).length >= 0.999 && along(ray).length <= 1.001)
+    }
+}
+
+// ---- BakeMarkingTests ----
+
+@test
+fn opacityIsWhereARayFoundTheSource() throws {
+    let target = strip(0, 1, 0, unitSquare())
+    var given = settings(32, gutter: 0, radius: 0.01, maps: .Opacity)
+    given.units = .Absolute
+    let maps = try baked(strip(0, 0.5, 0.005), target, given)
+    let opacity = require(maps.opacity)
+    for row in [4, 16, 28] {
+        expect(opacity[row * 32 + 4] == 1 && opacity[row * 32 + 12] == 1)
+        expect(opacity[row * 32 + 20] == 0 && opacity[row * 32 + 28] == 0)
+    }
+
+    expect(maps.missed > 0)
+}
+
+@test(arguments: [1, 2])
+fn aMeshBakedOntoItselfIsStruckEverywhere(_ supersampling: Int) throws {
+    var given = settings(128, gutter: 0, radius: 0.01, maps: .Opacity)
+    given.units = .Absolute
+    given.supersampling = supersampling
+    let maps = try baked(BakeFixtures.hardBox(), BakeFixtures.hardBox(), given)
+    expect(maps.covered > 0)
+    expect(maps.missed == 0)
+    for index in covered(maps) {
+        expect(require(maps.opacity)[index] == 1)
+    }
+
+    expect(maps.displacement.allSatisfy { $0.abs() < 0.001 })
+}
+
+// BakeMarkingTests.Every_chart_of_the_box_is_an_island_numbered_in_face_
+// order, without its plane, which waits on the islands' colours (#33).
+@test
+fn everyChartOfTheBoxIsAnIslandNumberedInFaceOrder() throws {
+    var given = settings(128, gutter: 1, space: .Object, radius: 0.01, maps: .Islands)
+    given.units = .Absolute
+    let maps = try baked(BakeFixtures.hardBox(), BakeFixtures.hardBox(), given)
+    let islands = require(maps.islands)
+    for face in 0..<6 {
+        expect(islands[boxTexel(128, face, 0.5, 0.5)] == face)
+    }
+
+    expect(islands[0] == -1)
+}
+
+// BakeMarkingTests.Diffusion_fills_past_the_gutter_and_changes_nothing_the_
+// gutter_wrote, with the islands in place of the ids and the borders,
+// which are #33's: a label diffusion leaves as it was.
+@test
+fn diffusionFillsPastTheGutterAndChangesNothingTheGutterWrote() throws {
+    let size = 128
+    fn of(_ diffusion: Bool) throws -> BakedMaps {
+        var given = settings(size, gutter: 2, radius: 0.3, maps: .Islands)
+        given.units = .Absolute
+        given.diffusion = diffusion
+        return try baked(BakeFixtures.roundedBox(cells: 24), BakeFixtures.hardBox(), given)
+    }
+
+    let plain = try of(false)
+    let diffused = try of(true)
+    var lowest = plain.displacement[0]
+    var highest = plain.displacement[0]
+    for height in plain.displacement {
+        lowest = lowest.minimum(height)
+        highest = highest.maximum(height)
+    }
+
+    expect(plain.diffused == 0)
+    expect(diffused.diffused == size * size - plain.covered - plain.dilated)
+    expect(diffused.diffused > 0)
+    var wrong = 0
+    for index in 0..<size * size {
+        if plain.normals[index].lengthSquared > 0 {
+            wrong += plain.normals[index] == diffused.normals[index] && plain.displacement[index] == diffused.displacement[index] ? 0 : 1
+        } else {
+            wrong += (diffused.normals[index].length - 1).abs() <= 0.0001 && diffused.displacement[index] >= lowest && diffused.displacement[index] <= highest ? 0 : 1
+        }
+
+        wrong += require(plain.islands)[index] == require(diffused.islands)[index] ? 0 : 1
+    }
+
+    expect(wrong == 0, "\(wrong) texels wrong")
+}
+
+// ---- Held to Vixen ----
+
+// The maps of a bake Vixen wrote: every f32 and i32 line of a name, in
+// order.
+fn vixenValues(_ path: String, _ name: String) throws -> F32[>..] {
+    var values: F32[>..] = []
+    for line in (try File.read(path)).lines() {
+        let fields = line.split(separator: ' ')
+        if fields.count > 2 && (fields[0] == "f32" || fields[0] == "i32") && fields[1] == name {
+            for field in fields[3..<fields.count] {
+                values.append(try F32.parse(field))
+            }
+        }
+    }
+
+    return values
+}
+
+fn flattened(_ values: Vector3[>..]?) -> F32[>..] {
+    var made: F32[>..] = []
+    for value in values ?? [] {
+        made.append(value.x)
+        made.append(value.y)
+        made.append(value.z)
+    }
+
+    return made
+}
+
+fn labelled(_ values: Int[>..]?) -> F32[>..] => (values ?? []).map { F32($0) }
+
+// The worst difference between two channels, which must be as long.
+fn worst(_ label: String, _ ours: F32[:], _ theirs: F32[:]) -> F32 {
+    require(ours.count == theirs.count, "\(label): \(ours.count) values against Vixen's \(theirs.count)")
+    var worst: F32 = 0
+    for index in 0..<ours.count {
+        worst = worst.maximum((ours[index] - theirs[index]).abs())
+    }
+
+    return worst
+}
+
+fn every() -> MeshMaps => MeshMaps.All | .Opacity | .Edges | .Islands | .Borders | .Bounds | .Density
+
+// The sphere's and the hard box's bakes of tools/oracle/Encoding.cs, made
+// here from the same meshes: the target as Vixen wrote it, the source the
+// generator that is Vixen's to the bit. The normals, the position and the
+// world normal within 1e-5, the displacement within 1e-5 of a unit, the
+// opacity and the islands exactly. The rest are #32's and #33's.
+fn heldToVixensEncodedBake(_ folder: String, _ name: String, _ width: Int, _ rows: Int) throws {
+    let path = "\(folder)/encoding/\(name)-\(width)x\(rows).txt"
+    var given = BakeSettings(resolution: width, height: rows == width ? none : rows)
+    given.maps = every()
+    given.occlusionSamples = 16
+    given.gutter = 2
+    var source: EditMesh
+    var target: EditMesh
+    if name == "sphere" {
+        source = BakeFixtures.icosphere(subdivisions: 5, radius: 1)
+        target = require((try OracleData.read("tests/data/baking/sphere.txt")).mesh(named: "target")).editMesh()
+    } else {
+        source = BakeFixtures.icosphere(subdivisions: 4, radius: 1.2)
+        target = require((try OracleData.read("tests/data/baking/hard-box.txt")).mesh(named: "target")).editMesh()
+        given.space = .Object
+        given.searchRadius = 0.5
+        given.heightRange = .RayDistance
+        given.idSource = .Groups
+        given.idPalette = .HueShift
+    }
+
+    let maps = try baked(source, target, given)
+    let header = (try File.read(path)).lines().filter { $0.hasPrefix("bake ") }
+    require(header.count == 1)
+    let range = try F32.parse(header[0].split(separator: ' ')[4])
+    expect((maps.displacementRange - range).abs() <= 0.00001, "\(path): a range of \(maps.displacementRange) against \(range)")
+    for channel in ["normals", "position", "world"] {
+        let ours = channel == "normals" ? flattened(maps.normals) : channel == "position" ? flattened(maps.position) : flattened(maps.worldNormal)
+        let off = worst(channel, ours, try vixenValues(path, channel))
+        expect(off <= 0.00001, "\(path) \(channel): \(off) off Vixen's")
+    }
+
+    let off = worst("displacement", maps.displacement, try vixenValues(path, "displacement"))
+    expect(off <= 0.00001 * range.maximum(1), "\(path) displacement: \(off) off Vixen's")
+    expect(worst("opacity", require(maps.opacity), try vixenValues(path, "opacity")) == 0, "\(path): the opacity differs from Vixen's")
+    expect(worst("islands", labelled(maps.islands), try vixenValues(path, "islands")) == 0, "\(path): the islands differ from Vixen's")
+}
+
+@test(arguments: [("sphere", 32, 32), ("hard-box", 32, 32), ("hard-box", 32, 16)])
+fn theMapsAreVixensOnItsEncodedBakes(_ name: String, _ width: Int, _ rows: Int) throws {
+    try heldToVixensEncodedBake("tests/data", name, width, rows)
+}
+
+@test(tags: ["nightly"], arguments: [("sphere", 256, 256), ("hard-box", 256, 256), ("hard-box", 256, 128)])
+fn theMapsAreVixensOnItsEncodedBakesAtFullSize(_ name: String, _ width: Int, _ rows: Int) throws {
+    try skip(if: !File.exists("tools/oracle/data/encoding/\(name)-\(width)x\(rows).txt"), "the 256² bakes are in the uncommitted sweep: run tools/oracle/export.sh")
+    try heldToVixensEncodedBake("tools/oracle/data", name, width, rows)
+}
+
+// One case of tools/oracle/Bakes.cs: its meshes and settings, as Bakes.Case
+// builds them.
+fn bakeCase(_ name: String, _ size: Int) -> (source: EditMesh, target: EditMesh, settings: BakeSettings) {
+    var box = settings(size, gutter: 2, space: .Object, radius: 0.5, maps: MeshMaps.Position | .WorldNormal | .Opacity | .Islands)
+    let sphere = settings(size, gutter: 2, maps: MeshMaps.WorldNormal | .Opacity)
+    let boxSource = BakeFixtures.icosphere(subdivisions: 4, radius: 1.2)
+    let sphereTarget = BakeFixtures.unwrapped(BakeFixtures.icosphere(subdivisions: 3, radius: 1), lift: 0)
+    let fine = BakeFixtures.icosphere(subdivisions: 5, radius: 1)
+    if name == "cage" {
+        box.cage = BakeFixtures.hardBox(half: 1.5)
+        return (source: boxSource, target: BakeFixtures.hardBox(), settings: box)
+    } else if name == "automatic-cage" {
+        let target = BakeFixtures.unwrapped(BakeFixtures.icosphere(subdivisions: 3, radius: 1.02), lift: 0)
+        return (source: BakeFixtures.icosphere(subdivisions: 4, radius: 1), target: target, settings: changed(sphere) {
+            $0.automaticCage = true
+            $0.units = .Absolute
+            $0.searchRadius = 0.08
+            $0.rearDistance = 0.05
+            $0.skew = 0.5
+            $0.maps = $0.maps | .Position
+        })
+    } else if name == "supersampled" {
+        return (source: fine, target: sphereTarget, settings: changed(sphere) {
+            $0.supersampling = 3
+            $0.gutter = 3
+        })
+    } else if name == "diffused" {
+        var corners: Vector4[>..] = []
+        for corner in boxSource.corners {
+            let point = boxSource.positions[corner]
+            corners.append(Vector4(point.x.abs(), point.y.abs(), point.z.abs(), 1))
+        }
+
+        box.gutter = 1
+        box.diffusion = true
+        box.maps = box.maps | .Colour
+        box.colours = BakeColours(corners: corners, images: [])
+        return (source: boxSource, target: BakeFixtures.hardBox(), settings: box)
+    } else if name == "masked" {
+        return (source: fine, target: sphereTarget, settings: changed(sphere) {
+            $0.searchRadius = 0.02
+            $0.skew = 0.8
+            $0.skewMap = BakeMask(resolution: 2, values: [F32(0), 1, 0.5, 0.25])
+            $0.distanceMap = BakeMask(resolution: 2, values: [0.5, 1, 0.25, 0.75])
+        })
+    } else if name == "picture" {
+        box.maps = .Colour
+        box.colours = BakeColours(corners: none, images: [ramp(8)])
+        return (source: BakeFixtures.unwrapped(BakeFixtures.icosphere(subdivisions: 4, radius: 1.2), lift: 0), target: BakeFixtures.hardBox(), settings: box)
+    } else if name == "parts" {
+        box.ignoreBackfaces = true
+        box.parts = BakeParts(source: (0..<boxSource.faceCount).map { $0 % 2 }, target: (0..<6).map { $0 % 3 })
+        return (source: boxSource, target: BakeFixtures.hardBox(), settings: box)
+    }
+
+    box.positionRange = name == "position-cube" ? .Cube : name == "position-sphere" ? .Sphere : .None
+    return (source: boxSource, target: BakeFixtures.hardBox(), settings: box)
+}
+
+// A channel of four floats a texel, flattened.
+fn flattened(_ values: Vector4[>..]) -> F32[>..] {
+    var made: F32[>..] = []
+    for value in values {
+        made.append(value.x)
+        made.append(value.y)
+        made.append(value.z)
+        made.append(value.w)
+    }
+
+    return made
+}
+
+// A case's bake held to Vixen's: the counts, the coverage, the islands and
+// the opacity exactly; the normals, the position, the world normal and the
+// colour within 1e-5, the displacement within 1e-5 of its range, and the
+// position box within 1e-5 of its size. But for `strays` texels, whose
+// normal, position and world normal may be another facet's: see
+// theBakeIsVixensAtFullSize.
+fn heldToVixensBake(_ folder: String, _ name: String, _ size: Int, strays: Int = 0) throws {
+    let path = "\(folder)/bakes/\(name)-\(size)x\(size).txt"
+    let (source, target, given) = bakeCase(name, size)
+    let maps = try baked(source, target, given)
+    var header: String[>..] = []
+    var box: F32[>..] = []
+    for line in (try File.read(path)).lines() {
+        let fields = line.split(separator: ' ')
+        if fields[0] == "bake" {
+            header = fields.map { String($0) }
+        } else if fields[0] == "box" {
+            for field in fields[1..<fields.count] {
+                box.append(try F32.parse(field))
+            }
+        }
+    }
+
+    require(header.count == 9 && box.count == 6, "\(path) has no bake or box line")
+    let counts = [try Int.parse(header[3]), try Int.parse(header[4]), try Int.parse(header[5]), try Int.parse(header[6]), try Int.parse(header[8])]
+    expect([maps.covered, maps.dilated, maps.diffused, maps.missed, maps.warnings.count] == counts, "\(path): covered, dilated, diffused, missed and warnings \([maps.covered, maps.dilated, maps.diffused, maps.missed, maps.warnings.count]) against Vixen's \(counts); \(maps.warnings)")
+    let range = try F32.parse(header[7])
+    expect((maps.displacementRange - range).abs() <= 0.00001 * range.maximum(1), "\(path): a range of \(maps.displacementRange) against \(range)")
+    let corners = [maps.positionBox.minimum.x, maps.positionBox.minimum.y, maps.positionBox.minimum.z, maps.positionBox.maximum.x, maps.positionBox.maximum.y, maps.positionBox.maximum.z]
+    expect(worst("box", corners, box) <= 0.00001 * maps.positionBox.size.length.maximum(1), "\(path): the box \(maps.positionBox) against \(box)")
+    expect(worst("coverage", maps.coverage.map { $0 ? F32(1) : 0 }, try vixenValues(path, "coverage")) == 0, "\(path): the coverage differs")
+    let normals = offBy(maps.normals, try vixenValues(path, "normals"))
+    expect(normals <= strays, "\(path): \(normals) normals more than 1e-5 off Vixen's, against \(strays) known")
+    let displacement = worst("displacement", maps.displacement, try vixenValues(path, "displacement"))
+    expect(displacement <= 0.00001 * range.maximum(1), "\(path) displacement: \(displacement) off Vixen's")
+    if maps.position != none {
+        let off = offBy(require(maps.position), try vixenValues(path, "position"))
+        expect(off <= strays, "\(path): \(off) positions more than 1e-5 off Vixen's, against \(strays) known")
+    }
+
+    if maps.worldNormal != none {
+        let off = offBy(require(maps.worldNormal), try vixenValues(path, "world"))
+        expect(off <= strays, "\(path): \(off) world normals more than 1e-5 off Vixen's, against \(strays) known")
+    }
+
+    if let opacity = maps.opacity {
+        expect(worst("opacity", opacity, try vixenValues(path, "opacity")) == 0, "\(path): the opacity differs")
+    }
+
+    if maps.islands != none {
+        expect(worst("islands", labelled(maps.islands), try vixenValues(path, "islands")) == 0, "\(path): the islands differ")
+    }
+
+    if let colour = maps.colour {
+        let off = worst("colour", flattened(colour), try vixenValues(path, "colour"))
+        expect(off <= 0.00001, "\(path) colour: \(off) off Vixen's")
+    }
+}
+
+@test(arguments: ["cage", "automatic-cage", "supersampled", "diffused", "masked", "picture", "parts", "position-cube", "position-sphere", "position-none"])
+fn theBakeIsVixens(_ name: String) throws {
+    try heldToVixensBake("tests/data", name, 32)
+}
+
+// How many texels of a vector channel are more than 1e-5 off Vixen's.
+fn offBy(_ ours: Vector3[:], _ theirs: F32[:]) -> Int {
+    require(ours.count * 3 == theirs.count, "\(ours.count) texels against Vixen's \(theirs.count / 3)")
+    var off = 0
+    for index in 0..<ours.count {
+        off += ours[index].distance(to: Vector3(theirs[3 * index], theirs[3 * index + 1], theirs[3 * index + 2])) <= 0.00001 ? 0 : 1
+    }
+
+    return off
+}
+
+// At 256², a few texels of the faceted source are struck on the other of
+// two facets meeting where the ray lands: one of 54 288 with the cage, nine
+// (three texels, and their gutter) with the parts. The heights there agree
+// within 1e-7 and the hit points within 4e-5, so the ray lands on the same
+// edge and differs from Vixen's in its last bits; which operation rounds
+// differently was not established (#31). Every other texel, and every
+// count, is Vixen's.
+@test(tags: ["nightly"], arguments: [("cage", 1), ("automatic-cage", 0), ("supersampled", 0), ("diffused", 0), ("masked", 0), ("picture", 0), ("parts", 9), ("position-cube", 0), ("position-sphere", 0), ("position-none", 0)])
+fn theBakeIsVixensAtFullSize(_ name: String, _ strays: Int) throws {
+    try skip(if: !File.exists("tools/oracle/data/bakes/\(name)-256x256.txt"), "the 256² bakes are in the uncommitted sweep: run tools/oracle/export.sh")
+    try heldToVixensBake("tools/oracle/data", name, 256, strays: strays)
+}

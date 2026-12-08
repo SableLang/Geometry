@@ -1,0 +1,139 @@
+module TexelBakeTests
+
+// TexelBake (#31). Vixen tests it only through MapBaker.Bake (ported in
+// MapBakerTests); these are the issue's own: its pieces, and a row baked
+// on its own being the bake's row, in any order.
+
+import Geometry
+import Geometry.Baking
+import Geometry.Testing
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn triangle(_ a: Vector2, _ b: Vector2, _ c: Vector2) -> ChartTriangle {
+    let zero = Vector3.zero
+    return ChartTriangle(scaled: [a, b, c], points: [zero, zero, zero], shading: [zero, zero, zero], rays: [zero, zero, zero], cage: none, tangents: [Vector4.zero, Vector4.zero, Vector4.zero], normal: Vector3.unitZ, part: 0, island: 0)
+}
+
+@test
+fn aTriangleHoldsItsInsideAndItsOutlineOnEitherWinding() {
+    let a = Vector2(0, 0)
+    let b = Vector2(4, 0)
+    let c = Vector2(0, 4)
+    for chart in [triangle(a, b, c), triangle(a, c, b)] {
+        expect(TexelBake.holds(chart, Vector2(1, 1)))
+        expect(TexelBake.holds(chart, Vector2(2, 0)) && TexelBake.holds(chart, Vector2(2, 2)) && TexelBake.holds(chart, a))
+        expect(!TexelBake.holds(chart, Vector2(2.5, 2.5)) && !TexelBake.holds(chart, Vector2(-0.1, 1)))
+    }
+}
+
+@test(arguments: [([7], 7), ([3, 5, 5, 3], 3), ([1, 2, 2], 2), ([4, -1, -1, 4, -1], -1), ([9, 8, 7, 6], 9)])
+fn theCommonestIdWinsAndTheFirstToReachItOnATie(_ ids: Int[>..], _ wanted: Int) {
+    expect(TexelBake.mode(ids) == wanted)
+}
+
+@test
+fn weightsWellInsideAreKeptAndOnesOnTheOutlinePulledIn() {
+    let middle = Vector3(0.2, 0.3, 0.5)
+    expect(TexelBake.inside(middle) == middle)
+    for weights in [Vector3(1, 0, 0), Vector3(0.5, 0.5, 0), Vector3(-0.2, 0.6, 0.6), Vector3(0.0005, 0.4995, 0.5)] {
+        let pulled = TexelBake.inside(weights)
+        expect((pulled.x + pulled.y + pulled.z - 1).abs() < 0.000001)
+        expect(pulled.x > 0 && pulled.y > 0 && pulled.z > 0, "\(weights) became \(pulled)")
+        expect(pulled.distance(to: weights) < 0.3)
+    }
+}
+
+@test
+fn aBlendIsTheCornersWeighted() {
+    let corners: Vector3[3] = [Vector3.unitX, Vector3.unitY, Vector3.unitZ]
+    expect(TexelBake.blend(corners, Vector3(0.25, 0.5, 0.25)) == Vector3(0.25, 0.5, 0.25))
+    expect(TexelBake.blend(corners, Vector3(1, 0, 0)) == Vector3.unitX)
+}
+
+@test
+fn aUnitIsTheDirectionOrWhatCancelled() {
+    expect(TexelBake.unit(Vector3(0, 3, 4)) == Vector3(0, 0.6, 0.8))
+    expect(TexelBake.unit(Vector3.zero) == Vector3.zero)
+    // Far below a float's square: still a direction (ScaleSafe).
+    let tiny = TexelBake.unit(Vector3(1e-30, 0, 1e-30))
+    expect((tiny.length - 1).abs() < 0.000001)
+}
+
+// Every range turns a point into a value and the box it spans back into the
+// point.
+@test(arguments: [PositionRange.Box, .Cube, .Sphere, .None])
+fn aPlacedPointIsTurnedBackByTheBoxItSpans(_ range: PositionRange) {
+    let bounds = BoundingBox(Vector3(-2, 1, 0.5), Vector3(3, 2, 0.75))
+    let box = TexelBake.spanned(bounds, range)
+    for point in [Vector3(-2, 1, 0.5), Vector3(3, 2, 0.75), Vector3(0.3, 1.7, 0.6), Vector3(1, 1.25, 0.7)] {
+        let value = TexelBake.placed(bounds, point, range)
+        let back = box.minimum + value * (box.maximum - box.minimum)
+        expect(back.distance(to: point) < 0.00001, "\(range): \(point) came back as \(back)")
+    }
+}
+
+@test
+fn aBoxWithNoExtentPlacesAtNothingOrTheMiddle() {
+    let flat = BoundingBox(Vector3(1, 1, 1), Vector3(1, 1, 1))
+    expect(TexelBake.placed(flat, Vector3(1, 1, 1), .Box) == Vector3.zero)
+    expect(TexelBake.placed(flat, Vector3(1, 1, 1), .Cube) == Vector3.zero)
+    expect(TexelBake.placed(flat, Vector3(1, 1, 1), .Sphere) == Vector3(repeating: 0.5))
+}
+
+// A sphere's cap onto the sphere, at a size and settings that use every
+// path a texel takes: two samples a side, a skew, a cage pushed out.
+fn sphereBake() -> (source: EditMesh, target: EditMesh, settings: BakeSettings) {
+    let source = BakeFixtures.icosphere(subdivisions: 3, radius: 1)
+    let target = BakeFixtures.unwrapped(BakeFixtures.cap(BakeFixtures.icosphere(subdivisions: 2, radius: 1.01), height: 0.4), lift: 0)
+    var settings = BakeSettings(resolution: 32)
+    settings.maps = MeshMaps.Position | .WorldNormal | .Opacity | .Islands
+    settings.gutter = 0
+    settings.supersampling = 2
+    settings.skew = 0.3
+    settings.automaticCage = true
+    return (source: source, target: target, settings: settings)
+}
+
+// A row baked on its own, in any order, is the bake's row: nothing carries
+// from one row to the next.
+@test
+fn aRowBakedOnItsOwnIsTheBakesRow() throws {
+    let (source, target, settings) = sphereBake()
+    let maps = try MapBaker.bake(source, onto: target, settings)
+    let surface = SourceSurface.from(source)
+    var warnings: String[>..] = []
+    let rays = BakeRays.build(surface, target, none, &warnings)
+    let radius = surface.diagonal * settings.searchRadius
+    let bake = TexelBake(surface, rays, settings, BakeReach(front: radius, rear: radius, unit: surface.diagonal))
+    let charts = BakeCharts.build(target, settings, cancel: .never)
+    let shape = TexelRow(0, 0, BakeBuffers(settings))
+    var compared = 0
+    for row in [31, 3, 17, 16, 0] {
+        if charts.rowIsEmpty(row) {
+            continue
+        }
+
+        let made = bake.row(row, charts, shape)
+        expect(made.row == row)
+        for x in 0..<32 {
+            let index = row * 32 + x
+            expect(made.normals[x] == maps.normals[index] && made.displacement[x] == maps.displacement[index])
+            expect(made.position![x] == maps.position![index] && made.world![x] == maps.worldNormal![index])
+            expect(made.opacity![x] == maps.opacity![index] && made.islands![x] == maps.islands![index])
+        }
+
+        compared += 1
+    }
+
+    expect(compared >= 3)
+}
+
+@test
+fn theBiasIsAShareOfTheSourcesDiagonal() {
+    let surface = SourceSurface.from(BakeFixtures.hardBox(half: 2))
+    var warnings: String[>..] = []
+    let rays = BakeRays.build(surface, BakeFixtures.hardBox(), none, &warnings)
+    let bake = TexelBake(surface, rays, BakeSettings(resolution: 4), BakeReach(front: 1, rear: 1, unit: 1))
+    expect(bake.bias == TexelBake.selfHitBias * surface.diagonal)
+}

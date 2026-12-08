@@ -1,0 +1,179 @@
+module BakeDiffusionTests
+
+// BakeDiffusion (#31). Vixen tests it only through the bake (BakeMarking
+// Tests.Diffusion_fills_past_the_gutter_and_changes_nothing_the_gutter_
+// wrote, in MapBakerTests); these are the issue's own, and the bake with
+// diffusion is held to Vixen's in MapBakerTests (tools/oracle/Bakes.cs).
+
+import Geometry.Baking
+import Sable.Math.Geometry
+import Sable.Testing
+
+// A seeded xorshift stream.
+struct Stream {
+    var state: U64
+
+    init(seed: Int) {
+        state = U64.truncating(seed) &* 0x9E37_79B9_7F4A_7C15 ^ 0xD1B5_4A32_D192_ED03
+        if state == 0 {
+            state = 1
+        }
+    }
+
+    mutating fn next() -> U64 {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        return state
+    }
+
+    // A number in -1...1.
+    mutating fn signed() -> F32 => F32(next() % 4097) / 2048 - 1
+}
+
+fn every() -> MeshMaps => MeshMaps.All | .Colour | .Opacity | .Edges | .Islands | .Borders | .Bounds | .Density
+
+// Buffers of every channel, a random share of their texels known and given
+// random values; the rest at their starting values.
+fn random(_ columns: Int, _ rows: Int, seed: Int) -> (buffers: BakeBuffers, known: Bool[>..]) {
+    var settings = BakeSettings(resolution: columns, height: rows)
+    settings.maps = every()
+    settings.idSource = .Groups
+    let buffers = BakeBuffers(settings)
+    var stream = Stream(seed: seed)
+    var known = Bool[>..](repeating: false, count: columns * rows)
+    for index in 0..<known.count {
+        if stream.next() % 3 != 0 {
+            continue
+        }
+
+        known[index] = true
+        let direction = Vector3(stream.signed(), stream.signed(), stream.signed() + 2).normalized()
+        buffers.normals[index] = direction
+        buffers.displacement[index] = stream.signed()
+        buffers.occlusion![index] = stream.signed()
+        buffers.opacity![index] = stream.signed()
+        buffers.position![index] = Vector3(stream.signed(), stream.signed(), stream.signed())
+        buffers.worldNormal![index] = direction
+        buffers.bent![index] = direction
+        buffers.colour![index] = Vector4(stream.signed(), stream.signed(), stream.signed(), 1)
+        buffers.islands![index] = Int(stream.next() % 5)
+        buffers.ids![index] = Int(stream.next() % 5)
+        buffers.borders![index] = stream.signed()
+        buffers.density![index] = stream.signed()
+        buffers.bounds![index] = Vector3(stream.signed(), 0, 0)
+    }
+
+    return (buffers: buffers, known: known)
+}
+
+@test(arguments: [(1, 7, 3), (2, 13, 9), (3, 16, 16), (4, 31, 5), (5, 64, 64)])
+fn aKnownTexelNeverChangesAndEveryOtherIsFilled(_ seed: Int, _ columns: Int, _ rows: Int) {
+    let (buffers, known) = random(columns, rows, seed: seed)
+    let normals = buffers.normals
+    let displacement = buffers.displacement
+    let colour = buffers.colour!
+    var empty = 0
+    for texel in known {
+        empty += texel ? 0 : 1
+    }
+
+    require(empty > 0 && empty < known.count)
+    expect(BakeDiffusion.fill(buffers, known, columns, rows) == empty)
+    for index in 0..<known.count {
+        if known[index] {
+            expect(buffers.normals[index] == normals[index] && buffers.displacement[index] == displacement[index] && buffers.colour![index] == colour[index])
+        } else {
+            expect((buffers.normals[index].length - 1).abs() < 0.0001, "texel \(index): \(buffers.normals[index])")
+            expect((buffers.worldNormal![index].length - 1).abs() < 0.0001 && (buffers.bent![index].length - 1).abs() < 0.0001)
+        }
+    }
+}
+
+// A fill is a weighted mean of the known values, so it lies within them.
+@test(arguments: [1, 2, 3, 4])
+fn aFilledValueLiesWithinTheKnownOnes(_ seed: Int) {
+    let (buffers, known) = random(24, 17, seed: seed)
+    var lowest: F32 = 1
+    var highest: F32 = -1
+    for index in 0..<known.count {
+        if known[index] {
+            lowest = lowest.minimum(buffers.displacement[index])
+            highest = highest.maximum(buffers.displacement[index])
+        }
+    }
+
+    _ = BakeDiffusion.fill(buffers, known, 24, 17)
+    for index in 0..<known.count {
+        expect(buffers.displacement[index] >= lowest - 0.00001 && buffers.displacement[index] <= highest + 0.00001)
+        expect(buffers.occlusion![index] >= -1.00001 && buffers.occlusion![index] <= 1.00001)
+    }
+}
+
+@test
+fn aConstantFillsWithTheConstant() {
+    var settings = BakeSettings(resolution: 9, height: 5)
+    settings.maps = .Opacity
+    let buffers = BakeBuffers(settings)
+    var known = Bool[>..](repeating: false, count: 45)
+    for index in [0, 7, 22, 44] {
+        known[index] = true
+        buffers.displacement[index] = 0.25
+        buffers.opacity![index] = 0.75
+        buffers.normals[index] = Vector3.unitY
+    }
+
+    expect(BakeDiffusion.fill(buffers, known, 9, 5) == 41)
+    for index in 0..<45 {
+        expect((buffers.displacement[index] - 0.25).abs() < 0.000001 && (buffers.opacity![index] - 0.75).abs() < 0.000001)
+        expect(buffers.normals[index].distance(to: Vector3.unitY) < 0.000001)
+    }
+}
+
+// The ids, the islands, the borders, the bounds and the density are left
+// as they were, known or not.
+@test
+fn theLabelsAndTheLayoutMapsAreLeftAlone() {
+    let (buffers, known) = random(20, 20, seed: 7)
+    let islands = buffers.islands!
+    let ids = buffers.ids!
+    let borders = buffers.borders!
+    let bounds = buffers.bounds!
+    let density = buffers.density!
+    _ = BakeDiffusion.fill(buffers, known, 20, 20)
+    expect(buffers.islands! == islands && buffers.ids! == ids && buffers.borders! == borders)
+    expect(buffers.bounds! == bounds && buffers.density! == density)
+}
+
+@test
+fn nothingKnownOrEverythingKnownFillsNothing() {
+    let buffers = BakeBuffers(BakeSettings(resolution: 4))
+    expect(BakeDiffusion.fill(buffers, Bool[>..](repeating: false, count: 16), 4, 4) == 0)
+    expect(buffers.normals.allSatisfy { $0 == Vector3.zero })
+    expect(BakeDiffusion.fill(buffers, Bool[>..](repeating: true, count: 16), 4, 4) == 0)
+}
+
+// A blend of directions that comes to nothing is left as it is, not made
+// a NaN: here the known directions are themselves nothing.
+@test
+fn directionsThatComeToNothingAreLeftAsTheyAre() {
+    let buffers = BakeBuffers(BakeSettings(resolution: 3, height: 1))
+    buffers.displacement[0] = 1
+    expect(BakeDiffusion.fill(buffers, [true, false, true], 3, 1) == 1)
+    expect(buffers.normals[1] == Vector3.zero && buffers.displacement[1] > 0)
+}
+
+// A texel beside a known one is nearly its value; one between two is
+// between them, nearer the nearer.
+@test
+fn aFillLeansTowardsTheNearerKnownTexel() {
+    let buffers = BakeBuffers(BakeSettings(resolution: 16, height: 1))
+    var known = Bool[>..](repeating: false, count: 16)
+    known[0] = true
+    known[15] = true
+    buffers.displacement[0] = 0
+    buffers.displacement[15] = 1
+    _ = BakeDiffusion.fill(buffers, known, 16, 1)
+    expect(buffers.displacement[1] < buffers.displacement[8] && buffers.displacement[8] < buffers.displacement[14])
+    expect(buffers.displacement[1] < 0.5 && buffers.displacement[14] > 0.5)
+}

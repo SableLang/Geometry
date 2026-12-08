@@ -1,0 +1,230 @@
+module Geometry.Baking
+
+import Sable.Math.Geometry
+
+/// Fills every texel the charts and their gutter left empty from the
+/// texels around it, smoothly.
+///
+/// **Pull, then push.** The known texels are summed down a pyramid of
+/// halvings (`(w + 1)/2 × (h + 1)/2`, down to one texel) until one texel
+/// holds them all; then, from the top down, every level becomes a mean,
+/// and an empty texel takes its parent's mean interpolated bilinearly, at
+/// `((x + ½)/2 − ½, (y + ½)/2 − ½)` clamped to the parent. So an empty
+/// region far from every chart is a soft blend of the charts around it,
+/// one beside a chart is nearly its colour, and a known texel is never
+/// changed.
+///
+/// **Past the gutter, never instead of it**: the gutter copies each
+/// chart's edge outward exactly, which is what the first few mips need;
+/// diffusion fills the rest, so a texture filtered to its last mips does
+/// not fade every chart towards the empty atlas's black.
+///
+/// The normals, the displacement, the occlusion, the curvature, the
+/// thickness, the opacity, the edges, the bent normals, the positions, the
+/// world normals and the colours are diffused, the three directions made
+/// unit again (a sum that cancelled is left as it is). **The ids, the
+/// islands, the borders, the bounds and the density are left alone**: an
+/// id or an island is a label, and a blend of two is a third that is
+/// nowhere on the model. On one thread, so in one order.
+///
+/// Ported from Vixen's `BakeDiffusion` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/BakeDiffusion.cs`), over `Diffusable` channels rather than
+/// floats reinterpreted.
+///
+/// ```sable
+/// // One known texel of three: the other two take its value.
+/// var settings = BakeSettings(resolution: 3, height: 1)
+/// settings.maps = .Opacity
+/// let buffers = BakeBuffers(settings)
+/// buffers.displacement[1] = 2
+/// buffers.opacity![1] = 0.5
+/// buffers.normals[1] = Vector3.unitZ
+/// assert(BakeDiffusion.fill(buffers, [false, true, false], 3, 1) == 2)
+/// assert(buffers.displacement == [2.0, 2.0, 2.0] && buffers.opacity! == [0.5, 0.5, 0.5])
+/// assert(buffers.normals[0] == Vector3.unitZ)
+/// assert(BakeDiffusion.fill(buffers, [true, true, true], 3, 1) == 0)
+/// ```
+package enum BakeDiffusion {
+    /// Fills the empty texels of every continuous channel the buffers hold,
+    /// `known` saying which texels the charts and the gutter wrote, and
+    /// gives how many it filled: none when nothing or everything was known.
+    package static fn fill(_ buffers: BakeBuffers, _ known: Bool[:], _ columns: Int, _ rows: Int) -> Int {
+        var empty = 0
+        for texel in known {
+            empty += texel ? 0 : 1
+        }
+
+        if empty == 0 || empty == known.count {
+            return 0
+        }
+
+        let pyramid = DiffusionPyramid(known, columns, rows)
+        BakeDiffusion.directions(pyramid, &buffers.normals)
+        BakeDiffusion.values(pyramid, &buffers.displacement)
+        BakeDiffusion.optional(pyramid, &buffers.occlusion)
+        BakeDiffusion.optional(pyramid, &buffers.curvature)
+        BakeDiffusion.optional(pyramid, &buffers.thickness)
+        BakeDiffusion.optional(pyramid, &buffers.opacity)
+        BakeDiffusion.optional(pyramid, &buffers.edges)
+        if var bent = buffers.bent {
+            buffers.bent = none
+            BakeDiffusion.directions(pyramid, &bent)
+            buffers.bent = bent
+        }
+
+        BakeDiffusion.optional(pyramid, &buffers.position)
+        if var world = buffers.worldNormal {
+            buffers.worldNormal = none
+            BakeDiffusion.directions(pyramid, &world)
+            buffers.worldNormal = world
+        }
+
+        BakeDiffusion.optional(pyramid, &buffers.colour)
+        return empty
+    }
+
+    // A channel that may not be there, taken out while it is filled so it
+    // is not copied.
+    private static fn optional<T: Diffusable>(_ pyramid: DiffusionPyramid, _ channel: inout T[>..]?) {
+        guard var values = channel else {
+            return
+        }
+
+        channel = none
+        BakeDiffusion.values(pyramid, &values)
+        channel = values
+    }
+
+    private static fn values<T: Diffusable>(_ pyramid: DiffusionPyramid, _ values: inout T[>..]) {
+        let filled = pyramid.diffuse(values)
+        for index in 0..<values.count {
+            if !pyramid.known[index] {
+                values[index] = filled[index]
+            }
+        }
+    }
+
+    // A channel of directions: each filled value made unit again, or left
+    // as it is where it cancelled to nothing.
+    private static fn directions(_ pyramid: DiffusionPyramid, _ values: inout Vector3[>..]) {
+        let filled = pyramid.diffuse(values)
+        for index in 0..<values.count {
+            if pyramid.known[index] {
+                continue
+            }
+
+            let value = filled[index]
+            let length = value.lengthSquared
+            values[index] = length > 0 ? value * (1 / length.squareRoot()) : value
+        }
+    }
+}
+
+// The halvings' sizes and how many known texels each of their texels holds,
+// which every channel shares (Vixen's Pyramid).
+private struct DiffusionPyramid {
+    let known: Bool[>..]
+    let widths: Int[>..]
+    let heights: Int[>..]
+    let weights: F32[>..][>..]
+
+    init(_ known: Bool[:], _ columns: Int, _ rows: Int) {
+        var widths: Int[>..] = [columns]
+        var heights: Int[>..] = [rows]
+        var first = F32[>..](repeating: 0, count: known.count)
+        for index in 0..<known.count {
+            first[index] = known[index] ? 1 : 0
+        }
+
+        var weights: F32[>..][>..] = [first]
+        while widths[widths.count - 1] > 1 || heights[heights.count - 1] > 1 {
+            let width = (widths[widths.count - 1] + 1) / 2
+            let height = (heights[heights.count - 1] + 1) / 2
+            weights.append(DiffusionPyramid.halved(weights[weights.count - 1], widths[widths.count - 1], heights[heights.count - 1], width, height))
+            widths.append(width)
+            heights.append(height)
+        }
+
+        self.known = known.toArray()
+        self.widths = widths
+        self.heights = heights
+        self.weights = weights
+    }
+
+    // A level summed into one half its size: each texel the sum of the up
+    // to four below it, in row order.
+    static fn halved<T: Diffusable>(_ below: T[:], _ fromWidth: Int, _ fromHeight: Int, _ width: Int, _ height: Int) -> T[>..] {
+        var sum = T[>..](repeating: T.zero, count: width * height)
+        for y in 0..<fromHeight {
+            for x in 0..<fromWidth {
+                let to = y / 2 * width + x / 2
+                sum[to] = sum[to] + below[y * fromWidth + x]
+            }
+        }
+
+        return sum
+    }
+
+    // A channel's values everywhere: the known ones as they are, every other
+    // one pushed down from above.
+    fn diffuse<T: Diffusable>(_ values: T[:]) -> T[>..] {
+        var sums: T[>..][>..] = []
+        var first = T[>..](repeating: T.zero, count: values.count)
+        for index in 0..<known.count {
+            if known[index] {
+                first[index] = values[index]
+            }
+        }
+
+        sums.append(first)
+        for level in 1..<weights.count {
+            sums.append(DiffusionPyramid.halved(sums[level - 1], widths[level - 1], heights[level - 1], widths[level], heights[level]))
+        }
+
+        var above = mean(weights.count - 1, sums[weights.count - 1], none)
+        var level = weights.count - 2
+        while level >= 0 {
+            above = mean(level, sums[level], above)
+            level -= 1
+        }
+
+        return above
+    }
+
+    // A level's means: a texel with known ones under it their mean, an empty
+    // one its parent's, interpolated.
+    fn mean<T: Diffusable>(_ level: Int, _ sum: T[>..], _ parent: T[>..]?) -> T[>..] {
+        var made = sum
+        let weight = weights[level]
+        let width = widths[level]
+        for index in 0..<weight.count {
+            if weight[index] > 0 {
+                made[index] = made[index] / weight[index]
+            } else if let parent = parent {
+                made[index] = upsample(parent, level + 1, index % width, index / width)
+            }
+        }
+
+        return made
+    }
+
+    // The value of the level above under a texel of the one below,
+    // bilinearly.
+    fn upsample<T: Diffusable>(_ parent: T[:], _ level: Int, _ x: Int, _ y: Int) -> T {
+        let width = widths[level]
+        let height = heights[level]
+        let right = F32(width - 1)
+        let bottom = F32(height - 1)
+        let u = ((F32(x) + 0.5) / 2 - 0.5).clamped(to: F32(0)...right)
+        let v = ((F32(y) + 0.5) / 2 - 0.5).clamped(to: F32(0)...bottom)
+        let x0 = Int(u)
+        let y0 = Int(v)
+        let x1 = (x0 + 1).min(width - 1)
+        let y1 = (y0 + 1).min(height - 1)
+        let fx = u - F32(x0)
+        let fy = v - F32(y0)
+        let upper = parent[y0 * width + x0] * (1 - fx) + parent[y0 * width + x1] * fx
+        let lower = parent[y1 * width + x0] * (1 - fx) + parent[y1 * width + x1] * fx
+        return upper * (1 - fy) + lower * fy
+    }
+}
