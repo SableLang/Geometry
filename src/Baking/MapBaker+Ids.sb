@@ -1,0 +1,172 @@
+module Geometry.Baking
+
+import Geometry
+import Sable.Math.Geometry
+
+/// The id map's labels and colours: which id each source face bakes as,
+/// and the colour a texel's id is written as.
+///
+/// **Groups when they were assigned, shells when they were guessed.** An
+/// id is the source face's group when the groups are asked for
+/// (`BakeIdSource.Groups`), or, by default, when the source's groups were
+/// assigned (`MeshGroupSource.Assigned`) and there is more than one of
+/// them; otherwise it is the face's connected shell (`MeshCollision.
+/// shells`). A coplanarity guess is one group per triangle on a faceted
+/// surface, and one assigned material is one flat colour; the shells are
+/// the honest answer for both, and the bake says so when the groups were a
+/// guess. Groups may be packed colours (`BakeSettings.groupsAreColours`);
+/// shells never are.
+///
+/// **Nothing interpolates an id.** A colour is made per texel from its own
+/// id, after the bake: the golden-ratio hue of `idColour`, the same for the
+/// same id in every bake (`IdPalette.Random`); or, ranking the ids present,
+/// hues a whole wheel apart (`HueShift`) or evenly spaced greys (`Grey`).
+/// No id, `-1`, is black whatever the palette.
+///
+/// Ported from Vixen's `MapBaker.Labels`, `Distinct`, `PackedColour`,
+/// `IdColour`, `IdColours` and `Hue` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/MapBaker.cs:1617–1780`), in F32 as the C# computed them, so the
+/// colours are its bits.
+///
+/// ```sable
+/// let red = MapBaker.idColour(0)
+/// assert(MapBaker.idColour(-1) == Vector3.zero && red.x == 0.95 && red.y == red.z && red.y < 0.34)
+/// assert(MapBaker.packedColour(0xFF0080) == Vector3(1, 0, F32(128) * (1 / F32(255))))
+/// let greys = MapBaker.idColours([7, -1, 3], colours: false, palette: .Grey)
+/// assert(greys == [Vector3(repeating: 1), Vector3.zero, Vector3(repeating: 0.5)])
+/// ```
+extension MapBaker {
+    /// The colour an id packed as RGB stands for, in `[0, 1]³`: its bits
+    /// 16–23 red, 8–15 green and 0–7 blue, each over 255; black for a
+    /// negative id, a texel with no source.
+    public static fn packedColour(_ id: Int) -> Vector3 {
+        if id < 0 {
+            return Vector3.zero
+        }
+
+        // Vixen divided a vector by multiplying by the reciprocal.
+        let inverse: F32 = 1 / 255
+        return Vector3(F32((id >> 16) & 255) * inverse, F32((id >> 8) & 255) * inverse, F32(id & 255) * inverse)
+    }
+
+    /// A distinct colour for an id, a pure function of it: the hue the
+    /// golden ratio puts it at, `id · 0.618… mod 1` round the wheel, at a
+    /// fixed saturation and value, so the first dozen ids are far apart and
+    /// no two differ only in brightness. Black for a negative id.
+    public static fn idColour(_ id: Int) -> Vector3 {
+        if id < 0 {
+            return Vector3.zero
+        }
+
+        return MapBaker.hue((F32(id) * 0.6180339887).truncatingRemainder(dividingBy: 1))
+    }
+
+    /// Colours every texel's id as the palette says, black where there is
+    /// none: each id's packed colour when they are `colours` already,
+    /// whatever the palette; its `idColour` for `IdPalette.Random`; and for
+    /// `HueShift` and `Grey` the rank of the id among the distinct ids
+    /// present, ascending, spread over `count` (at least one) — the hue at
+    /// `rank / count`, or the grey `(rank + 1) / count`. The last two depend
+    /// on the whole map and not the id alone.
+    public static fn idColours(_ ids: Int[:], colours: Bool, palette: IdPalette) -> Vector3[>..] {
+        var made = Vector3[>..](repeating: Vector3.zero, count: ids.count)
+        if colours || palette == .Random {
+            for index in 0..<ids.count {
+                made[index] = colours ? MapBaker.packedColour(ids[index]) : MapBaker.idColour(ids[index])
+            }
+
+            return made
+        }
+
+        var present: Int[>..] = []
+        for id in ids {
+            if id >= 0 {
+                present.append(id)
+            }
+        }
+
+        present.sort()
+        var ranks: [Int: Int] = [:]
+        for id in present {
+            if ranks[id] == none {
+                ranks[id] = ranks.count
+            }
+        }
+
+        let count = F32(ranks.count.max(1))
+        for index in 0..<ids.count {
+            guard let rank = ranks[ids[index]] else {
+                continue
+            }
+
+            made[index] = palette == .Grey ? Vector3(repeating: (F32(rank) + 1) / count) : MapBaker.hue(F32(rank) / count)
+        }
+
+        return made
+    }
+
+    /// The id of each source face, and whether they are packed colours: the
+    /// groups or the shells, as the type's comment says, with a warning
+    /// when the shells stand in for groups that were only guessed.
+    package static fn labels(_ source: EditMesh, _ settings: BakeSettings, _ warnings: inout String[>..]) -> (labels: Int[>..], colours: Bool) {
+        var labels = Int[>..](repeating: 0, count: source.faceCount)
+        let assigned = source.groupSource == .Assigned
+        let groups = match settings.idSource {
+            case .Groups    => true
+            case .Shells    => false
+            case .Automatic => assigned && MapBaker.distinct(source) > 1
+        }
+
+        if groups {
+            for face in 0..<labels.count {
+                labels[face] = source.faces[face].group
+            }
+
+            return (labels: labels, colours: settings.groupsAreColours)
+        }
+
+        var shells: Int[>..<] = []
+        let count = MeshCollision.shells(source, into: &shells)
+        for face in 0..<labels.count.min(shells.count) {
+            labels[face] = shells[face]
+        }
+
+        if settings.idSource == .Automatic && !assigned {
+            warnings.append("The source's face groups came from EditMesh.regroup's coplanarity guess rather than from an assignment, so they are not material boundaries — on a faceted surface they are one group per triangle. The id map holds the \(count) connected shell(s) instead. Set EditMesh.groupSource to Assigned on a mesh whose groups are materials somebody chose.")
+        }
+
+        return (labels: labels, colours: false)
+    }
+
+    // How many different groups a mesh's faces carry, stopping at two.
+    private static fn distinct(_ mesh: EditMesh) -> Int {
+        let faces = mesh.faces
+        for face in 1..<faces.count.max(1) {
+            if faces[face].group != faces[0].group {
+                return 2
+            }
+        }
+
+        return faces.count.min(1)
+    }
+
+    // A bright, well-saturated colour a turn round the hue wheel, in [0, 1):
+    // six ramps, rising and falling between a value of 0.95 and 0.35 of it.
+    private static fn hue(_ turn: F32) -> Vector3 {
+        let hue = turn * 6
+        let sector = Int(hue)
+        let fraction = hue - F32(sector)
+        let value: F32 = 0.95
+        let low: F32 = value * (1 - 0.65)
+        let rising = low + (value - low) * fraction
+        let falling = value - (value - low) * fraction
+        return match sector {
+            case 0 => Vector3(value, rising, low)
+            case 1 => Vector3(falling, value, low)
+            case 2 => Vector3(low, value, rising)
+            case 3 => Vector3(low, falling, value)
+            case 4 => Vector3(rising, low, value)
+            case _ => Vector3(value, low, falling)
+        }
+    }
+}

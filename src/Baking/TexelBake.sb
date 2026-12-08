@@ -35,10 +35,12 @@ import Sable.Math.Geometry
 /// (`TexelOcclusion`, Vixen's `Occlude`, `Blocked` and `Depth`), and the
 /// curvature, blended from the source's mean curvature or measured by rays
 /// (`RayCurvature`, its turn `HemisphereSampler.turn(texel:samples:at:)`).
-/// What is left to #33 is marked here as a seam, where Vixen made it: the
-/// edge rounding and the edge map, and the texel density. Until it lands
-/// those channels keep their starting values, and the bake says so in a
-/// warning.
+///
+/// **Edges** (#33): with an edge rounding, a sample that found a source
+/// triangle has its normal turned by the bevels in reach of where it
+/// landed (`EdgeRounding.apply`) before anything reads it; the edge map is
+/// the mean nearness to a marked edge, of the source's where the sample
+/// landed, or of the target's at the sample itself.
 ///
 /// Ported from Vixen's `TexelBake` (`Core/Vixen.Geometry.Remeshing/
 /// Transfer/TexelBake.cs:122–693, 813–941`). Where Vixen divided a vector
@@ -84,15 +86,23 @@ package final class TexelBake: Sendable {
     private let curvature: F32[>..]?
     private let labels: Int[>..]?
 
+    // The source's edges to bake round, the edges the edge map marks, and
+    // whether those are the target's, measured at the texel rather than
+    // where its ray landed (#33), or none.
+    private let rounding: EdgeRounding?
+    private let edges: EdgeRounding?
+    private let edgesOnTarget: Bool
+
     /// How far off the surface a short ray starts: the diagonal times
     /// `selfHitBias`.
     package let bias: F32
 
     /// The bake of a source through its trees, with its settings and its
     /// distances as lengths. `curvature` is a curvature per source
-    /// position, blended where a ray lands, and `labels` an id per source
-    /// face for the id map; either may be `none`.
-    package init(_ surface: SourceSurface, _ rays: BakeRays, _ settings: BakeSettings, _ distances: BakeReach, curvature: F32[>..]? = none, labels: Int[>..]? = none) {
+    /// position, blended where a ray lands, `labels` an id per source
+    /// face for the id map, `rounding` the source's edges to round into
+    /// the normal and `edges` those the edge map marks; any may be `none`.
+    package init(_ surface: SourceSurface, _ rays: BakeRays, _ settings: BakeSettings, _ distances: BakeReach, curvature: F32[>..]? = none, labels: Int[>..]? = none, rounding: EdgeRounding? = none, edges: EdgeRounding? = none) {
         self.surface = surface
         self.rays = rays
         self.distances = distances
@@ -117,6 +127,9 @@ package final class TexelBake: Sendable {
         occlusion = TexelOcclusion(surface, settings, distances)
         self.curvature = curvature
         self.labels = labels
+        self.rounding = rounding
+        self.edges = edges
+        edgesOnTarget = settings.edgeMapOf == .Target
         bias = surface.diagonal * TexelBake.selfHitBias
     }
 
@@ -194,8 +207,11 @@ package final class TexelBake: Sendable {
             made.islands![x] = owner.island
         }
 
-        // #33: the owner's texel density (Vixen's TexelDensity.Of), into
-        // made.density, measured against the layout's once every row is in.
+        if made.density != none {
+            // The owner's density too, measured against the layout's once
+            // every row is in.
+            made.density![x] = TexelDensity.of(owner)
+        }
 
         if (curvature != none || curvatureRays) && made.curvature != none {
             made.curvature![x] = sum.curve * share
@@ -268,10 +284,12 @@ package final class TexelBake: Sendable {
         // A share of the set distances, two at the most: one half of the
         // map is the distances as set.
         let stretch: F32 = if let map = distanceMap { 2 * map.at(place / size) } else { 1 }
-        let found = cast(triangle, weights, point, direction(triangle, weights, along, place), along, stretch)
-
-        // #33: with an edge rounding, a struck sample's normal is turned by
-        // it here (Vixen's rounding.Apply(point, NormalOf(triangle), normal)).
+        var found = cast(triangle, weights, point, direction(triangle, weights, along, place), along, stretch)
+        if let rounding = rounding {
+            if found.triangle >= 0 {
+                found = found.turned(rounding.apply(found.point, face: surface.normalOf(found.triangle), normal: found.normal))
+            }
+        }
 
         sum.struck += found.struck ? 1 : 0
         sum.normal = sum.normal + (space == .Object ? found.normal : basis.measure(found.normal))
@@ -280,8 +298,11 @@ package final class TexelBake: Sendable {
             sum.tangent = sum.tangent + basis.measure(found.normal)
         }
 
-        // #33: an edge map of the target adds Edges.Nearness(point,
-        // triangle.normal) here.
+        if edgesOnTarget {
+            if let edges = edges {
+                sum.edge += edges.nearness(point, face: triangle.normal)
+            }
+        }
 
         if maps != .None {
             measure(&made, x, at, triangle.part, found, basis, &ids, wantsIds, &sum)
@@ -421,8 +442,11 @@ package final class TexelBake: Sendable {
             sum.colour = sum.colour + colourAt(found)
         }
 
-        // #33: an edge map of the source adds Edges.Nearness(found.point,
-        // surface.normalOf(found.triangle)) here, for a struck triangle.
+        if !edgesOnTarget && found.triangle >= 0 {
+            if let edges = edges {
+                sum.edge += edges.nearness(found.point, face: surface.normalOf(found.triangle))
+            }
+        }
 
         if wantsIds {
             let id = found.triangle >= 0 ? labels![surface.faceOf(found.triangle)] : -1
@@ -583,6 +607,10 @@ private struct SourceSample {
         self.normal = normal
         self.distance = distance
     }
+
+    // The same sample with another normal: the one an edge rounding turned
+    // it to.
+    fn turned(_ normal: Vector3) -> SourceSample => SourceSample(struck: struck, triangle: triangle, barycentric: barycentric, point: point, normal: normal, distance: distance)
 }
 
 // The tangent frame at one point of a triangle as a renderer's pixel shader

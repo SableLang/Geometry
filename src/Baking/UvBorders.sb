@@ -1,0 +1,133 @@
+module Geometry.Baking
+
+import Sable.Concurrency
+
+/// How far each texel of an atlas is from the border of its UV island.
+///
+/// **A border texel is one beside a texel of another island, of no island,
+/// or the atlas's edge**, and it reads zero; so is every texel of no
+/// island. Every other texel of an island reads its distance to the nearest
+/// border texel, over the band, held to one: the nearest is always its own
+/// island's, since another's border lies past its own.
+///
+/// **Exact, and in UV.** Two passes of the lower envelope of parabolas
+/// (Felzenszwalb and Huttenlocher), down every column and then along every
+/// row, in F64, give the squared Euclidean distance with no chamfer's
+/// octagons; a step across is a share of the atlas's width and a step down
+/// a share of its height, so a non-square atlas measures in the unit square
+/// its coordinates are in. A texel with no border anywhere in its line
+/// starts at 10²⁰ rather than infinity, so two of them subtract to nothing
+/// rather than to a NaN.
+///
+/// **The same at every thread count**: each column and each row is its
+/// own, and the columns are written in place through
+/// `parallelModifyChunks(columnsOf:)`.
+///
+/// Ported from Vixen's `UvBorders` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/UvBorders.cs`), an internal static class.
+///
+/// ```sable
+/// // One island of three by three: its middle texel is a texel's share in
+/// // from every side, and the rest are its border.
+/// let islands = [0, 0, 0, 0, 0, 0, 0, 0, 0]
+/// let borders = UvBorders.of(islands, columns: 3, rows: 3, band: 1)
+/// assert((borders[4] - 1.0 / 3.0).abs() < 1e-6 && borders[0] == 0 && borders[5] == 0)
+/// ```
+package enum UvBorders {
+    // The squared distance a texel with no border in its line starts at.
+    private static let far: F64 = 1e20
+
+    /// The distance of every texel of a `columns × rows` atlas (row-major,
+    /// `-1` for no island) to its island's border, over `band` (a share of
+    /// the atlas): zero on a border and off every island, rising to one at
+    /// the band and past it. `degree` threads at most, all of them for 0.
+    package static fn of(_ islands: Int[:], columns: Int, rows: Int, band: F32, degree: Int = 0) -> F32[>..] {
+        precondition(columns >= 0 && rows >= 0 && islands.count == columns * rows, "\(islands.count) islands for an atlas of \(columns) × \(rows)")
+        var squared = F64[>..](repeating: 0, count: islands.count)
+        for index in 0..<islands.count {
+            squared[index] = UvBorders.border(islands, columns, rows, index) ? 0 : UvBorders.far
+        }
+
+        let across = 1 / F64(columns.max(1))
+        let down = 1 / F64(rows.max(1))
+        if columns > 0 && rows > 0 {
+            squared.parallelModifyChunks(columnsOf: columns, degree: degree) { (column: ArrayChunk<F64>) -> Void in
+                UvBorders.line(column, down)
+            }
+
+            squared.parallelModifyChunks(of: columns, degree: degree) { (row: ArrayChunk<F64>) -> Void in
+                UvBorders.line(row, across)
+            }
+        }
+
+        var values = F32[>..](repeating: 0, count: islands.count)
+        for index in 0..<values.count {
+            values[index] = islands[index] < 0 ? 0 : (1 as F32).minimum(F32(squared[index].squareRoot()) / band)
+        }
+
+        return values
+    }
+
+    // Whether a texel is off every island, or beside a texel of another one
+    // or the atlas's edge.
+    private static fn border(_ islands: Int[:], _ columns: Int, _ rows: Int, _ index: Int) -> Bool {
+        let island = islands[index]
+        if island < 0 {
+            return true
+        }
+
+        let x = index % columns
+        let y = index / columns
+        return x == 0 || y == 0 || x == columns - 1 || y == rows - 1 || islands[index - 1] != island || islands[index + 1] != island || islands[index - columns] != island || islands[index + columns] != island
+    }
+
+    // One line of the transform, in place: each value becomes the least of
+    // every value of the line plus its distance squared, its neighbours
+    // `spacing` apart.
+    private static fn line(_ squared: ArrayChunk<F64>, _ spacing: F64) {
+        let count = squared.count
+        var values = F64[>..](repeating: 0, count: count)
+        var parabolas = Int[>..](repeating: 0, count: count)
+        var bounds = F64[>..](repeating: 0, count: count + 1)
+        for at in 0..<count {
+            values[at] = squared[at]
+        }
+
+        var top = 0
+        bounds[0] = -F64.infinity
+        bounds[1] = F64.infinity
+        for at in 1..<count.max(1) {
+            var meet = UvBorders.meet(values, parabolas[top], at, spacing)
+
+            // The first bound is minus infinity, so this stops at the first
+            // parabola however low the new one is.
+            while meet <= bounds[top] {
+                top -= 1
+                meet = UvBorders.meet(values, parabolas[top], at, spacing)
+            }
+
+            top += 1
+            parabolas[top] = at
+            bounds[top] = meet
+            bounds[top + 1] = F64.infinity
+        }
+
+        var lowest = 0
+        for at in 0..<count {
+            let place = F64(at) * spacing
+            while bounds[lowest + 1] < place {
+                lowest += 1
+            }
+
+            let offset = place - F64(parabolas[lowest]) * spacing
+            squared[at] = offset * offset + values[parabolas[lowest]]
+        }
+    }
+
+    // Where the parabolas over two texels of a line cross.
+    private static fn meet(_ values: F64[:], _ one: Int, _ two: Int, _ spacing: F64) -> F64 {
+        let a = F64(one) * spacing
+        let b = F64(two) * spacing
+        return (values[two] + b * b - (values[one] + a * a)) / (2 * (b - a))
+    }
+}
