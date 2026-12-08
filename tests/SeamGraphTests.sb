@@ -1,0 +1,294 @@
+module SeamGraphTests
+
+// SeamGraph (#25). First Vixen's UvChartInvarianceTests.Visibility-
+// CostsScaleWithEveryEdge (Core/Vixen.Geometry.Uv.Tests/), then this
+// port's own: the dual graph's links, each of the seven terms on its own
+// (every other weight zero), the hemisphere, the mirror planes, and
+// untrusted input. Vixen's own costs are CharterTests' (chartsAsVixenDid).
+
+import Geometry
+import Geometry.Testing
+import Geometry.Uv
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn only(concavity: F32 = 0, visibility: F32 = 0, feature: F32 = 0, material: F32 = 0, symmetry: F32 = 0, length: F32 = 0, existing: F32 = 0) -> UvSettings {
+    return UvSettings(seamCost: SeamCost(concavity: concavity, visibility: visibility, feature: feature, material: material, symmetry: symmetry, length: length, existing: existing))
+}
+
+// Two triangles sharing the edge from (0, 0, 0) to (0, 0, 1), the second
+// at `height` above the first's plane at x = -1: a valley for a positive
+// height, a ridge for a negative one, flat for zero.
+fn hinge(_ height: F32) -> EditMesh {
+    let mesh = EditMesh()
+    let a = mesh.addPosition(Vector3(0, 0, 0))
+    let b = mesh.addPosition(Vector3(0, 0, 1))
+    let c = mesh.addPosition(Vector3(1, 0, 0))
+    let d = mesh.addPosition(Vector3(-1, height, 0))
+    _ = try! mesh.addFace([a, b, c])
+    _ = try! mesh.addFace([b, a, d])
+    return mesh
+}
+
+// --- UvChartInvarianceTests ---
+
+// Occlusion survives a unit conversion: an absolute determinant threshold
+// or ray offset would fail the 1/1024 case. The other terms are off so
+// none can hide a lost visibility contribution.
+@test(arguments: [1.0 / 1024.0, 1024.0])
+fn visibilityCostsScaleWithEveryEdge(_ scale: F32) {
+    let settings = only(visibility: 1)
+    let reference = SeamGraph.build(ShapeCorpus.dumbbell(), settings)
+    let scaled = SeamGraph.build(ShapeCorpus.dumbbell(scale), settings)
+    // A partially occluded edge, so rays that all miss cannot pass.
+    var partial = false
+    for edge in 0..<reference.cut.count {
+        if reference.cut[edge] > 0 && reference.cut[edge] < reference.edgeLengths[edge] {
+            partial = true
+        }
+    }
+
+    expect(partial)
+    require(reference.cut.count == scaled.cut.count)
+    for edge in 0..<reference.cut.count {
+        expect(reference.cut[edge] * F64(scale) == scaled.cut[edge], "edge \(edge): \(reference.cut[edge]) × \(scale) against \(scaled.cut[edge])")
+    }
+}
+
+// --- This port's own ---
+
+@test
+fn theDualGraphLinksEachEdgeOfTwoFacesBothWaysAscending() {
+    let mesh = ShapeCorpus.torusClosed()
+    let graph = SeamGraph.build(mesh, UvSettings())
+    require(graph.linkStart.count == mesh.faceCount + 1)
+    expect(graph.linkStart[0] == 0 && graph.linkStart[mesh.faceCount] == graph.links.count)
+    for face in 0..<mesh.faceCount {
+        // A closed quad grid: four neighbours, ascending.
+        expect(graph.linkStart[face + 1] - graph.linkStart[face] == 4)
+        for link in graph.linkStart[face]..<graph.linkStart[face + 1] {
+            let other = graph.links[link]
+            let edge = graph.linkEdges[link]
+            expect(link == graph.linkStart[face] || graph.links[link - 1] < other)
+            expect(graph.edgeFaceA[edge] == face.min(other) && graph.edgeFaceB[edge] == face.max(other))
+        }
+    }
+
+    var area = 0.0
+    for face in 0..<mesh.faceCount {
+        area += graph.areas[face]
+    }
+
+    expect(area == graph.surfaceArea)
+}
+
+@test
+fn aBoundaryEdgeIsNoLinkAndCostsNothing() {
+    let mesh = hinge(0)
+    let graph = SeamGraph.build(mesh, UvSettings())
+    for edge in 0..<mesh.edges.count {
+        if mesh.faces(of: edge).count == 1 {
+            expect(graph.edgeFaceA[edge] == -1 && graph.edgeFaceB[edge] == -1)
+            expect(graph.cut[edge] == 0 && graph.barrier[edge] == 0)
+            expect(graph.edgeLengths[edge] > 0)
+        }
+    }
+}
+
+@test
+fn anEmptyMeshIsAnEmptyGraph() {
+    let graph = SeamGraph.build(EditMesh(), UvSettings())
+    expect(graph.faceCount == 0 && graph.linkStart == [0] && graph.links.isEmpty && graph.cut.isEmpty)
+    expect(graph.diagonal == 1 && graph.surfaceArea == 0)
+}
+
+@test
+fn lengthAloneIsTheEdgesLength() {
+    let mesh = hinge(0.3)
+    let graph = SeamGraph.build(mesh, only(length: 2))
+    let shared = mesh.edge(between: 0, 1)
+    expect(graph.cut[shared] == 2 * graph.edgeLengths[shared])
+    expect(graph.edgeLengths[shared] == 1)
+}
+
+@test
+fn concavityCutsAValleyAndNotARidge() {
+    let valley = hinge(0.5)
+    let ridge = hinge(-0.5)
+    let shared = valley.edge(between: 0, 1)
+    let low = SeamGraph.build(valley, only(concavity: 1))
+    let high = SeamGraph.build(ridge, only(concavity: 1))
+    // A ridge has no concavity: the whole weight is missing.
+    expect(high.cut[shared] == 1)
+    expect(low.cut[shared] < 1 && low.cut[shared] > 0, "\(low.cut[shared])")
+    // And the barrier pays for what a valley has.
+    expect(low.barrier[shared] > high.barrier[shared])
+}
+
+@test
+fn aFeatureAtTheFeatureAngleCostsNothingToCut() {
+    let mesh = hinge(0)
+    let shared = mesh.edge(between: 0, 1)
+    let flat = SeamGraph.build(mesh, only(feature: 1))
+    expect(flat.cut[shared] == 1)
+    mesh.movePosition(3, to: Vector3(0, 1, 0))
+    // A right angle against a feature angle of 90°: the quality is 1.
+    let folded = SeamGraph.build(mesh, UvSettings(seamCost: SeamCost(concavity: 0, visibility: 0, feature: 1, material: 0, symmetry: 0, length: 0, existing: 0), featureAngle: 90))
+    expect(folded.cut[shared].abs() < 1e-12, "\(folded.cut[shared])")
+}
+
+@test
+fn anAssignedGroupBoundaryIsAMaterialSeam() {
+    let mesh = ShapeCorpus.groupedPlate()
+    let assigned = SeamGraph.build(mesh, only(material: 1))
+    var boundary = 0
+    for edge in 0..<mesh.edges.count {
+        let left = assigned.edgeFaceA[edge]
+        if left < 0 {
+            continue
+        }
+
+        let differ = mesh.faces[left].group != mesh.faces[assigned.edgeFaceB[edge]].group
+        if differ {
+            boundary += 1
+        }
+
+        expect(assigned.cut[edge] == (differ ? 0 : assigned.edgeLengths[edge]))
+    }
+
+    expect(boundary == 8)
+    // Coplanarity groups are a guess: no material term.
+    mesh.groupSource = MeshGroupSource.Coplanarity
+    let guessed = SeamGraph.build(mesh, only(material: 1))
+    for edge in 0..<mesh.edges.count {
+        expect(guessed.cut[edge] == guessed.edgeLengths[edge] || guessed.edgeFaceA[edge] < 0)
+    }
+}
+
+@test
+fn anEdgeOnAMirrorPlaneIsASymmetrySeam() {
+    // A flat plate lies in its own y plane: every edge is on a mirror.
+    let plate = ShapeCorpus.groupedPlate()
+    let flat = SeamGraph.build(plate, only(symmetry: 1))
+    for edge in 0..<plate.edges.count {
+        expect(flat.cut[edge] == 0)
+    }
+
+    // The closed torus is mirrored in all three planes through its
+    // centre: an edge costs nothing where both ends are on one of them.
+    let mesh = ShapeCorpus.torusClosed()
+    let graph = SeamGraph.build(mesh, only(symmetry: 1))
+    let bounds = mesh.bounds
+    let centre = (bounds.minimum + bounds.maximum) * 0.5
+    let tolerance = graph.diagonal * 1e-3
+    var onPlane = 0
+    var links = 0
+    for edge in 0..<mesh.edges.count {
+        if graph.edgeFaceA[edge] < 0 {
+            continue
+        }
+
+        links += 1
+        var ends = 0
+        for end in [mesh.edges[edge].a, mesh.edges[edge].b] {
+            let offset = mesh.positions[end] - centre
+            if F64(offset.x).abs() <= tolerance || F64(offset.y).abs() <= tolerance || F64(offset.z).abs() <= tolerance {
+                ends += 1
+            }
+        }
+
+        if ends == 2 {
+            onPlane += 1
+        }
+
+        expect(graph.cut[edge] == (ends == 2 ? 0 : graph.edgeLengths[edge]), "edge \(edge)")
+    }
+
+    expect(onPlane > 0 && onPlane < links, "\(onPlane) of \(links)")
+}
+
+@test
+fn theMirrorPlanesAreThoseMostPositionsReflectOnto() {
+    let plate = ShapeCorpus.groupedPlate()
+    expect(SeamGraph.mirrors(plate, plate.bounds, 1) == [true, true, true])
+    // An L of three unit squares is mirrored in none of the box's planes
+    // but its flat y.
+    let mesh = EditMesh()
+    for (x, z) in [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1), (0, 2), (1, 2)] {
+        _ = mesh.addPosition(Vector3(F32(x), 0, F32(z)))
+    }
+
+    _ = try! mesh.addFace([0, 3, 4, 1])
+    _ = try! mesh.addFace([1, 4, 5, 2])
+    _ = try! mesh.addFace([3, 6, 7, 4])
+    expect(SeamGraph.mirrors(mesh, mesh.bounds, 1) == [false, true, false])
+    expect(SeamGraph.mirrors(EditMesh(), BoundingBox(Vector3.zero, Vector3.zero), 1) == [false, false, false])
+}
+
+@test
+fn anExistingSeamIsWhereTheCoordinatesSplit() {
+    let mesh = hinge(0)
+    let shared = mesh.edge(between: 0, 1)
+    // One coordinate a corner, the same either side: no seam.
+    var coordinates: Vector2[>..] = []
+    for face in 0..<mesh.faceCount {
+        for corner in mesh.corners(of: face) {
+            coordinates.append(Vector2(mesh.positions[corner].x, mesh.positions[corner].z))
+        }
+    }
+
+    try! mesh.setTexCoords(coordinates)
+    expect(SeamGraph.build(mesh, only(existing: 1)).cut[shared] == 1)
+    // The second face's coordinates moved: a seam already.
+    coordinates[3].x += 5
+    coordinates[4].x += 5
+    coordinates[5].x += 5
+    try! mesh.setTexCoords(coordinates)
+    expect(SeamGraph.build(mesh, only(existing: 1)).cut[shared] == 0)
+}
+
+@test
+fn aValleyIsOccludedAndAPlaneIsNot() {
+    let flat = SeamGraph.build(hinge(0), only(visibility: 1))
+    let shared = hinge(0).edge(between: 0, 1)
+    // Every ray escapes a plane: the visibility quality is 0.
+    expect(flat.cut[shared] == 1)
+    let mesh = hinge(4)
+    let deep = SeamGraph.build(mesh, only(visibility: 1))
+    let exposure = SeamGraph.exposure(mesh, deep.centroids, deep.normals, deep.diagonal)
+    // The lower face sees the steep one; the steep one sees past it.
+    expect(exposure[0] < 1, "\(exposure)")
+    expect(deep.cut[shared] < 1)
+}
+
+@test
+fn theHemisphereIsSixteenUnitRaysAbovetheFace() {
+    let directions = SeamGraph.hemisphere
+    require(directions.count == SeamGraph.occlusionRays)
+    for direction in directions {
+        expect((direction.length - 1).abs() < 1e-6 && direction.z > 0)
+    }
+
+    // u = 1/32 and v = 0 for the first, v = 1/2 for the second.
+    expect(directions[0].y == 0 && directions[0].x > 0)
+    expect(directions[1].x < 0 && directions[1].y.abs() < 1e-6)
+}
+
+@test
+fn aFaceWithNoAreaHasNoNormalAndIsFullyExposed() {
+    let mesh = ShapeCorpus.withDegenerateTriangle()
+    let graph = SeamGraph.build(mesh, UvSettings())
+    expect(graph.normals[2] == Vector3.zero && graph.areas[2] == 0)
+    let exposure = SeamGraph.exposure(mesh, graph.centroids, graph.normals, graph.diagonal)
+    expect(exposure[2] == 1)
+}
+
+@test
+fn aNaNPositionIsNoCrash() {
+    let mesh = hinge(0.5)
+    mesh.movePosition(3, to: Vector3(F32.nan, 0, 0))
+    let graph = SeamGraph.build(mesh, UvSettings())
+    expect(graph.faceCount == 2 && graph.links.count == 2)
+    expect(SeamGraph.mirrors(mesh, mesh.bounds, graph.diagonal).count == 3)
+}

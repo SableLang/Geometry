@@ -1,0 +1,532 @@
+module Geometry.Uv
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The mesh as a graph a seam is a walk on: its dual graph, faces joined
+/// across every edge with exactly two distinct faces, and on every edge
+/// what a seam there costs (`cut`) and how far apart the faces either side
+/// of it are (`barrier`), from seven weighted terms (`SeamCost`).
+///
+/// A seam is a set of the mesh's own edges, found by search under the
+/// cost; nothing is placed in space and snapped. Every quantity is
+/// dimensionless or a length: the six qualities are in [0, 1] and the
+/// seventh is the length, and every tolerance is a fraction of `diagonal`,
+/// so the costs scale with the model and every comparison of them is
+/// scale-free.
+///
+/// Per face: the centroid (the mean of the loop's positions, summed in F64,
+/// kept as F32), the unit normal (Newell's sum in F64 over its own length,
+/// or zero for a face with no area) and the area (half Newell's length).
+/// Per edge, with `left < right` the two faces:
+///
+/// - **concavity**: `clamp(n_left · (c_right − c_left) / |…|, 0, 1)`, a
+///   valley;
+/// - **visibility**: one less the mean exposure of the two faces, where a
+///   face's exposure is the share of 16 fixed cosine-weighted Hammersley
+///   rays from just above its centroid that hit nothing (ambient
+///   occlusion);
+/// - **feature**: the dihedral angle over `UvSettings.featureAngle`, at
+///   most 1;
+/// - **material**: 1 where the groups were assigned
+///   (`EditMesh.groupSource`) and the two faces' groups differ;
+/// - **symmetry**: 1 where both ends lie on an axis mirror plane through
+///   the box's centre, a plane that at least 98% of the positions are
+///   reflected onto within `diagonal · 1e-3`;
+/// - **existing**: 1 where the mesh carries a coordinate per corner and the
+///   two faces disagree at either end;
+/// - **reach**: the distance between the two centroids.
+///
+/// Then `cut = length · (max(0, w.length) + max(0, Σ w · (1 − q)))`, a
+/// seam that is cheap where the qualities are high, and `barrier = reach ·
+/// (1 + max(0, Σ w · q))`, a growth that stalls where a seam belongs. An
+/// edge that is not a dual link is already a cut: both are 0 and its
+/// faces are -1.
+///
+/// Untrusted input: a face with no area has a zero normal, exposure 1 and
+/// qualities 0 that read it; a NaN position makes NaN costs on its edges,
+/// which every comparison of the bisection treats as no shorter path; a
+/// non-manifold or boundary edge is no link. Nothing here loops on input.
+///
+/// Ported from Vixen's `SeamGraph` (`Core/Vixen.Geometry.Uv/Charting/
+/// SeamGraph.cs:178`). Vixen's bisection says its barrier is weighted by
+/// "the shape diameter function"; it is not, and this port does not
+/// repeat the claim: the occlusion term is ambient occlusion.
+///
+/// ```sable
+/// // Two triangles folded along their shared edge into a valley.
+/// let mesh = EditMesh()
+/// let a = mesh.addPosition(Vector3(0, 0, 0))
+/// let b = mesh.addPosition(Vector3(0, 0, 1))
+/// let c = mesh.addPosition(Vector3(1, 1, 0))
+/// let d = mesh.addPosition(Vector3(-1, 1, 0))
+/// _ = try! mesh.addFace([a, b, c])
+/// _ = try! mesh.addFace([b, a, d])
+/// let graph = SeamGraph.build(mesh, UvSettings())
+/// let shared = mesh.edge(between: a, b)
+/// assert(graph.faceCount == 2 && graph.links == [1, 0])
+/// assert(graph.edgeFaceA[shared] == 0 && graph.edgeFaceB[shared] == 1)
+/// assert(graph.cut[shared] > 0 && graph.barrier[shared] > 0)
+/// assert(graph.edgeFaceA[mesh.edge(between: b, c)] == -1)
+/// ```
+package struct SeamGraph: Sendable {
+    /// How many rays a face's exposure is measured with.
+    package static let occlusionRays = 16
+
+    /// How far above the centroid a ray starts, as a fraction of `diagonal`.
+    package static let rayOffset: F64 = 1e-4
+
+    /// How near a reflected position must be, as a fraction of `diagonal`.
+    package static let mirrorTolerance: F64 = 1e-3
+
+    /// The share of positions a mirror plane must reflect onto others.
+    package static let mirrorAgreement: F64 = 0.98
+
+    /// The least a step across an edge costs, per unit of reach.
+    package static let barrierFloor: F64 = 1
+
+    /// How many faces.
+    package var faceCount: Int
+
+    /// Each face's centroid.
+    package var centroids: Vector3[>..]
+
+    /// Each face's unit normal, or zero.
+    package var normals: Vector3[>..]
+
+    /// Each face's area.
+    package var areas: F64[>..]
+
+    /// The sum of the faces' areas.
+    package var surfaceArea: F64
+
+    /// The bounding box's diagonal, or 1 where the box has none.
+    package var diagonal: F64
+
+    /// Where each face's run of links starts in `links`; `faceCount + 1`
+    /// entries.
+    package var linkStart: Int[>..]
+
+    /// Each face's neighbours across its dual links, ascending per face.
+    package var links: Int[>..]
+
+    /// The edge each link crosses.
+    package var linkEdges: Int[>..]
+
+    /// Each edge's length.
+    package var edgeLengths: F64[>..]
+
+    /// What a seam along each edge costs.
+    package var cut: F64[>..]
+
+    /// What it costs to grow across each edge.
+    package var barrier: F64[>..]
+
+    /// Each edge's lower face, or -1 where it is no link.
+    package var edgeFaceA: Int[>..]
+
+    /// Each edge's higher face, or -1 where it is no link.
+    package var edgeFaceB: Int[>..]
+
+    /// The fixed hemisphere the occlusion rays are cast along, z up.
+    package static let hemisphere: Vector3[>..] = SeamGraph.buildHemisphere()
+
+    /// A graph of the values given.
+    package init(faceCount: Int, centroids: Vector3[>..], normals: Vector3[>..], areas: F64[>..], surfaceArea: F64, diagonal: F64, linkStart: Int[>..], links: Int[>..], linkEdges: Int[>..], edgeLengths: F64[>..], cut: F64[>..], barrier: F64[>..], edgeFaceA: Int[>..], edgeFaceB: Int[>..]) {
+        self.faceCount = faceCount
+        self.centroids = centroids
+        self.normals = normals
+        self.areas = areas
+        self.surfaceArea = surfaceArea
+        self.diagonal = diagonal
+        self.linkStart = linkStart
+        self.links = links
+        self.linkEdges = linkEdges
+        self.edgeLengths = edgeLengths
+        self.cut = cut
+        self.barrier = barrier
+        self.edgeFaceA = edgeFaceA
+        self.edgeFaceB = edgeFaceB
+    }
+
+    /// The graph of a mesh, under the settings' seam weights and feature
+    /// angle.
+    package static fn build(_ mesh: EditMesh, _ settings: UvSettings) -> SeamGraph {
+        let faces = mesh.faceCount
+        let positions = mesh.positions
+        var centroids = Vector3[>..](repeating: Vector3.zero, count: faces)
+        var normals = Vector3[>..](repeating: Vector3.zero, count: faces)
+        var areas = F64[>..](repeating: 0, count: faces)
+        var surface: F64 = 0
+        for face in 0..<faces {
+            let loop = mesh.corners(of: face)
+            var cx: F64 = 0
+            var cy: F64 = 0
+            var cz: F64 = 0
+            var nx: F64 = 0
+            var ny: F64 = 0
+            var nz: F64 = 0
+            for corner in 0..<loop.count {
+                let a = positions[loop[corner]]
+                let b = positions[loop[(corner + 1) % loop.count]]
+                cx += F64(a.x)
+                cy += F64(a.y)
+                cz += F64(a.z)
+                // Newell's sum: the normal of a non-planar n-gon too.
+                nx += (F64(a.y) - F64(b.y)) * (F64(a.z) + F64(b.z))
+                ny += (F64(a.z) - F64(b.z)) * (F64(a.x) + F64(b.x))
+                nz += (F64(a.x) - F64(b.x)) * (F64(a.y) + F64(b.y))
+            }
+
+            let count = F64(loop.count)
+            centroids[face] = Vector3(F32(cx / count), F32(cy / count), F32(cz / count))
+            let length = (nx * nx + ny * ny + nz * nz).squareRoot()
+            areas[face] = 0.5 * length
+            surface += areas[face]
+            // Over its own length: an absolute tolerance would be a claim
+            // about the model's size.
+            if length > 0 {
+                normals[face] = Vector3(F32(nx / length), F32(ny / length), F32(nz / length))
+            }
+        }
+
+        let bounds = mesh.bounds
+        let span = bounds.maximum - bounds.minimum
+        var diagonal = (F64(span.x) * F64(span.x) + F64(span.y) * F64(span.y) + F64(span.z) * F64(span.z)).squareRoot()
+        if !(diagonal > 0) {
+            diagonal = 1
+        }
+
+        let exposure = SeamGraph.exposure(mesh, centroids, normals, diagonal)
+        let mirrors = SeamGraph.mirrors(mesh, bounds, diagonal)
+        let edges = mesh.edges
+        let edgeCount = edges.count
+        var lengths = F64[>..](repeating: 0, count: edgeCount)
+        var cut = F64[>..](repeating: 0, count: edgeCount)
+        var barrier = F64[>..](repeating: 0, count: edgeCount)
+        var faceA = Int[>..](repeating: -1, count: edgeCount)
+        var faceB = Int[>..](repeating: -1, count: edgeCount)
+        var degree = Int[>..](repeating: 0, count: faces + 1)
+        let cost = settings.seamCost
+        let featureAngle = F64(settings.featureAngle).maximum(1e-3) * F64.pi / 180
+        let site = MirrorSite(mesh, mirrors, bounds, diagonal)
+        let existing = mesh.texCoords.count == mesh.cornerCount
+        for edge in 0..<edgeCount {
+            let ends = edges[edge]
+            let a = positions[ends.a]
+            let b = positions[ends.b]
+            let dx = F64(b.x) - F64(a.x)
+            let dy = F64(b.y) - F64(a.y)
+            let dz = F64(b.z) - F64(a.z)
+            lengths[edge] = (dx * dx + dy * dy + dz * dz).squareRoot()
+            let incident = mesh.faces(of: edge)
+            // Not a link: already a cut, free to keep cutting and no
+            // barrier to a growth that can never cross it.
+            if incident.count != 2 || incident[0] == incident[1] {
+                continue
+            }
+
+            let left = incident[0].min(incident[1])
+            let right = incident[0].max(incident[1])
+            faceA[edge] = left
+            faceB[edge] = right
+            degree[left + 1] += 1
+            degree[right + 1] += 1
+            let nl = normals[left]
+            let nr = normals[right]
+            let dot = (F64(nl.x) * F64(nr.x) + F64(nl.y) * F64(nr.y) + F64(nl.z) * F64(nr.z)).clamped(to: -1...1)
+            let angle = F64.acos(dot)
+            let toward = centroids[right] - centroids[left]
+            let reach = (F64(toward.x) * F64(toward.x) + F64(toward.y) * F64(toward.y) + F64(toward.z) * F64(toward.z)).squareRoot()
+            let lean = reach > 0 ? (F64(nl.x) * F64(toward.x) + F64(nl.y) * F64(toward.y) + F64(nl.z) * F64(toward.z)) / reach : 0
+            // Positive where the neighbour is in front of this face's
+            // outward plane: a valley.
+            let concavity = SeamGraph.clamp01(lean)
+            let feature = SeamGraph.clamp01(angle / featureAngle)
+            let visibility = 1 - 0.5 * (exposure[left] + exposure[right])
+            // An assignment, never the coplanarity guess: on a guess
+            // nearly every edge would score 1 and the term would steer
+            // nothing.
+            let material: F64 = mesh.groupSource == MeshGroupSource.Assigned && mesh.faces[left].group != mesh.faces[right].group ? 1 : 0
+            let symmetry: F64 = site.onMirror(ends.a) && site.onMirror(ends.b) ? 1 : 0
+            let already: F64 = existing && (SeamGraph.splits(mesh, ends.a, left, right) || SeamGraph.splits(mesh, ends.b, left, right)) ? 1 : 0
+            let missing = F64(cost.concavity) * (1 - concavity) + F64(cost.visibility) * (1 - visibility) + F64(cost.feature) * (1 - feature) + F64(cost.material) * (1 - material) + F64(cost.symmetry) * (1 - symmetry) + F64(cost.existing) * (1 - already)
+            let present = F64(cost.concavity) * concavity + F64(cost.visibility) * visibility + F64(cost.feature) * feature + F64(cost.material) * material + F64(cost.symmetry) * symmetry + F64(cost.existing) * already
+            cut[edge] = lengths[edge] * (F64(cost.length).maximum(0) + missing.maximum(0))
+            barrier[edge] = reach * (SeamGraph.barrierFloor + present.maximum(0))
+        }
+
+        for face in 0..<faces {
+            degree[face + 1] += degree[face]
+        }
+
+        var links = Int[>..](repeating: 0, count: degree[faces])
+        var linkEdges = Int[>..](repeating: 0, count: degree[faces])
+        var filled = Int[>..](repeating: 0, count: faces)
+        for edge in 0..<edgeCount {
+            let left = faceA[edge]
+            if left < 0 {
+                continue
+            }
+
+            let right = faceB[edge]
+            links[degree[left] + filled[left]] = right
+            linkEdges[degree[left] + filled[left]] = edge
+            filled[left] += 1
+            links[degree[right] + filled[right]] = left
+            linkEdges[degree[right] + filled[right]] = edge
+            filled[right] += 1
+        }
+
+        // Each run ascending by neighbour (an insertion sort; runs are
+        // short), so a walk visits the graph in an order of the mesh's and
+        // not of the edge table's making.
+        for face in 0..<faces {
+            let start = degree[face]
+            let count = degree[face + 1] - start
+            for i in 1..<count.max(1) {
+                let neighbour = links[start + i]
+                let through = linkEdges[start + i]
+                var slot = i - 1
+                while slot >= 0 && links[start + slot] > neighbour {
+                    links[start + slot + 1] = links[start + slot]
+                    linkEdges[start + slot + 1] = linkEdges[start + slot]
+                    slot -= 1
+                }
+
+                links[start + slot + 1] = neighbour
+                linkEdges[start + slot + 1] = through
+            }
+        }
+
+        return SeamGraph(faceCount: faces, centroids: centroids, normals: normals, areas: areas, surfaceArea: surface, diagonal: diagonal, linkStart: degree, links: links, linkEdges: linkEdges, edgeLengths: lengths, cut: cut, barrier: barrier, edgeFaceA: faceA, edgeFaceB: faceB)
+    }
+
+    /// Each face's exposure: the share of `hemisphere`'s rays, turned to
+    /// its normal and cast from `diagonal · rayOffset` above its centroid,
+    /// that hit nothing. 1 for a face with no normal, and everywhere on a
+    /// mesh with no triangles.
+    package static fn exposure(_ mesh: EditMesh, _ centroids: Vector3[:], _ normals: Vector3[:], _ diagonal: F64) -> F64[>..] {
+        let faces = mesh.faceCount
+        var exposure = F64[>..](repeating: 1, count: faces)
+        let triangles = mesh.triangulate()
+        if triangles.isEmpty {
+            return exposure
+        }
+
+        // The tree tests at the triangle's and the ray's own scale, so the
+        // positions need no normalising; the offset is the model's.
+        let tree = TriangleTree(vertices: mesh.positions.toArray(), indices: triangles)
+        let offset = F32(diagonal * SeamGraph.rayOffset)
+        let directions = SeamGraph.hemisphere
+        for face in 0..<faces {
+            let normal = normals[face]
+            if normal == Vector3.zero {
+                continue
+            }
+
+            // A frame from the axis the normal leans on least, so the cross
+            // it comes from is at least 1/√3 long: no tolerance needed.
+            let ax = normal.x.abs()
+            let ay = normal.y.abs()
+            let az = normal.z.abs()
+            let away = ax <= ay && ax <= az ? Vector3(1, 0, 0) : ay <= az ? Vector3(0, 1, 0) : Vector3(0, 0, 1)
+            let tangent = SeamGraph.unit(normal.cross(away))
+            let bitangent = SeamGraph.unit(normal.cross(tangent))
+            let origin = centroids[face] + normal * offset
+            var escaped = 0
+            for sample in directions {
+                let direction = tangent * sample.x + bitangent * sample.y + normal * sample.z
+                if !tree.intersects(Ray(origin, direction)) {
+                    escaped += 1
+                }
+            }
+
+            exposure[face] = F64(escaped) / F64(SeamGraph.occlusionRays)
+        }
+
+        return exposure
+    }
+
+    /// Which of the three axis planes through the box's centre the mesh is
+    /// mirrored in: those that reflect at least `mirrorAgreement` of the
+    /// positions onto another within `diagonal · mirrorTolerance`.
+    package static fn mirrors(_ mesh: EditMesh, _ bounds: BoundingBox, _ diagonal: F64) -> Bool[>..] {
+        var mirrors = Bool[>..](repeating: false, count: 3)
+        let positions = mesh.positions
+        if positions.isEmpty {
+            return mirrors
+        }
+
+        // Looked up, never iterated: its order reaches nothing.
+        let cell = diagonal * SeamGraph.mirrorTolerance
+        var buckets: [MirrorCell: Int[>..]] = [:]
+        for position in 0..<positions.count {
+            let key = MirrorCell(positions[position], cell)
+            if var slot = buckets[key] {
+                slot.append(position)
+                buckets[key] = slot
+            } else {
+                buckets[key] = [position]
+            }
+        }
+
+        let centre = (bounds.minimum + bounds.maximum) * 0.5
+        let needed = Int((SeamGraph.mirrorAgreement * F64(positions.count)).ceiling())
+        for axis in 0..<3 {
+            var matched = 0
+            for position in positions {
+                if SeamGraph.hasMirror(positions, buckets, cell, centre, axis, position) {
+                    matched += 1
+                }
+            }
+
+            mirrors[axis] = matched >= needed
+        }
+
+        return mirrors
+    }
+
+    // Whether the reflection of a position across the axis plane lies
+    // within a cell of another, over the 27 cells round it.
+    private static fn hasMirror(_ positions: Vector3[:], _ buckets: [MirrorCell: Int[>..]], _ cell: F64, _ centre: Vector3, _ axis: Int, _ position: Vector3) -> Bool {
+        var reflected = position
+        if axis == 0 {
+            reflected.x = 2 * centre.x - position.x
+        } else if axis == 1 {
+            reflected.y = 2 * centre.y - position.y
+        } else {
+            reflected.z = 2 * centre.z - position.z
+        }
+
+        let key = MirrorCell(reflected, cell)
+        for dx in (-1 as I64)...1 {
+            for dy in (-1 as I64)...1 {
+                for dz in (-1 as I64)...1 {
+                    guard let slot = buckets[MirrorCell(x: key.x &+ dx, y: key.y &+ dy, z: key.z &+ dz)] else {
+                        continue
+                    }
+
+                    for candidate in slot {
+                        if F64((positions[candidate] - reflected).length) <= cell {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    // Whether the two faces carry different coordinates at a position.
+    private static fn splits(_ mesh: EditMesh, _ position: Int, _ left: Int, _ right: Int) -> Bool {
+        guard let one = SeamGraph.coordinate(mesh, left, position), let other = SeamGraph.coordinate(mesh, right, position) else {
+            return false
+        }
+
+        return one != other
+    }
+
+    // A face's coordinate at its first corner on the position.
+    private static fn coordinate(_ mesh: EditMesh, _ face: Int, _ position: Int) -> Vector2? {
+        let entry = mesh.faces[face]
+        let loop = mesh.corners(of: face)
+        for corner in 0..<loop.count {
+            if loop[corner] == position {
+                return mesh.texCoords[entry.start + corner]
+            }
+        }
+
+        return none
+    }
+
+    // The vector over its own length in F64, or zero.
+    private static fn unit(_ value: Vector3) -> Vector3 {
+        let length = (F64(value.x) * F64(value.x) + F64(value.y) * F64(value.y) + F64(value.z) * F64(value.z)).squareRoot()
+        return length > 0 ? Vector3(F32(F64(value.x) / length), F32(F64(value.y) / length), F32(F64(value.z) / length)) : Vector3.zero
+    }
+
+    private static fn clamp01(_ value: F64) -> F64 => value.clamped(to: 0...1)
+
+    // The cosine-weighted Hammersley hemisphere: u = (i + ½)/n, v the
+    // radical inverse of i, the direction (√u cos 2πv, √u sin 2πv, √(1 − u)).
+    private static fn buildHemisphere() -> Vector3[>..] {
+        var directions: Vector3[>..] = []
+        for index in 0..<SeamGraph.occlusionRays {
+            let u = (F64(index) + 0.5) / F64(SeamGraph.occlusionRays)
+            let v = SeamGraph.radical(index)
+            let radius = u.squareRoot()
+            let angle = 2 * F64.pi * v
+            directions.append(Vector3(F32(radius * F64.cos(angle)), F32(radius * F64.sin(angle)), F32((1 - u).maximum(0).squareRoot())))
+        }
+
+        return directions
+    }
+
+    // Van der Corput's radical inverse in base 2.
+    private static fn radical(_ index: Int) -> F64 {
+        var bits = U32(index)
+        bits = (bits << 16) | (bits >> 16)
+        bits = ((bits & 0x55555555) << 1) | ((bits & 0xAAAAAAAA) >> 1)
+        bits = ((bits & 0x33333333) << 2) | ((bits & 0xCCCCCCCC) >> 2)
+        bits = ((bits & 0x0F0F0F0F) << 4) | ((bits & 0xF0F0F0F0) >> 4)
+        bits = ((bits & 0x00FF00FF) << 8) | ((bits & 0xFF00FF00) >> 8)
+        return F64(bits) * 2.3283064365386963e-10
+    }
+}
+
+// A cell of the mirror search's spatial hash: each coordinate over the
+// cell size, floored, as I64 (NaN at 0, the infinities at the bounds, as
+// .NET's conversion on ARM64 gives them).
+@derive(Equatable, Hashable)
+private struct MirrorCell {
+    let x: I64
+    let y: I64
+    let z: I64
+
+    init(x: I64, y: I64, z: I64) {
+        self.x = x
+        self.y = y
+        self.z = z
+    }
+
+    init(_ position: Vector3, _ cell: F64) {
+        x = I64.clamping((F64(position.x) / cell).floor())
+        y = I64.clamping((F64(position.y) / cell).floor())
+        z = I64.clamping((F64(position.z) / cell).floor())
+    }
+}
+
+// Whether a position lies on a detected mirror plane, within the mirror
+// tolerance.
+private struct MirrorSite {
+    let positions: Vector3[:]
+    let mirrors: Bool[>..]
+    let centre: Vector3
+    let tolerance: F64
+
+    init(_ mesh: EditMesh, _ mirrors: Bool[>..], _ bounds: BoundingBox, _ diagonal: F64) {
+        positions = mesh.positions
+        self.mirrors = mirrors
+        centre = (bounds.minimum + bounds.maximum) * 0.5
+        tolerance = diagonal * SeamGraph.mirrorTolerance
+    }
+
+    fn onMirror(_ position: Int) -> Bool {
+        let point = positions[position]
+        for axis in 0..<3 {
+            if !mirrors[axis] {
+                continue
+            }
+
+            let offset = axis == 0 ? (F64(point.x) - F64(centre.x)).abs() : axis == 1 ? (F64(point.y) - F64(centre.y)).abs() : (F64(point.z) - F64(centre.z)).abs()
+            if offset <= tolerance {
+                return true
+            }
+        }
+
+        return false
+    }
+}

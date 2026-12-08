@@ -1,0 +1,320 @@
+module Geometry.Uv
+
+import Geometry
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// The built-in decomposition: a region of faces split in two, along a cut
+/// that is a set of the mesh's own edges.
+///
+/// Two seeds, two Dijkstras over `SeamGraph.barrier`, and each face goes to
+/// the seed it is nearer; the cut is where the two territories meet. A good
+/// seam is a barrier, so the growth stalls where creases, hard edges,
+/// material boundaries and occluded places are, and nothing is placed in
+/// space and snapped. A partition of the faces and not a path across the
+/// surface, so it cannot fail: it needs no answer to which topological
+/// case a region is.
+///
+/// `split`:
+///
+/// 1. A region of fewer than two faces is given back as it is.
+/// 2. A region in more than one dual-connected piece is given back as its
+///    pieces, each ascending, before any geometry is looked at: a
+///    disconnected chart, a bowtie and a chart reached through a
+///    non-manifold edge are none of them shape problems.
+/// 3. Candidate seed pairs: the barrier-metric diameter (from the face of
+///    lexicographically lowest centroid, the farthest face, and the
+///    farthest from that), then the lowest and highest centroid along x,
+///    y and z (ties on the other axes, x then y then z). A pair of one face
+///    twice is skipped.
+/// 4. Each pair grows two territories: a face goes to the first seed where
+///    its distance is less, or equal and the first seed is the lower face,
+///    or where neither reaches it; a pair leaving a side empty is dropped.
+/// 5. Each split is scored by the `SeamGraph.cut` of the edges it crosses,
+///    each once; the strictly cheapest wins, so the earlier pair wins a tie.
+///    With none, the region is given back whole.
+///
+/// The parts come back ascending, ordered by their lowest face. Ties are
+/// broken on centroids before indices, so renumbering a mesh's positions
+/// does not move a seam. Dijkstra's settled distances do not depend on the
+/// order equal entries pop, so the heap's tie order reaches nothing.
+///
+/// Ported from Vixen's `Bisection` (`Core/Vixen.Geometry.Uv/Charting/
+/// Bisection.cs:63`).
+///
+/// ```sable
+/// // A strip of four quads along x: cut in the middle.
+/// let mesh = EditMesh()
+/// for x in 0...4 {
+///     _ = mesh.addPosition(Vector3(F32(x), 0, 0))
+///     _ = mesh.addPosition(Vector3(F32(x), 0, 1))
+/// }
+/// for x in 0..<4 {
+///     _ = try! mesh.addFace([2 * x, 2 * x + 1, 2 * x + 3, 2 * x + 2])
+/// }
+/// let graph = SeamGraph.build(mesh, UvSettings())
+/// assert(Bisection.split(graph, [0, 1, 2, 3]) == [[0, 1], [2, 3]])
+/// assert(Bisection.split(graph, [0, 2]) == [[0], [2]])
+/// assert(Bisection.split(graph, [3]) == [[3]])
+/// ```
+package enum Bisection {
+    /// Splits a region, ascending, into two parts, its dual-connected
+    /// pieces, or itself where it cannot be split.
+    package static fn split(_ graph: SeamGraph, _ faces: Int[:]) -> Int[>..][>..] {
+        if faces.count < 2 {
+            return [faces.toArray()]
+        }
+
+        var slot = Int[>..](repeating: -1, count: graph.faceCount)
+        for index in 0..<faces.count {
+            slot[faces[index]] = index
+        }
+
+        let components = Bisection.components(graph, faces, slot)
+        if components.count > 1 {
+            return components
+        }
+
+        var best: Int[>..][>..]? = none
+        var bestCost = F64.infinity
+        for (from, to) in Bisection.seeds(graph, faces, slot) {
+            guard let parts = Bisection.grow(graph, faces, slot, from, to) else {
+                continue
+            }
+
+            let cost = Bisection.score(graph, faces, slot, parts)
+            // Strictly cheaper: the first candidate wins a tie, and the
+            // candidates' order is the mesh's.
+            if cost < bestCost {
+                bestCost = cost
+                best = parts
+            }
+        }
+
+        return best ?? [faces.toArray()]
+    }
+
+    // The region's dual-connected pieces, each ascending, in the order of
+    // their first face in the region.
+    private static fn components(_ graph: SeamGraph, _ faces: Int[:], _ slot: Int[:]) -> Int[>..][>..] {
+        var seen = Bool[>..](repeating: false, count: faces.count)
+        var components: Int[>..][>..] = []
+        var stack: Int[>..] = []
+        for start in 0..<faces.count {
+            if seen[start] {
+                continue
+            }
+
+            var found: Int[>..] = []
+            stack.append(start)
+            seen[start] = true
+            while !stack.isEmpty {
+                let index = stack.removeLast()
+                let face = faces[index]
+                found.append(face)
+                for link in graph.linkStart[face]..<graph.linkStart[face + 1] {
+                    let neighbour = slot[graph.links[link]]
+                    if neighbour >= 0 && !seen[neighbour] {
+                        seen[neighbour] = true
+                        stack.append(neighbour)
+                    }
+                }
+            }
+
+            found.sort()
+            components.append(found)
+        }
+
+        return components
+    }
+
+    // The candidate seed pairs, each (lower, higher), in tie-break order:
+    // the diameter first, as the one that survives a rotation; then the
+    // axis extremes, which find the split a person would make on an
+    // axis-aligned asset.
+    private static fn seeds(_ graph: SeamGraph, _ faces: Int[:], _ slot: Int[:]) -> (Int, Int)[>..] {
+        var seeds: (Int, Int)[>..] = []
+        let start = Bisection.lowest(graph, faces)
+        let first = Bisection.farthest(graph, faces, slot, start)
+        let second = Bisection.farthest(graph, faces, slot, first)
+        if first != second {
+            seeds.append((first.min(second), first.max(second)))
+        }
+
+        for axis in 0..<3 {
+            var low = faces[0]
+            var high = faces[0]
+            for face in faces {
+                if Bisection.before(graph, face, low, axis) {
+                    low = face
+                }
+
+                if Bisection.before(graph, high, face, axis) {
+                    high = face
+                }
+            }
+
+            if low != high {
+                seeds.append((low.min(high), low.max(high)))
+            }
+        }
+
+        return seeds
+    }
+
+    // Whether one face's centroid comes before another's along an axis,
+    // ties on x, then y, then z.
+    private static fn before(_ graph: SeamGraph, _ left: Int, _ right: Int, _ axis: Int) -> Bool {
+        let a = graph.centroids[left]
+        let b = graph.centroids[right]
+        let one = axis == 0 ? a.x : axis == 1 ? a.y : a.z
+        let other = axis == 0 ? b.x : axis == 1 ? b.y : b.z
+        if one != other {
+            return one < other
+        }
+
+        if a.x != b.x {
+            return a.x < b.x
+        }
+
+        return a.y != b.y ? a.y < b.y : a.z < b.z
+    }
+
+    // The face of lexicographically lowest centroid: a seed no numbering
+    // moves.
+    private static fn lowest(_ graph: SeamGraph, _ faces: Int[:]) -> Int {
+        var best = faces[0]
+        for face in faces {
+            if Bisection.before(graph, face, best, 0) {
+                best = face
+            }
+        }
+
+        return best
+    }
+
+    // The face farthest from one under the barrier metric, ties to the
+    // lower centroid.
+    private static fn farthest(_ graph: SeamGraph, _ faces: Int[:], _ slot: Int[:], _ from: Int) -> Int {
+        let distance = Bisection.distances(graph, faces, slot, from)
+        var best = from
+        var furthest: F64 = -1
+        for index in 0..<faces.count {
+            let reach = distance[index]
+            if reach == F64.infinity {
+                continue
+            }
+
+            if reach > furthest || (reach == furthest && Bisection.before(graph, faces[index], best, 0)) {
+                furthest = reach
+                best = faces[index]
+            }
+        }
+
+        return best
+    }
+
+    // Dijkstra over the region's links under the barrier, by slot. Only
+    // the distances are used, never the paths, so the heap's tie order is
+    // irrelevant.
+    private static fn distances(_ graph: SeamGraph, _ faces: Int[:], _ slot: Int[:], _ from: Int) -> F64[>..] {
+        var distance = F64[>..](repeating: F64.infinity, count: faces.count)
+        let source = slot[from]
+        if source < 0 {
+            return distance
+        }
+
+        distance[source] = 0
+        let queue = PriorityQueue<Reach>()
+        queue.push(Reach(distance: 0, index: source))
+        while let entry = queue.pop() {
+            let index = entry.index
+            let reached = entry.distance
+            if reached > distance[index] {
+                continue
+            }
+
+            let face = faces[index]
+            for link in graph.linkStart[face]..<graph.linkStart[face + 1] {
+                let neighbour = slot[graph.links[link]]
+                if neighbour < 0 {
+                    continue
+                }
+
+                let step = reached + graph.barrier[graph.linkEdges[link]]
+                if step < distance[neighbour] {
+                    distance[neighbour] = step
+                    queue.push(Reach(distance: step, index: neighbour))
+                }
+            }
+        }
+
+        return distance
+    }
+
+    // The two territories of a seed pair, the one of lower first face
+    // first; none where one is empty.
+    private static fn grow(_ graph: SeamGraph, _ faces: Int[:], _ slot: Int[:], _ from: Int, _ to: Int) -> Int[>..][>..]? {
+        let here = Bisection.distances(graph, faces, slot, from)
+        let there = Bisection.distances(graph, faces, slot, to)
+        var mine: Int[>..] = []
+        var theirs: Int[>..] = []
+        for index in 0..<faces.count {
+            let a = here[index]
+            let b = there[index]
+            // Equal reach goes to the lower seed; a face neither reaches
+            // (not on a connected region) to the first.
+            if a == F64.infinity && b == F64.infinity {
+                mine.append(faces[index])
+            } else if a < b || (a == b && from < to) {
+                mine.append(faces[index])
+            } else {
+                theirs.append(faces[index])
+            }
+        }
+
+        if mine.isEmpty || theirs.isEmpty {
+            return none
+        }
+
+        return mine[0] < theirs[0] ? [mine, theirs] : [theirs, mine]
+    }
+
+    // What the split costs to cut: the cut of every link it crosses, paid
+    // once, from the lower face.
+    private static fn score(_ graph: SeamGraph, _ faces: Int[:], _ slot: Int[:], _ parts: Int[>..][:]) -> F64 {
+        var part = Int[>..](repeating: 0, count: faces.count)
+        for index in 0..<parts.count {
+            for face in parts[index] {
+                part[slot[face]] = index
+            }
+        }
+
+        var cost: F64 = 0
+        for face in faces {
+            for link in graph.linkStart[face]..<graph.linkStart[face + 1] {
+                let other = graph.links[link]
+                let neighbour = slot[other]
+                if neighbour >= 0 && other > face && part[slot[face]] != part[neighbour] {
+                    cost += graph.cut[graph.linkEdges[link]]
+                }
+            }
+        }
+
+        return cost
+    }
+}
+
+// A heap entry of the bisection's Dijkstra: by distance, then slot.
+@derive(Equatable)
+private struct Reach: Comparable {
+    let distance: F64
+    let index: Int
+
+    init(distance: F64, index: Int) {
+        self.distance = distance
+        self.index = index
+    }
+
+    operator < (lhs: Reach, rhs: Reach) -> Bool => lhs.distance < rhs.distance || (lhs.distance == rhs.distance && lhs.index < rhs.index)
+}
