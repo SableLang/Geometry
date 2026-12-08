@@ -1,0 +1,219 @@
+module UvBordersTests
+
+// UvBorders (#33): Vixen's two tests of the borders map (BakeMarkingTests,
+// Core/Vixen.Geometry.Remeshing.Tests) — the map along the hard box's
+// first chart, and the distance against a brute-force Euclidean one on
+// random discs, seeds 1 to 3, held within 1e-6 as the issue asks (Vixen's
+// was 1e-5) — and its diffusion test with the ids and the borders; then
+// the issue's own: a non-square atlas, the edges of the atlas, and the
+// same answer at every thread count.
+
+import Geometry
+import Geometry.Baking
+import Geometry.Testing
+import Sable.Math.Geometry
+import Sable.Testing
+
+let size = 128
+
+// A seeded xorshift stream.
+struct Stream {
+    var state: U64
+
+    init(seed: Int) {
+        state = U64.truncating(seed) &* 0x9E37_79B9_7F4A_7C15 ^ 0xD1B5_4A32_D192_ED03
+        if state == 0 {
+            state = 1
+        }
+    }
+
+    mutating fn next(_ below: Int) -> Int {
+        state ^= state << 13
+        state ^= state >> 7
+        state ^= state << 17
+        return Int(state % U64(below))
+    }
+}
+
+// BakeMarkingTests.BorderTexel: off every island, on the atlas's edge, or
+// beside another island.
+fn borderTexel(_ islands: Int[:], _ columns: Int, _ rows: Int, _ index: Int) -> Bool {
+    let x = index % columns
+    let y = index / columns
+    let island = islands[index]
+    if island < 0 || x == 0 || y == 0 || x == columns - 1 || y == rows - 1 {
+        return true
+    }
+
+    return islands[index - 1] != island || islands[index + 1] != island || islands[index - columns] != island || islands[index + columns] != island
+}
+
+// Three discs on an atlas, the later over the earlier, and the rest
+// empty: borders against each other and against nothing.
+fn discs(_ seed: Int, _ columns: Int, _ rows: Int) -> Int[>..] {
+    var stream = Stream(seed: seed)
+    var centres: (Int, Int, Int)[>..] = []
+    for _ in 0..<3 {
+        centres.append((stream.next(columns), stream.next(rows), 4 + stream.next(8)))
+    }
+
+    var islands = Int[>..](repeating: -1, count: columns * rows)
+    for index in 0..<islands.count {
+        let x = index % columns
+        let y = index / columns
+        for disc in 0..<centres.count {
+            let (cx, cy, r) = centres[disc]
+            if (x - cx) * (x - cx) + (y - cy) * (y - cy) < r * r {
+                islands[index] = disc
+            }
+        }
+    }
+
+    return islands
+}
+
+// The distance of every texel to the nearest border texel, by looking at
+// every one, in F64.
+fn bruteForce(_ islands: Int[:], _ columns: Int, _ rows: Int) -> F64[>..] {
+    var nearest = F64[>..](repeating: F64.infinity, count: islands.count)
+    for index in 0..<islands.count {
+        if islands[index] < 0 {
+            continue
+        }
+
+        for other in 0..<islands.count {
+            if borderTexel(islands, columns, rows, other) {
+                let dx = F64(index % columns - other % columns) / F64(columns)
+                let dy = F64(index / columns - other / columns) / F64(rows)
+                nearest[index] = nearest[index].minimum((dx * dx + dy * dy).squareRoot())
+            }
+        }
+    }
+
+    return nearest
+}
+
+// ---- Vixen's tests ----
+
+// BakeMarkingTests.The_border_distance_is_the_brute_force_euclidean_one:
+// the discs drawn from a stream of their own seed, not .NET's Random.
+@test(arguments: [1, 2, 3])
+fn theBorderDistanceIsTheBruteForceEuclideanOne(_ seed: Int) {
+    let columns = 40
+    let rows = 24
+    let islands = discs(seed, columns, rows)
+    let values = UvBorders.of(islands, columns: columns, rows: rows, band: 1)
+    let nearest = bruteForce(islands, columns, rows)
+    var inside = 0
+    for index in 0..<islands.count {
+        if islands[index] < 0 {
+            expect(values[index] == 0)
+            continue
+        }
+
+        inside += 1
+        let expected = F32(nearest[index].minimum(1))
+        expect((values[index] - expected).abs() <= 1e-6, "texel \(index): \(values[index]) against \(expected)")
+    }
+
+    expect(inside > 0)
+}
+
+// BakeMarkingTests.The_borders_map_is_the_distance_in_uv_to_the_islands_edge
+@test
+fn theBordersMapIsTheDistanceInUvToTheIslandsEdge() throws {
+    let band: F32 = 0.1
+    let rows = size / 2
+    var settings = BakeSettings(resolution: size, height: rows)
+    settings.gutter = 2
+    settings.units = .Absolute
+    settings.searchRadius = 0.01
+    settings.maps = .Borders
+    settings.borderWidth = band
+    let maps = try MapBaker.bake(BakeFixtures.hardBox(), onto: BakeFixtures.hardBox(), settings)
+    let borders = require(maps.borders)
+    let middle = BakeFixtures.chart(0, 0, 0.5, 0.5)
+    let column = Int(middle.x * F32(size))
+    let row = Int(middle.y * F32(rows))
+    let left = require((0..<size).first { maps.coverage[row * size + $0] })
+    let bottom = require((0..<rows).first { maps.coverage[$0 * size + column] })
+    expect(maps.islands == none)
+    expect(borders[row * size + left - 1] == 0)
+    for step in 0..<8 {
+        expect((borders[row * size + left + step] - (F32(step) / F32(size) / band).minimum(1)).abs() <= 1e-5)
+        expect((borders[(bottom + step) * size + column] - (F32(step) / F32(rows) / band).minimum(1)).abs() <= 1e-5)
+    }
+
+    expect(borders[row * size + column] == 1)
+    expect(MeshMapPlanes.of(maps).filter { $0.kind == .Borders }.count == 1)
+    var zero = BakeSettings(resolution: 16)
+    zero.maps = .Borders
+    zero.borderWidth = 0
+    expectThrows { _ = try MapBaker.bake(BakeFixtures.hardBox(), onto: BakeFixtures.hardBox(), zero) }
+}
+
+// BakeMarkingTests.Diffusion_fills_past_the_gutter_and_changes_nothing_the_
+// gutter_wrote, with its ids and borders: a label and a measure of the
+// layout that diffusion leaves as they were.
+@test
+fn diffusionLeavesTheIdsAndTheBordersAsTheyWere() throws {
+    fn of(_ diffusion: Bool) throws -> BakedMaps {
+        var settings = BakeSettings(resolution: size)
+        settings.gutter = 2
+        settings.units = .Absolute
+        settings.searchRadius = 0.3
+        settings.maps = [.Id, .Borders]
+        settings.borderWidth = 0.05
+        settings.diffusion = diffusion
+        return try MapBaker.bake(BakeFixtures.roundedBox(cells: 24), onto: BakeFixtures.hardBox(), settings)
+    }
+
+    let plain = try of(false)
+    let diffused = try of(true)
+    expect(diffused.diffused == size * size - plain.covered - plain.dilated && diffused.diffused > 0)
+    expect(require(plain.ids) == require(diffused.ids))
+    expect(require(plain.borders) == require(diffused.borders))
+    expect(require(plain.borders).contains { $0 > 0 && $0 < 1 })
+}
+
+// ---- The issue's own ----
+
+// A step across is a share of the width and a step down of the height: on
+// an atlas twice as wide as tall, a texel two in from the left side is as
+// far in UV as one in from the top.
+@test
+fn aNonSquareAtlasMeasuresInItsOwnUnitSquare() {
+    let columns = 20
+    let rows = 10
+    let islands = Int[>..](repeating: 0, count: columns * rows)
+    let values = UvBorders.of(islands, columns: columns, rows: rows, band: 1)
+    expect(values[5 * columns + 2] == values[1 * columns + 10])
+    expect((values[5 * columns + 2] - 0.1).abs() < 1e-7)
+    let nearest = bruteForce(islands, columns, rows)
+    for index in 0..<islands.count {
+        expect((F64(values[index]) - nearest[index]).abs() <= 1e-6)
+    }
+}
+
+// The atlas's edge is a border even inside one island, and a texel of no
+// island reads nothing; a band of a texel's share holds every texel not
+// on a border at one.
+@test
+fn theAtlasEdgeIsABorderAndTheBandHoldsAtOne() {
+    let islands = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1, 0]
+    let values = UvBorders.of(islands, columns: 4, rows: 4, band: 0.25)
+    expect(values[5] == 1 && values[0] == 0 && values[14] == 0 && values[10] == 0)
+    expect(UvBorders.of([], columns: 0, rows: 0, band: 1).isEmpty)
+    expect(UvBorders.of([3], columns: 1, rows: 1, band: 1) == [0])
+}
+
+// Each column and each row is its own, so the map is the same at every
+// thread count.
+@test
+fn theBordersAreTheSameAtEveryThreadCount() {
+    let islands = discs(7, 96, 64)
+    let one = UvBorders.of(islands, columns: 96, rows: 64, band: 0.2, degree: 1)
+    for degree in [2, 3, 0] {
+        expect(UvBorders.of(islands, columns: 96, rows: 64, band: 0.2, degree: degree) == one)
+    }
+}

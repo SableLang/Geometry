@@ -1,0 +1,435 @@
+module Geometry.Baking
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The rounded edges of a mesh, found once and asked about per texel from
+/// any thread: the normal a bevel turns (`apply`), and how near a point is
+/// to an edge (`nearness`, the edge map's value).
+///
+/// **Which edges.** Only an edge with exactly two faces, both with a
+/// normal: an open rim has nothing to turn towards and three faces are not
+/// a surface. `RoundedEdges.Hard` takes an edge where either end's two
+/// corner normals differ (a dot under 0.9999), or, with no normal per
+/// corner, where the two faces' smoothing groups differ; `Angle` takes one
+/// whose faces' normals have a dot of at most `cos(angle)`, the angle held
+/// to 0…180°. Either way two faces whose normals agree (a dot of 0.99999
+/// or more) are no edge.
+///
+/// **A grid of cells as wide as the bevel**, so a point asks only the edges
+/// of its own cell: each edge is entered in every cell of its box grown by
+/// the width whose centre is within the width and `0.8661` of a cell of it.
+/// The cells start the width wide and double while the entries would be
+/// more than about 2²⁰ (`(Σ length / size + 3 · edges) · 9`). An edge is
+/// entered in its cells in the order the edges were found, so a cell's list
+/// is the same on every run.
+///
+/// **The normal turns, the surface does not move.** Within the width of an
+/// edge, a point on one of its faces, or on a face in the same plane (a
+/// normal within 0.999 of one), leans from its face's normal towards
+/// halfway between the two, at the profile's rate: `s` (`Even`),
+/// `s²(3 − 2s)` (`Smooth`) or all at once (`Chamfer`), `s` being one at
+/// the edge and nothing at the band's side. The leans of every edge in
+/// reach add, so a corner rounds towards all of them, and the sum is added
+/// to the point's own normal.
+///
+/// What it does with odd input: no mesh, faces or width (or a width that
+/// is not finite) builds nothing, nor does a mesh with no edge to round;
+/// an edge whose cells cannot be numbered (an end not finite, or so far
+/// out that its cell is past ±2³⁰) is left out, and a point whose cell
+/// cannot be numbered is near nothing. A long edge's cells are found by
+/// walking along it when that visits fewer cells than its box: the same
+/// cells, without the box's cube of empty ones.
+///
+/// Ported from Vixen's `EdgeRounding` (`Core/Vixen.Geometry.Remeshing/
+/// Transfer/EdgeRounding.cs:83–361`), an internal class, with the bake's
+/// `Marked` (`MapBaker.cs:1460–1482`). Its `Slerp` answers `to` for any
+/// share once the angle is under 1e-5, a quirk kept: the difference is
+/// less than the angle.
+///
+/// ```sable
+/// let box = EditMesh()
+/// for z in 0..<2 {
+///     for y in 0..<2 {
+///         for x in 0..<2 {
+///             _ = box.addPosition(Vector3(F32(x), F32(y), F32(z)))
+///         }
+///     }
+/// }
+/// for loop in [[0, 2, 3, 1], [4, 5, 7, 6], [0, 1, 5, 4], [2, 6, 7, 3], [0, 4, 6, 2], [1, 3, 7, 5]] {
+///     _ = try! box.addFace(loop)
+/// }
+/// let rounding = EdgeRounding.build(box, BakeRounding(width: 0.25), width: 0.25)!
+/// assert(rounding.count == 12)
+/// // On the bottom face, an eighth from the edge it shares with the x = 0
+/// // face: half way through the band.
+/// assert((rounding.nearness(Vector3(0.125, 0.5, 0), face: -Vector3.unitZ) - 0.5).abs() < 1e-5)
+/// assert(rounding.nearness(Vector3(0.5, 0.5, 0), face: -Vector3.unitZ) == 0)
+/// let turned = rounding.apply(Vector3(0.125, 0.5, 0), face: -Vector3.unitZ, normal: -Vector3.unitZ)
+/// assert(turned.x < 0 && turned.z < 0 && (turned.length - 1).abs() < 1e-5)
+/// ```
+@immutable
+package final class EdgeRounding: Sendable {
+    // How far from a face's plane a rounded edge's face may be and still be
+    // the face a point is on: about two and a half degrees.
+    private static let sameFace: F32 = 0.999
+
+    // About how many grid entries the edges may make before the grid is
+    // coarsened.
+    private static let mostCells: F32 = 1048576
+
+    // The furthest cell numbered, either way, on any axis.
+    private static let farthestCell: F32 = 1073741824
+
+    /// The width the edge map is when `BakeSettings.edgeMap` says nothing,
+    /// in the bake's units: a hundredth.
+    package static let defaultEdgeWidth: F32 = 0.01
+
+    private let segments: RoundedSegment[>..]
+    private let cells: [Int3: Int[>..]]
+    private let width: F32
+    private let cell: F32
+    private let profile: RoundingProfile
+
+    private init(_ segments: RoundedSegment[>..], _ cells: [Int3: Int[>..]], _ width: F32, _ cell: F32, _ profile: RoundingProfile) {
+        self.segments = segments
+        self.cells = cells
+        self.width = width
+        self.cell = cell
+        self.profile = profile
+    }
+
+    /// How many edges are rounded.
+    package var count: Int => segments.count
+
+    /// The side of a grid cell, the width or a power of two times it.
+    package var cellSize: F32 => cell
+
+    /// The edges of a mesh to round as `rounding` says, `width` (a length
+    /// in the mesh's units) either side; `none` when there is nothing to
+    /// round.
+    package static fn build(_ source: EditMesh, _ rounding: BakeRounding, width: F32) -> EdgeRounding? {
+        if !(width > 0) || !width.isFinite || source.faceCount == 0 {
+            return none
+        }
+
+        let normals = source.normals.count == source.cornerCount && source.cornerCount > 0
+        let angle = rounding.angle < 0 ? 0 : rounding.angle > 180 ? 180 : rounding.angle
+        let least = F32.cos(angle * (F32.pi / 180))
+        let edges = source.edges
+        let positions = source.positions
+        var found: RoundedSegment[>..] = []
+        for edge in 0..<edges.count {
+            let faces = source.faces(of: edge)
+            if faces.count != 2 {
+                continue
+            }
+
+            let one = faces[0]
+            let two = faces[1]
+            let left = ScaleSafe.unit(source.normal(one))
+            let right = ScaleSafe.unit(source.normal(two))
+            if left.lengthSquared <= 0 || right.lengthSquared <= 0 {
+                continue
+            }
+
+            let a = edges[edge].a
+            let b = edges[edge].b
+            let dot = left.dot(right)
+            let round = rounding.edges == .Hard ? EdgeRounding.split(source, normals, one, two, a, b) : dot <= least
+
+            // Two faces that agree have no edge to turn round, whatever the
+            // normals say.
+            if round && dot < 0.99999 {
+                found.append(RoundedSegment(positions[a], positions[b], left, right))
+            }
+        }
+
+        if found.isEmpty {
+            return none
+        }
+
+        var size = width
+        var total: F32 = 0
+        for segment in found {
+            total += (segment.a - segment.b).length
+        }
+
+        // A bevel far narrower than the edges puts each in a great many
+        // cells, about nine for every width of its length; past the limit
+        // the cells grow, and a point walks a few more edges instead.
+        while (total / size + 3 * F32(found.count)) * 9 > EdgeRounding.mostCells {
+            size *= 2
+        }
+
+        var cells: [Int3: Int[>..]] = [:]
+        var candidates: Int3[>..] = []
+        for at in 0..<found.count {
+            let segment = found[at]
+            let grown = Vector3(repeating: width)
+            guard let low = EdgeRounding.cellOf(segment.a.min(segment.b) - grown, size), let high = EdgeRounding.cellOf(segment.a.max(segment.b) + grown, size) else {
+                continue
+            }
+
+            EdgeRounding.cellsOf(segment, low, high, width, size, &candidates)
+            for key in candidates {
+                cells[key, default: []].append(at)
+            }
+        }
+
+        return EdgeRounding(found, cells, width, size, rounding.profile)
+    }
+
+    /// The edges the bake's edge map marks on `mesh` (the source or the
+    /// target, as `BakeSettings.edgeMapOf` says), with `unit` the length a
+    /// width of one stands for: `BakeSettings.edgeMap`, or the hard edges a
+    /// hundredth wide evenly. `none`, with a warning, when no edge is sharp
+    /// enough; `none` with nothing said when the map was not asked for.
+    package static fn marked(_ mesh: EditMesh, _ settings: BakeSettings, unit: F32, _ warnings: inout String[>..]) -> EdgeRounding? {
+        if !settings.maps.contains(.Edges) {
+            return none
+        }
+
+        let marking = settings.edgeMap ?? BakeRounding(width: EdgeRounding.defaultEdgeWidth, edges: .Hard)
+        let edges = EdgeRounding.build(mesh, marking, width: unit * marking.width)
+        if edges == none {
+            warnings.append("No edge of the \(settings.edgeMapOf == .Target ? "target" : "source") is sharp enough to mark, so the edge map is black.")
+        }
+
+        return edges
+    }
+
+    /// The normal at a point once the bevels within reach have turned it:
+    /// `face` is the geometric normal of the face the point is on, `normal`
+    /// the mesh's own there. Unit, or `normal` itself when nothing turned it.
+    package fn apply(_ point: Vector3, face: Vector3, normal: Vector3) -> Vector3 {
+        guard let key = EdgeRounding.cellOf(point, cell), let near = cells[key] else {
+            return normal
+        }
+
+        var lean = Vector3.zero
+        for at in near {
+            let segment = segments[at]
+            let distance = EdgeRounding.distance(segment, point)
+            if distance >= width {
+                continue
+            }
+
+            let leftward = face.dot(segment.left)
+            let rightward = face.dot(segment.right)
+            let mine = leftward >= rightward ? segment.left : segment.right
+            let other = leftward >= rightward ? segment.right : segment.left
+
+            // The point must be on one of the edge's two faces, or one in the
+            // same plane: a bevel on the far side of a thin plate is within
+            // reach and is not this surface's edge.
+            if leftward.maximum(rightward) < EdgeRounding.sameFace {
+                continue
+            }
+
+            let half = ScaleSafe.unit(mine + other)
+            if half.lengthSquared <= 0 {
+                continue
+            }
+
+            let turned = EdgeRounding.slerp(mine, half, turnedShare(1 - distance / width))
+            lean = lean + (turned - mine)
+        }
+
+        if lean.lengthSquared <= 0 {
+            return normal
+        }
+
+        let leaned = ScaleSafe.unit(normal + lean)
+        return leaned.lengthSquared > 0 ? leaned : normal
+    }
+
+    /// How near a point is to the nearest edge on its own surface, by the
+    /// same edges, reach and test of the surface as `apply`: one on the
+    /// edge, nothing at the band's side, shaped by the profile.
+    package fn nearness(_ point: Vector3, face: Vector3) -> F32 {
+        guard let key = EdgeRounding.cellOf(point, cell), let near = cells[key] else {
+            return 0
+        }
+
+        var nearest: F32 = 0
+        for at in near {
+            let segment = segments[at]
+            let distance = EdgeRounding.distance(segment, point)
+            if distance >= width || face.dot(segment.left).maximum(face.dot(segment.right)) < EdgeRounding.sameFace {
+                continue
+            }
+
+            nearest = nearest.maximum(turnedShare(1 - distance / width))
+        }
+
+        return nearest
+    }
+
+    // How far through its turn a normal is, by the profile, a share of the
+    // way in from the band's side.
+    private fn turnedShare(_ share: F32) -> F32 {
+        return match profile {
+            case .Smooth  => share * share * (3 - 2 * share)
+            case .Chamfer => share > 0 ? 1 : 0
+            case .Even    => share
+        }
+    }
+
+    // Whether the mesh's normals, or its smoothing groups without them,
+    // split along the edge from a to b between two faces.
+    private static fn split(_ source: EditMesh, _ normals: Bool, _ one: Int, _ two: Int, _ a: Int, _ b: Int) -> Bool {
+        if !normals {
+            return source.faces[one].smoothing != source.faces[two].smoothing
+        }
+
+        for position in [a, b] {
+            let first = EdgeRounding.cornerNormal(source, one, position)
+            let second = EdgeRounding.cornerNormal(source, two, position)
+            if ScaleSafe.unit(first).dot(ScaleSafe.unit(second)) < 0.9999 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // The normal a face's corner on a position carries, or the face's own.
+    private static fn cornerNormal(_ source: EditMesh, _ face: Int, _ position: Int) -> Vector3 {
+        let loop = source.corners(of: face)
+        for index in 0..<loop.count {
+            if loop[index] == position {
+                return source.normals[source.faces[face].start + index]
+            }
+        }
+
+        return source.normal(face)
+    }
+
+    // The cell a point is in, or none when it cannot be numbered.
+    private static fn cellOf(_ point: Vector3, _ size: F32) -> Int3? {
+        let x = (point.x / size).rounded(.Down)
+        let y = (point.y / size).rounded(.Down)
+        let z = (point.z / size).rounded(.Down)
+        let far = EdgeRounding.farthestCell
+        if !(x.abs() <= far && y.abs() <= far && z.abs() <= far) {
+            return none
+        }
+
+        return Int3(I32(x), I32(y), I32(z))
+    }
+
+    // Every cell from low to high whose centre is within the segment's
+    // reach: by the box, or, for a long edge whose box is mostly empty, by
+    // walking along it, each cell once.
+    private static fn cellsOf(_ segment: RoundedSegment, _ low: Int3, _ high: Int3, _ width: F32, _ size: F32, _ into: inout Int3[>..]) {
+        into.removeAll(keepingCapacity: true)
+        let reach = width + size * 0.8661
+        let box = F64(high.x - low.x + 1) * F64(high.y - low.y + 1) * F64(high.z - low.z + 1)
+        let steps = Int(((segment.b - segment.a).length / (size * 0.5)).rounded(.Up)) + 1
+        let around = Int(((reach + size * 0.25) / size).rounded(.Up)) + 1
+        let side = F64(2 * around + 1)
+        if box <= F64(steps) * side * side * side {
+            EdgeRounding.within(segment, low, high, size, reach, &into)
+            return
+        }
+
+        // Points half a cell apart along the edge: a cell's centre within
+        // reach of the edge is within reach and a quarter of a cell of one
+        // of them, so within `around` cells of its cell.
+        let spread = I32(around)
+        for step in 0..<steps {
+            let share = steps > 1 ? F32(step) / F32(steps - 1) : 0
+            guard let middle = EdgeRounding.cellOf(segment.a + (segment.b - segment.a) * share, size) else {
+                continue
+            }
+
+            let from = Int3((middle.x - spread).max(low.x), (middle.y - spread).max(low.y), (middle.z - spread).max(low.z))
+            let to = Int3((middle.x + spread).min(high.x), (middle.y + spread).min(high.y), (middle.z + spread).min(high.z))
+            EdgeRounding.within(segment, from, to, size, reach, &into)
+        }
+
+        into.sort(by: { $0.x != $1.x ? $0.x < $1.x : $0.y != $1.y ? $0.y < $1.y : $0.z < $1.z })
+        var kept = 0
+        for at in 0..<into.count {
+            if kept == 0 || into[at] != into[kept - 1] {
+                into[kept] = into[at]
+                kept += 1
+            }
+        }
+
+        into.removeLast(into.count - kept)
+    }
+
+    // Adds the cells from low to high, inclusive, whose centres are within
+    // reach of the segment.
+    private static fn within(_ segment: RoundedSegment, _ low: Int3, _ high: Int3, _ size: F32, _ reach: F32, _ into: inout Int3[>..]) {
+        var x = low.x
+        while x <= high.x {
+            var y = low.y
+            while y <= high.y {
+                var z = low.z
+                while z <= high.z {
+                    if EdgeRounding.reaches(segment, x, y, z, size, reach) {
+                        into.append(Int3(x, y, z))
+                    }
+
+                    z += 1
+                }
+
+                y += 1
+            }
+
+            x += 1
+        }
+    }
+
+    // Whether a cell's centre is within reach of a segment.
+    private static fn reaches(_ segment: RoundedSegment, _ x: I32, _ y: I32, _ z: I32, _ size: F32, _ reach: F32) -> Bool {
+        let centre = (Vector3(F32(x), F32(y), F32(z)) + Vector3(repeating: 0.5)) * size
+        return !(EdgeRounding.distance(segment, centre) > reach)
+    }
+
+    // How far a point is from a segment.
+    private static fn distance(_ segment: RoundedSegment, _ point: Vector3) -> F32 {
+        let along = segment.b - segment.a
+        let length = along.lengthSquared
+        var t: F32 = 0
+        if length > 0 {
+            let share = (point - segment.a).dot(along) / length
+            t = share < 0 ? 0 : share > 1 ? 1 : share
+        }
+
+        return (point - (segment.a + along * t)).length
+    }
+
+    // Turns one unit direction a share of the way to another, at an even
+    // rate.
+    private static fn slerp(_ from: Vector3, _ to: Vector3, _ share: F32) -> Vector3 {
+        let dot = from.dot(to)
+        let cosine = dot < -1 ? -1 : dot > 1 ? 1 : dot
+        let angle = F32.acos(cosine)
+        if angle < 0.00001 {
+            return to
+        }
+
+        let sine = F32.sin(angle)
+        return from * (F32.sin((1 - share) * angle) / sine) + to * (F32.sin(share * angle) / sine)
+    }
+}
+
+// A rounded edge: its ends and the normals of the faces either side.
+private struct RoundedSegment: Sendable {
+    let a: Vector3
+    let b: Vector3
+    let left: Vector3
+    let right: Vector3
+
+    init(_ a: Vector3, _ b: Vector3, _ left: Vector3, _ right: Vector3) {
+        self.a = a
+        self.b = b
+        self.left = left
+        self.right = right
+    }
+}
