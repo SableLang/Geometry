@@ -1,0 +1,627 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Math.Geometry
+
+/// A patch's own triangles mapped onto a convex reference polygon — the
+/// unit square, or an equilateral triangle for a fan — by a Tutte
+/// embedding, and points of the polygon lifted back onto the surface
+/// through it: the interior `PatchExtractor` lays a grid with.
+///
+/// **Why not the blend.** A Coons blend of four curved boundary chains is
+/// not injective: between two curved opposite sides it passes through
+/// itself wherever the patch bends. Mapped as Floater's form of Tutte's
+/// theorem has it — the rim pinned to the polygon's, every interior vertex
+/// at a convex combination of its neighbours with positive mean-value
+/// weights (never cotangent ones, which go negative on an obtuse triangle)
+/// — a triangulated disc is embedded, and a point of the polygon lifts to a
+/// barycentric point of one of its triangles: on the surface by
+/// construction.
+///
+/// **The rim is pinned as the samples were placed.** Within a side, each
+/// arc takes as much of the polygon's side as it has quads, and its chain
+/// is spread over that by arc length — the same fraction of the same chain
+/// `PatchExtractor` sampled at — so the polygon's point at `step / quads`
+/// is the output sample. An arc that quantized to zero takes `sliver` of a
+/// quad, so the rim stays ordered.
+///
+/// **Every answer is verified, and a refusal says why**, in Vixen's words:
+/// `"the patch is one quad wide"` (nothing inside), `"the patch has no
+/// triangles"`, `"the rim could not be pinned to the reference polygon"` (a
+/// side's counts are not its quads, or a chain leaves the patch), `"the
+/// patch is not a triangulated disc"`, `"the solved map is not an
+/// embedding"` (a triangle turned over or left on a line with a free corner
+/// in it — a triangle of three pinned corners on one side has no area by
+/// construction and is let be), and `"the pinned rim disagrees with the
+/// grid's"` (the polygon's rim, walked along the pinned chain, is more
+/// than `rimAgreement` of the patch's diagonal off an output sample). The
+/// caller falls back to the blend.
+///
+/// The solve is `sweeps` rounds of over-relaxed Gauss–Seidel in ascending
+/// order, the vertices renumbered ascending, each row's neighbours
+/// ascending: a fixed amount of work and the same sums in the same order on
+/// every run. A point is lifted through the first triangle (in the patch's
+/// order) it is inside to `inside`, else the least-outside one — a linear
+/// search, so a patch of `t` triangles lifts `p` points in `O(p·t)`.
+///
+/// Untrusted input: a NaN position gives NaN weights, which are dropped, or
+/// a map that is not an embedding, which is refused; the loops are bounded
+/// by the patch.
+///
+/// Ported from Vixen's `PatchParameterization`
+/// (`PatchParameterization.cs:100`).
+///
+/// ```sable
+/// // A flat 2 × 2 patch of eight triangles round one middle vertex, its rim the samples.
+/// let mesh = ManifoldMesh.build(points: [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(2, 0, 0), Vector3(0, 1, 0), Vector3(1, 1, 0), Vector3(2, 1, 0), Vector3(0, 2, 0), Vector3(1, 2, 0), Vector3(2, 2, 0)], indices: [0, 1, 4, 1, 2, 4, 2, 5, 4, 5, 8, 4, 8, 7, 4, 7, 6, 4, 6, 3, 4, 3, 0, 4])
+/// let arcs = [
+///     LayoutArc(vertices: [0, 1, 2], isFeature: false, length: 2, target: 2),
+///     LayoutArc(vertices: [2, 5, 8], isFeature: false, length: 2, target: 2),
+///     LayoutArc(vertices: [6, 7, 8], isFeature: false, length: 2, target: 2),
+///     LayoutArc(vertices: [0, 3, 6], isFeature: false, length: 2, target: 2),
+/// ]
+/// let patch = LayoutPatch(triangles: [0, 1, 2, 3, 4, 5, 6, 7], sides: [[ArcUse(arc: 0, reversed: false)], [ArcUse(arc: 1, reversed: false)], [ArcUse(arc: 2, reversed: true)], [ArcUse(arc: 3, reversed: true)]])
+/// let output = EditMesh()
+/// for vertex in 0..<9 {
+///     _ = output.addPosition(mesh.positions[vertex])
+/// }
+///
+/// let samples: Int[>..][>..] = [[0, 1, 2], [2, 5, 8], [6, 7, 8], [0, 3, 6]]
+/// let sides: Int[>..][>..] = [[0, 1, 2], [2, 5, 8], [8, 7, 6], [6, 3, 0]]
+/// let (interior, refused) = PatchParameterization.interior(mesh, arcs, patch, samples, output, sides, wide: 2, tall: 2)
+/// assert(refused == none && interior![0][0].distance(to: Vector3(1, 1, 0)) < 1e-5)
+/// ```
+package enum PatchParameterization {
+    /// How many relaxation sweeps the interior solve gets: a fixed count,
+    /// not a residual against a threshold, so every machine stops at the
+    /// same bits. The answer is verified either way.
+    package static let sweeps: Int = 256
+
+    /// The over-relaxation factor the sweeps use.
+    package static let relaxation: F32 = 1.6
+
+    /// How far outside a triangle, in barycentric terms, a point may land
+    /// and still be lifted through it: a ratio, so the same at every scale.
+    package static let inside: F32 = 1e-4
+
+    /// How far a pinned rim point may sit from the sample it stands for, as
+    /// a fraction of the patch's own diagonal: four times `sliver`, so the
+    /// sliver a collapsed arc costs is absorbed and nothing else is.
+    package static let rimAgreement: F32 = 0.004
+
+    /// How much of one quad's parameter an arc that quantized to zero is
+    /// given, so the rim stays ordered.
+    package static let sliver: F32 = 1e-3
+
+    /// A corner of the reference polygon a patch of this many sides is
+    /// embedded in: the unit square `(0, 0) (1, 0) (1, 1) (0, 1)`, or for
+    /// three the equilateral triangle `(0, 0) (1, 0) (½, √3/2)`, so the
+    /// fan's three blocks get the same grid. `at` is taken round the
+    /// polygon.
+    ///
+    /// ```sable
+    /// assert(PatchParameterization.corner(4, 2) == Vector2(1, 1) && PatchParameterization.corner(4, -1) == Vector2(0, 1))
+    /// assert(PatchParameterization.corner(3, 4) == Vector2(1, 0) && PatchParameterization.corner(3, 2).x == 0.5)
+    /// ```
+    package static fn corner(_ sides: Int, _ at: Int) -> Vector2 {
+        let index = (at % sides + sides) % sides
+        if sides == 3 {
+            if index == 0 {
+                return Vector2(0, 0)
+            } else if index == 1 {
+                return Vector2(1, 0)
+            }
+
+            return Vector2(0.5, F32(3).squareRoot() * 0.5)
+        }
+
+        if index == 0 {
+            return Vector2(0, 0)
+        } else if index == 1 {
+            return Vector2(1, 0)
+        } else if index == 2 {
+            return Vector2(1, 1)
+        }
+
+        return Vector2(0, 1)
+    }
+
+    /// A four-sided patch's interior grid, `[i − 1][j − 1]` over
+    /// `[1, wide) × [1, tall)`, lifted from `(i / wide, j / tall)` of the
+    /// unit square through the embedding of its triangles; or none, and why
+    /// (see the type). `samples` is read for each arc's count, `output` and
+    /// `sides` (the four sides' output chains, as the boundary walk laid
+    /// them) for the rim the grid already has.
+    package static fn interior(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ patch: LayoutPatch, _ samples: Int[>..][:], _ output: EditMesh, _ sides: Int[>..][:], wide: Int, tall: Int) -> (interior: Vector3[>..][>..]?, refused: String?) {
+        if wide < 2 || tall < 2 {
+            return (interior: none, refused: "the patch is one quad wide")
+        }
+
+        let (found, refused) = PatchParameterization.embed(mesh, arcs, patch, samples, output, sides, [wide, tall, wide, tall])
+        guard let embedding = found else {
+            return (interior: none, refused: refused)
+        }
+
+        var interior: Vector3[>..][>..] = []
+        for i in 1..<wide {
+            var column: Vector3[>..] = []
+            for j in 1..<tall {
+                column.append(PatchParameterization.lift(embedding, Vector2(F32(i) / F32(wide), F32(j) / F32(tall))))
+            }
+
+            interior.append(column)
+        }
+
+        return (interior: interior, refused: none)
+    }
+
+    /// A three-sided patch's points of the reference triangle, `wanted`,
+    /// lifted through the embedding of its triangles — the fan's centre,
+    /// spokes and block interiors are points the caller names rather than a
+    /// grid — or none, and why. `quads` is how many quads run along each
+    /// side.
+    ///
+    /// ```sable
+    /// // One flat triangle, its three sides one arc of one quad each: the centroid lifts to the centroid.
+    /// let mesh = ManifoldMesh.build(points: [Vector3(0, 0, 0), Vector3(3, 0, 0), Vector3(0, 3, 0)], indices: [0, 1, 2])
+    /// let arcs = [
+    ///     LayoutArc(vertices: [0, 1], isFeature: false, length: 3, target: 1),
+    ///     LayoutArc(vertices: [1, 2], isFeature: false, length: 3, target: 1),
+    ///     LayoutArc(vertices: [2, 0], isFeature: false, length: 3, target: 1),
+    /// ]
+    /// let patch = LayoutPatch(triangles: [0], sides: [[ArcUse(arc: 0, reversed: false)], [ArcUse(arc: 1, reversed: false)], [ArcUse(arc: 2, reversed: false)]])
+    /// let output = EditMesh()
+    /// for vertex in 0..<3 {
+    ///     _ = output.addPosition(mesh.positions[vertex])
+    /// }
+    ///
+    /// let chains: Int[>..][>..] = [[0, 1], [1, 2], [2, 0]]
+    /// let centroid = (PatchParameterization.corner(3, 0) + PatchParameterization.corner(3, 1) + PatchParameterization.corner(3, 2)) * (1 / F32(3))
+    /// let (lifted, refused) = PatchParameterization.fan(mesh, arcs, patch, chains, output, chains, quads: [1, 1, 1], wanted: [centroid])
+    /// assert(refused == none && lifted![0].distance(to: Vector3(1, 1, 0)) < 1e-5)
+    /// ```
+    package static fn fan(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ patch: LayoutPatch, _ samples: Int[>..][:], _ output: EditMesh, _ sides: Int[>..][:], quads: Int[:], wanted: Vector2[:]) -> (lifted: Vector3[>..]?, refused: String?) {
+        let (found, refused) = PatchParameterization.embed(mesh, arcs, patch, samples, output, sides, quads)
+        guard let embedding = found else {
+            return (lifted: none, refused: refused)
+        }
+
+        var lifted: Vector3[>..] = []
+        lifted.reserveCapacity(wanted.count)
+        for point in wanted {
+            lifted.append(PatchParameterization.lift(embedding, point))
+        }
+
+        return (lifted: lifted, refused: none)
+    }
+
+    // The Tutte embedding itself: localize, pin, solve, and verify three
+    // ways ('PatchParameterization.cs:337').
+    private static fn embed(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ patch: LayoutPatch, _ samples: Int[>..][:], _ output: EditMesh, _ sides: Int[>..][:], _ quads: Int[:]) -> (embedding: PatchEmbedding?, refused: String?) {
+        let (local, positions, triangles) = PatchParameterization.localize(mesh, patch)
+        if local.isEmpty || triangles.isEmpty {
+            return (embedding: none, refused: "the patch has no triangles")
+        }
+
+        var pinned = Vector2[>..](repeating: Vector2.zero, count: positions.count)
+        var isPinned = Bool[>..](repeating: false, count: positions.count)
+        guard let rims = PatchParameterization.pin(mesh, arcs, patch, samples, local, quads, &pinned, &isPinned) else {
+            return (embedding: none, refused: "the rim could not be pinned to the reference polygon")
+        }
+
+        if !PatchParameterization.isDisc(triangles, positions.count, isPinned) {
+            return (embedding: none, refused: "the patch is not a triangulated disc")
+        }
+
+        let uv = PatchParameterization.solve(positions, triangles, pinned, isPinned)
+        let sign = PatchParameterization.embeddedSign(triangles, uv, isPinned)
+        if sign == 0 {
+            return (embedding: none, refused: "the solved map is not an embedding")
+        }
+
+        if !PatchParameterization.agrees(positions, rims, output, sides, quads) {
+            return (embedding: none, refused: "the pinned rim disagrees with the grid's")
+        }
+
+        return (embedding: PatchEmbedding(positions: positions, triangles: triangles, uv: uv, sign: sign), refused: none)
+    }
+
+    // The patch's vertices renumbered from zero in ascending source order —
+    // never first-seen order, which would depend on the flood — with their
+    // positions and the triangles in local indices ('PatchParameterization.cs:400').
+    private static fn localize(_ mesh: ManifoldMesh, _ patch: LayoutPatch) -> (local: [Int: Int], positions: Vector3[>..], triangles: Int[>..]) {
+        var seen: Int[>..] = []
+        seen.reserveCapacity(patch.triangles.count * 3)
+        for triangle in patch.triangles {
+            for corner in mesh.corners(of: triangle) {
+                seen.append(corner)
+            }
+        }
+
+        seen.sort()
+        var local: [Int: Int] = [:]
+        var positions: Vector3[>..] = []
+        for vertex in seen {
+            if local[vertex] == none {
+                local[vertex] = positions.count
+                positions.append(mesh.positions[vertex])
+            }
+        }
+
+        var triangles: Int[>..] = []
+        triangles.reserveCapacity(patch.triangles.count * 3)
+        for triangle in patch.triangles {
+            for corner in mesh.corners(of: triangle) {
+                triangles.append(local[corner]!)
+            }
+        }
+
+        return (local: local, positions: positions, triangles: triangles)
+    }
+
+    // Pins each side's chain to the matching side of the reference polygon:
+    // within a side, each arc's share is its count (a collapsed one
+    // 'sliver'), its chain spread over it by length. Per side, the run of
+    // (parameter, local vertex) pairs walked; none where a side's counts are
+    // not its quads or a chain vertex is not the patch's
+    // ('PatchParameterization.cs:464').
+    private static fn pin(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ patch: LayoutPatch, _ samples: Int[>..][:], _ local: [Int: Int], _ quads: Int[:], _ pinned: inout Vector2[>..], _ isPinned: inout Bool[>..]) -> (t: F32, vertex: Int)[>..][>..]? {
+        var rims: (t: F32, vertex: Int)[>..][>..] = []
+        for at in 0..<quads.count {
+            let wanted = quads[at]
+            var collapsed = 0
+            var walked = 0
+            for use in patch.sides[at] {
+                let count = samples[use.arc].count - 1
+                walked += count
+                if count <= 0 {
+                    collapsed += 1
+                }
+            }
+
+            if walked != wanted {
+                return none
+            }
+
+            let total = F32(wanted) + F32(collapsed) * PatchParameterization.sliver
+            var offset: F32 = 0
+            let from = PatchParameterization.corner(quads.count, at)
+            let to = PatchParameterization.corner(quads.count, at + 1)
+            var run: (t: F32, vertex: Int)[>..] = []
+            for use in patch.sides[at] {
+                let chain = arcs[use.arc].vertices
+                let count = samples[use.arc].count - 1
+                let width: F32 = count <= 0 ? PatchParameterization.sliver : F32(count)
+                var lengths = F32[>..](repeating: 0, count: chain.count)
+                for step in 1..<chain.count.max(1) {
+                    let one = chain[use.reversed ? chain.count - step : step - 1]
+                    let two = chain[use.reversed ? chain.count - step - 1 : step]
+                    lengths[step] = lengths[step - 1] + mesh.positions[one].distance(to: mesh.positions[two])
+                }
+
+                let span = lengths[lengths.count - 1]
+                for step in 0..<chain.count {
+                    let vertex = chain[use.reversed ? chain.count - 1 - step : step]
+                    guard let index = local[vertex] else {
+                        return none
+                    }
+
+                    let within = span > 0 ? lengths[step] / span : F32(step) / F32(chain.count - 1)
+                    let t = PatchParameterization.clamp((offset + within * width) / total)
+                    pinned[index] = from.lerp(to: to, by: t)
+                    isPinned[index] = true
+                    if run.isEmpty || run[run.count - 1].vertex != index {
+                        run.append((t: t, vertex: index))
+                    }
+                }
+
+                offset += width
+            }
+
+            rims.append(run)
+        }
+
+        return rims
+    }
+
+    // Whether the patch is the triangulated disc Tutte's theorem is about:
+    // no edge used more than twice, every boundary edge pinned at both
+    // ends, every pinned vertex a triangle touches on the boundary
+    // ('PatchParameterization.cs:558'). The map's order reaches only a
+    // boolean.
+    private static fn isDisc(_ triangles: Int[:], _ count: Int, _ isPinned: Bool[:]) -> Bool {
+        var uses: [I64: Int] = [:]
+        var touched = Bool[>..](repeating: false, count: count)
+        var at = 0
+        while at < triangles.count {
+            for corner in 0..<3 {
+                let a = triangles[at + corner]
+                let b = triangles[at + (corner + 1) % 3]
+                touched[a] = true
+                let key = PatchParameterization.key(a.min(b), a.max(b))
+                uses[key] = (uses[key] ?? 0) + 1
+            }
+
+            at += 3
+        }
+
+        var rim = Bool[>..](repeating: false, count: count)
+        for (key, used) in uses {
+            if used > 2 {
+                return false
+            }
+
+            if used != 1 {
+                continue
+            }
+
+            let (one, two) = PatchParameterization.unkey(key)
+            if !isPinned[one] || !isPinned[two] {
+                return false
+            }
+
+            rim[one] = true
+            rim[two] = true
+        }
+
+        for vertex in 0..<count {
+            if touched[vertex] && isPinned[vertex] && !rim[vertex] {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // Every free vertex at the mean-value combination of its neighbours:
+    // edge ij weighs (tan(α/2) + tan(β/2)) / |ij| over the angles at i
+    // either side of it, accumulated a triangle at a time; rows sorted by
+    // neighbour; 'sweeps' over-relaxed sweeps from (½, ½)
+    // ('PatchParameterization.cs:623').
+    private static fn solve(_ positions: Vector3[:], _ triangles: Int[:], _ pinned: Vector2[:], _ isPinned: Bool[:]) -> Vector2[>..] {
+        let count = positions.count
+        var weights: [I64: F32] = [:]
+        var at = 0
+        while at < triangles.count {
+            for corner in 0..<3 {
+                let i = triangles[at + corner]
+                let j = triangles[at + (corner + 1) % 3]
+                let k = triangles[at + (corner + 2) % 3]
+                let toJ = positions[j] - positions[i]
+                let toK = positions[k] - positions[i]
+                let half = PatchParameterization.halfAngleTangent(toJ, toK)
+                PatchParameterization.add(&weights, i, j, half / toJ.length.maximum(F32.leastNonzeroMagnitude))
+                PatchParameterization.add(&weights, i, k, half / toK.length.maximum(F32.leastNonzeroMagnitude))
+            }
+
+            at += 3
+        }
+
+        // One row per vertex, its neighbours ascending: the map's order is
+        // sorted away before any sum.
+        var rows = (neighbour: Int, weight: F32)[>..][>..](repeating: [], count: count)
+        for (key, value) in weights {
+            let (i, j) = PatchParameterization.unkey(key)
+            rows[i].append((neighbour: j, weight: value))
+        }
+
+        var uv = Vector2[>..](repeating: Vector2.zero, count: count)
+        for vertex in 0..<count {
+            rows[vertex].sort(by: { $0.neighbour < $1.neighbour })
+            uv[vertex] = isPinned[vertex] ? pinned[vertex] : Vector2(0.5, 0.5)
+        }
+
+        for _ in 0..<PatchParameterization.sweeps {
+            for vertex in 0..<count {
+                if isPinned[vertex] || rows[vertex].isEmpty {
+                    continue
+                }
+
+                var sum = Vector2.zero
+                var total: F32 = 0
+                for (neighbour, weight) in rows[vertex] {
+                    sum += uv[neighbour] * weight
+                    total += weight
+                }
+
+                if total <= 0 {
+                    continue
+                }
+
+                // Vixen's vector-by-scalar division multiplies by the
+                // reciprocal; so does this, for the same bits.
+                uv[vertex] += (sum * (1 / total) - uv[vertex]) * PatchParameterization.relaxation
+            }
+        }
+
+        return uv
+    }
+
+    // The tangent of half the angle between two directions, scale-free:
+    // |â × b̂| / (1 + â · b̂) of the unit directions, zero where that is not
+    // positive.
+    private static fn halfAngleTangent(_ one: Vector3, _ two: Vector3) -> F32 {
+        let a = ScaleSafe.unit(one)
+        let b = ScaleSafe.unit(two)
+        let denominator = 1 + a.dot(b)
+        return denominator > 0 ? a.cross(b).length / denominator : 0
+    }
+
+    // Accumulates one directed weight, if it is finite and positive.
+    private static fn add(_ into: inout [I64: F32], _ from: Int, _ to: Int, _ weight: F32) {
+        if weight.isFinite && weight > 0 {
+            let key = PatchParameterization.key(from, to)
+            into[key] = (into[key] ?? 0) + weight
+        }
+    }
+
+    // The sign of the solved map's triangles if it is an embedding — every
+    // area finite and of one sign, a zero only with all three corners
+    // pinned — else 0 ('PatchParameterization.cs:751').
+    private static fn embeddedSign(_ triangles: Int[:], _ uv: Vector2[:], _ isPinned: Bool[:]) -> F32 {
+        var sign: F32 = 0
+        var at = 0
+        while at < triangles.count {
+            let one = triangles[at]
+            let two = triangles[at + 1]
+            let three = triangles[at + 2]
+            at += 3
+            let area = PatchParameterization.signedArea(uv[one], uv[two], uv[three])
+            if !area.isFinite {
+                return 0
+            }
+
+            if area == 0 {
+                if !isPinned[one] || !isPinned[two] || !isPinned[three] {
+                    return 0
+                }
+
+                continue
+            }
+
+            let here: F32 = area > 0 ? 1 : -1
+            if sign == 0 {
+                sign = here
+            } else if sign != here {
+                return 0
+            }
+        }
+
+        return sign
+    }
+
+    // Twice a parameter triangle's signed area, about its first corner: the
+    // edges subtracted in F64, where a difference of two F32s is exact, and
+    // the products in F64, so a triangle of a well-solved patch does not
+    // cancel to zero.
+    private static fn signedArea(_ a: Vector2, _ b: Vector2, _ c: Vector2) -> F64 {
+        let bx = F64(b.x) - F64(a.x)
+        let by = F64(b.y) - F64(a.y)
+        let cx = F64(c.x) - F64(a.x)
+        let cy = F64(c.y) - F64(a.y)
+        return bx * cy - by * cx
+    }
+
+    // Whether the polygon's rim, walked along the pinned chain, is the rim
+    // the grid has: each side's point at 'step / quads' within
+    // 'rimAgreement' of the patch's diagonal of the output sample
+    // ('PatchParameterization.cs:875').
+    private static fn agrees(_ positions: Vector3[:], _ rims: (t: F32, vertex: Int)[>..][:], _ output: EditMesh, _ sides: Int[>..][:], _ quads: Int[:]) -> Bool {
+        var minimum = Vector3(F32.infinity, F32.infinity, F32.infinity)
+        var maximum = Vector3(-F32.infinity, -F32.infinity, -F32.infinity)
+        for position in positions {
+            minimum = minimum.min(position)
+            maximum = maximum.max(position)
+        }
+
+        let diagonal = (maximum - minimum).length
+        if !(diagonal > 0) {
+            return false
+        }
+
+        let allowed = diagonal * PatchParameterization.rimAgreement
+        for at in 0..<quads.count {
+            let run = rims[at]
+            if run.count < 2 || sides[at].count != quads[at] + 1 {
+                return false
+            }
+
+            for step in 0...quads[at] {
+                let t = F32(step) / F32(quads[at])
+                let placed = PatchParameterization.along(positions, run, t)
+                if placed.distance(to: output.positions[sides[at][step]]) > allowed {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    // The point at parameter 't' along one side's pinned run.
+    private static fn along(_ positions: Vector3[:], _ run: (t: F32, vertex: Int)[:], _ t: F32) -> Vector3 {
+        for at in 1..<run.count {
+            if t > run[at].t && at != run.count - 1 {
+                continue
+            }
+
+            let span = run[at].t - run[at - 1].t
+            let fraction = span > 0 ? PatchParameterization.clamp((t - run[at - 1].t) / span) : 0
+            return positions[run[at - 1].vertex].lerp(to: positions[run[at].vertex], by: fraction)
+        }
+
+        return positions[run[0].vertex]
+    }
+
+    // The surface point a polygon point stands for: through the first
+    // triangle, in the patch's order, that holds it to 'inside', else the
+    // least-outside one, its weights clamped to [0, 1] and renormalised
+    // ('PatchParameterization.cs:955').
+    private static fn lift(_ embedding: PatchEmbedding, _ point: Vector2) -> Vector3 {
+        let positions = embedding.positions
+        let triangles = embedding.triangles
+        let uv = embedding.uv
+        let sign = F64(embedding.sign)
+        var best = 0
+        var bestOutside = F32.infinity
+        var bestWeights = Vector3(1, 0, 0)
+        var at = 0
+        while at < triangles.count {
+            let a = uv[triangles[at]]
+            let b = uv[triangles[at + 1]]
+            let c = uv[triangles[at + 2]]
+            let area = PatchParameterization.signedArea(a, b, c) * sign
+            if area <= 0 {
+                at += 3
+                continue
+            }
+
+            let wa = F32(PatchParameterization.signedArea(point, b, c) * sign / area)
+            let wb = F32(PatchParameterization.signedArea(point, c, a) * sign / area)
+            let wc = 1 - wa - wb
+            let outside = (-wa).maximum(-wb).maximum(-wc)
+            if outside < bestOutside {
+                best = at
+                bestOutside = outside
+                bestWeights = Vector3(wa, wb, wc)
+            }
+
+            if outside <= PatchParameterization.inside {
+                break
+            }
+
+            at += 3
+        }
+
+        let weights = bestWeights.clamped(lower: Vector3.zero, upper: Vector3.one)
+        let scale = weights.x + weights.y + weights.z
+        if scale <= 0 {
+            return positions[triangles[best]]
+        }
+
+        return (positions[triangles[best]] * weights.x + positions[triangles[best + 1]] * weights.y + positions[triangles[best + 2]] * weights.z) * (1 / scale)
+    }
+
+    // .NET's Math.Clamp to [0, 1]: NaN stays NaN.
+    private static fn clamp(_ value: F32) -> F32 {
+        if value < 0 {
+            return 0
+        }
+
+        return value > 1 ? 1 : value
+    }
+
+    // A directed pair of local vertices as one map key.
+    private static fn key(_ from: Int, _ to: Int) -> I64 => (I64(from) << 32) | I64(to)
+
+    private static fn unkey(_ key: I64) -> (Int, Int) => (Int(key >> 32), Int(key & 0xFFFF_FFFF))
+}
+
+// A solved embedding: the patch's local positions and triangles, their
+// parameter-domain images, and the sign every triangle's area has.
+private struct PatchEmbedding {
+    let positions: Vector3[>..]
+    let triangles: Int[>..]
+    let uv: Vector2[>..]
+    let sign: F32
+}

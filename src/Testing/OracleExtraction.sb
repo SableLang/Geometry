@@ -1,0 +1,186 @@
+module Geometry.Testing
+
+import Geometry
+import Sable.IO
+import Sable.Math.Geometry
+
+/// What the C# Vixen's quad extraction (#41) made of one of its patch
+/// layouts, as `tools/oracle/Extractions.cs` recorded it under
+/// `tests/data/extract/`: the output mesh and the extraction's per-position
+/// bookkeeping, samples, grids and warnings.
+///
+/// The inputs are Vixen's own and are not repeated: the view and the graph
+/// are the features record named by `input` (`OracleFeatures`), the layout
+/// the layout record of that name (`OracleLayout`), the counts the first
+/// solve of its quantize record (`OracleQuantization`, exact at scale 1).
+///
+/// One record per line, a keyword and its values separated by single
+/// spaces: `input NAME`; `group-source SOURCE`; `position X Y Z` per output
+/// position; `face GROUP v ...` per face; `arc-of ...` and `source-of ...`;
+/// `pinned` one word of `0`s and `1`s; `samples v ...` per arc; per grid
+/// `grid PATCH WIDE TALL FIRST FEATURE` (four flags as one word), then
+/// `cells v ...` (`[i][j]`, `i` outer) and, when it took the blend,
+/// `blended TEXT`; `warning TEXT` per warning. Floats are C#'s `"R"`, so
+/// each reads back as the bits Vixen had. A blank line or one starting with
+/// `#` is skipped.
+///
+/// ```sable
+/// let text = "# Vixen\ninput box\ngroup-source Assigned\nposition 0 0 0\nposition 1 0 0\nposition 1 1 0\nposition 0 1 0\nface 3 0 1 2 3\narc-of -1 -1 -1 -1\nsource-of 0 1 2 3\npinned 1111\nsamples 0 1\ngrid 0 1 1 0 1000\ncells 0 3 1 2\nblended the blend folded less than the embedding\nwarning 1 patches were skipped: a side quantized away entirely.\n"
+/// let oracle = try! OracleExtraction.parse(text)
+/// assert(oracle.input == "box" && oracle.groupSource == MeshGroupSource.Assigned && oracle.positions.count == 4)
+/// assert(oracle.faces[0].group == 3 && oracle.faces[0].corners == [0, 1, 2, 3] && oracle.sourceOf == [0, 1, 2, 3])
+/// assert(oracle.pinned == [true, true, true, true] && oracle.samples == [[0, 1]])
+/// assert(oracle.grids[0].wide == 1 && oracle.grids[0].isFeature == [true, false, false, false] && oracle.grids[0].cells == [0, 3, 1, 2])
+/// assert(oracle.grids[0].blended == "the blend folded less than the embedding" && oracle.warnings.count == 1)
+/// ```
+package struct OracleExtraction {
+    /// The features, layout and quantize records of the inputs, by name.
+    package var input: String = ""
+
+    /// The output's group source.
+    package var groupSource: MeshGroupSource = MeshGroupSource.Coplanarity
+
+    /// The output positions, and its faces with their groups.
+    package var positions: Vector3[>..] = []
+    package var faces: (group: Int, corners: Int[>..])[>..] = []
+
+    /// Per output position: its arc, its source vertex, whether it is
+    /// pinned.
+    package var arcOf: Int[>..] = []
+    package var sourceOf: Int[>..] = []
+    package var pinned: Bool[>..] = []
+
+    /// Per arc, its samples.
+    package var samples: Int[>..][>..] = []
+
+    /// Each grid: its patch, size, first face, side flags, positions
+    /// (`[i][j]` flattened, `i` outer) and why it blended.
+    package var grids: (patch: Int, wide: Int, tall: Int, firstFace: Int, isFeature: Bool[>..], cells: Int[>..], blended: String?)[>..] = []
+
+    /// The warnings, in order.
+    package var warnings: String[>..] = []
+
+    /// An empty record.
+    package init() { }
+
+    /// The file at the path, relative to where the tests run (the
+    /// repository root).
+    package static fn read(_ path: some PathLike) throws -> OracleExtraction {
+        return try parse(try File.read(path))
+    }
+
+    /// The records of the text.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try OracleExtraction.parse("cells 1 2\n")
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error == OracleDataError.Malformed(line: 1, reason: "cells comes before any grid"))
+    /// }
+    /// ```
+    package static fn parse(_ text: String) throws(OracleDataError) -> OracleExtraction {
+        var oracle = OracleExtraction()
+        var number = 0
+        for line in text.lines() {
+            number += 1
+            if line.isEmpty || line.hasPrefix("#") {
+                continue
+            }
+
+            let fields = line.split(separator: ' ')
+            let keyword = fields[0]
+            if line.hasPrefix("warning ") {
+                oracle.warnings.append(String(line.dropFirst(8)))
+            } else if line.hasPrefix("blended ") {
+                if oracle.grids.isEmpty {
+                    throw .Malformed(line: number, reason: "blended comes before any grid")
+                }
+
+                oracle.grids[oracle.grids.count - 1].blended = String(line.dropFirst(8))
+            } else if keyword == "input" && fields.count == 2 {
+                oracle.input = fields[1]
+            } else if keyword == "group-source" && fields.count == 2 {
+                if fields[1] == "Assigned" {
+                    oracle.groupSource = MeshGroupSource.Assigned
+                } else if fields[1] == "Coplanarity" {
+                    oracle.groupSource = MeshGroupSource.Coplanarity
+                } else {
+                    throw .Malformed(line: number, reason: "no group source is \(fields[1])")
+                }
+            } else if keyword == "position" && fields.count == 4 {
+                var values: F32[>..] = []
+                for at in 1..<4 {
+                    guard let value = try? F32.parse(fields[at]) else {
+                        throw .Malformed(line: number, reason: "\(fields[at]) is not a number")
+                    }
+
+                    values.append(value)
+                }
+
+                oracle.positions.append(Vector3(values[0], values[1], values[2]))
+            } else if keyword == "face" && fields.count >= 2 {
+                let values = try ints(fields, number)
+                oracle.faces.append((group: values[0], corners: values[1..<values.count].toArray()))
+            } else if keyword == "arc-of" {
+                oracle.arcOf = try ints(fields, number)
+            } else if keyword == "source-of" {
+                oracle.sourceOf = try ints(fields, number)
+            } else if keyword == "pinned" {
+                oracle.pinned = try bits(fields.count == 2 ? fields[1] : "", number)
+            } else if keyword == "samples" {
+                oracle.samples.append(try ints(fields, number))
+            } else if keyword == "grid" && fields.count == 6 {
+                let values = try ints(fields[0..<5], number)
+                let flags = try bits(fields[5], number)
+                let cells: Int[>..] = []
+                let blended: String? = none
+                oracle.grids.append((patch: values[0], wide: values[1], tall: values[2], firstFace: values[3], isFeature: flags, cells: cells, blended: blended))
+            } else if keyword == "cells" {
+                if oracle.grids.isEmpty {
+                    throw .Malformed(line: number, reason: "cells comes before any grid")
+                }
+
+                oracle.grids[oracle.grids.count - 1].cells = try ints(fields, number)
+            } else {
+                throw .Malformed(line: number, reason: "no record is \(line)")
+            }
+        }
+
+        return oracle
+    }
+
+    // The values after the keyword, as integers.
+    private static fn ints(_ fields: String[:], _ line: Int) throws(OracleDataError) -> Int[>..] {
+        var values: Int[>..] = []
+        for field in fields[1..<fields.count] {
+            if field.isEmpty {
+                continue
+            }
+
+            guard let value = try? Int.parse(field) else {
+                throw .Malformed(line: line, reason: "\(field) is not an integer")
+            }
+
+            values.append(value)
+        }
+
+        return values
+    }
+
+    // One word of 0s and 1s.
+    private static fn bits(_ word: String, _ line: Int) throws(OracleDataError) -> Bool[>..] {
+        var flags: Bool[>..] = []
+        for character in word {
+            if character == '1' {
+                flags.append(true)
+            } else if character == '0' {
+                flags.append(false)
+            } else {
+                throw .Malformed(line: line, reason: "\(word) is not a word of bits")
+            }
+        }
+
+        return flags
+    }
+}
