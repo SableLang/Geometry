@@ -104,8 +104,14 @@ static class Program {
 ///     cannot build a child process for it, with the bytes an operation allocates.
 /// </summary>
 public class InProcessConfig : ManualConfig {
+    /// <summary>
+    ///     BenchmarkDotNet gives up on an in-process benchmark after five minutes by default, and ends the whole
+    ///     run: Vixen's slowest bakes take longer on a CI runner.
+    /// </summary>
+    public static readonly InProcessEmitToolchain Toolchain = new(TimeSpan.FromHours(1), logOutput: true);
+
     public InProcessConfig() {
-        AddJob(Job.Default.WithToolchain(InProcessEmitToolchain.Instance));
+        AddJob(Job.Default.WithToolchain(InProcessConfig.Toolchain));
         AddDiagnoser(MemoryDiagnoser.Default);
     }
 }
@@ -116,7 +122,7 @@ public class InProcessConfig : ManualConfig {
 /// </summary>
 public class PerInvocationConfig : ManualConfig {
     public PerInvocationConfig() {
-        AddJob(Job.Default.WithToolchain(InProcessEmitToolchain.Instance).WithInvocationCount(1).WithUnrollFactor(1));
+        AddJob(Job.Default.WithToolchain(InProcessConfig.Toolchain).WithInvocationCount(1).WithUnrollFactor(1));
         AddDiagnoser(MemoryDiagnoser.Default);
     }
 }
@@ -125,7 +131,7 @@ public class PerInvocationConfig : ManualConfig {
 public class SlowConfig : ManualConfig {
     public SlowConfig() {
         AddJob(
-            Job.Default.WithToolchain(InProcessEmitToolchain.Instance)
+            Job.Default.WithToolchain(InProcessConfig.Toolchain)
                 .WithInvocationCount(1)
                 .WithUnrollFactor(1)
                 .WithWarmupCount(1)
