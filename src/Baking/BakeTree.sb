@@ -51,11 +51,11 @@ import Sable.Math.Geometry
 /// A query with a NaN in it misses. None traps or loops.
 ///
 /// Ported from Vixen's `BakeTree` (`Core/Vixen.Geometry.Remeshing/
-/// Transfer/BakeTree.cs`), all of it but the dead `TraversalCost`. Where
-/// Vixen's build forked with `Parallel.Invoke` writing straight into one
-/// node array, here each half is built into arrays of its own and copied
-/// in (#7); Vixen crashed on a NaN corner or a centroid spread too small to
-/// bin (`(int)NaN`), which here is left out or split by the median.
+/// Transfer/BakeTree.cs`), all of it but the dead `TraversalCost`. Its
+/// build forks as Vixen's does, each half written where it belongs in the
+/// one order and the one node array. Vixen crashed on a NaN corner or a
+/// centroid spread too small to bin (`(int)NaN`), which here is left out or
+/// split by the median.
 ///
 /// ```sable
 /// // A square of two triangles facing +Z, one unit below the origin.
@@ -636,13 +636,6 @@ private struct BakeBin {
     }
 }
 
-// A half of a range, built into arrays of its own on a thread of its own:
-// the order of its triangles and its nodes, from its first slot on.
-private struct BuiltPart: Sendable {
-    let order: Int[>..]
-    let nodes: BinaryNode[>..]
-}
-
 // The triangles' boxes and centroids, by triangle number, which the build
 // reads and never writes, so that one copy serves every thread.
 private struct BakeBuilder: Sendable {
@@ -652,10 +645,13 @@ private struct BakeBuilder: Sendable {
     let forks: Bool
 
     // Makes node 'slot' of the triangles order[start ..< start + count]
-    // and splits it down to leaves of four. 'order' holds the order from
-    // 'orderBase' on, and 'nodes' the nodes from 'nodeBase' on: the whole
-    // when serial, a half's own when forked.
-    fn split(_ order: inout Int[>..], _ orderBase: Int, _ nodes: inout BinaryNode[>..], _ nodeBase: Int, slot: Int, start: Int, count: Int, depth: Int) {
+    // and splits it down to leaves of four, each where it belongs in the
+    // whole order and the whole tree's nodes. The chunks are the part of
+    // either that this thread has: at least those triangles, and the
+    // 2 * count - 1 slots from 'slot'.
+    fn split(_ order: ArrayChunk<Int>, _ nodes: ArrayChunk<BinaryNode>, slot: Int, start: Int, count: Int, depth: Int) {
+        let orderBase = order.startIndex
+        let nodeBase = nodes.startIndex
         var bounds = BakeBin.empty
         var centres = BakeBin.empty
         for at in start..<(start + count) {
@@ -672,7 +668,7 @@ private struct BakeBuilder: Sendable {
             return
         }
 
-        let middle = partition(&order, orderBase, start: start, count: count, depth: depth, centres: centres)
+        let middle = partition(order, start: start, count: count, depth: depth, centres: centres)
         // A subtree of n triangles takes at most 2n - 1 slots, so the right
         // child's slot is fixed by the left's count alone.
         let left = slot + 1
@@ -684,49 +680,27 @@ private struct BakeBuilder: Sendable {
         let leftCount = middle - start
         let rightCount = start + count - middle
         if !forks || count < bakeParallelRange {
-            split(&order, orderBase, &nodes, nodeBase, slot: left, start: start, count: leftCount, depth: depth + 1)
-            split(&order, orderBase, &nodes, nodeBase, slot: right, start: middle, count: rightCount, depth: depth + 1)
+            split(order, nodes, slot: left, start: start, count: leftCount, depth: depth + 1)
+            split(order, nodes, slot: right, start: middle, count: rightCount, depth: depth + 1)
             return
         }
 
-        // WORKAROUND (#7): Sable has no parallel loop that writes disjoint
-        // parts of one array, as Vixen's Parallel.Invoke did into Nodes and
-        // Order. Each half is built into arrays of its own and copied into
-        // its slots after; the slots are the same, so is the result.
-        let leftOrder = Int[>..](order[(start - orderBase)..<(middle - orderBase)])
-        let rightOrder = Int[>..](order[(middle - orderBase)..<(start + count - orderBase)])
+        // The halves' triangles and slots are apart, so each is built in
+        // place on a thread of its own.
         let builder = self
-        let (low, high) = parallelInvoke({ builder.part(leftOrder, slot: left, start: start, depth: depth + 1) }, { builder.part(rightOrder, slot: right, start: middle, depth: depth + 1) })
-        for k in 0..<leftCount {
-            order[start - orderBase + k] = low.order[k]
-        }
-
-        for k in 0..<rightCount {
-            order[middle - orderBase + k] = high.order[k]
-        }
-
-        for k in 0..<low.nodes.count {
-            nodes[left - nodeBase + k] = low.nodes[k]
-        }
-
-        for k in 0..<high.nodes.count {
-            nodes[right - nodeBase + k] = high.nodes[k]
-        }
-    }
-
-    // A half built on its own: its order, and its 2n - 1 slots from 'slot'.
-    fn part(_ order: Int[>..], slot: Int, start: Int, depth: Int) -> BuiltPart {
-        var own = order
-        var nodes = BinaryNode[>..](repeating: .unused, count: 2 * order.count - 1)
-        split(&own, start, &nodes, slot, slot: slot, start: start, count: order.count, depth: depth)
-        return BuiltPart(order: own, nodes: nodes)
+        _ = parallelSplit(order, at: middle - orderBase, nodes, at: right - nodeBase, { low, slots in
+            builder.split(low, slots, slot: left, start: start, count: leftCount, depth: depth + 1)
+        }, { high, slots in
+            builder.split(high, slots, slot: right, start: middle, count: rightCount, depth: depth + 1)
+        })
     }
 
     // Reorders a range round its cheapest split by the binned heuristic and
     // gives where the split is; by the median where the heuristic is past
     // its depth or finds no split (BakeTree.cs:804). A leaf of four is a
     // hard limit, so a range the heuristic cannot improve still splits.
-    fn partition(_ order: inout Int[>..], _ orderBase: Int, start: Int, count: Int, depth: Int, centres: BakeBin) -> Int {
+    fn partition(_ order: ArrayChunk<Int>, start: Int, count: Int, depth: Int, centres: BakeBin) -> Int {
+        let orderBase = order.startIndex
         var bestAxis = -1
         var bestPlane = 0
         var bestCost = F32.infinity
@@ -784,7 +758,7 @@ private struct BakeBuilder: Sendable {
         }
 
         if bestAxis < 0 {
-            return median(&order, orderBase, start: start, count: count, extent: extent)
+            return median(order, start: start, count: count, extent: extent)
         }
 
         let bestOrigin = centres.minimum[bestAxis]
@@ -795,19 +769,18 @@ private struct BakeBuilder: Sendable {
             if binOf(centroids[order[low - orderBase]][bestAxis], bestOrigin, bestScale) < bestPlane {
                 low += 1
             } else {
-                let held = order[low - orderBase]
-                order[low - orderBase] = order[high - orderBase]
-                order[high - orderBase] = held
+                order.swapAt(low - orderBase, high - orderBase)
                 high -= 1
             }
         }
 
-        return low == start || low == start + count ? median(&order, orderBase, start: start, count: count, extent: extent) : low
+        return low == start || low == start + count ? median(order, start: start, count: count, extent: extent) : low
     }
 
     // Splits a range at its middle, by centroid along the widest axis, ties
     // by triangle number (BakeTree.cs:892).
-    fn median(_ order: inout Int[>..], _ orderBase: Int, start: Int, count: Int, extent: Vector3) -> Int {
+    fn median(_ order: ArrayChunk<Int>, start: Int, count: Int, extent: Vector3) -> Int {
+        let orderBase = order.startIndex
         let axis = extent.x >= extent.y && extent.x >= extent.z ? 0 : extent.y >= extent.z ? 1 : 2
         var keys: (F32, Int)[>..] = []
         keys.reserveCapacity(count)
@@ -893,7 +866,11 @@ private fn buildBakeTree(_ vertices: Vector3[>..], _ indices: Int[>..], _ member
 
     let builder = BakeBuilder(minimums: minimums, maximums: maximums, centroids: centroids, forks: degree != 1)
     var binary = BinaryNode[>..](repeating: .unused, count: 2 * count - 1)
-    builder.split(&order, 0, &binary, 0, slot: 0, start: 0, count: count, depth: 0)
+    // All of both arrays to one side: the chunks the build splits again.
+    _ = parallelSplit(&order, at: count, &binary, at: binary.count, { triangles, slots in
+        builder.split(triangles, slots, slot: 0, start: 0, count: count, depth: 0)
+    }, { _, _ in })
+
     var nodes: BakeNode[>..] = [.unused]
     var blocks: BakeBlock[>..] = []
     fill(&nodes, &blocks, 0, 0, binary, order, vertices, indices)

@@ -1,0 +1,156 @@
+module Geometry.Baking
+
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// One round of the gutter: the empty texels beside a filled one, each
+/// given the mean of its filled neighbours — left, right, up and down, in
+/// that order — in every channel a bake has.
+///
+/// Each channel is grown in place, its texels on many threads. A round
+/// writes only empty texels and reads only filled ones, so nothing it reads
+/// changes under it, and the result is the same at any thread count.
+///
+/// A direction's mean is made unit again. A label copies the first filled
+/// neighbour's: the mean of ids 0 and 2 is id 1, a material that exists
+/// nowhere.
+///
+/// Ported from the rounds of Vixen's `MapBaker.Dilate`
+/// (`Core/Vixen.Geometry.Remeshing/Transfer/MapBaker.cs:1851`).
+///
+/// ```sable
+/// var settings = BakeSettings(resolution: 3, height: 1)
+/// settings.maps = .Islands
+/// let buffers = BakeBuffers(settings)
+/// buffers.displacement[0] = 2
+/// buffers.islands![0] = 5
+/// let grown = BakeGutter([true, false, false], settings).grow(buffers)
+/// assert(grown == [1])
+/// assert(buffers.displacement == [2, 2, 0] && buffers.islands! == [5, 5, -1])
+/// ```
+package struct BakeGutter: Sendable {
+    // Fewer texels than this are not worth another thread.
+    private static let grain = 256
+
+    private let filled: Bool[>..]
+    private let resolution: Int
+    private let rows: Int
+    private let degree: Int
+
+    /// A round over an atlas of the settings' size, `filled` saying which
+    /// texels hold something already.
+    package init(_ filled: Bool[>..], _ settings: BakeSettings) {
+        precondition(filled.count == settings.resolution * settings.rows, "\(filled.count) texels of \(settings.resolution) × \(settings.rows)")
+        self.filled = filled
+        resolution = settings.resolution
+        rows = settings.rows
+        degree = settings.threads
+    }
+
+    /// Grows every channel the buffers have, and gives the texels grown, in
+    /// ascending order.
+    package fn grow(_ buffers: BakeBuffers) -> Int[>..] {
+        let edge = self.edge()
+        if edge.isEmpty {
+            return edge
+        }
+
+        buffers.normals.parallelUpdate(at: edge, degree: degree, grain: BakeGutter.grain) { index, old in TexelBake.unit(mean(old, index)) }
+        buffers.displacement.parallelUpdate(at: edge, degree: degree, grain: BakeGutter.grain) { index, old in mean(old, index) }
+        update(&buffers.occlusion, edge) { index, old in mean(old, index) }
+        update(&buffers.curvature, edge) { index, old in mean(old, index) }
+        update(&buffers.thickness, edge) { index, old in mean(old, index) }
+        update(&buffers.opacity, edge) { index, old in mean(old, index) }
+        update(&buffers.edges, edge) { index, old in mean(old, index) }
+        update(&buffers.density, edge) { index, old in mean(old, index) }
+        update(&buffers.position, edge) { index, old in mean(old, index) }
+        update(&buffers.bent, edge) { index, old in TexelBake.unit(mean(old, index)) }
+        update(&buffers.worldNormal, edge) { index, old in TexelBake.unit(mean(old, index)) }
+        update(&buffers.colour, edge) { index, old in mean(old, index) }
+        update(&buffers.ids, edge) { index, old in old[around(index).texels[0]] }
+        update(&buffers.islands, edge) { index, old in old[around(index).texels[0]] }
+        return edge
+    }
+
+    // The empty texels with a filled neighbour, in ascending order.
+    private fn edge() -> Int[>..] {
+        let found = (0..<rows).parallel.withDegree(degree).map { y in
+            var row: Int[>..] = []
+            for index in (y * resolution)..<((y + 1) * resolution) {
+                if !filled[index] && around(index).count > 0 {
+                    row.append(index)
+                }
+            }
+
+            return row
+        }
+
+        var edge: Int[>..] = []
+        for row in found {
+            edge.append(contentsOf: row)
+        }
+
+        return edge
+    }
+
+    // A texel's filled neighbours, the first `count` of `texels`.
+    private fn around(_ index: Int) -> (texels: Int[4], count: Int) {
+        let x = index % resolution
+        let y = index / resolution
+        let offsets: Int[4] = [x > 0 ? index - 1 : -1, x + 1 < resolution ? index + 1 : -1, y > 0 ? index - resolution : -1, y + 1 < rows ? index + resolution : -1]
+        var texels: Int[4] = [0, 0, 0, 0]
+        var count = 0
+        for neighbour in offsets {
+            if neighbour >= 0 && filled[neighbour] {
+                texels[count] = neighbour
+                count += 1
+            }
+        }
+
+        return (texels: texels, count: count)
+    }
+
+    private fn mean(_ values: F32[:], _ index: Int) -> F32 {
+        let near = around(index)
+        var sum: F32 = 0
+        for k in 0..<near.count {
+            sum += values[near.texels[k]]
+        }
+
+        return sum / F32(near.count)
+    }
+
+    // Vixen's Vector3 divided by a number is a multiply by its reciprocal;
+    // its floats and Vector4s divide.
+    private fn mean(_ values: Vector3[:], _ index: Int) -> Vector3 {
+        let near = around(index)
+        var sum = Vector3.zero
+        for k in 0..<near.count {
+            sum = sum + values[near.texels[k]]
+        }
+
+        return sum * (1 / F32(near.count))
+    }
+
+    private fn mean(_ values: Vector4[:], _ index: Int) -> Vector4 {
+        let near = around(index)
+        var sum = Vector4.zero
+        for k in 0..<near.count {
+            sum = sum + values[near.texels[k]]
+        }
+
+        return sum / F32(near.count)
+    }
+
+    // A channel the buffers may not have, taken out while it is written so
+    // that it is never shared and so never copied.
+    private fn update<T: Sendable>(_ channel: inout T[>..]?, _ edge: Int[>..], _ body: @Sendable (Int, T[:]) -> T) {
+        guard var values = channel else {
+            return
+        }
+
+        channel = none
+        values.parallelUpdate(at: edge, degree: degree, grain: BakeGutter.grain, body)
+        channel = values
+    }
+}

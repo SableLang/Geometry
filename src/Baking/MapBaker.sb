@@ -77,7 +77,7 @@ import Sable.Math.Geometry
 /// overloads, one function here), `Reach`, `Leans`, `Leaned` and the rest.
 /// Vixen's rows wrote every channel in place from `Parallel.For`; here a
 /// batch of rows is baked in parallel into rows of their own and copied in
-/// row order (#7), and the gutter's rounds the same way.
+/// row order (#7). The gutter's rounds grow each channel in place.
 ///
 /// ```sable
 /// // A square sheet baked onto one 0.02 above it, with a whole-atlas chart.
@@ -408,33 +408,25 @@ public enum MapBaker {
 
     // Grows the charts outward into the background, never over another
     // chart's content: `gutter` rounds, each reading the texels the last
-    // one held and writing only empty ones, committed after the round. The
-    // texels it grew, and which the charts and the gutter hold at the end.
+    // one held and writing only empty ones. The texels it grew, and which
+    // the charts and the gutter hold at the end.
     private static fn dilate(_ settings: BakeSettings, _ buffers: BakeBuffers) -> (grown: Int, reached: Bool[>..]) {
         var filled = buffers.coverage.toArray()
         var total = 0
         for _ in 0..<settings.gutter {
-            let rows = MapBaker.grow(buffers, filled, settings.resolution, settings.rows, settings.threads)
-            for row in rows {
-                for texel in row {
-                    texel.write(into: buffers)
-                    filled[texel.index] = true
-                    total += 1
-                }
+            let edge = BakeGutter(filled, settings).grow(buffers)
+            if edge.isEmpty {
+                break
             }
+
+            for texel in edge {
+                filled[texel] = true
+            }
+
+            total += edge.count
         }
 
         return (grown: total, reached: filled)
-    }
-
-    // One round of the gutter, rows in parallel, every row's grown texels
-    // in row order. The channels are read through a view that is gone when
-    // this returns, so the writes after it copy nothing.
-    private static fn grow(_ buffers: BakeBuffers, _ filled: Bool[>..], _ resolution: Int, _ rows: Int, _ degree: Int) -> GrownTexel[>..][>..] {
-        let view = GutterView(buffers, filled)
-        return (0..<rows).parallel.withDegree(degree).map { y in
-            view.row(y, resolution, rows)
-        }
     }
 
     /// Where a bake's rays start and end, per target corner: what to draw
@@ -716,231 +708,5 @@ private struct CastingState {
 
     init(_ report: @escaping (F32) -> Void) {
         self.report = report
-    }
-}
-
-// The channels as one round of the gutter reads them, and which texels are
-// filled: a snapshot, shared by the round's threads.
-private struct GutterView: Sendable {
-    let filled: Bool[>..]
-    let normals: Vector3[>..]
-    let displacement: F32[>..]
-    let occlusion: F32[>..]?
-    let bent: Vector3[>..]?
-    let curvature: F32[>..]?
-    let thickness: F32[>..]?
-    let position: Vector3[>..]?
-    let world: Vector3[>..]?
-    let colour: Vector4[>..]?
-    let opacity: F32[>..]?
-    let edges: F32[>..]?
-    let density: F32[>..]?
-    let ids: Int[>..]?
-    let islands: Int[>..]?
-
-    init(_ buffers: BakeBuffers, _ filled: Bool[>..]) {
-        self.filled = filled
-        normals = buffers.normals
-        displacement = buffers.displacement
-        occlusion = buffers.occlusion
-        bent = buffers.bent
-        curvature = buffers.curvature
-        thickness = buffers.thickness
-        position = buffers.position
-        world = buffers.worldNormal
-        colour = buffers.colour
-        opacity = buffers.opacity
-        edges = buffers.edges
-        density = buffers.density
-        ids = buffers.ids
-        islands = buffers.islands
-    }
-
-    // The texels of a row the round grows: each empty one with a filled
-    // neighbour, left, right, up and down in that order.
-    fn row(_ y: Int, _ resolution: Int, _ rows: Int) -> GrownTexel[>..] {
-        var grown: GrownTexel[>..] = []
-        for x in 0..<resolution {
-            let index = y * resolution + x
-            if filled[index] {
-                continue
-            }
-
-            let offsets: Int[4] = [x > 0 ? index - 1 : -1, x + 1 < resolution ? index + 1 : -1, y > 0 ? index - resolution : -1, y + 1 < rows ? index + resolution : -1]
-            var texel = GrownTexel(index)
-            var normal = Vector3.zero
-            var height: F32 = 0
-            var unblocked: F32 = 0
-            var unoccluded = Vector3.zero
-            var curve: F32 = 0
-            var inside: F32 = 0
-            var point = Vector3.zero
-            var source = Vector3.zero
-            var tint = Vector4.zero
-            var clear: F32 = 0
-            var edge: F32 = 0
-            var dense: F32 = 0
-            var found = 0
-            for neighbour in offsets {
-                if neighbour < 0 || !filled[neighbour] {
-                    continue
-                }
-
-                // Labels copy the first filled neighbour: the mean of ids 0
-                // and 2 is id 1, a material that exists nowhere.
-                if found == 0 {
-                    if let ids = ids {
-                        texel.id = ids[neighbour]
-                    }
-
-                    if let islands = islands {
-                        texel.island = islands[neighbour]
-                    }
-                }
-
-                normal = normal + normals[neighbour]
-                height += displacement[neighbour]
-                found += 1
-                if let values = occlusion {
-                    unblocked += values[neighbour]
-                }
-
-                if let values = bent {
-                    unoccluded = unoccluded + values[neighbour]
-                }
-
-                if let values = curvature {
-                    curve += values[neighbour]
-                }
-
-                if let values = thickness {
-                    inside += values[neighbour]
-                }
-
-                if let values = position {
-                    point = point + values[neighbour]
-                }
-
-                if let values = world {
-                    source = source + values[neighbour]
-                }
-
-                if let values = colour {
-                    tint = tint + values[neighbour]
-                }
-
-                if let values = opacity {
-                    clear += values[neighbour]
-                }
-
-                if let values = edges {
-                    edge += values[neighbour]
-                }
-
-                if let values = density {
-                    dense += values[neighbour]
-                }
-            }
-
-            if found == 0 {
-                continue
-            }
-
-            // Vixen's Vector3 divided by a number is a multiply by its
-            // reciprocal; its floats and Vector4s divide.
-            let count = F32(found)
-            let share = 1 / count
-            texel.normal = TexelBake.unit(normal * share)
-            texel.height = height / count
-            texel.occlusion = unblocked / count
-            texel.curvature = curve / count
-            texel.thickness = inside / count
-            texel.position = point * share
-            texel.bent = TexelBake.unit(unoccluded * share)
-            texel.world = TexelBake.unit(source * share)
-            texel.colour = tint / count
-            texel.opacity = clear / count
-            texel.edge = edge / count
-            texel.density = dense / count
-            grown.append(texel)
-        }
-
-        return grown
-    }
-}
-
-// A texel one round of the gutter grew, with the value of every channel.
-private struct GrownTexel: Sendable {
-    let index: Int
-    var normal: Vector3 = .zero
-    var height: F32 = 0
-    var occlusion: F32 = 0
-    var bent: Vector3 = .zero
-    var curvature: F32 = 0
-    var thickness: F32 = 0
-    var position: Vector3 = .zero
-    var world: Vector3 = .zero
-    var colour: Vector4 = .zero
-    var opacity: F32 = 0
-    var edge: F32 = 0
-    var density: F32 = 0
-    var id: Int = -1
-    var island: Int = -1
-
-    init(_ index: Int) {
-        self.index = index
-    }
-
-    // Writes the texel into every channel the buffers have.
-    fn write(into buffers: BakeBuffers) {
-        buffers.normals[index] = normal
-        buffers.displacement[index] = height
-        if buffers.occlusion != none {
-            buffers.occlusion![index] = occlusion
-        }
-
-        if buffers.bent != none {
-            buffers.bent![index] = bent
-        }
-
-        if buffers.curvature != none {
-            buffers.curvature![index] = curvature
-        }
-
-        if buffers.thickness != none {
-            buffers.thickness![index] = thickness
-        }
-
-        if buffers.position != none {
-            buffers.position![index] = position
-        }
-
-        if buffers.worldNormal != none {
-            buffers.worldNormal![index] = world
-        }
-
-        if buffers.colour != none {
-            buffers.colour![index] = colour
-        }
-
-        if buffers.opacity != none {
-            buffers.opacity![index] = opacity
-        }
-
-        if buffers.edges != none {
-            buffers.edges![index] = edge
-        }
-
-        if buffers.density != none {
-            buffers.density![index] = density
-        }
-
-        if buffers.ids != none {
-            buffers.ids![index] = id
-        }
-
-        if buffers.islands != none {
-            buffers.islands![index] = island
-        }
     }
 }
