@@ -72,6 +72,12 @@ user of Vixen's output would notice.
   vertex near it, and in the mirror its bone was looked up in the bone map
   unchecked.
 
+### `Geometry.Baking`: the map bake
+
+- **A mesh far from the origin bakes as it does at the origin** (#359): the
+  bake is made about the source's middle. Past a few thousand of its own
+  sizes out most rays started on the surface and missed.
+
 ### `Geometry.Baking`: the 8-bit encoding (#30)
 
 `MeshMapEncoding.encode` is the editor's `MeshMapBake.Encode` without its
