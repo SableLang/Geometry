@@ -3,8 +3,8 @@ module Geometry
 import Sable.Collections
 import Sable.Math.Geometry
 
-/// Dissolve and delete: dissolve removes an edge and keeps the surface,
-/// delete removes faces and leaves a hole.
+/// Dissolve and delete: dissolve removes an edge or a position and keeps the
+/// surface, delete removes faces and leaves a hole.
 ///
 /// Ported from Vixen's `Dissolve` and `Delete`
 /// (`MeshOperations.cs:1021–1118`).
@@ -17,7 +17,7 @@ import Sable.Math.Geometry
 /// _ = try! mesh.addFace([0, 1, 2])
 /// _ = try! mesh.addFace([0, 2, 3])
 /// // The diagonal goes, and the two triangles are a quad again.
-/// assert(MeshOperations.dissolve(mesh, edges: [mesh.edge(between: 0, 2)]) == 1)
+/// assert(MeshOperations.dissolve(mesh, edges: [mesh.edge(between: 0, 2)]) == (faces: [0], removed: 1))
 /// assert(mesh.faceCount == 1 && mesh.faces[0].count == 4)
 /// // And deleting it leaves the positions, used by nothing.
 /// assert(MeshOperations.delete(mesh, faces: [0]) == 1)
@@ -25,7 +25,8 @@ import Sable.Math.Geometry
 /// ```
 extension MeshOperations {
     /// Removes edges, merging the two faces either side of each into one,
-    /// and gives how many it removed.
+    /// and gives the merged faces that are left, ascending, and how many edges
+    /// it removed.
     ///
     /// The edges are read as their two positions before anything changes,
     /// and dissolved one at a time, each found again after the rebuild the
@@ -41,7 +42,7 @@ extension MeshOperations {
     /// group and smoothing group and goes last in the face table. The
     /// per-corner layers are discarded, as by every verb that rebuilds.
     @discardable
-    public static fn dissolve(_ mesh: EditMesh, edges: Int[:]) -> Int {
+    public static fn dissolve(_ mesh: EditMesh, edges: Int[:]) -> (faces: Int[], removed: Int) {
         var pairs: (a: Int, b: Int)[] = []
         for edge in edges {
             if let pair = MeshOperations.pair(mesh, edge) {
@@ -50,6 +51,7 @@ extension MeshOperations {
         }
 
         var dissolved = 0
+        var made: Int[] = []
         for pair in pairs {
             let edge = mesh.edge(between: pair.a, pair.b)
             if edge < 0 {
@@ -67,21 +69,180 @@ extension MeshOperations {
                 continue
             }
 
-            var table: MeshLoop[] = []
-            table.reserveCapacity(mesh.faceCount - 1)
-            for face in 0..<mesh.faceCount {
-                if face != first && face != second {
-                    table.append(MeshOperations.entry(mesh, face))
-                }
-            }
-
             let record = mesh.faces[first]
-            table.append(MeshLoop(merged, group: record.group, smooth: record.smoothing))
-            _ = MeshOperations.replace(mesh, table)
+            MeshOperations.join(mesh, [first, second], MeshLoop(merged, group: record.group, smooth: record.smoothing), &made)
             dissolved += 1
         }
 
-        return dissolved
+        return (faces: made, removed: dissolved)
+    }
+
+    /// Removes positions from the faces that use them, and gives the faces it
+    /// joined, ascending, and how many positions it took out. Nothing moves,
+    /// and the positions stay in the table, used by nothing, as `delete`
+    /// leaves them.
+    ///
+    /// A position on two edges leaves the loops of its faces: a corner in
+    /// the middle of a straight side goes, and nothing else changes. One on
+    /// more edges takes them with it, and the faces round it become one,
+    /// which has the group and smoothing group of the first of them and goes
+    /// last in the face table; at a boundary the new face runs straight past
+    /// where the position was.
+    ///
+    /// They are dissolved one at a time, in the order given. Skipped are what
+    /// is not a position or is in no face; one whose going would leave a face
+    /// fewer than three corners, or a loop through a position twice, or a
+    /// second edge between two positions; and one that is not in the middle
+    /// of a single fan of faces wound alike. The per-corner layers are
+    /// discarded, as by every verb that rebuilds.
+    ///
+    /// ```sable
+    /// // A square with a corner in the middle of one side.
+    /// let mesh = EditMesh()
+    /// for point in [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(2, 0, 0), Vector3(2, 0, 2), Vector3(0, 0, 2)] {
+    ///     _ = mesh.addPosition(point)
+    /// }
+    /// _ = try! mesh.addFace([0, 1, 2, 3, 4])
+    /// let (faces, removed) = MeshOperations.dissolve(mesh, positions: [1])
+    /// assert(removed == 1 && faces.isEmpty && mesh.corners(of: 0).toArray() == [0, 2, 3, 4])
+    /// ```
+    @discardable
+    public static fn dissolve(_ mesh: EditMesh, positions: Int[:]) -> (faces: Int[], removed: Int) {
+        var made: Int[] = []
+        var removed = 0
+        for position in positions {
+            let touching = mesh.faces(at: position).toArray()
+            guard let paths = MeshOperations.paths(mesh, position, touching) else {
+                continue
+            }
+
+            if mesh.edges(at: position).count == 2 {
+                removed += MeshOperations.straighten(mesh, position, touching) ? 1 : 0
+                continue
+            }
+
+            guard let loop = MeshOperations.around(mesh, paths) else {
+                continue
+            }
+
+            let first = touching.min()!
+            let record = mesh.faces[first]
+            MeshOperations.join(mesh, touching, MeshLoop(loop, group: record.group, smooth: record.smoothing), &made)
+            removed += 1
+        }
+
+        return (faces: made, removed: removed)
+    }
+
+    // Each face at a position as its other corners, from the one after the
+    // position round to the one before it; none where there is no face, or
+    // one is there twice.
+    private static fn paths(_ mesh: EditMesh, _ position: Int, _ faces: Int[:]) -> Int[][]? {
+        if faces.isEmpty || Set(faces).count != faces.count {
+            return none
+        }
+
+        return faces.map { (face) in
+            let corners = mesh.corners(of: face)
+            let at = corners.firstIndex(of: position)!
+            return (1..<corners.count).map { corners[(at + $0) % corners.count] }.toArray()
+        }.toArray()
+    }
+
+    // Takes a position on two edges out of its faces' loops, unless one is a
+    // triangle or its neighbors are joined by an edge already.
+    private static fn straighten(_ mesh: EditMesh, _ position: Int, _ faces: Int[:]) -> Bool {
+        let ends = mesh.edges(at: position).map { mesh.edges[$0].a == position ? mesh.edges[$0].b : mesh.edges[$0].a }.toArray()
+        if mesh.edge(between: ends[0], ends[1]) >= 0 || !faces.allSatisfy({ mesh.faces[$0].count > 3 }) {
+            return false
+        }
+
+        var table: MeshLoop[] = []
+        table.reserveCapacity(mesh.faceCount)
+        for face in 0..<mesh.faceCount {
+            var entry = MeshOperations.entry(mesh, face)
+            if faces.contains(face) {
+                entry.loop = entry.loop.filter { $0 != position }.toArray()
+            }
+
+            table.append(entry)
+        }
+
+        _ = MeshOperations.replace(mesh, table)
+        return true
+    }
+
+    // The faces round a position as one loop without it: their paths, end to
+    // start, all the way round or from one side of a boundary to the other.
+    // None where they are not one fan, or the loop would touch itself.
+    private static fn around(_ mesh: EditMesh, _ paths: Int[][:]) -> Int[]? {
+        var starts: [Int: Int] = [:]
+        var ends = Set<Int>()
+        for at in 0..<paths.count {
+            if starts[paths[at][0]] != none || !ends.insert(paths[at][paths[at].count - 1]) {
+                return none
+            }
+
+            starts[paths[at][0]] = at
+        }
+
+        // An open fan begins at the path no other ends at.
+        var at = 0
+        var open = false
+        for path in 0..<paths.count where !ends.contains(paths[path][0]) {
+            at = path
+            open = true
+        }
+
+        var loop: Int[] = []
+        for turn in 0..<paths.count {
+            let path = paths[at]
+            loop.append(contentsOf: path[0..<path.count - 1])
+            let end = path[path.count - 1]
+            if turn == paths.count - 1 {
+                if open {
+                    loop.append(end)
+                }
+
+                break
+            }
+
+            guard let next = starts[end] else {
+                return none
+            }
+
+            at = next
+        }
+
+        if loop.count < 3 || Set(loop).count != loop.count || (open && mesh.edge(between: loop[0], loop[loop.count - 1]) >= 0) {
+            return none
+        }
+
+        return loop
+    }
+
+    // Puts one face, last in the table, in the place of several, and in
+    // `made` its number and the new ones of those already there.
+    private static fn join(_ mesh: EditMesh, _ faces: Int[:], _ joined: MeshLoop, _ made: inout Int[]) {
+        var table: MeshLoop[] = []
+        table.reserveCapacity(mesh.faceCount)
+        for face in 0..<mesh.faceCount {
+            if !faces.contains(face) {
+                table.append(MeshOperations.entry(mesh, face))
+            }
+        }
+
+        var kept: Int[] = []
+        for face in made {
+            if !faces.contains(face) {
+                kept.append(face - faces.count { $0 < face })
+            }
+        }
+
+        kept.append(table.count)
+        made = kept
+        table.append(joined)
+        _ = MeshOperations.replace(mesh, table)
     }
 
     /// Removes faces, leaving a hole, and gives how many it removed. Faces
