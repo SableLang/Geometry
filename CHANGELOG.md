@@ -54,6 +54,11 @@ user of Vixen's output would notice.
   off is Vixen's.
 - **It leaves no triangle folded back on its neighbor** (#263), as Vixen's
   did along the rims of cylinders and cones.
+- **It projects through a triangle tree** (#130, #267), not a grid: a mesh
+  dense in one place, or of long slanted triangles, takes neither the time nor
+  the memory it did, and a mesh of any scale is projected onto. Where two
+  points of the surface are as near, it may be the other one, and what the
+  remesher makes from there on differs in its details.
 
 ### `Geometry.Remeshing`: the fields
 
