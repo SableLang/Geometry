@@ -9,6 +9,8 @@ user of Vixen's output would notice.
 
 ### `Geometry`: normals, verbs and booleans
 
+- **A corner that is not finite no longer stops the tangents' weld** (#187): it
+  is left out of it, where nearly every tangent of the mesh changed.
 - **A capsule lower than it is wide is a flattened ball** (#179) within its
   size; Vixen's rose to its width and folded into itself.
 - **An extrude moves each part of its region along its own normal** (#154):
