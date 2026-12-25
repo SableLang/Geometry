@@ -218,7 +218,8 @@ package enum FeatureDetector {
 
             mark += 1
             touched.removeAll(keepingCapacity: true)
-            grid.near(curve.points, tolerance, &stamp, mark, &touched)
+            let track = CurveTrack(curve.points, tolerance: tolerance)
+            grid.near(track, &stamp, mark, &touched)
             let soft = curve.source == .Guide ? FeatureCurves.clamp(curve.strength) : 1
             for vertex in touched {
                 for half in mesh.outgoing(vertex) {
@@ -230,7 +231,7 @@ package enum FeatureDetector {
                     // Both ends near the curve is not enough: a chord across
                     // a tight bend has both, and its midpoint does not.
                     let middle = (mesh.positions[vertex] + mesh.positions[other]) * 0.5
-                    if FeatureDetector.distance(curve.points, middle) > tolerance {
+                    if !track.reaches(middle) {
                         continue
                     }
 
@@ -630,14 +631,54 @@ package enum FeatureDetector {
         }
 
         for at in 0..<curve.count - 1 {
-            let a = curve[at]
-            let span = curve[at + 1] - a
-            let lengthSquared = span.lengthSquared
-            let near = lengthSquared <= 0 ? a : a + span * FeatureDetector.unitClamp((point - a).dot(span) / lengthSquared)
-            best = best.minimum((point - near).length)
+            best = best.minimum(FeatureDetector.distance(curve[at], curve[at + 1], point))
         }
 
         return best
+    }
+
+    // The distance from a point to the nearest one between a and b.
+    package static fn distance(_ a: Vector3, _ b: Vector3, _ point: Vector3) -> F32 {
+        let span = b - a
+        let lengthSquared = span.lengthSquared
+        let near = lengthSquared <= 0 ? a : a + span * FeatureDetector.unitClamp((point - a).dot(span) / lengthSquared)
+        return (point - near).length
+    }
+}
+
+// A curve asked which points are within a tolerance of it: each of its
+// segments in turn where they are few, else those of a tree whose boxes are
+// near enough, so that a long curve costs no more a point than a short one.
+private struct CurveTrack {
+    // Up to how many segments are tried in turn.
+    private static let few = 16
+
+    let points: Vector3[]
+    let tolerance: F32
+    private let tree: BoundingVolumeHierarchy<Int>?
+
+    init(_ points: Vector3[:], tolerance: F32) {
+        self.points = points.toArray()
+        self.tolerance = tolerance
+        let segments = points.count - 1
+        if segments <= CurveTrack.few {
+            tree = none
+            return
+        }
+
+        tree = BoundingVolumeHierarchy((0..<segments).toArray(), bounds: (0..<segments).map { BoundingBox(points[$0].min(points[$0 + 1]), points[$0].max(points[$0 + 1])) }.toArray())
+    }
+
+    // False for a point that is not finite.
+    fn reaches(_ point: Vector3) -> Bool {
+        guard let tree else {
+            return FeatureDetector.distance(points, point) <= tolerance
+        }
+
+        // A little wider than asked, for the boxes' rounding; the segment
+        // itself decides, and the first that does ends it.
+        let wide = tolerance * 1.01
+        return tree.nearest(to: point, within: wide * wide) { (at, _) in FeatureDetector.distance(points[at], points[at + 1], point) <= tolerance ? 0 : none } != none
     }
 }
 
@@ -673,10 +714,12 @@ private struct VertexGrid {
         self.high = high
     }
 
-    // Stamps every vertex within tolerance of the curve, once, adding it to
-    // 'into' in the order found: each segment walked in steps of at most a
-    // cell, each sample probing the 27 cells round it.
-    fn near(_ curve: Vector3[:], _ tolerance: F32, _ stamp: inout Int[], _ mark: Int, _ into: inout Int[]) {
+    // Stamps every vertex within tolerance of the curve with the mark, once,
+    // adding it to 'into' in the order found: each segment walked in steps of
+    // at most a cell, each sample probing the 27 cells round it. One that was
+    // measured and is farther gets minus the mark, and is not measured again.
+    fn near(_ track: CurveTrack, _ stamp: inout Int[], _ mark: Int, _ into: inout Int[]) {
+        let curve = track.points
         if points.isEmpty || curve.count < 2 {
             return
         }
@@ -691,7 +734,7 @@ private struct VertexGrid {
 
             for step in first...last {
                 let probe = steps == 0 ? a : a + (b - a) * (F32(step) / F32(steps))
-                self.probe(probe, curve, tolerance, &stamp, mark, &into)
+                self.probe(probe, track, &stamp, mark, &into)
             }
         }
     }
@@ -737,7 +780,7 @@ private struct VertexGrid {
         return (first: first < 0 ? 0 : first, last: last >= steps ? steps : last + 1)
     }
 
-    private fn probe(_ point: Vector3, _ curve: Vector3[:], _ tolerance: F32, _ stamp: inout Int[], _ mark: Int, _ into: inout Int[]) {
+    private fn probe(_ point: Vector3, _ track: CurveTrack, _ stamp: inout Int[], _ mark: Int, _ into: inout Int[]) {
         let origin = VertexGrid.cell(point, size)
         for x in -1...1 {
             for y in -1...1 {
@@ -747,12 +790,15 @@ private struct VertexGrid {
                     }
 
                     for vertex in bucket {
-                        if stamp[vertex] == mark || FeatureDetector.distance(curve, points[vertex]) > tolerance {
+                        if stamp[vertex] == mark || stamp[vertex] == -mark {
                             continue
                         }
 
-                        stamp[vertex] = mark
-                        into.append(vertex)
+                        let near = track.reaches(points[vertex])
+                        stamp[vertex] = near ? mark : -mark
+                        if near {
+                            into.append(vertex)
+                        }
                     }
                 }
             }
