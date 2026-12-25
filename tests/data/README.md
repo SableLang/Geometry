@@ -9,9 +9,11 @@ edit, from the repository root:
 tools/oracle/export.sh --vixen ~/Projects/Vixen
 ```
 
-Two runs write the same bytes. The format is `Geometry.Testing`'s
-`OracleData` (one record per line; floats as C#'s `float.ToString("R")`);
-`Geometry.Testing.OracleData.read` reads a file.
+Two runs write the same bytes. Every file is text, one record per line, with
+floats as C#'s `float.ToString("R")`. There is no one format: soups and
+meshes are in `Geometry.Testing`'s `OracleData`, which `OracleData.read`
+reads, and more than half of the folders have a format of their own. The
+table says which, and `src/Testing/Testing.sb` names the reader of each.
 
 | Files | What | Read by |
 |---|---|---|
