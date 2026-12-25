@@ -1,6 +1,7 @@
 module Geometry.Remeshing
 
 import Geometry
+import Sable.Collections
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -29,7 +30,7 @@ import Sable.Math.Geometry
 /// itself; flood the patches. Then each patch: no boundary loop is dropped;
 /// two loops (an annulus) are bridged by the shortest edge path between
 /// them; a boundary that walks an arc twice (a slit) is compacted by a
-/// separatrix; fewer than four arcs is *divided* at the midpoints of its
+/// separatrix, else cut across between the arc's two sides (*cross*); fewer than four arcs is *divided* at the midpoints of its
 /// arcs, else *merged* into a neighbour when it has at most
 /// `mergeTriangles` triangles (dissolving its longest non-feature arc),
 /// else carried as a three-sided *fan*; a patch far longer round than wide
@@ -216,6 +217,8 @@ package final class PatchLayout {
                 // is a hole in the extraction: caught here.
                 if work.revisits(uses, arcs.count) {
                     if cutting && work.compact(&cut, arcs, uses, patches, patchOf) {
+                        redo = true
+                    } else if repairing && work.cross(&cut, loops[0], arcOfHalf, uses, arcs.count) {
                         redo = true
                     } else {
                         slit += 1
@@ -1043,7 +1046,9 @@ private final class Work {
 
     // The arcs of the cut, from each cut half-edge (ascending) that starts
     // at a split and is not yet in an arc; with each half-edge's arc and
-    // whether it runs the arc's way ('PatchLayout.cs:998').
+    // whether it runs the arc's way ('PatchLayout.cs:998'). It is followed
+    // from edge to edge: the C# went by their ends, and gave two edges
+    // between the same vertices to one arc.
     fn buildArcs(_ cut: Bool[:], _ split: Bool[:]) -> (LayoutArc[], Int[], Bool[]) {
         var arcs: LayoutArc[] = []
         var arcOfHalf = Int[](repeating: -1, count: cut.count)
@@ -1060,29 +1065,31 @@ private final class Work {
             }
 
             var chain = [from]
-            var previous = -1
             var current = from
-            var next = triangles[ManifoldMesh.next(half)]
+            var edge = half
             for _ in 0...mesh.vertexCount {
+                let twin = mesh.twin(edge)
+                let ahead = triangles[edge] == current
+                let next = ahead ? triangles[ManifoldMesh.next(edge)] : triangles[edge]
                 chain.append(next)
-                self.assign(&arcOfHalf, &forward, arcs.count, current, next)
+                arcOfHalf[edge] = arcs.count
+                forward[edge] = ahead
+                if twin >= 0 {
+                    arcOfHalf[twin] = arcs.count
+                    forward[twin] = !ahead
+                }
+
                 if split[next] {
                     break
                 }
 
-                previous = current
-                current = next
-                next = -1
-                for neighbour in self.ring(current) {
-                    if neighbour != previous && self.isCut(cut, current, neighbour) {
-                        next = neighbour
-                        break
-                    }
-                }
-
-                if next < 0 {
+                let after = self.cutEdge(cut, at: next, not: edge)
+                if after < 0 {
                     break
                 }
+
+                current = next
+                edge = after
             }
 
             arcs.append(self.arc(chain))
@@ -1091,18 +1098,18 @@ private final class Work {
         return (arcs, arcOfHalf, forward)
     }
 
-    fn assign(_ arcOfHalf: inout Int[], _ forward: inout Bool[], _ arc: Int, _ from: Int, _ to: Int) {
-        let ahead = self.half(from, to)
-        let back = self.half(to, from)
-        if ahead >= 0 {
-            arcOfHalf[ahead] = arc
-            forward[ahead] = true
+    // A cut edge at a vertex other than the one given, as either of its
+    // half-edges, or -1.
+    fn cutEdge(_ cut: Bool[:], at vertex: Int, not edge: Int) -> Int {
+        for leaving in outs[outStarts[vertex]..<outStarts[vertex + 1]] {
+            for half in [leaving, ManifoldMesh.next(ManifoldMesh.next(leaving))] {
+                if cut[half] && half != edge && half != mesh.twin(edge) {
+                    return half
+                }
+            }
         }
 
-        if back >= 0 {
-            arcOfHalf[back] = arc
-            forward[back] = false
-        }
+        return -1
     }
 
     // One arc, with its length and the quads the density asks of it
@@ -1293,6 +1300,199 @@ private final class Work {
             }
 
             seen[use.arc] = true
+        }
+
+        return false
+    }
+
+    // Cuts a patch that has an arc on its boundary twice into two that have
+    // it once each: along the shortest path through the patch from the
+    // middle of the boundary between the arc's two uses to the middle of
+    // the rest, or beside them where that is shorter. A ring opened by one
+    // cut is the ordinary case. The C# had only `compact`, which adds
+    // nothing where the field runs along the cuts there are, and lost every
+    // plain tube and torus (#292).
+    fn cross(_ cut: inout Bool[], _ loop: Int[:], _ arcOfHalf: Int[:], _ uses: ArcUse[:], _ arcCount: Int) -> Bool {
+        var seen = Bool[](repeating: false, count: arcCount)
+        for use in uses {
+            if seen[use.arc] {
+                let path = self.across(cut, loop, arcOfHalf, use.arc)
+                for half in path {
+                    cut[half] = true
+                    cut[mesh.twin(half)] = true
+                }
+
+                if !path.isEmpty {
+                    return true
+                }
+            }
+
+            seen[use.arc] = true
+        }
+
+        return false
+    }
+
+    // The half-edges of cross's path, or none: where the arc's two uses
+    // follow each other there is nothing between them, and a patch one
+    // triangle wide may have no edge inside it.
+    fn across(_ cut: Bool[:], _ loop: Int[:], _ arcOfHalf: Int[:], _ arc: Int) -> Int[] {
+        // The loop from where the arc begins, as what lies after its first
+        // use and what lies after its second.
+        var start = 0
+        while start < loop.count && !(arcOfHalf[loop[start]] == arc && arcOfHalf[loop[(start + loop.count - 1) % loop.count]] != arc) {
+            start += 1
+        }
+
+        var stretches: Int[][] = []
+        var inside = false
+        for step in 0..<loop.count {
+            let half = loop[(start + step) % loop.count]
+            if arcOfHalf[half] == arc {
+                inside = false
+            } else {
+                if !inside {
+                    stretches.append([])
+                    inside = true
+                }
+
+                stretches[stretches.count - 1].append(half)
+            }
+        }
+
+        if stretches.count != 2 {
+            return []
+        }
+
+        // Dijkstra over the vertices on no cut, by length, the vertices of
+        // the first stretch at their distance from its middle; `arrive` is
+        // the least cost at which an edge into the second stretch ends it.
+        let count = mesh.vertexCount
+        var cost = F32[](repeating: .infinity, count: count)
+        var into = Int[](repeating: -1, count: count)
+        var arrive: [Int: F32] = [:]
+        for (half, offset) in self.offsets(stretches[1]) {
+            for edge in self.sector(cut, half) {
+                arrive[mesh.twin(edge)] = offset
+            }
+        }
+
+        var best = F32.infinity
+        var last = -1
+        let queue = PriorityQueue<DistanceEntry>()
+        for (half, offset) in self.offsets(stretches[0]) {
+            for edge in self.sector(cut, half) {
+                let reached = offset + self.length(edge)
+                if let offset = arrive[edge] {
+                    if reached + offset < best {
+                        best = reached + offset
+                        last = edge
+                    }
+                }
+
+                let end = corners[ManifoldMesh.next(edge)]
+                if reached < cost[end] && !self.meetsCut(cut, end) {
+                    cost[end] = reached
+                    into[end] = edge
+                    queue.push(DistanceEntry(distance: reached, vertex: end))
+                }
+            }
+        }
+
+        while let entry = queue.pop() {
+            let vertex = entry.vertex
+            if entry.distance > cost[vertex] {
+                continue
+            }
+
+            if !(entry.distance < best) {
+                break
+            }
+
+            for edge in outs[outStarts[vertex]..<outStarts[vertex + 1]] where self.isPlain(edge) {
+                let reached = cost[vertex] + self.length(edge)
+                if let offset = arrive[edge] {
+                    if reached + offset < best {
+                        best = reached + offset
+                        last = edge
+                    }
+                }
+
+                let end = corners[ManifoldMesh.next(edge)]
+                if reached < cost[end] && !self.meetsCut(cut, end) {
+                    cost[end] = reached
+                    into[end] = edge
+                    queue.push(DistanceEntry(distance: reached, vertex: end))
+                }
+            }
+        }
+
+        // Back from the last edge: a vertex of the first stretch was never
+        // given a cost, so its edge is the first.
+        var path: Int[] = []
+        while last >= 0 {
+            path.append(last)
+            last = into[corners[last]]
+        }
+
+        return path
+    }
+
+    // Every half-edge of a stretch of boundary but its first, whose start is
+    // the arc's end, with how far its start is from the stretch's middle.
+    fn offsets(_ stretch: Int[:]) -> (Int, F32)[] {
+        var total: F32 = 0
+        for half in stretch {
+            total += self.length(half)
+        }
+
+        var offsets: (Int, F32)[] = []
+        var walked: F32 = 0
+        for at in 1..<stretch.count.max(1) {
+            walked += self.length(stretch[at - 1])
+            offsets.append((stretch[at], (walked - total * 0.5).abs()))
+        }
+
+        return offsets
+    }
+
+    // The half-edges that leave a boundary half-edge's start into its patch,
+    // on this side of the next cut: a vertex may be on the boundary twice.
+    fn sector(_ cut: Bool[:], _ boundary: Int) -> Int[] {
+        var edges: Int[] = []
+        var half = boundary
+        for _ in 0..<cut.count {
+            let before = ManifoldMesh.next(ManifoldMesh.next(half))
+            half = mesh.twin(before)
+            if cut[before] || half < 0 {
+                break
+            }
+
+            if self.isPlain(half) {
+                edges.append(half)
+            }
+        }
+
+        return edges
+    }
+
+    // Whether an edge is the one its two ends name, both ways: a mesh may
+    // have two edges between the same vertices, and an arc, which is a chain
+    // of vertices, is always along the one `half` finds.
+    fn isPlain(_ half: Int) -> Bool {
+        let twin = mesh.twin(half)
+        let from = corners[half]
+        let to = corners[ManifoldMesh.next(half)]
+        return twin >= 0 && self.half(from, to) == half && self.half(to, from) == twin
+    }
+
+    fn length(_ half: Int) -> F32 => (mesh.positions[corners[ManifoldMesh.next(half)]] - mesh.positions[corners[half]]).length
+
+    fn meetsCut(_ cut: Bool[:], _ vertex: Int) -> Bool {
+        for half in outs[outStarts[vertex]..<outStarts[vertex + 1]] {
+            if cut[half] || cut[ManifoldMesh.next(ManifoldMesh.next(half))] {
+                return true
+            }
         }
 
         return false
