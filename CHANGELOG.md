@@ -61,8 +61,10 @@ user of Vixen's output would notice.
 `AttributeTransfer.transfer` gives Vixen's answers on Vixen's own fixtures
 (groups and smoothing exactly, the rest within 1e-5 or 1e-6;
 `AttributeTransferTests`), but that the smoothing groups are numbered from 1
-(#116): Vixen's first was 0, which means that every edge is hard. On broken
-input it differs in two ways:
+(#116): Vixen's first was 0, which means that every edge is hard. A face also
+takes nothing from a side of the source that faces away from it while one
+that faces its way is about as near (#120), and a concave face votes with its
+own area only (#122). On broken input it differs in two ways:
 
 - **A target position that is not finite is not asked about.** Its corner
   queries and its weight query miss, so its corners keep zero normals and

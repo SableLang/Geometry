@@ -1,6 +1,7 @@
 module Geometry.Baking
 
 import Geometry
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -125,8 +126,11 @@ public enum AttributeTransfer {
             return TransferResult(warnings: warnings)
         }
 
+        // Asked only where the nearest triangle faces away.
+        let sided = Lazy { surface.rayTree(degree: 1) }
+
         // 1. Face groups and the source's own smoothing, by covered area.
-        let (groups, smoothing) = AttributeTransfer.areas(surface, target)
+        let (groups, smoothing) = AttributeTransfer.areas(surface, sided, target)
         if settings.transferGroups {
             for face in 0..<target.faceCount {
                 target.setGroup(face, groups[face])
@@ -147,15 +151,15 @@ public enum AttributeTransfer {
         var coordinates = Vector2[](repeating: .zero, count: target.cornerCount)
         var colors = attributes.colors.isEmpty ? [] : Vector4[](repeating: .zero, count: target.cornerCount)
         let wantsCoordinates = settings.keepTexCoords && surface.hasTexCoords
-        let tree = surface.tree
         for face in 0..<target.faceCount {
+            let side = SourceSide(surface, sided, target, face)
             let entry = target.faces[face]
             let loop = target.corners(of: face)
             let centroid = AttributeTransfer.centroid(target, face)
             for index in 0..<loop.count {
                 let corner = entry.start + index
                 let position = target.positions[loop[index]]
-                guard let hit = AttributeTransfer.closest(tree, position + (centroid - position) * cornerInset) else {
+                guard let hit = side.closest(position + (centroid - position) * cornerInset) else {
                     continue
                 }
 
@@ -205,7 +209,9 @@ public enum AttributeTransfer {
 
     // The closest point of the source, or none for a point that is not
     // finite, which the tree is not asked about.
-    private static fn closest(_ tree: TriangleTree, _ point: Vector3) -> (triangle: Int, point: Vector3, distanceSquared: F32, barycentric: Vector3)? {
+    fileprivate
+
+    static fn closest(_ tree: TriangleTree, _ point: Vector3) -> (triangle: Int, point: Vector3, distanceSquared: F32, barycentric: Vector3)? {
         if !point.x.isFinite || !point.y.isFinite || !point.z.isFinite {
             return none
         }
@@ -236,12 +242,11 @@ public enum AttributeTransfer {
 
     // The face group and smoothing group covering the most of each target
     // face's area ('Areas', :371).
-    private static fn areas(_ surface: SourceSurface, _ target: EditMesh) -> (Int[], Int[]) {
+    private static fn areas(_ surface: SourceSurface, _ sided: Lazy<BakeTree>, _ target: EditMesh) -> (Int[], Int[]) {
         var groups = Int[](repeating: 0, count: target.faceCount)
         var smoothing = Int[](repeating: 0, count: target.faceCount)
         var groupVotes: (Int, F32)[] = []
         var smoothingVotes: (Int, F32)[] = []
-        let tree = surface.tree
         let share: F32 = 1 / F32(areaSamples * areaSamples)
         let exact = target.triangulate()
         var owned = 0
@@ -249,6 +254,7 @@ public enum AttributeTransfer {
             groupVotes.removeAll(keepingCapacity: true)
             smoothingVotes.removeAll(keepingCapacity: true)
             let loop = target.corners(of: face)
+            let side = SourceSide(surface, sided, target, face)
             let first = owned
             owned += (loop.count - 2).max(0)
             // The fan covers a face it does not fold on, as Vixen's did any;
@@ -269,7 +275,7 @@ public enum AttributeTransfer {
                 // Vixen divides the area by sixteen; a multiply by 1/16 is the same bits.
                 let vote = area * share
                 for (u, v) in lattice {
-                    guard let hit = AttributeTransfer.closest(tree, a + (b - a) * u + (c - a) * v) else {
+                    guard let hit = side.closest(a + (b - a) * u + (c - a) * v) else {
                         continue
                     }
 
@@ -513,5 +519,47 @@ public enum AttributeTransfer {
     /// same one. The bones are distinct, so the order is total.
     package static fn order(_ gathered: inout (Int, F32)[]) {
         gathered.sort(by: { $0.1 > $1.1 || ($0.1 == $1.1 && $0.0 < $1.0) })
+    }
+}
+
+// The source as one target face asks it.
+private struct SourceSide {
+    let surface: SourceSurface
+    let sided: Lazy<BakeTree>
+    let normal: Vector3
+    let size: F32
+
+    init(_ surface: SourceSurface, _ sided: Lazy<BakeTree>, _ target: EditMesh, _ face: Int) {
+        self.surface = surface
+        self.sided = sided
+        normal = target.normal(face)
+        let loop = target.corners(of: face)
+        var longest: F32 = 0
+        for corner in loop {
+            longest = longest.maximum(target.positions[corner].distance(to: target.positions[loop[0]]))
+        }
+
+        size = longest
+    }
+
+    // The closest point of the source, none for a point that is not finite.
+    // Where the triangle there faces away
+    // from the face, the closest of those that do not, if it is no farther
+    // than that by the face's size: the two sides of a card or a thin plate
+    // are nearer each other than a remesh is to either (#120).
+    fn closest(_ point: Vector3) -> (triangle: Int, barycentric: Vector3)? {
+        guard let hit = AttributeTransfer.closest(surface.tree, point) else {
+            return none
+        }
+
+        if surface.normalOf(hit.triangle).dot(normal) < 0 {
+            if let own = sided.value.closest(to: point, facing: normal, within: hit.distanceSquared.squareRoot() + size) {
+                let found = (triangle: own.triangle, barycentric: own.barycentric)
+                return found
+            }
+        }
+
+        let found = (triangle: hit.triangle, barycentric: hit.barycentric)
+        return found
     }
 }
