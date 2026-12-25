@@ -51,6 +51,11 @@ commands; this file is what to hold to while changing things.
 - **Vixen's workarounds are not ported.** Where the C# works around .NET or
   a library, the issue says so and the Sable is written without it.
 - **Breaking changes are fine:** there are no users. No deprecation shims.
+- **US spelling, in code and in text:** names, messages, comments, tests and
+  documents (`color`, `center`, `neighbor`, `-ize`, `canceled`), as in Sable
+  (Rikarin/Sable#5039). What is quoted keeps its own: Vixen's names and
+  messages, and the keywords of the records in `tests/data`. The exceptions
+  are listed in `tests/SpellingTests.sb`, which finds the rest.
 - **One spelling for each thing.** Before adding API, look for what exists
   (here, and in Sable's library); extend it rather than add a rival.
 - **One public type per file, named after it.** A private type that exists
@@ -132,14 +137,14 @@ sable fmt --check
 ## Porting from Vixen
 
 - Read the C# before writing the Sable, and its tests: they say what the
-  behaviour is meant to be. Each issue names the files and lines it covers.
+  behavior is meant to be. Each issue names the files and lines it covers.
 - Keep the names where they still fit, so a file can be read beside its
   original. Drop the `Vixen.` prefix: `Vixen.Geometry.Uv` is `Geometry.Uv`,
   `Vixen.Rendering.DistanceFields`' bake is `Geometry.DistanceFields`. An
   interface loses its `I`.
-- Vixen's serialisation and reflection attributes are not ported as
+- Vixen's serialization and reflection attributes are not ported as
   attributes: a settings type is a plain `Sendable` struct, and what the
-  engine needs to serialise it is the engine's.
+  engine needs to serialize it is the engine's.
 - Port bottom-up: `Geometry` first; then `Geometry.Uv` (its flattening once
   Sable ships `Sable.Math.Sparse`, #8) and `Geometry.Baking`; then
   `Geometry.Remeshing`, which imports both. `Geometry.Clusters`,

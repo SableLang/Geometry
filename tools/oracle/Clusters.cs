@@ -19,7 +19,7 @@ namespace Geometry.Oracle;
 ///     Vixen built as <c>offsets ...</c>, <c>neighbours ...</c> and <c>weights ...</c>, then
 ///     <c>partition K p0 p1 ...</c>, one part per node, for each part count K. A graph case has no
 ///     mesh records: its graph was built by <c>FromPairs</c> from the pairs its rows hold (each
-///     neighbour above its node, with its weight). Floats as <c>float.ToString("R")</c>.
+///     neighbor above its node, with its weight). Floats as <c>float.ToString("R")</c>.
 /// </remarks>
 static class Clusters {
     static readonly int[] PartCounts = [2, 3, 5, 7, 8, 13, 16, 40];

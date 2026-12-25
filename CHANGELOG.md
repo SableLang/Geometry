@@ -2,7 +2,7 @@
 
 Where the port gives a different answer from the frozen C# Vixen on the
 same input, by decision. A Vixen bug fixed in passing is written beside its
-comparison, in the code and the tests; this lists the behaviour changes a
+comparison, in the code and the tests; this lists the behavior changes a
 user of Vixen's output would notice.
 
 ## Unreleased
@@ -11,7 +11,7 @@ user of Vixen's output would notice.
 
 - **A face's normal and area do not depend on where the mesh is** (#86).
   Vixen's lose their digits away from the origin, so a flat wall of 1 cm
-  faces a kilometre out fell into hundreds of groups. A face some 1e20
+  faces a kilometer out fell into hundreds of groups. A face some 1e20
   across has a normal, and one with a corner that is not finite has a zero
   normal and not NaN (#93).
 - **`autoSmooth` never joins two faces that meet at the angle itself**
@@ -57,18 +57,18 @@ user of Vixen's output would notice.
 
 `MeshMapEncoding.encode` is the editor's `MeshMapBake.Encode` without its
 PNGs, and the same bytes where the two overlap (`MeshMapEncodingTests`,
-against Vixen's own bakes). It is the quantisation of every plane
+against Vixen's own bakes). It is the quantization of every plane
 `MeshMapPlanes.of` gives, which changes three things:
 
 - **A wide bake is encoded at its own shape.** Vixen's images were
   `Resolution` square whatever the bake's height, and a 512 × 256 bake
   wrote a 512 × 512 image whose lower half was opaque black.
-- **The ids are coloured as the planes colour them**, by the bake's
-  palette or as the packed colours they are. Vixen's took every id's
+- **The ids are colored as the planes color them**, by the bake's
+  palette or as the packed colors they are. Vixen's took every id's
   golden-ratio hue (`IdColour`) whatever `IdPalette` and `IdsAreColours`
-  said. An island is coloured by its number, always from the random
+  said. An island is colored by its number, always from the random
   palette.
-- **Every map is encoded**: the colour (red, green and blue), the opacity,
+- **Every map is encoded**: the color (red, green and blue), the opacity,
   the edges, the islands, the borders, the bounds and the density as well. Vixen's
   encoding predated them and wrote none, although its bake produced them.
 

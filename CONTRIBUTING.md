@@ -27,6 +27,9 @@ all: `Geometry.Uv` is `src/Uv/`, whose index file is `Uv.sb`.
 [AGENTS.md](AGENTS.md). A file holds a type, or it holds a module's comment
 and no declarations.
 
+US spelling, in code and in text: `tests/SpellingTests.sb` finds a British
+word, and lists the quoted ones that stay.
+
 ## The commands
 
 ```bash
@@ -85,7 +88,7 @@ sable run tools/bench-vixen/Compare.sb -- target/bench-vixen/sable.csv target/be
 ```
 
 A miss is a finding: it is listed in `tools/bench-vixen/gaps.csv` with the
-open issue that says why, never tuned away from the port's behaviour. A new
+open issue that says why, never tuned away from the port's behavior. A new
 benchmark lands on both sides with the same name and the same inputs
 (`Geometry.Testing`'s `BenchMeshes`, and `tools/bench-vixen/Inputs.cs`).
 

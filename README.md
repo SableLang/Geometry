@@ -32,10 +32,10 @@ imports one (the compiler reports S3239 if one does).
 
 | Module | Tier | What it is | Ported from |
 |---|---|---|---|
-| `Geometry` | core | `EditMesh`, topology and selection, parametric shapes, modelling verbs, booleans and plane cuts, surface attributes and collision shells, MikkTSpace, the simplifier | `Vixen.Geometry` (9.2k lines) |
+| `Geometry` | core | `EditMesh`, topology and selection, parametric shapes, modeling verbs, booleans and plane cuts, surface attributes and collision shells, MikkTSpace, the simplifier | `Vixen.Geometry` (9.2k lines) |
 | `Geometry.Uv` | core | charting, flattening (LSCM, ARAP), packing, texel density, stacking, UDIM tiles | `Vixen.Geometry.Uv` (8.0k; its sparse solvers go to Sable as `Sable.Math.Sparse`) |
 | `Geometry.Baking` | core | the ray tree, the texel bake and its maps (normals, displacement, AO, bent normals, thickness, curvature, ids, edges, ...), attribute transfer | `Vixen.Geometry.Remeshing`'s `Transfer/` (8.0k), `MeshMapBake.Encode` |
-| `Geometry.Remeshing` | core | conditioning, features, the cross field, the patch layout, quantisation, quad extraction, the remesher, symmetry and the layout atlas | `Vixen.Geometry.Remeshing` (15.6k) |
+| `Geometry.Remeshing` | core | conditioning, features, the cross field, the patch layout, quantization, quad extraction, the remesher, symmetry and the layout atlas | `Vixen.Geometry.Remeshing` (15.6k) |
 | `Geometry.Clusters` | core | the cluster-LOD build: partitioning, the cluster DAG, its validator and the CPU cut | `Vixen.Rendering.VirtualGeometry`, without its GPU page format (2.3k) |
 | `Geometry.DistanceFields` | core | the mesh distance-field bake | `Vixen.Rendering.DistanceFields`' bake (0.5k) |
 | `Geometry.Navigation` | core | the navmesh bake, after Recast, and the tile format the engine loads | `Vixen.Navigation/Baking` (5.2k) |
@@ -52,7 +52,7 @@ Delaunay triangulation are `Sable.Math.Geometry`'s.
 Vixen's tests are ported before the code they test is called done, and where
 a result is numerical the Sable answer is compared with what the C# made of
 the same input, stage by stage, to the tolerance each issue states. Bit-for-bit
-agreement with .NET is not the aim (the two maths libraries differ); within
+agreement with .NET is not the aim (the two math libraries differ); within
 Sable, every result is the same bits on every run, in every mode and at every
 thread count of one platform. Between platforms the last bits may differ where
 a sine or a cosine is taken, since those are the platform's own.
@@ -88,6 +88,6 @@ Where the standard library falls short, the port works around it and says
 so: each gap is an issue here, noting the workaround and where it is used,
 so it can be taken out when the gap closes. See the `blocked: sable` label.
 
-## Licence
+## License
 
 Apache-2.0.

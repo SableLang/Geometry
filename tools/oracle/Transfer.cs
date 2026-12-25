@@ -28,9 +28,9 @@ namespace Geometry.Oracle;
 ///     </para>
 ///     <para>
 ///         The cases: <c>groups</c>, <c>AttributeTransferTests.Answer</c>'s two-group 32-cell source with a
-///         <c>Ramp</c> binding, and colours ramping along x, onto the 9-cell grid jittered by 0.3;
+///         <c>Ramp</c> binding, and colors ramping along x, onto the 9-cell grid jittered by 0.3;
 ///         <c>fold</c>, its <c>Fold(12)</c> onto <c>Fold(5)</c>; <c>layers</c>, a 16-cell grid with texture
-///         coordinates, leaning normals and colours onto a 5-cell grid jittered by 0.25; and, at one scale,
+///         coordinates, leaning normals and colors onto a 5-cell grid jittered by 0.25; and, at one scale,
 ///         <c>over-full</c>, eight influences a vertex onto a limit of four.
 ///     </para>
 /// </remarks>
@@ -161,7 +161,7 @@ static class Transfer {
         files[$"transfer/{name}-channels.txt"] = text.ToString();
     }
 
-    /// <summary>A colour per corner ramping along x, red and green apart so a swap is seen.</summary>
+    /// <summary>A color per corner ramping along x, red and green apart so a swap is seen.</summary>
     static Vector4[] Ramped(EditMesh mesh, float scale) {
         var colors = new Vector4[mesh.CornerCount];
 

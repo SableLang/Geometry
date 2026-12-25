@@ -47,7 +47,7 @@ public class MeshBooleanCutBench {
     public void Setup() {
         sphere = Inputs.Sphere(256, 256);
 
-        // Through (0, 0.55, 0), a little above the centre, square to (1, 2, 3).
+        // Through (0, 0.55, 0), a little above the center, square to (1, 2, 3).
         var normal = Vector3.Normalize(new(1f, 2f, 3f));
         plane = new(normal, -Vector3.Dot(normal, new(0f, 0.55f, 0f)));
     }

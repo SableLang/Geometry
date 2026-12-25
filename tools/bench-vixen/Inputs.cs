@@ -49,7 +49,7 @@ static class Inputs {
         return mesh;
     }
 
-    /// <summary>A flat fan of triangles round the origin, every one meeting at the centre.</summary>
+    /// <summary>A flat fan of triangles round the origin, every one meeting at the center.</summary>
     public static (Vector3[] Positions, Vector3[] Normals, Vector2[] TexCoords) Pole(int sides) {
         var positions = new List<Vector3>();
         var texCoords = new List<Vector2>();
@@ -64,7 +64,7 @@ static class Inputs {
         return ([..positions], Enumerable.Repeat(Vector3.UnitZ, sides * 3).ToArray(), [..texCoords]);
     }
 
-    /// <summary>A soup's normals round a centre, and texture coordinates projected along z.</summary>
+    /// <summary>A soup's normals round a center, and texture coordinates projected along z.</summary>
     public static (Vector3[] Normals, Vector2[] TexCoords) TangentSoup(Vector3[] positions, Vector3 centre) {
         var normals = new Vector3[positions.Length];
         var texCoords = new Vector2[positions.Length];

@@ -8,7 +8,7 @@ using Vixen.Geometry.Remeshing;
 namespace Geometry.Oracle;
 
 /// <summary>
-///     The id map's colours and the part names' keys (#33): what Vixen's public <c>MapBaker.IdColour</c>,
+///     The id map's colors and the part names' keys (#33): what Vixen's public <c>MapBaker.IdColour</c>,
 ///     <c>PackedColour</c> and <c>IdColours</c> and <c>BakeParts.Key</c> give on fixed inputs, which the Sable
 ///     port holds itself to bit for bit.
 /// </summary>
@@ -16,8 +16,8 @@ namespace Geometry.Oracle;
 ///     <para>
 ///         One file, <c>ids/colours.txt</c>: <c>idcolour ID R G B</c> for every id from −1 to 4095;
 ///         <c>packed ID R G B</c> for −1 and every 4099th id from 0 (all of 24 bits); for each list of ids,
-///         each palette (Vixen's enum's number) and each of colours or not, <c>palette PALETTE COLOURS COUNT
-///         ID ...</c> and then <c>colours R G B ...</c>, a colour an id; and <c>key NAME KEY</c> for a list of
+///         each palette (Vixen's enum's number) and each of colors or not, <c>palette PALETTE COLOURS COUNT
+///         ID ...</c> and then <c>colours R G B ...</c>, a color an id; and <c>key NAME KEY</c> for a list of
 ///         part names with the usual endings, and <c>keyed NAME SUFFIXES KEY</c> with others, every string as
 ///         the hex of its UTF-8 (the suffixes joined by commas first). Floats are <c>float.ToString("R")</c>.
 ///     </para>

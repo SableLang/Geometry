@@ -11,7 +11,7 @@ namespace Geometry.Oracle;
 /// <summary>
 ///     The bake itself (#31): what Vixen's <c>MapBaker.Bake</c> gives with the settings #31 brings that the
 ///     encoding's bakes (<see cref="Encoding" />) leave at their defaults — a cage, an automatic cage, the
-///     skew and its map, the distance map, supersampling, the diffusion, the colours, the parts, the position
+///     skew and its map, the distance map, supersampling, the diffusion, the colors, the parts, the position
 ///     ranges, the culling of backfaces — on #53's targets.
 /// </summary>
 /// <remarks>
@@ -120,7 +120,7 @@ static class Bakes {
         };
     }
 
-    /// <summary>A colour per corner: the absolute of its position, opaque.</summary>
+    /// <summary>A color per corner: the absolute of its position, opaque.</summary>
     static Vector4[] Corners(EditMesh mesh) {
         var colours = new Vector4[mesh.CornerCount];
 

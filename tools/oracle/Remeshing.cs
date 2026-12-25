@@ -25,7 +25,7 @@ namespace Geometry.Oracle;
 ///     </para>
 ///     <para>
 ///         The queries are drawn by xorshift32 from seed <c>0x9E3779B9 ^ kind</c>: each coordinate is
-///         the bounds' centre plus <c>(u − 0.5) · 3 · size</c> per axis, <c>u</c> the top 24 bits over
+///         the bounds' center plus <c>(u − 0.5) · 3 · size</c> per axis, <c>u</c> the top 24 bits over
 ///         2²⁴, so most of them fall outside the box; every twentieth is pushed two diagonals out along its
 ///         own offset. The sphere, capsule, torus and pipe go to the sweep, as <c>Surfaces</c>' do; so do
 ///         10 000 queries for every shape, <c>remeshing/{kind}-queries.txt</c>, read by the nightly test.

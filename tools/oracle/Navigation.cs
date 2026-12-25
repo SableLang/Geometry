@@ -13,7 +13,7 @@ namespace Geometry.Oracle;
 
 /// <summary>
 ///     The first stages of Vixen's navmesh bake (#46) on the navigation fixture scenes: the solid
-///     <c>Heightfield</c> after rasterisation and after each of the three filters, and the
+///     <c>Heightfield</c> after rasterization and after each of the three filters, and the
 ///     <c>CompactHeightfield</c> after it is built, after the carving volumes, after erosion, after the
 ///     painting volumes and after <c>BuildDistanceField</c>. One file a fixture,
 ///     <c>navigation/{name}.txt</c>.

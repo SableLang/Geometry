@@ -9,7 +9,7 @@ using Vixen.Geometry.Tests;
 namespace Geometry.Oracle;
 
 /// <summary>
-///     The modelling verbs of <c>MeshOperations</c> (#17) on the oracle's meshes: extrude (as a region,
+///     The modeling verbs of <c>MeshOperations</c> (#17) on the oracle's meshes: extrude (as a region,
 ///     individually, by zero, along an offset), inset (as a region, individually, past the middle),
 ///     bevel (one edge, several, three segments), loop cut (one cut slid, three cuts), subdivide (once,
 ///     twice), bridge, fill (of the mesh with its face 0 deleted, and of edge 0 as it is) and flip (two

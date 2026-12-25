@@ -14,7 +14,7 @@ namespace Geometry.Oracle;
 /// </summary>
 /// <remarks>
 ///     <para>
-///         <c>boolean/cases.txt</c> lists the cases, one per line, with what Vixen gave summarised:
+///         <c>boolean/cases.txt</c> lists the cases, one per line, with what Vixen gave summarized:
 ///         <c>pair NAME OPERATION lsx lsy lsz lax lay laz rsx rsy rsz rax ray raz RESULT</c>, the two
 ///         boxes as <c>Box(size, at)</c> of <c>MeshBooleanTests.cs</c>, and
 ///         <c>cut NAME KIND nx ny nz d front|back cap|open RESULT</c>, the shape at
@@ -29,7 +29,7 @@ namespace Geometry.Oracle;
 ///         git-ignored large directory, where the nightly test reads them when they are there.
 ///     </para>
 ///     <para>
-///         The cuts are through the centre of the shape's bounds, along each axis and along
+///         The cuts are through the center of the shape's bounds, along each axis and along
 ///         <c>Normalize(1, 2, 3)</c>, keeping the back and the front, capped; and along y uncapped.
 ///     </para>
 /// </remarks>
