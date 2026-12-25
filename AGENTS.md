@@ -48,6 +48,9 @@ commands; this file is what to hold to while changing things.
 - **Input is untrusted.** A mesh may be non-manifold, degenerate, have
   NaNs, zero-area faces, duplicate vertices or out-of-range indices: every
   operation says what it does with each, and none crashes or loops on them.
+- **A layer that is not there is empty,** as in `EditMesh`: normals, colors,
+  weights and per-face lists are an empty array or an empty `SkinBinding`,
+  never `none`. Any other length than the mesh's is an error.
 - **Vixen's workarounds are not ported.** Where the C# works around .NET or
   a library, the issue says so and the Sable is written without it.
 - **Breaking changes are fine:** there are no users. No deprecation shims.
