@@ -27,6 +27,9 @@ import Sable.Math.Geometry
 /// far the removed vertex now is from the surface that replaced it, and
 /// accumulates that per vertex across repeated simplifications.
 ///
+/// The unit a mesh is in does not matter: from 1e-30 to 1e30 the same shape
+/// gives the same triangles.
+///
 /// Deterministic: the candidates are ordered by (cost, from, to), a total
 /// order, and stale ones are refused by version, so the result does not
 /// depend on set or queue order. Single-threaded, and it shares no mutable
@@ -192,9 +195,16 @@ private final class SimplifierState {
     // triangles it no longer touches ('MeshSimplifier.cs:56').
     static let compactionThreshold = 32
 
-    let positions: Vector3[:]
     let seam: Bool[:]
     let lockedEdges: Set<I64>
+
+    // The group's own positions, times a power of two that brings its largest
+    // extent to between a half and one: the products below are fourth powers
+    // of a length, which an F32 holds for no mesh far from that size. A
+    // power of two leaves every bit of the results as it was, where they
+    // were right.
+    var points: Vector3[] = []
+    var unscale: F64 = 1
 
     var localToWelded: Int[] = []
     var weldedToLocal: [Int: Int] = [:]
@@ -222,7 +232,6 @@ private final class SimplifierState {
     var worst: F32 = 0
 
     init(_ positions: Vector3[:], _ welded: Int[:], _ seam: Bool[:], _ vertexError: F32[:], _ corners: Int[:], _ lockedEdges: Set<I64>) {
-        self.positions = positions
         self.seam = seam
         self.lockedEdges = lockedEdges
 
@@ -249,7 +258,42 @@ private final class SimplifierState {
             error[vertex] = vertexError[localToWelded[vertex]]
         }
 
+        place(positions)
         build()
+    }
+
+    // Fills 'points' and 'unscale'.
+    fn place(_ positions: Vector3[:]) {
+        var low = Vector3(.infinity, .infinity, .infinity)
+        var high = -low
+        for vertex in localToWelded {
+            if positions[vertex].isFinite {
+                low = low.min(positions[vertex])
+                high = high.max(positions[vertex])
+            }
+        }
+
+        // The extent decides, but a small group far from the origin is not
+        // scaled until its coordinates overflow.
+        let extent = (F64(high.x) - F64(low.x)).max(F64(high.y) - F64(low.y)).max(F64(high.z) - F64(low.z))
+        let reach = F64(high.x.abs().max(low.x.abs()).max(high.y.abs()).max(low.y.abs()).max(high.z.abs()).max(low.z.abs()))
+        var scale: F64 = 1
+        if extent > 0 && extent.isFinite {
+            while extent * scale > 1 {
+                scale *= 0.5
+            }
+
+            while extent * scale <= 0.5 && reach * scale < 1e12 {
+                scale *= 2
+            }
+        }
+
+        unscale = 1 / scale
+        points.reserveCapacity(localToWelded.count)
+        for vertex in localToWelded {
+            let point = positions[vertex]
+            points.append(Vector3(F32(F64(point.x) * scale), F32(F64(point.y) * scale), F32(F64(point.z) * scale)))
+        }
     }
 
     // The local index of a welded vertex, a new one if it has none.
@@ -264,7 +308,7 @@ private final class SimplifierState {
         return at
     }
 
-    fn position(_ local: Int) -> Vector3 => positions[localToWelded[local]]
+    fn position(_ local: Int) -> Vector3 => points[local]
 
     // Adjacency, quadrics, locks and the first candidates
     // ('MeshSimplifier.cs:253').
@@ -515,7 +559,13 @@ private final class SimplifierState {
             nearest = nearest.minimum(SimplifierState.distanceSquared(point, position(triangles[triangle * 3]), position(triangles[triangle * 3 + 1]), position(triangles[triangle * 3 + 2])))
         }
 
-        return nearest == .greatestFiniteMagnitude ? 0 : nearest.squareRoot()
+        if nearest == .greatestFiniteMagnitude {
+            return 0
+        }
+
+        // Back in the mesh's own unit. Two finite points can be farther
+        // apart than an F32 goes.
+        return F32((F64(nearest.squareRoot()) * unscale).min(F64(F32.greatestFiniteMagnitude)))
     }
 
     // The squared distance from a point to a triangle: Ericson's Voronoi
@@ -561,7 +611,11 @@ private final class SimplifierState {
         }
 
         let denominator = 1 / (va + vb + vc)
-        return (point - (a + ab * (vb * denominator) + ac * (vc * denominator))).lengthSquared
+        let inside = (point - (a + ab * (vb * denominator) + ac * (vc * denominator))).lengthSquared
+
+        // A sliver whose products are lost to rounding has no inside to
+        // speak of; its corners are at most its own size too far.
+        return inside.isFinite ? inside : (point - a).lengthSquared.minimum((point - b).lengthSquared).minimum((point - c).lengthSquared)
     }
 
     fn contains(_ triangle: Int, _ vertex: Int) -> Bool {
@@ -639,7 +693,7 @@ private final class SimplifierState {
         // What the collapse cost, measured: the removed point's distance
         // from the surface that replaced it, on top of what it stood for.
         let introduced = distance(position(from), to)
-        let accumulated = error[to].maximum(error[from] + introduced)
+        let accumulated = error[to].maximum((error[from] + introduced).minimum(.greatestFiniteMagnitude))
         error[to] = accumulated
         worst = worst.maximum(accumulated)
 
