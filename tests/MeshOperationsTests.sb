@@ -1478,6 +1478,10 @@ fn everyVerbOnTheLargeShapesIsVixens(_ name: String) throws {
 //   nothing, so its mesh has one more position, an orphan; this port adds
 //   none. The mesh is Vixen's with that last position, and that orphan,
 //   taken out.
+// - weld-far, where joining the two corners leaves a line some face walks out
+//   and back, which Vixen kept and this port takes out (#165): the faces are
+//   Vixen's without those lines, and of the report only that no face is
+//   degenerate and no edge non-manifold for it.
 
 // What a cleanup case's verb gave, and the mesh a detach took.
 fn runCleanup(_ mesh: EditMesh, _ verb: String, _ arguments: [String: String], cuts: KnifeCut[:], source: EditMesh) throws -> (made: Int[], taken: EditMesh?) {
@@ -1548,6 +1552,38 @@ fn withoutBridges(_ report: MeshReport, _ mesh: EditMesh) -> MeshReport {
     }
 
     return kept
+}
+
+// Takes every corner between two that are the same one out of a mesh, with one
+// of them, round and round until there is none, and the faces left with fewer
+// than three; whether there was one.
+fn takeOutSpurs(_ mesh: inout OracleMesh) -> Bool {
+    var faces: MeshFace[] = []
+    var corners: Int[] = []
+    var changed = false
+    for face in mesh.faces {
+        var loop = mesh.corners[face.start..<face.start + face.count].toArray()
+        var at = 0
+        while at < loop.count && loop.count >= 3 {
+            let after = (at + 1) % loop.count
+            if loop[(at + loop.count - 1) % loop.count] == loop[after] {
+                loop = (0..<loop.count).filter { $0 != at && $0 != after }.map { loop[$0] }.toArray()
+                changed = true
+                at = 0
+            } else {
+                at += 1
+            }
+        }
+
+        if loop.count >= 3 {
+            faces.append(MeshFace(start: corners.count, count: loop.count, group: face.group, smoothing: face.smoothing))
+            corners.append(contentsOf: loop)
+        }
+    }
+
+    mesh.faces = faces
+    mesh.corners = corners
+    return changed
 }
 
 // Every cleanup case of one input, compared as the section's comment says;
@@ -1627,6 +1663,22 @@ fn compareCleanupWithVixen(_ name: String, in root: String) throws -> (exact: In
             exact += 1
         }
 
+        if fields[1] == "weld-far" && takeOutSpurs(&expected) {
+            exact -= 1
+            ruled += 1
+            differences.append(contentsOf: Comparisons.differences(input, expected, tolerance: oracleTolerance))
+            let report = input.validate()
+            if !report.degenerate.isEmpty || report.nonManifold.count > expected.report.nonManifold.count {
+                differences.append("\(report.describe() ?? "sound"), Vixen \(expected.report.describe() ?? "sound")")
+            }
+
+            for difference in differences {
+                recordFailure("\(what): \(difference)")
+            }
+
+            continue
+        }
+
         differences.append(contentsOf: Comparisons.differences(input, expected, tolerance: oracleTolerance))
         differences.append(contentsOf: Comparisons.differences(input.validate(), withoutBridges(expected.report, input)))
         if verb == "detach" {
@@ -1647,8 +1699,9 @@ fn compareCleanupWithVixen(_ name: String, in root: String) throws -> (exact: In
 @test(arguments: ["tube-8-3", "grid-3-3", "box-1", "box", "plane", "cylinder", "cone", "stairs", "ramp", "arch", "door-frame"])
 fn everyCleanupVerbOnTheOraclesMeshesIsVixens(_ name: String) throws {
     let (exact, ruled) = try compareCleanupWithVixen(name, in: "tests/data")
-    // Twenty-one cases: twenty compared in full, one by its rule.
-    expect(exact == 20 && ruled == 1, "\(name): \(exact) in full and \(ruled) by a rule")
+    // Twenty-one cases: nineteen or twenty compared in full, the others by
+    // their rules.
+    expect(exact + ruled == 21 && ruled <= 2, "\(name): \(exact) in full and \(ruled) by a rule")
 }
 
 @test(tags: ["nightly"], arguments: ["sphere", "capsule", "torus", "pipe"])
@@ -1656,7 +1709,7 @@ fn everyCleanupVerbOnTheLargeShapesIsVixens(_ name: String) throws {
     let path = "tools/oracle/data/cleanup/\(name).txt"
     try skip(if: !File.exists(path), "\(path) is not there: run tools/oracle/export.sh")
     let (exact, ruled) = try compareCleanupWithVixen(name, in: "tools/oracle/data")
-    expect(exact == 20 && ruled == 1, "\(name): \(exact) in full and \(ruled) by a rule")
+    expect(exact + ruled == 21 && ruled <= 2, "\(name): \(exact) in full and \(ruled) by a rule")
 }
 
 fn oneTriangle(group: Int) -> EditMesh {
@@ -1719,4 +1772,43 @@ fn aLoopCutWithNoQuadBesideTheEdgeLeavesTheMeshAlone() {
     expect(MeshOperations.loopCut(mesh, edge: mesh.edge(between: 0, 2)) == [])
     expect(mesh.positionCount == 4 && mesh.faceCount == 2 && mesh.normals.count == 6)
     expect(mesh.corners(of: 0).toArray() == [0, 2, 1] && mesh.corners(of: 1).toArray() == [0, 3, 2])
+}
+
+// Two opposite corners joined leave two lines, each walked out and back.
+@test
+fn weldingOppositeCornersOfAQuadRemovesIt() {
+    let mesh = EditMesh()
+    for (x, y) in [(0, 0), (1, 0), (2, 0), (0, 1), (1, 1), (2, 1)] {
+        _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    }
+
+    _ = try! mesh.addFace([0, 3, 4, 1])
+    _ = try! mesh.addFace([1, 4, 5, 2])
+    expect(MeshOperations.weld(mesh, positions: [0, 4]) == 1)
+    expect(mesh.faceCount == 1 && mesh.validate().degenerate.isEmpty)
+}
+
+@test
+fn aSpurAWeldMakesGoesWhereverTheLoopStarts() {
+    // A pentagon whose corners 1 and 3 are joined: 2 is a spur.
+    for turn in 0..<5 {
+        let mesh = EditMesh()
+        for (x, y) in [(0, 0), (2, 0), (3, 1), (2, 2), (0, 2)] {
+            _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+        }
+
+        _ = try! mesh.addFace((0..<5).map { ($0 + turn) % 5 }.toArray())
+        _ = MeshOperations.weld(mesh, positions: [1, 3])
+        expect(mesh.faceCount == 1 && mesh.corners(of: 0).count == 3 && !mesh.corners(of: 0).contains(2), "turned \(turn)")
+    }
+
+    // A hexagon joined at opposite corners is pinched there, and stays.
+    let mesh = EditMesh()
+    for (x, y) in [(0, 0), (1, 0), (2, 1), (2, 2), (1, 2), (0, 1)] {
+        _ = mesh.addPosition(Vector3(F32(x), F32(y), 0))
+    }
+
+    _ = try! mesh.addFace([0, 1, 2, 3, 4, 5])
+    _ = MeshOperations.weld(mesh, positions: [0, 3])
+    expect(mesh.faceCount == 1 && mesh.corners(of: 0).count == 6)
 }
