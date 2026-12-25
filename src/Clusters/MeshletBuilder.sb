@@ -125,7 +125,7 @@ private class BuildSession {
     // Builds to a root and cuts the fallback from it ('MeshletBuilder.cs:93').
     fn run() throws(MeshletBuildError) -> MeshletMesh {
         try proceed()
-        var current = split(mesh.indices, level: 0, source: -1, error: 0)
+        var current = emit(BuildSession.cut(mesh.indices, welded, settings), mesh.indices, level: 0, source: -1, error: 0)
         let first = current.count
         var levels = 1
         var level = 1
@@ -199,8 +199,9 @@ private class BuildSession {
         try proceed()
 
         // Every simplification reads the vertex errors as they were before
-        // the level and writes nothing shared, so the groups may run side by
-        // side; the results come back in group order either way.
+        // the level and writes nothing shared, and neither does cutting what
+        // it leaves into clusters, so the groups may run side by side; the
+        // results come back in group order either way.
         let positions = mesh.positions
         let welded = self.welded
         let seam = self.seam
@@ -208,14 +209,20 @@ private class BuildSession {
         let settings = self.settings
         let work = self.work
         work.span(from: start, to: end, total: members.count)
-        let results = (0..<members.count).parallel.withDegree(settings.threads).map { (index) -> SimplifyResult? in
+        let results = (0..<members.count).parallel.withDegree(settings.threads).map { (index) -> (made: SimplifyResult, packed: Int[][])? in
             if work.isCanceled {
                 return none
             }
 
-            let result = BuildSession.simplifyGroup(current, members[index], shared, positions, welded, seam, vertexError, settings)
-            work.finish()
-            return result
+            defer {
+                work.finish()
+            }
+
+            guard let made = BuildSession.simplifyGroup(current, members[index], shared, positions, welded, seam, vertexError, settings) else {
+                return none
+            }
+
+            return (made: made, packed: BuildSession.cut(made.corners, welded, settings))
         }
 
         try proceed()
@@ -224,7 +231,7 @@ private class BuildSession {
         // meshlet and group indices and the shared arrays are positional.
         var parents: BuildCluster[] = []
         for index in 0..<members.count {
-            guard let result = results[index] else {
+            guard let (result, packed) = results[index] else {
                 for cluster in members[index] {
                     rootEdges.formUnion(edges(current[cluster].corners))
                 }
@@ -259,7 +266,7 @@ private class BuildSession {
                 parentErrorOf[current[child].index] = error
             }
 
-            let produced = split(result.corners, level: level, source: groupIndex, error: error)
+            let produced = emit(packed, result.corners, level: level, source: groupIndex, error: error)
             var made: Int[] = []
             made.reserveCapacity(produced.count)
             for parent in produced {
@@ -451,12 +458,12 @@ private class BuildSession {
         return numbers
     }
 
-    // Cuts a triangle list into clusters and emits them
+    // Cuts a triangle list into clusters, each the numbers of its triangles
     // ('MeshletBuilder.cs:361').
-    fn split(_ corners: Int[:], level: Int, source: Int, error: F32) -> BuildCluster[] {
+    static fn cut(_ corners: Int[:], _ welded: Int[:], _ settings: MeshletBuildSettings) -> Int[][] {
         let count = corners.count / 3
         let graph = Topology.buildTriangleGraph(corners, welded: welded)
-        let partCount = BuildSession.parts(of: count, atMost: trianglesAPart(corners))
+        let partCount = BuildSession.parts(of: count, atMost: BuildSession.trianglesAPart(corners, settings))
         let parts = GraphPartitioner.partition(graph, partCount: partCount)
         var byPart: Int[][] = []
         for _ in 0..<partCount {
@@ -468,18 +475,19 @@ private class BuildSession {
         }
 
         var queued = Bool[](repeating: false, count: count)
-        var clusters: BuildCluster[] = []
+        var clusters: Int[][] = []
         for part in byPart {
-            if part.isEmpty {
-                continue
-            }
-
-            for packed in pack(BuildSession.order(graph, parts, part, &queued), corners) {
-                clusters.append(emit(packed, corners, level: level, source: source, error: error))
+            if !part.isEmpty {
+                clusters.append(contentsOf: BuildSession.pack(BuildSession.order(graph, parts, part, &queued), corners, settings))
             }
         }
 
         return clusters
+    }
+
+    // Emits clusters of a triangle list, in order.
+    fn emit(_ clusters: Int[][:], _ corners: Int[:], level: Int, source: Int, error: F32) -> BuildCluster[] {
+        return clusters.map { emit($0, corners, level: level, source: source, error: error) }.toArray()
     }
 
     // The most triangles to ask of a part: `maxTriangles`, or as many as bring
@@ -489,7 +497,7 @@ private class BuildSession {
     // surface that shares its vertices has about half as many of them as
     // triangles, a narrow strip as many, and both keep Vixen's parts: this is
     // for one and a half a triangle and more.
-    fn trianglesAPart(_ corners: Int[:]) -> Int {
+    static fn trianglesAPart(_ corners: Int[:], _ settings: MeshletBuildSettings) -> Int {
         var distinct = Set<Int>()
         for corner in corners {
             distinct.insert(corner)
@@ -540,7 +548,7 @@ private class BuildSession {
     // Fills clusters from an ordered run of triangles until either budget
     // runs out; a vertex is counted by its source index, not its welded one
     // ('MeshletBuilder.cs:435').
-    fn pack(_ ordered: Int[:], _ corners: Int[:]) -> Int[][] {
+    static fn pack(_ ordered: Int[:], _ corners: Int[:], _ settings: MeshletBuildSettings) -> Int[][] {
         var packed: Int[][] = []
         var current: Int[] = []
         var distinct = Set<Int>()
