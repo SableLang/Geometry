@@ -81,6 +81,11 @@ user of Vixen's output would notice.
 - **A ring is opened along its own edges** (#291), and not through a band one
   edge wide beside it.
 
+### `Geometry.Uv`
+
+- **A chart whose parts meet only at a point inside it is refused** (#221), as
+  a bowtie is; Vixen laid two cones on one tip over each other.
+
 ### `Geometry.Baking`: the attribute transfer (#34)
 
 `AttributeTransfer.transfer` gives Vixen's answers on Vixen's own fixtures
