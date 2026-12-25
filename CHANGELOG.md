@@ -73,6 +73,9 @@ user of Vixen's output would notice.
 - **A layout that covers less than nine tenths of the surface is not
   usable** (#295), and says how much it covers; Vixen's was usable with one
   patch.
+- **A patch of more than about 2,000 triangles is laid out to its middle**
+  (#382): Vixen solved every patch with the same few sweeps, which left the
+  quads of a large one crowded there.
 - **A ring is opened along its own edges** (#291), and not through a band one
   edge wide beside it.
 
