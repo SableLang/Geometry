@@ -83,6 +83,9 @@ user of Vixen's output would notice.
 
 ### `Geometry.Uv`
 
+- **An island names its chart and the report lists the charts without one**
+  (#225): `UvIsland.chart`, `UvReport.refused`, with `ChartRefused` and
+  `ChartRefusal` public. Before, only the warnings' sentences said it.
 - **Charts are merged until no two adjacent ones pass together** (#106). Vixen
   tried a pair that had failed again and again, and stopped at the first round
   with no merge, so a torus kept two to three times the charts it needs.
