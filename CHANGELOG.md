@@ -83,6 +83,9 @@ input it differs in two ways:
   directions are summed over all of a texel's rays. Vixen made each sample's
   few unit first, and beside a wall a map leaned 19 degrees with four samples
   a texel where it leaned 32 with one.
+- **With a cage, the skew leans from the cage's line** (#237): Vixen leaned
+  from the smoothed normal, so a skew of nearly nothing, or one a skew map
+  masked out, already turned every ray off that line.
 
 ### `Geometry.Baking`: the 8-bit encoding (#30)
 
