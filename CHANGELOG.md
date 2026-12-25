@@ -55,6 +55,11 @@ user of Vixen's output would notice.
 - **It leaves no triangle folded back on its neighbor** (#263), as Vixen's
   did along the rims of cylinders and cones.
 
+### `Geometry.Remeshing`: the fields
+
+- **A principal direction is not taken from rounding** (#326): on a fine tube
+  Vixen's were up to 41° off, and one corner of a box had noise for one.
+
 ### `Geometry.Remeshing`: the patch layout
 
 - **A tube and a torus are laid out whole** (#292, #294): Vixen dropped a
