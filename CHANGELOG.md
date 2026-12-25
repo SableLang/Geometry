@@ -79,6 +79,10 @@ input it differs in two ways:
 - **A mesh far from the origin bakes as it does at the origin** (#359): the
   bake is made about the source's middle. Past a few thousand of its own
   sizes out most rays started on the surface and missed.
+- **The bent normal leans the same at every supersampling** (#109): the open
+  directions are summed over all of a texel's rays. Vixen made each sample's
+  few unit first, and beside a wall a map leaned 19 degrees with four samples
+  a texel where it leaned 32 with one.
 
 ### `Geometry.Baking`: the 8-bit encoding (#30)
 
