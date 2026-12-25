@@ -97,6 +97,12 @@ property tests at a tenth of their counts, and every night the tests tagged
 `nightly` — large meshes and the comparisons with Vixen — with the property
 tests at their full counts (`SABLE_TEST_CASES_SCALE=10`).
 
+The `.glb` benchmark meshes are not in the repository, nor is what Vixen
+made of them, and the tests that need either skip without it
+([CONTRIBUTING.md](CONTRIBUTING.md)). Stages are compared one at a time: each
+is given Vixen's output of the stage before, so that a difference is found
+where it is made.
+
 ## What is waiting on Sable
 
 Where the standard library falls short, the port works around it and says

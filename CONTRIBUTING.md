@@ -71,6 +71,17 @@ nightly (`.github/workflows/nightly.yml`), and on a branch on request:
 gh workflow run nightly.yml --ref <branch>
 ```
 
+Many of the nightly tests skip, in CI too, and are meant to: what the C#
+Vixen made of the benchmark meshes is too large to commit. With a checkout
+of Vixen and .NET it is exported once, into `tools/oracle/data`, which git
+ignores, and each test that reads it runs from then on:
+
+```bash
+tools/oracle/export.sh --vixen PATH
+```
+
+Where a file is missing, the test that reads it skips and names it.
+
 ## The benchmarks against Vixen
 
 Vixen has no benchmarks for its geometry, so both sides are measured here
