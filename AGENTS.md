@@ -151,8 +151,11 @@ sable fmt --check
   attributes: a settings type is a plain `Sendable` struct with a public
   `validate()` that throws the module's error and is the one place its ranges
   are written; only the shapes', the remesher's and the transfer's are
-  clamped where they are read instead, and their comments say to what. What the
-  engine needs to serialize it is the engine's.
+  clamped where they are read instead, and their comments say to what. Settings
+  and the results an engine loads derive `Serializable`, so that a stored build
+  can be repeated; a type that holds a mesh or a closure does not
+  (`BakeSettings`, `UvSettings`, `EditMesh`), and storing those is the
+  engine's.
 - Port bottom-up: `Geometry` first; then `Geometry.Uv` and `Geometry.Baking`; then
   `Geometry.Remeshing`, which imports both. `Geometry.Clusters`,
   `Geometry.DistanceFields` and `Geometry.Navigation` depend only on
