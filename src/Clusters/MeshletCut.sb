@@ -98,8 +98,8 @@ public enum MeshletCut {
     /// The predicate is over clusters, where Vixen's was over pages: the
     /// page format is the renderer's, whose port adapts it in one line,
     /// `selectByError(mesh, threshold) { isResident(pages.clusters[$0].page) }`.
-    /// A cluster index out of range in a malformed mesh is asked about, or
-    /// left out, and not read by.
+    /// It is asked once about each cluster drawn at the threshold or at any
+    /// above it, ascending.
     ///
     /// Ported from `MeshletCut.cs:51–128`.
     ///
@@ -112,35 +112,60 @@ public enum MeshletCut {
     /// assert(MeshletCut.selectByError(mesh, threshold: 0) { _ in false }.isEmpty)
     /// ```
     public static fn selectByError(_ mesh: MeshletMesh, threshold: F32, isResident: (Int) -> Bool) -> Int[] {
+        // A missing cluster rules out the thresholds it would be drawn at,
+        // its error up to its parents'; at none above it is anything missing.
+        var cut: Int[] = []
+        var missing: (from: F32, to: F32)[] = []
+        var whole = true
+        for index in 0..<mesh.meshlets.count {
+            let meshlet = mesh.meshlets[index]
+            if !(threshold < meshlet.parentError && meshlet.error < meshlet.parentError) {
+                continue
+            }
+
+            let drawn = meshlet.error <= threshold
+            if isResident(index) {
+                if drawn && whole {
+                    cut.append(index)
+                }
+            } else {
+                missing.append((from: meshlet.error, to: meshlet.parentError))
+                whole = whole && !drawn
+            }
+        }
+
+        if whole {
+            return cut
+        }
+
         // The thresholds where the answer changes: a group's error is where
-        // its children stop being drawn and its parents start. Sorted and
-        // deduplicated, so no set's order reaches the result.
-        var errors: F32[] = []
+        // its children stop being drawn and its parents start. Coarser than
+        // every one of them is the roots; if those are missing, the object is
+        // not drawable at all.
+        var steps: F32[] = []
         for group in mesh.groups {
             if !group.parents.isEmpty && group.error >= threshold {
-                errors.append(group.error)
+                steps.append(group.error)
             }
         }
 
-        errors.sort()
-        var steps = [threshold]
-        for at in 0..<errors.count {
-            if at == 0 || errors[at] != errors[at - 1] {
-                steps.append(errors[at])
+        steps.append(.greatestFiniteMagnitude)
+        steps.sort()
+        missing.sort { $0.from < $1.from }
+        var at = 0
+        var reach = -F32.infinity
+        for step in steps {
+            while at < missing.count && missing[at].from <= step {
+                reach = reach.maximum(missing[at].to)
+                at += 1
+            }
+
+            if reach <= step {
+                return MeshletCut.selectByError(mesh, threshold: step)
             }
         }
 
-        for candidate in steps {
-            let cut = MeshletCut.selectByError(mesh, threshold: candidate)
-            if cut.allSatisfy(isResident) {
-                return cut
-            }
-        }
-
-        // Coarser than every group's error is the roots; if those are
-        // missing, the object is not drawable at all.
-        let roots = MeshletCut.selectByError(mesh, threshold: .greatestFiniteMagnitude)
-        return roots.allSatisfy(isResident) ? roots : []
+        return []
     }
 
     /// How many pixels an object-space deviation covers on screen,
@@ -210,76 +235,93 @@ public enum MeshletCut {
     /// parents are all in the cut and whose refinement still fits; among
     /// equal errors the lowest-numbered group. A budget below what the
     /// roots cost gives the roots: there is nothing coarser, and a hole
-    /// would be worse than too many triangles.
+    /// would be worse than too many triangles. A group whose error is a NaN is
+    /// not refined.
     ///
     /// A group is refined at most once, so this ends on any mesh; a root or
     /// a group that names a cluster the mesh does not have traps. Run
     /// `MeshletValidator` first on one that is not trusted.
     public static fn selectByBudget(_ mesh: MeshletMesh, triangleBudget: Int) -> Int[] {
-        var cut = Set<Int>()
+        var drawn = Bool[](repeating: false, count: mesh.meshlets.count)
         var triangles = 0
         for root in mesh.roots {
-            cut.insert(root)
+            drawn[root] = true
             triangles += mesh.meshlets[root].triangleCount
         }
 
+        // The groups each cluster is a parent of, and how many of a group's
+        // parents are not in the cut.
+        var refines: [Int: Int[]] = [:]
+        var absent = Int[](repeating: 0, count: mesh.groups.count)
+        let ready = PriorityQueue<Refinement>()
+        for index in 0..<mesh.groups.count {
+            // Vixen's search began above minus infinity; a NaN has no place in
+            // an order.
+            let group = mesh.groups[index]
+            if group.parents.isEmpty || !(group.error > -F32.infinity) {
+                continue
+            }
+
+            for parent in group.parents {
+                refines[parent, default: []].append(index)
+                absent[index] += parent >= 0 && parent < drawn.count && drawn[parent] ? 0 : 1
+            }
+
+            if absent[index] == 0 {
+                ready.push(Refinement(error: group.error, index: index))
+            }
+        }
+
+        // Those that did not fit, the least they add first: a group that adds
+        // fewer triangles than it takes away can make room for one.
+        let waiting = PriorityQueue<Refinement> { $0.added < $1.added || ($0.added == $1.added && $0.index < $1.index) }
         // A valid DAG offers a group once; one whose groups lead back to
         // themselves would for ever.
         var refined = Bool[](repeating: false, count: mesh.groups.count)
-        while true {
-            var chosen = -1
-            var chosenError = -F32.infinity
-            var chosenDelta = 0
-            for index in 0..<mesh.groups.count {
-                let group = mesh.groups[index]
+        while var next = ready.pop() {
+            // Offered twice, or a parent has left the cut since; it is
+            // offered again if it comes back.
+            if refined[next.index] || absent[next.index] > 0 {
+                continue
+            }
 
-                // Strictly above, so the lowest index wins among equals.
-                if refined[index] || group.parents.isEmpty || group.error <= chosenError {
-                    continue
-                }
+            let group = mesh.groups[next.index]
+            next.added = MeshletCut.count(mesh, group.children) - MeshletCut.count(mesh, group.parents)
+            if triangles + next.added > triangleBudget {
+                waiting.push(next)
+                continue
+            }
 
-                var whole = true
-                for parent in group.parents {
-                    if !cut.contains(parent) {
-                        whole = false
-                        break
+            refined[next.index] = true
+            triangles += next.added
+            for parent in group.parents {
+                if drawn[parent] {
+                    drawn[parent] = false
+                    for other in refines[parent, default: []] {
+                        absent[other] += 1
                     }
                 }
+            }
 
-                if !whole {
-                    continue
+            for child in group.children {
+                if !drawn[child] {
+                    drawn[child] = true
+                    for other in refines[child, default: []] {
+                        absent[other] -= 1
+                        if absent[other] == 0 && !refined[other] {
+                            ready.push(Refinement(error: mesh.groups[other].error, index: other))
+                        }
+                    }
                 }
-
-                let delta = MeshletCut.count(mesh, group.children) - MeshletCut.count(mesh, group.parents)
-                if triangles + delta > triangleBudget {
-                    continue
-                }
-
-                chosen = index
-                chosenError = group.error
-                chosenDelta = delta
             }
 
-            if chosen < 0 {
-                break
+            while let first = waiting.peek(), triangles + first.added <= triangleBudget {
+                ready.push(first)
+                _ = waiting.pop()
             }
-
-            refined[chosen] = true
-            for parent in mesh.groups[chosen].parents {
-                cut.remove(parent)
-            }
-
-            for child in mesh.groups[chosen].children {
-                cut.insert(child)
-            }
-
-            triangles += chosenDelta
         }
 
-        // The set's order never reaches the result.
-        var ordered = cut.toArray()
-        ordered.sort()
-        return ordered
+        return (0..<drawn.count).filter { drawn[$0] }.toArray()
     }
 
     /// A cut's triangles as an ordinary index buffer over the source mesh's
@@ -310,4 +352,17 @@ public enum MeshletCut {
 
         return total
     }
+}
+
+// A group the budgeted cut may refine: the largest error first, and the lowest
+// number of those as large.
+@derive(Equatable)
+private struct Refinement: Comparable {
+    let error: F32
+    let index: Int
+
+    // How many triangles more the cut has with it refined.
+    var added: Int = 0
+
+    operator < (left: Refinement, right: Refinement) -> Bool => left.error > right.error || (left.error == right.error && left.index < right.index)
 }
