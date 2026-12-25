@@ -9,6 +9,8 @@ user of Vixen's output would notice.
 
 ### `Geometry`: normals, verbs and booleans
 
+- **A capsule lower than it is wide is a flattened ball** (#179) within its
+  size; Vixen's rose to its width and folded into itself.
 - **An extrude moves each part of its region along its own normal** (#154):
   the top and the bottom of a box both go out. Vixen moved both along the sum
   of their normals, which was +y or rounding noise where they cancel; a part
@@ -111,6 +113,8 @@ own area only (#122). On broken input it differs in two ways:
 - **With a cage, the skew leans from the cage's line** (#237): Vixen leaned
   from the smoothed normal, so a skew of nearly nothing, or one a skew map
   masked out, already turned every ray off that line.
+- **A corner that is not finite spoils no other face's curvature** (#248), and
+  one too far off the atlas claims no texel it does not touch (#250).
 - **An edge rounds and marks its own surface only** (#235): a parallel one
   within the width above or below it, a floor under a box, is left flat.
 
