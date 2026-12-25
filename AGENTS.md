@@ -101,7 +101,7 @@ sable fmt --check
   lists as unmapped (a script, a bench) reaches no test: run the tests that
   use it by name.
 - **Two tiers.** Unit tests run on every pull request. A test that takes
-  more than a few seconds — a property run at its full count, a large mesh,
+  more than ten seconds in CI's debug build — a property run at its full count, a large mesh,
   an oracle comparison over a benchmark mesh — is tagged `nightly`
   (`@test(tags: ["nightly"])`) and runs in `.github/workflows/nightly.yml`.
   A property test is one test tagged `property`, at a tenth of its full
