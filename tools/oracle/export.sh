@@ -4,14 +4,19 @@
 #
 #     tools/oracle/export.sh --vixen ~/Projects/Vixen
 #
-# Run from the repository root. Vixen is read, never written: every project,
+# Works from any directory: what it writes is beside it. Vixen is read, never written: every project,
 # Vixen's included, builds into tools/oracle/artifacts.
 set -eu
 
 vixen=""
 while [ $# -gt 0 ]; do
     case "$1" in
-        --vixen) vixen="$2"; shift 2 ;;
+        --vixen)
+            if [ $# -lt 2 ]; then
+                echo "usage: tools/oracle/export.sh --vixen PATH" >&2
+                exit 2
+            fi
+            vixen="$2"; shift 2 ;;
         *) echo "usage: tools/oracle/export.sh --vixen PATH" >&2; exit 2 ;;
     esac
 done
@@ -23,5 +28,6 @@ fi
 
 vixen=$(cd "$vixen" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
+root=$(cd "$here/../.." && pwd)
 
-dotnet run --project "$here/Oracle.csproj" --artifacts-path "$here/artifacts" -c Release -p:Vixen="$vixen" -- --vixen "$vixen" --out tests/data --large tools/oracle/data
+dotnet run --project "$here/Oracle.csproj" --artifacts-path "$here/artifacts" -c Release -p:Vixen="$vixen" -- --vixen "$vixen" --out "$root/tests/data" --large "$here/data"
