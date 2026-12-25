@@ -103,6 +103,8 @@ own area only (#122). On broken input it differs in two ways:
 - **With a cage, the skew leans from the cage's line** (#237): Vixen leaned
   from the smoothed normal, so a skew of nearly nothing, or one a skew map
   masked out, already turned every ray off that line.
+- **An edge rounds and marks its own surface only** (#235): a parallel one
+  within the width above or below it, a floor under a box, is left flat.
 
 ### `Geometry.Baking`: the 8-bit encoding (#30)
 
