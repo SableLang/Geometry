@@ -33,13 +33,13 @@ against Vixen's own bakes). It is the quantisation of every plane
 - **A wide bake is encoded at its own shape.** Vixen's images were
   `Resolution` square whatever the bake's height, and a 512 × 256 bake
   wrote a 512 × 512 image whose lower half was opaque black.
-- **The ids will be coloured as the planes colour them**, by the bake's
+- **The ids are coloured as the planes colour them**, by the bake's
   palette or as the packed colours they are. Vixen's took every id's
   golden-ratio hue (`IdColour`) whatever `IdPalette` and `IdsAreColours`
-  said. Neither the ids nor the islands are encoded until their colours
-  are ported (#33).
+  said. An island is coloured by its number, always from the random
+  palette.
 - **Every map is encoded**: the colour (red, green and blue), the opacity,
-  the edges, the borders, the bounds and the density as well. Vixen's
+  the edges, the islands, the borders, the bounds and the density as well. Vixen's
   encoding predated them and wrote none, although its bake produced them.
 
 The rest is kept: the top row first, a direction stored about a half, a
