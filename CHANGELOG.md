@@ -115,6 +115,9 @@ own area only (#122). On broken input it differs in two ways:
   masked out, already turned every ray off that line.
 - **A corner that is not finite spoils no other face's curvature** (#248), and
   one too far off the atlas claims no texel it does not touch (#250).
+- **A wall further than the occlusion's radius is as thick as the thickness
+  map goes** (#231). Vixen read it as no wall, so a part thicker than the
+  radius baked as an open sheet and a cube thinner than half of it.
 - **An edge rounds and marks its own surface only** (#235): a parallel one
   within the width above or below it, a floor under a box, is left flat.
 
