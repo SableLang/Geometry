@@ -86,6 +86,9 @@ user of Vixen's output would notice.
 - **An island names its chart and the report lists the charts without one**
   (#225): `UvIsland.chart`, `UvReport.refused`, with `ChartRefused` and
   `ChartRefusal` public. Before, only the warnings' sentences said it.
+- **ARAP factors its matrix once** (#272) in place of 64 conjugate-gradient
+  solves: a flattening takes a third of the time and no longer matches Vixen's
+  to the last bit.
 - **A vertex that only triangles without area touch is no pin** (#269): a flat
   strip with such triangles on its end came back distorted.
 - **Charts are merged until no two adjacent ones pass together** (#106). Vixen
