@@ -42,7 +42,7 @@ commands; this file is what to hold to while changing things.
   used (file, line, what to undo), so it can be taken out when the gap
   closes. Label it `blocked: sable`.
 - **Deterministic.** The same mesh and settings give the same result, bit for
-  bit, on every run, in every mode, at every thread count: a parallel loop
+  bit, on every run, debug or release, at every thread count: a parallel loop
   reduces in a fixed order, a sampler is seeded from its settings, and no
   hash-map order reaches a result.
 - **Input is untrusted.** A mesh may be non-manifold, degenerate, have
@@ -100,6 +100,10 @@ sable fmt --check
   starts reading a folder adds it there. Any other changed file `--affected`
   lists as unmapped (a script, a bench) reaches no test: run the tests that
   use it by name.
+- **One mode.** Everything runs in the default mode only, by decision
+  (2026-12-06): `SABLE_GENERICS` is gone from Sable, and nothing runs with
+  `SABLE_CHECK_SHARED=1`, in CI or by hand. An issue is done when its tests
+  pass.
 - **Two tiers.** Unit tests run on every pull request. A test that takes
   more than ten seconds in CI's debug build — a property run at its full count, a large mesh,
   an oracle comparison over a benchmark mesh — is tagged `nightly`
