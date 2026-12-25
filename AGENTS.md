@@ -134,7 +134,8 @@ sable fmt --check
   memory target is a benchmark under `benches/`, never a test assertion.
 - Test meshes are built in code. Data too large to commit is made by
   `tools/oracle/export.sh` under `tools/oracle/data`, and a test that needs
-  it is a `skip(if:)` with the reason until it is there.
+  it names it with `OracleFiles.need`, which skips until it is there and fails
+  for a file that is committed.
 - Each type has tests, doc comments with ```sable examples, and coverage of
   at least 85% of lines and 70% of branches.
 
