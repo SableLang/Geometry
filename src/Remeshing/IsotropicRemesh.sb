@@ -26,7 +26,8 @@ import Sable.Math.Geometry
 ///   or a triangle that faces the other way;
 /// - **relax** every interior vertex half way to its ring's centroid,
 ///   tangentially only — the normal part of that move *is* the shrink —
-///   and project it back. Boundary vertices never move.
+///   and project it back. Boundary vertices never move, and a move that
+///   turns a triangle over or folds two onto each other is taken back.
 ///
 /// **Sharp edges stay** (`CreaseLines`, found on the input): one is never
 /// flipped, a vertex on one collapses along it only and slides along it only
@@ -69,6 +70,9 @@ package enum IsotropicRemesh {
     /// How far off the line between its neighbors a vertex of a crease may be
     /// and still go, in targets.
     package static let creaseError: F32 = 0.05
+
+    // How often a round looks again for folds before it moves nothing.
+    private static let foldRounds = 16
 
     /// Runs `iterations` rounds toward `target`, and gives the target it
     /// used: `target` itself when it is positive, otherwise the soup's mean
@@ -283,8 +287,16 @@ package enum IsotropicRemesh {
                 continue
             }
 
+            let before = IsotropicRemesh.folds(soup, view, remap, a, b)
+            let point = soup.positions[a]
             soup.positions[a] = meeting
             remap[b] = a
+            if IsotropicRemesh.folds(soup, view, remap, a, b) > before {
+                soup.positions[a] = point
+                remap[b] = b
+                continue
+            }
+
             locked[a] = true
             locked[b] = true
             for neighbor in view.ring(a) {
@@ -358,12 +370,71 @@ package enum IsotropicRemesh {
             let b = corners[1] == moving ? to : soup.positions[corners[1]]
             let c = corners[2] == moving ? to : soup.positions[corners[2]]
             let after = (b - a).cross(c - a)
-            if after.lengthSquared <= 0 || after.dot(view.cross(triangle)) <= 0 {
+            if after.lengthSquared <= 0 || after.dot(view.cross(triangle)) <= 0 || IsotropicRemesh.isFlat(a, b, c) {
                 return false
             }
         }
 
         return true
+    }
+
+    // How many edges of the triangles round two vertices are folded, with the
+    // collapses made so far.
+    private static fn folds(_ soup: TriangleSoup, _ view: ManifoldMesh, _ remap: Int[:], _ a: Int, _ b: Int) -> Int {
+        var folds = 0
+        for vertex in [a, b] {
+            for half in view.outgoing(vertex) {
+                let triangle = half / 3
+                if IsotropicRemesh.isGone(view, remap, triangle) {
+                    continue
+                }
+
+                let facing = IsotropicRemesh.facing(soup, view, remap, triangle)
+                for side in 0..<3 {
+                    let beside = IsotropicRemesh.across(view, remap, triangle * 3 + side)
+                    if beside >= 0 && IsotropicRemesh.isFold(facing, IsotropicRemesh.facing(soup, view, remap, beside)) {
+                        folds += 1
+                    }
+                }
+            }
+        }
+
+        return folds
+    }
+
+    // Whether a collapse took a triangle away: two of its corners are one.
+    private static fn isGone(_ view: ManifoldMesh, _ remap: Int[:], _ triangle: Int) -> Bool {
+        let corners = view.corners(of: triangle)
+        let (a, b, c) = (remap[corners[0]], remap[corners[1]], remap[corners[2]])
+        return a == b || b == c || c == a
+    }
+
+    private static fn facing(_ soup: TriangleSoup, _ view: ManifoldMesh, _ remap: Int[:], _ triangle: Int) -> Vector3 {
+        let corners = view.corners(of: triangle)
+        let a = soup.positions[remap[corners[0]]]
+        return (soup.positions[remap[corners[1]]] - a).cross(soup.positions[remap[corners[2]]] - a)
+    }
+
+    // The triangle across a half-edge, or the one beyond it where a collapse
+    // took that one away; -1 at a rim.
+    private static fn across(_ view: ManifoldMesh, _ remap: Int[:], _ half: Int) -> Int {
+        var twin = view.twin(half)
+        for _ in 0..<view.triangleCount {
+            if twin < 0 {
+                return -1
+            }
+
+            if !IsotropicRemesh.isGone(view, remap, twin / 3) {
+                return twin / 3
+            }
+
+            // The other of the two sides that became one.
+            let next = ManifoldMesh.next(twin)
+            let from = remap[view.triangles[next]]
+            twin = view.twin(from == remap[view.triangles[ManifoldMesh.next(next)]] ? ManifoldMesh.previous(twin) : next)
+        }
+
+        return -1
     }
 
     private static fn flip(_ soup: TriangleSoup, _ creases: CreaseLines) {
@@ -419,11 +490,15 @@ package enum IsotropicRemesh {
             let (pa, pb, pd) = (soup.positions[a], soup.positions[b], soup.positions[d])
             let first = (pa - pc).cross(pd - pc)
             let second = (pd - pc).cross(pb - pc)
-            if first.lengthSquared <= 0 || second.lengthSquared <= 0 {
+            if first.lengthSquared <= 0 || second.lengthSquared <= 0 || IsotropicRemesh.isFlat(pc, pa, pd) || IsotropicRemesh.isFlat(pc, pd, pb) {
                 continue
             }
 
             if first.dot(view.cross(half / 3)) <= 0 || second.dot(view.cross(twin / 3)) <= 0 {
+                continue
+            }
+
+            if IsotropicRemesh.flipFolds(view, half, twin, first, second) {
                 continue
             }
 
@@ -452,6 +527,25 @@ package enum IsotropicRemesh {
     }
 
     private static fn deviation(_ view: ManifoldMesh, _ valence: Int[:], _ vertex: Int, _ change: Int) -> Int => (valence[vertex] + change - (view.isBoundary(vertex) ? 4 : 6)).abs()
+
+    // Whether the two triangles a flip gives, (c, a, d) and (c, d, b) by
+    // their area normals, have more folded edges than the two there are. The
+    // four beside them are as in the view: a flip locks its corners.
+    private static fn flipFolds(_ view: ManifoldMesh, _ half: Int, _ twin: Int, _ first: Vector3, _ second: Vector3) -> Bool {
+        let (one, two) = (view.cross(half / 3), view.cross(twin / 3))
+        var before = IsotropicRemesh.isFold(one, two) ? 1 : 0
+        var after = IsotropicRemesh.isFold(first, second) ? 1 : 0
+        for (side, old, new) in [(ManifoldMesh.previous(half), one, first), (ManifoldMesh.next(twin), two, first), (ManifoldMesh.next(half), one, second), (ManifoldMesh.previous(twin), two, second)] {
+            let beside = view.twin(side)
+            if beside >= 0 {
+                let facing = view.cross(beside / 3)
+                before += IsotropicRemesh.isFold(old, facing) ? 1 : 0
+                after += IsotropicRemesh.isFold(new, facing) ? 1 : 0
+            }
+        }
+
+        return after > before
+    }
 
     // Jacobi: every move reads the view and is written after the loop.
     private static fn relax(_ soup: TriangleSoup, _ creases: CreaseLines, _ reference: SurfaceProjector, _ reproject: Bool) {
@@ -495,6 +589,7 @@ package enum IsotropicRemesh {
             moved[vertex] = reproject ? reference.project(candidate) : candidate
         }
 
+        IsotropicRemesh.unfold(view, &moved)
         soup.positions = moved
     }
 
@@ -509,6 +604,64 @@ package enum IsotropicRemesh {
         }
 
         return point + ((first + second) * 0.5 - point) * IsotropicRemesh.relaxation
+    }
+
+    // Takes back the moves that turn a triangle over, or that fold two onto
+    // each other which were not: the corners of each go back where they were,
+    // and what that does to the triangles beside them is looked at again.
+    private static fn unfold(_ view: ManifoldMesh, _ moved: inout Vector3[]) {
+        var normals = Vector3[](repeating: .zero, count: view.triangleCount)
+        for _ in 0..<IsotropicRemesh.foldRounds {
+            for triangle in 0..<view.triangleCount {
+                let corners = view.corners(of: triangle)
+                let a = moved[corners[0]]
+                normals[triangle] = (moved[corners[1]] - a).cross(moved[corners[2]] - a)
+            }
+
+            var folded = false
+            for half in 0..<view.triangleCount * 3 {
+                let triangle = half / 3
+                let twin = view.twin(half)
+                let turned = half % 3 == 0 && view.cross(triangle).lengthSquared > 0 && !(normals[triangle].dot(view.cross(triangle)) > 0)
+                let closed = twin > half && IsotropicRemesh.isFold(normals[triangle], normals[twin / 3]) && !IsotropicRemesh.isFold(view.cross(triangle), view.cross(twin / 3))
+                if turned || closed {
+                    folded = IsotropicRemesh.putBack(view, &moved, triangle) || folded
+                }
+
+                if closed {
+                    folded = IsotropicRemesh.putBack(view, &moved, twin / 3) || folded
+                }
+            }
+
+            if !folded {
+                return
+            }
+        }
+
+        moved = view.positions.toArray()
+    }
+
+    // Whether a triangle has hardly any height over its longest side: three
+    // points of one straight rim, but for rounding.
+    private static fn isFlat(_ a: Vector3, _ b: Vector3, _ c: Vector3) -> Bool {
+        let longest = (b - a).lengthSquared.max((c - b).lengthSquared).max((a - c).lengthSquared)
+        return !((b - a).cross(c - a).length > longest * 1e-4)
+    }
+
+    // Whether two triangles that share an edge are more than 120 degrees
+    // apart, by their area normals.
+    private static fn isFold(_ one: Vector3, _ two: Vector3) -> Bool => one.dot(two) < -0.5 * one.length * two.length
+
+    private static fn putBack(_ view: ManifoldMesh, _ moved: inout Vector3[], _ triangle: Int) -> Bool {
+        var changed = false
+        for corner in view.corners(of: triangle) {
+            if moved[corner] != view.positions[corner] {
+                moved[corner] = view.positions[corner]
+                changed = true
+            }
+        }
+
+        return changed
     }
 
     // Applies a collapse's remap, following its chains, and drops the

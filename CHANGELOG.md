@@ -42,6 +42,8 @@ user of Vixen's output would notice.
 - **The pre-remesh keeps corners and sharp edges** (#129), where Vixen's cut
   a plain box down to half its volume. `ConditioningSettings.keepCreases`
   off is Vixen's.
+- **It leaves no triangle folded back on its neighbor** (#263), as Vixen's
+  did along the rims of cylinders and cones.
 
 ### `Geometry.Remeshing`: the patch layout
 
