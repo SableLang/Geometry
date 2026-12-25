@@ -92,6 +92,9 @@ private class BuildSession {
     let seam: Bool[]
     var vertexError: F32[]
 
+    // The edges of the clusters left as roots, drawn beside every later level.
+    var rootEdges = Set<I64>()
+
     var meshlets: Meshlet[] = []
     var groupOf: Int[] = []
     var parentErrorOf: F32[] = []
@@ -165,7 +168,7 @@ private class BuildSession {
     // Simplifies one level's clusters in groups and splits the results into
     // the next level's ('MeshletBuilder.cs:137').
     fn simplify(_ current: BuildCluster[], level: Int) -> BuildCluster[] {
-        let members = groupClusters(current)
+        let (members, shared) = groupClusters(current)
 
         // Every simplification reads the vertex errors as they were before
         // the level and writes nothing shared, so the groups may run side by
@@ -178,11 +181,11 @@ private class BuildSession {
         var results: SimplifyResult?[] = []
         if settings.parallel && members.count > 1 {
             results = (0..<members.count).parallel.map { index in
-                BuildSession.simplifyGroup(current, members[index], positions, welded, seam, vertexError, settings)
+                BuildSession.simplifyGroup(current, members[index], shared, positions, welded, seam, vertexError, settings)
             }
         } else {
             for group in members {
-                results.append(BuildSession.simplifyGroup(current, group, positions, welded, seam, vertexError, settings))
+                results.append(BuildSession.simplifyGroup(current, group, shared, positions, welded, seam, vertexError, settings))
             }
         }
 
@@ -191,6 +194,10 @@ private class BuildSession {
         var parents: BuildCluster[] = []
         for index in 0..<members.count {
             guard let result = results[index] else {
+                for cluster in members[index] {
+                    rootEdges.formUnion(edges(current[cluster].corners))
+                }
+
                 continue
             }
 
@@ -255,6 +262,7 @@ private class BuildSession {
     static fn simplifyGroup(
         _ current: BuildCluster[:],
         _ group: Int[:],
+        _ shared: Set<I64>,
         _ positions: Vector3[:],
         _ welded: Int[:],
         _ seam: Bool[:],
@@ -262,7 +270,7 @@ private class BuildSession {
         _ settings: MeshletBuildSettings,
     ) -> SimplifyResult? {
         let corners = BuildSession.gather(current, group)
-        let locked = BuildSession.lockedEdges(current, group, corners, welded, settings)
+        let locked = BuildSession.lockedEdges(current, group, shared, corners, welded, settings)
 
         // C#'s (int)(corners.Length / 3 * SimplifyRatio): a whole division,
         // then a float product, truncated.
@@ -279,8 +287,10 @@ private class BuildSession {
 
     // Cuts a level's clusters into groups of about groupSize, by the same
     // partitioner as the triangles, an edge's weight how many mesh edges two
-    // clusters share; empty parts are dropped ('MeshletBuilder.cs:226').
-    fn groupClusters(_ current: BuildCluster[:]) -> Int[][] {
+    // clusters share; empty parts are dropped ('MeshletBuilder.cs:226'). With them, the
+    // edges that something outside a group using them draws too: clusters of
+    // two groups, or a cluster and a root of an earlier level.
+    fn groupClusters(_ current: BuildCluster[:]) -> (members: Int[][], shared: Set<I64>) {
         // Each edge's clusters, in cluster order and without repeats: a
         // cluster's edges are a set, and the clusters are walked in order.
         var owners: [I64: Int[]] = [:]
@@ -319,7 +329,14 @@ private class BuildSession {
             }
         }
 
-        return members
+        var shared = Set<I64>()
+        for (edge, sharing) in owners {
+            if rootEdges.contains(edge) || !sharing.allSatisfy({ parts[$0] == parts[sharing[0]] }) {
+                shared.insert(edge)
+            }
+        }
+
+        return (members: members, shared: shared)
     }
 
     // Every welded edge a set of triangles uses, once ('MeshletBuilder.cs:271').
@@ -357,18 +374,28 @@ private class BuildSession {
 
     // The edges a group's simplification may not move: the group's outer
     // boundary, the edges exactly one of its triangles uses
-    // ('MeshletBuilder.cs:322'). Under the sabotage switches, nothing, or
-    // each cluster's own boundary.
-    static fn lockedEdges(_ current: BuildCluster[:], _ group: Int[:], _ corners: Int[:], _ welded: Int[:], _ settings: MeshletBuildSettings) -> Set<I64> {
+    // ('MeshletBuilder.cs:322'), and every edge shared with what is outside
+    // the group, however many of its triangles use it: Vixen took an edge of
+    // two for inside, though a wall or the other side of a two-sided mesh
+    // stood on it in another group (#208). Under the sabotage switches,
+    // nothing, or each cluster's own boundary as well.
+    static fn lockedEdges(_ current: BuildCluster[:], _ group: Int[:], _ shared: Set<I64>, _ corners: Int[:], _ welded: Int[:], _ settings: MeshletBuildSettings) -> Set<I64> {
         if settings.unlockGroupBoundaries {
             return Set()
         }
 
-        if !settings.lockClusterBoundaries {
-            return Topology.boundaryEdges(corners, welded: welded, triangles: BuildSession.range(0, corners.count / 3))
+        var locked = Topology.boundaryEdges(corners, welded: welded, triangles: BuildSession.range(0, corners.count / 3))
+        for at in 0..<corners.count {
+            let key = MeshSimplifier.edgeKey(welded[corners[at]], welded[corners[at % 3 == 2 ? at - 2 : at + 1]])
+            if shared.contains(key) {
+                locked.insert(key)
+            }
         }
 
-        var locked = Set<I64>()
+        if !settings.lockClusterBoundaries {
+            return locked
+        }
+
         var offset = 0
         for cluster in group {
             let count = current[cluster].corners.count / 3

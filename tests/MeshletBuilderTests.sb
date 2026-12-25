@@ -13,6 +13,7 @@ import Geometry.Testing
 import Sable.Collections
 import Sable.Crypto
 import Sable.IO
+import Sable.Math
 import Sable.Math.Geometry
 import Sable.Serialize
 import Sable.Serialize.Cbor
@@ -574,5 +575,129 @@ fn aMeshTooLargeToMeasureKeepsItsTriangles(_ scale: F32) throws {
         expect(MeshletValidator.validate(built, source: mesh).isEmpty)
         expect(MeshletCut.flatten(built, MeshletCut.selectByError(built, threshold: 0)).count == shape.indices.count)
         expect(!MeshletCut.selectByError(built, threshold: .greatestFiniteMagnitude).isEmpty)
+    }
+}
+
+// Up to sixteen thresholds of a DAG, spread over its groups' errors.
+fn thresholds(_ mesh: MeshletMesh) -> F32[] {
+    var errors = mesh.groups.map { $0.error }.toArray()
+    errors.sort()
+    var chosen: F32[] = [0]
+    for at in 0..<16 {
+        if !errors.isEmpty {
+            chosen.append(errors[at * (errors.count - 1) / 15])
+        }
+    }
+
+    return chosen
+}
+
+// Each triangle twice, once reversed: every edge has four uses, and an odd
+// number of them in a cut is a crack (#208).
+@test
+fn aTwoSidedSphereHasNoCracks() throws {
+    let shape = ClusterShapes.sphere(subdivisions: 4)
+    var indices = shape.indices
+    for triangle in 0..<shape.indices.count / 3 {
+        indices.append(shape.indices[triangle * 3])
+        indices.append(shape.indices[triangle * 3 + 2])
+        indices.append(shape.indices[triangle * 3 + 1])
+    }
+
+    let mesh = MeshletBuildInput(positions: shape.positions, indices: indices)
+    let built = try MeshletBuilder.build(mesh)
+    expect(built.levelCount > 2)
+    expect(MeshletValidator.validate(built, source: mesh).isEmpty, "\(MeshletValidator.validate(built, source: mesh))")
+    for threshold in thresholds(built) {
+        let corners = MeshletCut.flatten(built, MeshletCut.selectByError(built, threshold: threshold))
+        var uses: [I64: Int] = [:]
+        for at in 0..<corners.count {
+            uses.modify(MeshSimplifier.edgeKey(corners[at], corners[at % 3 == 2 ? at - 2 : at + 1]), default: 0) { $0 += 1 }
+        }
+
+        var open = 0
+        for (_, count) in uses {
+            open += count % 2
+        }
+
+        expect(open == 0, "\(open) open edges at \(threshold)")
+    }
+}
+
+// A wavy floor and a wall on its middle column of vertices, sharing them.
+fn floorWithWall(cells: Int, rows: Int) -> (mesh: MeshletBuildInput, line: Set<Int>) {
+    var positions: Vector3[] = []
+    var indices: Int[] = []
+    fn height(_ x: Int, _ z: Int) -> F32 => F32.sin(F32(x) * 0.3) * F32.cos(F32(z) * 0.23) * 0.02
+
+    for z in 0...cells {
+        for x in 0...cells {
+            positions.append(Vector3(F32(x) / F32(cells), height(x, z), F32(z) / F32(cells)))
+        }
+    }
+
+    let across = cells + 1
+    for z in 0..<cells {
+        for x in 0..<cells {
+            let at = z * across + x
+            indices.append(contentsOf: [at, at + across, at + 1, at + 1, at + across, at + across + 1])
+        }
+    }
+
+    var line = Set<Int>()
+    var below: Int[] = []
+    for z in 0...cells {
+        below.append(z * across + cells / 2)
+        line.insert(below[z])
+    }
+
+    for row in 1...rows {
+        var above: Int[] = []
+        for z in 0...cells {
+            let foot = positions[z * across + cells / 2]
+            above.append(positions.count)
+            positions.append(Vector3(foot.x + F32.sin(F32(z) * 0.4 + F32(row)) * 0.003, foot.y + F32(row) / F32(cells), foot.z))
+        }
+
+        for z in 0..<cells {
+            indices.append(contentsOf: [below[z], below[z + 1], above[z], above[z], below[z + 1], above[z + 1]])
+        }
+
+        below = above
+    }
+
+    return (mesh: MeshletBuildInput(positions: positions, indices: indices), line: line)
+}
+
+// The wall stands on edges of the floor at every cut: along the line each
+// edge of the one is an edge of the other.
+@test
+fn aWallOnAFloorDoesNotComeOffIt() throws {
+    let (mesh, line) = floorWithWall(cells: 64, rows: 16)
+    let floor = 65 * 65
+    let built = try MeshletBuilder.build(mesh)
+    expect(built.levelCount > 3)
+    expect(MeshletValidator.validate(built, source: mesh).isEmpty, "\(MeshletValidator.validate(built, source: mesh))")
+    for threshold in thresholds(built) {
+        let corners = MeshletCut.flatten(built, MeshletCut.selectByError(built, threshold: threshold))
+        var ofWall = Set<I64>()
+        var ofFloor = Set<I64>()
+        for triangle in 0..<corners.count / 3 {
+            let own = corners[triangle * 3..<triangle * 3 + 3].toArray()
+            for at in 0..<3 {
+                let a = own[at]
+                let b = own[(at + 1) % 3]
+                if line.contains(a) && line.contains(b) {
+                    if !own.allSatisfy({ $0 < floor }) {
+                        ofWall.insert(MeshSimplifier.edgeKey(a, b))
+                    } else {
+                        ofFloor.insert(MeshSimplifier.edgeKey(a, b))
+                    }
+                }
+            }
+        }
+
+        let loose = ofWall.subtracting(ofFloor).count
+        expect(loose == 0, "\(loose) of the wall's \(ofWall.count) edges at \(threshold) are not the floor's")
     }
 }
