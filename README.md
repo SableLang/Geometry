@@ -20,20 +20,35 @@ repository of the port plan in
 
 ## Status
 
-Bootstrapped: the modules exist, each with its index comment and nothing
-else. [#1](https://github.com/SableLang/Geometry/issues/1) tracks the work
-module by module, in the order it has to happen, and lists what is waiting
-on Sable.
+Most of it is ported and held to Vixen's own output. What is not there yet:
+
+- `Geometry.Uv`: the packer and UDIM tiles
+  ([#26](https://github.com/SableLang/Geometry/issues/26)); the one-call
+  unwrap, texel density and stacking
+  ([#27](https://github.com/SableLang/Geometry/issues/27)).
+- `Geometry.Remeshing`: the pipeline that runs the stages as one remesher
+  ([#42](https://github.com/SableLang/Geometry/issues/42)); symmetry and the
+  layout atlas ([#43](https://github.com/SableLang/Geometry/issues/43)). The
+  stages themselves are there, internal to the package.
+- `Geometry.Navigation`: everything after the compact heightfield: regions,
+  contours, detail and the bake itself
+  ([#47](https://github.com/SableLang/Geometry/issues/47) to
+  [#50](https://github.com/SableLang/Geometry/issues/50)). The tile format is
+  there.
+
+[#1](https://github.com/SableLang/Geometry/issues/1) tracks the work module by
+module, in the order it has to happen, and lists what is waiting on Sable.
 
 ## The modules
 
+What each module is once it is whole (the status above says what is missing).
 The core is the library; an extension is built on it, and no core module
 imports one (the compiler reports S3239 if one does).
 
 | Module | Tier | What it is | Ported from |
 |---|---|---|---|
 | `Geometry` | core | `EditMesh`, topology and selection, parametric shapes, modeling verbs, booleans and plane cuts, surface attributes and collision shells, MikkTSpace, the simplifier | `Vixen.Geometry` (9.2k lines) |
-| `Geometry.Uv` | core | charting, flattening (LSCM, ARAP), packing, texel density, stacking, UDIM tiles | `Vixen.Geometry.Uv` (8.0k; its sparse solvers go to Sable as `Sable.Math.Sparse`) |
+| `Geometry.Uv` | core | charting, flattening (LSCM, ARAP), packing, texel density, stacking, UDIM tiles | `Vixen.Geometry.Uv` (8.0k; its sparse solvers are Sable's `Sable.Math.Sparse`) |
 | `Geometry.Baking` | core | the ray tree, the texel bake and its maps (normals, displacement, AO, bent normals, thickness, curvature, ids, edges, ...), attribute transfer | `Vixen.Geometry.Remeshing`'s `Transfer/` (8.0k), `MeshMapBake.Encode` |
 | `Geometry.Remeshing` | core | conditioning, features, the cross field, the patch layout, quantization, quad extraction, the remesher, symmetry and the layout atlas | `Vixen.Geometry.Remeshing` (15.6k) |
 | `Geometry.Clusters` | core | the cluster-LOD build: partitioning, the cluster DAG, its validator and the CPU cut | `Vixen.Rendering.VirtualGeometry`, without its GPU page format (2.3k) |

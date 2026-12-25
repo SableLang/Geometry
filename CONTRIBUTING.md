@@ -11,14 +11,11 @@
 | `src/<Module>/<Module>.sb` | that module's index: its comment, and no declarations |
 | `src/<Module>/<Type>.sb` | one file per type, named after it |
 | `tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
-| `tests/meshes/` | the small test meshes, committed |
 | `tests/data/` | what the C# Vixen made of the test inputs, written by `tools/oracle` (its `README.md` says from which commit) |
-| `tools/meshes/` | the script that fetches the large test meshes |
 | `tools/oracle/` | the C# exporter that writes `tests/data` (`export.sh --vixen PATH`), and, git-ignored, the data too large to commit |
 | `benches/` | `@bench` programs and their targets, where `sable bench` finds them |
 | `benches/baseline/` | Vixen's times and allocations on the benchmarks' inputs, a CSV a machine, with the Vixen commit they are of |
 | `tools/bench-vixen/` | the C# BenchmarkDotNet project that times Vixen on the same inputs (`run.sh --vixen PATH`), and `Compare.sb`, which holds a Sable run to it |
-| `examples/` | programs built on the library |
 
 A module's directory name is the part of its name after `Geometry.`, dots and
 all: `Geometry.Uv` is `src/Uv/`, whose index file is `Uv.sb`.

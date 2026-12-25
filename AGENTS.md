@@ -92,7 +92,7 @@ sable fmt --check
   request's CI runs the same selection; master's CI and the nightly run
   everything. While developing, a filter (`sable test <TestClass>`) is
   enough.
-- A change to `package.sb`, `sable.lock` or `sable-toolchain` selects every
+- A change to `package.sb` or `sable-toolchain` selects every
   test; that is the one case where the whole suite runs, and it does so
   through `--affected` too.
 - Oracle data reaches its readers through `tests:` in `package.sb`, which
@@ -128,9 +128,9 @@ sable fmt --check
   request.
 - **No test may depend on the clock, the network or scheduling.** A time or
   memory target is a benchmark under `benches/`, never a test assertion.
-- Test meshes small enough to read are built in code or kept under
-  `tests/meshes/`; larger ones are fetched by `tools/meshes` and a test that
-  needs one is a `skip(if:)` with the reason until it is there.
+- Test meshes are built in code. Data too large to commit is made by
+  `tools/oracle/export.sh` under `tools/oracle/data`, and a test that needs
+  it is a `skip(if:)` with the reason until it is there.
 - Each type has tests, doc comments with ```sable examples, and coverage of
   at least 85% of lines and 70% of branches.
 
@@ -145,8 +145,7 @@ sable fmt --check
 - Vixen's serialization and reflection attributes are not ported as
   attributes: a settings type is a plain `Sendable` struct, and what the
   engine needs to serialize it is the engine's.
-- Port bottom-up: `Geometry` first; then `Geometry.Uv` (its flattening once
-  Sable ships `Sable.Math.Sparse`, #8) and `Geometry.Baking`; then
+- Port bottom-up: `Geometry` first; then `Geometry.Uv` and `Geometry.Baking`; then
   `Geometry.Remeshing`, which imports both. `Geometry.Clusters`,
   `Geometry.DistanceFields` and `Geometry.Navigation` depend only on
   `Geometry` and can go beside them.
