@@ -37,6 +37,12 @@ user of Vixen's output would notice.
 - **It takes positions and corners alone** (#191), locks the border unless
   told not to, and can stop at an error (#200).
 
+### `Geometry.Remeshing`: the conditioning
+
+- **The pre-remesh keeps corners and sharp edges** (#129), where Vixen's cut
+  a plain box down to half its volume. `ConditioningSettings.keepCreases`
+  off is Vixen's.
+
 ### `Geometry.Remeshing`: the patch layout
 
 - **A tube and a torus are laid out whole** (#292, #294): Vixen dropped a

@@ -28,9 +28,13 @@ import Sable.Math.Geometry
 ///   tangentially only — the normal part of that move *is* the shrink —
 ///   and project it back. Boundary vertices never move.
 ///
-/// The target is uniform and the rounds are not feature-aware: flips and
-/// collapses cross group boundaries, and each triangle keeps the group it
-/// had, as Vixen's did.
+/// **Sharp edges stay** (`CreaseLines`, found on the input): one is never
+/// flipped, a vertex on one collapses along it only and slides along it only
+/// where it is straight, a free vertex collapses onto it, and a corner stays
+/// where it is. Vixen's rounds move every vertex alike and cut the corners
+/// off a box, which `keepCreases: false` still does. The target is uniform,
+/// and flips and collapses cross group boundaries, each triangle keeping the
+/// group it had, as Vixen's did.
 ///
 /// What it does with broken input: a soup that is empty, or whose edges
 /// all have no length, is left as it is; a non-manifold edge or a bowtie is
@@ -62,13 +66,17 @@ package enum IsotropicRemesh {
     /// How far toward its ring's centroid a vertex moves in a round.
     package static let relaxation: F32 = 0.5
 
+    /// How far off the line between its neighbors a vertex of a crease may be
+    /// and still go, in targets.
+    package static let creaseError: F32 = 0.05
+
     /// Runs `iterations` rounds toward `target`, and gives the target it
     /// used: `target` itself when it is positive, otherwise the soup's mean
     /// edge length (zero when that is zero, and then no round runs). With
     /// no rounds, or no triangles, the soup is untouched and `target` given
     /// back as it was. `reproject` is for the tests that show what the
-    /// projection is for.
-    package static fn run(_ soup: TriangleSoup, reference: SurfaceProjector, target: F32, iterations: Int, reproject: Bool = true) -> F32 {
+    /// projection is for, and `keepCreases` off is Vixen's round.
+    package static fn run(_ soup: TriangleSoup, reference: SurfaceProjector, target: F32, iterations: Int, reproject: Bool = true, keepCreases: Bool = true) -> F32 {
         if iterations <= 0 || soup.triangleCount == 0 {
             return target
         }
@@ -86,11 +94,12 @@ package enum IsotropicRemesh {
             return length
         }
 
+        var creases = keepCreases ? CreaseLines.find(IsotropicRemesh.view(soup), target: length) : .empty
         for _ in 0..<iterations {
-            IsotropicRemesh.split(soup, length * IsotropicRemesh.splitAbove)
-            IsotropicRemesh.collapse(soup, length * IsotropicRemesh.collapseBelow)
-            IsotropicRemesh.flip(soup)
-            IsotropicRemesh.relax(soup, reference, reproject)
+            IsotropicRemesh.split(soup, &creases, length * IsotropicRemesh.splitAbove)
+            IsotropicRemesh.collapse(soup, &creases, length * IsotropicRemesh.collapseBelow, length * IsotropicRemesh.creaseError)
+            IsotropicRemesh.flip(soup, creases)
+            IsotropicRemesh.relax(soup, creases, reference, reproject)
         }
 
         return length
@@ -118,7 +127,7 @@ package enum IsotropicRemesh {
 
     // Every edge longer than the bound gets a midpoint, in half-edge order;
     // one side of each edge decides, so both triangles get the same vertex.
-    private static fn split(_ soup: TriangleSoup, _ bound: F32) {
+    private static fn split(_ soup: TriangleSoup, _ creases: inout CreaseLines, _ bound: F32) {
         let view = IsotropicRemesh.view(soup)
         let count = view.triangleCount
         var midpoints = Int[](repeating: -1, count: count * 3)
@@ -137,6 +146,7 @@ package enum IsotropicRemesh {
 
             let index = soup.positions.count
             soup.positions.append((soup.positions[from] + soup.positions[to]) * 0.5)
+            creases.split(from, to, at: index)
             midpoints[half] = index
             if twin >= 0 {
                 midpoints[twin] = index
@@ -219,8 +229,9 @@ package enum IsotropicRemesh {
         ca = oldAb
     }
 
-    private static fn collapse(_ soup: TriangleSoup, _ bound: F32) {
+    private static fn collapse(_ soup: TriangleSoup, _ creases: inout CreaseLines, _ bound: F32, _ error: F32) {
         let view = IsotropicRemesh.view(soup)
+        let places = creases.places(view)
         let count = view.triangleCount
         var remap = Int[](repeating: 0, count: view.vertexCount)
         var locked = Bool[](repeating: false, count: view.vertexCount)
@@ -264,12 +275,15 @@ package enum IsotropicRemesh {
                 continue
             }
 
-            let midpoint = (soup.positions[a] + soup.positions[b]) * 0.5
-            if !IsotropicRemesh.safe(soup, view, a, b, midpoint) || !IsotropicRemesh.safe(soup, view, b, a, midpoint) {
+            guard let meeting = IsotropicRemesh.meeting(soup, creases, places, a, b, error) else {
                 continue
             }
 
-            soup.positions[a] = midpoint
+            if !IsotropicRemesh.safe(soup, view, a, b, meeting) || !IsotropicRemesh.safe(soup, view, b, a, meeting) {
+                continue
+            }
+
+            soup.positions[a] = meeting
             remap[b] = a
             locked[a] = true
             locked[b] = true
@@ -285,8 +299,49 @@ package enum IsotropicRemesh {
         }
 
         if changed {
-            IsotropicRemesh.rewrite(soup, remap)
+            IsotropicRemesh.rewrite(soup, &creases, remap)
         }
+    }
+
+    // Where the two ends of an edge may meet: the middle for two free ones,
+    // the one on a crease for a free one and it, and along a crease the end
+    // that stays, a corner before any other. None where a crease or a corner
+    // would be lost.
+    private static fn meeting(_ soup: TriangleSoup, _ creases: CreaseLines, _ places: CreasePlace[:], _ a: Int, _ b: Int, _ error: F32) -> Vector3? {
+        let (one, two) = (places[a], places[b])
+        if one.isFree && two.isFree {
+            return (soup.positions[a] + soup.positions[b]) * 0.5
+        }
+
+        if one.isFree || two.isFree {
+            return soup.positions[one.isFree ? b : a]
+        }
+
+        if !creases.contains(a, b) {
+            return none
+        }
+
+        if two.isLine && IsotropicRemesh.spare(soup, creases, places, b, a, error) {
+            return soup.positions[a]
+        }
+
+        return one.isLine && IsotropicRemesh.spare(soup, creases, places, a, b, error) ? soup.positions[b] : none
+    }
+
+    // Whether a line can do without one of its vertices: it is about on the
+    // way from the one it goes into to the next, and those two are not
+    // already joined by a crease.
+    private static fn spare(_ soup: TriangleSoup, _ creases: CreaseLines, _ places: CreasePlace[:], _ vertex: Int, _ into: Int, _ error: F32) -> Bool {
+        let next = places[vertex].beyond(into)
+        if next == into || creases.contains(into, next) {
+            return false
+        }
+
+        let start = soup.positions[into]
+        let along = soup.positions[next] - start
+        let offset = soup.positions[vertex] - start
+        let share = along.lengthSquared > 0 ? (offset.dot(along) / along.lengthSquared).clamped(to: 0...1) : 0
+        return (offset - along * share).length <= error
     }
 
     // Whether moving one end of an edge to a point leaves every triangle
@@ -311,7 +366,7 @@ package enum IsotropicRemesh {
         return true
     }
 
-    private static fn flip(_ soup: TriangleSoup) {
+    private static fn flip(_ soup: TriangleSoup, _ creases: CreaseLines) {
         let view = IsotropicRemesh.view(soup)
         let count = view.triangleCount
         var triangles = soup.triangles
@@ -333,7 +388,7 @@ package enum IsotropicRemesh {
             let b = view.triangles[ManifoldMesh.next(half)]
             let c = view.triangles[ManifoldMesh.previous(half)]
             let d = view.triangles[ManifoldMesh.previous(twin)]
-            if locked[a] || locked[b] || locked[c] || locked[d] {
+            if locked[a] || locked[b] || locked[c] || locked[d] || creases.contains(a, b) {
                 continue
             }
 
@@ -361,8 +416,9 @@ package enum IsotropicRemesh {
             // The quad is (c, a, d, b); both new halves must face the way
             // the triangles they replace did.
             let pc = soup.positions[c]
-            let first = (soup.positions[a] - pc).cross(soup.positions[d] - pc)
-            let second = (soup.positions[d] - pc).cross(soup.positions[b] - pc)
+            let (pa, pb, pd) = (soup.positions[a], soup.positions[b], soup.positions[d])
+            let first = (pa - pc).cross(pd - pc)
+            let second = (pd - pc).cross(pb - pc)
             if first.lengthSquared <= 0 || second.lengthSquared <= 0 {
                 continue
             }
@@ -398,11 +454,19 @@ package enum IsotropicRemesh {
     private static fn deviation(_ view: ManifoldMesh, _ valence: Int[:], _ vertex: Int, _ change: Int) -> Int => (valence[vertex] + change - (view.isBoundary(vertex) ? 4 : 6)).abs()
 
     // Jacobi: every move reads the view and is written after the loop.
-    private static fn relax(_ soup: TriangleSoup, _ reference: SurfaceProjector, _ reproject: Bool) {
+    private static fn relax(_ soup: TriangleSoup, _ creases: CreaseLines, _ reference: SurfaceProjector, _ reproject: Bool) {
         let view = IsotropicRemesh.view(soup)
+        let places = creases.places(view)
         var moved = view.positions.toArray()
         for vertex in 0..<view.vertexCount {
-            if view.isBoundary(vertex) {
+            let place = places[vertex]
+            if view.isBoundary(vertex) || place.isCorner {
+                continue
+            }
+
+            let point = view.positions[vertex]
+            if place.isLine {
+                moved[vertex] = IsotropicRemesh.slid(point, view.positions[place.first], view.positions[place.second])
                 continue
             }
 
@@ -411,7 +475,6 @@ package enum IsotropicRemesh {
                 continue
             }
 
-            let point = view.positions[vertex]
             var centroid = Vector3.zero
             for neighbor in ring {
                 centroid += view.positions[neighbor]
@@ -435,9 +498,22 @@ package enum IsotropicRemesh {
         soup.positions = moved
     }
 
+    // A vertex of a crease half way to the middle of its neighbors where the
+    // three are on one straight line, and where it is on a bent one: the way
+    // between two points of a rim leaves the rim.
+    private static fn slid(_ point: Vector3, _ first: Vector3, _ second: Vector3) -> Vector3 {
+        let into = point - first
+        let onward = second - point
+        if !(into.cross(onward).length <= 1e-3 * into.length * onward.length) || !(into.dot(onward) > 0) {
+            return point
+        }
+
+        return point + ((first + second) * 0.5 - point) * IsotropicRemesh.relaxation
+    }
+
     // Applies a collapse's remap, following its chains, and drops the
     // triangles it folded.
-    private static fn rewrite(_ soup: TriangleSoup, _ remap: Int[:]) {
+    private static fn rewrite(_ soup: TriangleSoup, _ creases: inout CreaseLines, _ remap: Int[:]) {
         let triangles = soup.triangles
         let groups = soup.groups
         soup.triangles = []
@@ -451,7 +527,8 @@ package enum IsotropicRemesh {
             }
         }
 
-        _ = soup.compact()
+        let numbers = soup.renumber()
+        creases.renumber((0..<remap.count).map { numbers[IsotropicRemesh.root(remap, $0)] }.toArray())
     }
 
     private static fn root(_ remap: Int[:], _ vertex: Int) -> Int {

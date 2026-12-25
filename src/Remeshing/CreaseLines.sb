@@ -1,0 +1,226 @@
+module Geometry.Remeshing
+
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The sharp edges of a soup that the pre-remesh keeps, found once on its
+/// input and carried through every split and collapse.
+///
+/// **An angle does not tell an edge from a voxel's step**: a box and a
+/// staircase both turn by a quarter at every edge. So an edge that bends by
+/// `angle` is a crease only when it is `long`, or when the surface on its two
+/// sides, taken together for `reach` target lengths about it, bends by as
+/// much: the steps of a staircase cancel there and a box's walls do not. A
+/// short feature within that reach of another may be lost. Steps larger than
+/// about two target lengths are a shape, and are kept.
+///
+/// A vertex on two creases that go on from each other is on a **line**, and
+/// moves along it only; one on a single crease, on three or more, or where
+/// two turn by `corner` or more is a **corner**, and does not move.
+///
+/// ```sable
+/// let soup = TriangleSoup.from(Geometry.MeshShapes.create(Geometry.ShapeKind.Box))
+/// let view = ManifoldMesh.build(points: soup.positions, indices: soup.triangles)
+/// let creases = CreaseLines.find(view, target: 1)
+/// assert(creases.count == 12 && CreaseLines.empty.count == 0)
+/// assert(creases.places(view).allSatisfy { $0.isCorner })
+/// ```
+package struct CreaseLines: Sendable {
+    /// The least bend of a crease, in degrees.
+    package static let angle: F32 = 55
+
+    /// How far about an edge its two sides are looked at, in target lengths.
+    package static let reach: F32 = 2
+
+    /// How long an edge is, in target lengths, to be a crease by its own
+    /// bend: no voxel's step is so long at a target fit for it.
+    package static let long: F32 = 4
+
+    /// The least turn, in degrees, between two creases that makes the vertex
+    /// they share a corner.
+    package static let corner: F32 = 45
+
+    /// The most triangles looked at about one edge.
+    package static let patch: Int = 256
+
+    /// No creases: every vertex is free, as in Vixen.
+    package static let empty: CreaseLines = CreaseLines()
+
+    // Pairs of vertices, the lower in the high half. Asked, never walked for
+    // a result, so its order reaches nothing.
+    private var edges = Set<I64>()
+
+    private init() { }
+
+    /// How many edges are creases.
+    package var count: Int => edges.count
+
+    /// Whether the edge between two vertices is a crease.
+    package fn contains(_ a: Int, _ b: Int) -> Bool => !edges.isEmpty && edges.contains(CreaseLines.key(a, b))
+
+    /// The creases of a mesh about to be remeshed to edges of `target`.
+    package static fn find(_ mesh: ManifoldMesh, target: F32) -> CreaseLines {
+        var creases = CreaseLines()
+        let bend = F32.cos(CreaseLines.angle * F32.pi / 180)
+        var seen = Int[](repeating: -1, count: mesh.triangleCount)
+        for half in 0..<mesh.triangleCount * 3 {
+            let twin = mesh.twin(half)
+            if twin < half {
+                continue
+            }
+
+            let one = mesh.cross(half / 3)
+            let two = mesh.cross(twin / 3)
+            if !(one.lengthSquared > 0) || !(two.lengthSquared > 0) || !(one.normalized().dot(two.normalized()) < bend) {
+                continue
+            }
+
+            let length = (mesh.positions[mesh.triangles[ManifoldMesh.next(half)]] - mesh.positions[mesh.triangles[half]]).length
+            if length > target * CreaseLines.long || CreaseLines.bends(mesh, half, twin, target * CreaseLines.reach, bend, &seen) {
+                creases.edges.insert(CreaseLines.key(mesh.triangles[half], mesh.triangles[ManifoldMesh.next(half)]))
+            }
+        }
+
+        return creases
+    }
+
+    // Whether the surface about an edge bends as the edge does: the area
+    // normals of what lies in a box of `radius` to each side of its middle,
+    // summed on each side of the plane that halves the edge's angle.
+    private static fn bends(_ mesh: ManifoldMesh, _ half: Int, _ twin: Int, _ radius: F32, _ bend: F32, _ seen: inout Int[]) -> Bool {
+        let from = mesh.positions[mesh.triangles[half]]
+        let to = mesh.positions[mesh.triangles[ManifoldMesh.next(half)]]
+        let middle = (from + to) * 0.5
+        let up = mesh.cross(half / 3).normalized() + mesh.cross(twin / 3).normalized()
+        let across = (to - from).cross(up)
+        if !(across.lengthSquared > 0) {
+            // Folded back on itself: as sharp as an edge can be.
+            return true
+        }
+
+        // The box's axes, the first toward the first triangle's side.
+        let opposite = mesh.positions[mesh.triangles[ManifoldMesh.previous(half)]] - middle
+        let side = across.dot(opposite) < 0 ? -across.normalized() : across.normalized()
+        let axes = [side, (to - from).normalized(), up.normalized()]
+        var here = Vector3.zero
+        var there = Vector3.zero
+        var patch = [half / 3, twin / 3]
+        seen[half / 3] = half
+        seen[twin / 3] = half
+        var at = 0
+        while at < patch.count {
+            let triangle = patch[at]
+            at += 1
+            var inside = mesh.corners(of: triangle).map { mesh.positions[$0] - middle }.toArray()
+            for axis in axes {
+                inside = CreaseLines.clipped(CreaseLines.clipped(inside, axis, radius), -axis, radius)
+            }
+
+            if inside.count < 3 {
+                continue
+            }
+
+            here += CreaseLines.cross(CreaseLines.clipped(inside, -side, 0))
+            there += CreaseLines.cross(CreaseLines.clipped(inside, side, 0))
+            for corner in 0..<3 {
+                let next = mesh.twin(triangle * 3 + corner)
+                if next >= 0 && seen[next / 3] != half && patch.count < CreaseLines.patch {
+                    seen[next / 3] = half
+                    patch.append(next / 3)
+                }
+            }
+        }
+
+        return here.lengthSquared > 0 && there.lengthSquared > 0 && here.normalized().dot(there.normalized()) < bend
+    }
+
+    // What of a convex polygon is no farther than `reach` along `normal`.
+    private static fn clipped(_ polygon: Vector3[], _ normal: Vector3, _ reach: F32) -> Vector3[] {
+        var kept: Vector3[] = []
+        for at in 0..<polygon.count {
+            let (one, two) = (polygon[at], polygon[(at + 1) % polygon.count])
+            let (near, far) = (reach - one.dot(normal), reach - two.dot(normal))
+            if near >= 0 {
+                kept.append(one)
+            }
+
+            if (near > 0 && far < 0) || (near < 0 && far > 0) {
+                kept.append(one + (two - one) * (near / (near - far)))
+            }
+        }
+
+        return kept
+    }
+
+    // Twice a convex polygon's area, as a vector.
+    private static fn cross(_ polygon: Vector3[]) -> Vector3 {
+        var sum = Vector3.zero
+        for at in 1..<(polygon.count - 1).max(1) {
+            sum += (polygon[at] - polygon[0]).cross(polygon[at + 1] - polygon[0])
+        }
+
+        return sum
+    }
+
+    /// Where each vertex of a view is among the creases.
+    package fn places(_ view: ManifoldMesh) -> CreasePlace[] {
+        var places = CreasePlace[](repeating: CreasePlace(), count: view.vertexCount)
+        if edges.isEmpty {
+            return places
+        }
+
+        for half in 0..<view.triangleCount * 3 {
+            let twin = view.twin(half)
+            let a = view.triangles[half]
+            let b = view.triangles[ManifoldMesh.next(half)]
+            if (twin >= 0 && twin < half) || !contains(a, b) {
+                continue
+            }
+
+            places[a].join(b)
+            places[b].join(a)
+        }
+
+        let straight = F32.cos(CreaseLines.corner * F32.pi / 180)
+        for vertex in 0..<places.count {
+            if places[vertex].count == 2 {
+                let into = view.positions[vertex] - view.positions[places[vertex].first]
+                let onward = view.positions[places[vertex].second] - view.positions[vertex]
+                places[vertex].turns = !(into.normalized().dot(onward.normalized()) > straight)
+            }
+        }
+
+        return places
+    }
+
+    /// The edge from `a` to `b` was split at `middle`.
+    package mutating fn split(_ a: Int, _ b: Int, at middle: Int) {
+        if contains(a, b) {
+            edges.remove(CreaseLines.key(a, b))
+            edges.insert(CreaseLines.key(a, middle))
+            edges.insert(CreaseLines.key(middle, b))
+        }
+    }
+
+    /// Every vertex got the number `numbers` gives it; an edge whose ends got
+    /// one number, or none (-1), is gone.
+    package mutating fn renumber(_ numbers: Int[:]) {
+        if edges.isEmpty {
+            return
+        }
+
+        var renumbered = Set<I64>()
+        for edge in edges {
+            let a = numbers[Int(edge >> 32)]
+            let b = numbers[Int(edge & 0xffffffff)]
+            if a >= 0 && b >= 0 && a != b {
+                renumbered.insert(CreaseLines.key(a, b))
+            }
+        }
+
+        edges = renumbered
+    }
+
+    private static fn key(_ a: Int, _ b: Int) -> I64 => I64(a.min(b)) << 32 | I64(a.max(b))
+}
