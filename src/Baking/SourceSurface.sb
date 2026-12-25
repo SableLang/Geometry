@@ -14,7 +14,8 @@ import Sable.Math.Geometry
 /// per-corner normal is indexed by: a seam is one position with two values.
 /// Each face gives exactly `count − 2` triangles, in face order (the
 /// `triangulate` contract, #14), so faces and triangles are walked
-/// together with no second table. A triangle's corner is the first corner
+/// together with no second table, and those with a corner that cannot be
+/// measured (`isMeasurable`) are left out, counted in `unmeasured`. A triangle's corner is the first corner
 /// of its face standing on that position; a face that walks a position
 /// twice is degenerate, and the first is the same answer on every run.
 ///
@@ -61,14 +62,20 @@ package final class SourceSurface: Sendable {
     /// Whether it carried a texture coordinate per corner, and had corners.
     package let hasTexCoords: Bool
 
-    /// The box round every position, which a position map is normalized into.
+    /// How many triangles were left out, for a corner that is not finite or
+    /// further off than anything can be measured at.
+    package let unmeasured: Int
+
+    /// The box round every position the triangles use, which a position map is
+    /// normalized into. Vixen's was round every position of the mesh, so that
+    /// a stray one no face stands on set every distance of a bake (#233).
     package let bounds: BoundingBox
 
     /// The length of the box's diagonal, which every relative tolerance is a
-    /// fraction of; zero for a mesh with no positions.
+    /// fraction of; zero for a mesh with no triangles.
     package let diagonal: F32
 
-    private init(_ mesh: EditMesh, _ triangles: Int[], _ faceIndex: Int[], _ cornerIndex: Int[]) {
+    private init(_ mesh: EditMesh, _ triangles: Int[], _ faceIndex: Int[], _ cornerIndex: Int[], unmeasured: Int) {
         let points = mesh.positions.toArray()
         self.points = points
         self.triangles = triangles
@@ -87,43 +94,82 @@ package final class SourceSurface: Sendable {
         hasTexCoords = mesh.texCoords.count == mesh.cornerCount && mesh.cornerCount > 0
         cornerNormals = hasNormals ? mesh.normals.toArray() : []
         cornerTexCoords = hasTexCoords ? mesh.texCoords.toArray() : []
-        bounds = mesh.bounds
-        diagonal = mesh.positionCount > 0 ? (bounds.maximum - bounds.minimum).length : 0
+        self.unmeasured = unmeasured
+        bounds = SourceSurface.box(points, triangles)
+        diagonal = (bounds.maximum - bounds.minimum).length
         lazyTree = Lazy { TriangleTree(vertices: points, indices: triangles) }
     }
 
     /// The surface over a mesh: triangulated, with the way back kept. The
     /// mesh is read, never changed, and not held.
     package static fn from(_ mesh: EditMesh) -> SourceSurface {
-        let triangles = mesh.triangulate()
-        let count = triangles.count / 3
-        var faceIndex = Int[](repeating: 0, count: count)
-        var cornerIndex = Int[](repeating: 0, count: count * 3)
-        var at = 0
+        let every = mesh.triangulate()
+        var triangles: Int[] = []
+        var faceIndex: Int[] = []
+        var cornerIndex: Int[] = []
+        triangles.reserveCapacity(every.count)
+        faceIndex.reserveCapacity(every.count / 3)
+        cornerIndex.reserveCapacity(every.count)
+        var next = 0
         for face in 0..<mesh.faceCount {
             let entry = mesh.faces[face]
             let loop = mesh.corners(of: face)
-            let owned = (entry.count - 2).max(0)
-            for _ in 0..<owned {
-                faceIndex[at] = face
-                for slot in 0..<3 {
-                    let position = triangles[at * 3 + slot]
-                    var corner = entry.start
-                    for index in 0..<loop.count {
-                        if loop[index] == position {
-                            corner = entry.start + index
-                            break
-                        }
-                    }
-
-                    cornerIndex[at * 3 + slot] = corner
+            for _ in 0..<(entry.count - 2).max(0) {
+                let corners = every[next..<next + 3]
+                next += 3
+                if !corners.allSatisfy({ SourceSurface.isMeasurable(mesh.positions[$0]) }) {
+                    continue
                 }
 
-                at += 1
+                faceIndex.append(face)
+                for position in corners {
+                    triangles.append(position)
+                    cornerIndex.append(entry.start + (loop.firstIndex(of: position) ?? 0))
+                }
             }
         }
 
-        return SourceSurface(mesh, triangles, faceIndex, cornerIndex)
+        return SourceSurface(mesh, triangles, faceIndex, cornerIndex, unmeasured: every.count / 3 - faceIndex.count)
+    }
+
+    /// The box a surface over the mesh has, without making one.
+    package static fn bounds(of mesh: EditMesh) -> BoundingBox {
+        var used: Int[] = []
+        used.reserveCapacity(mesh.cornerCount)
+        for entry in mesh.faces where entry.count > 2 {
+            used.append(contentsOf: mesh.corners[entry.start..<entry.start + entry.count])
+        }
+
+        if used.allSatisfy({ SourceSurface.isMeasurable(mesh.positions[$0]) }) {
+            return box(mesh.positions, used)
+        }
+
+        let surface = from(mesh)
+        return surface.bounds
+    }
+
+    /// Whether a point is near enough for what is made of it to be a number:
+    /// every coordinate finite and at most `1e18`, the squares of whose
+    /// differences and their products are still in an `F32`'s range.
+    package static fn isMeasurable(_ point: Vector3) -> Bool {
+        let reach = point.abs()
+        return reach.x <= 1e18 && reach.y <= 1e18 && reach.z <= 1e18
+    }
+
+    // The box round the positions named, or nothing at the origin for none.
+    private static fn box(_ points: Vector3[:], _ named: Int[:]) -> BoundingBox {
+        guard let first = named.first else {
+            return BoundingBox(.zero, .zero)
+        }
+
+        var low = points[first]
+        var high = low
+        for position in named {
+            low = low.min(points[position])
+            high = high.max(points[position])
+        }
+
+        return BoundingBox(low, high)
     }
 
     /// The tree the closest-point queries go through, built on first use.

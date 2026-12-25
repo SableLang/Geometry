@@ -115,6 +115,10 @@ own area only (#122). On broken input it differs in two ways:
   masked out, already turned every ray off that line.
 - **A corner that is not finite spoils no other face's curvature** (#248), and
   one too far off the atlas claims no texel it does not touch (#250).
+- **A bake's distances are shares of the box its source's triangles fill**
+  (#233), not of every position's, so a stray position changes nothing. A
+  triangle with a corner that is not finite, or beyond `1e18`, is left out with
+  a warning; in Vixen one made every ray miss.
 - **The curvature of the normal map is over the texel's own lengths** (#234).
   Vixen used one length for the whole target, wrong on an atlas that is not
   square and wherever a chart was off the atlas or shared its place.
