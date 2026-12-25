@@ -9,6 +9,10 @@ user of Vixen's output would notice.
 
 ### `Geometry`: normals, verbs and booleans
 
+- **An extrude moves each part of its region along its own normal** (#154):
+  the top and the bottom of a box both go out. Vixen moved both along the sum
+  of their normals, which was +y or rounding noise where they cancel; a part
+  whose own normals cancel is now left as it is.
 - `MeshSurfaces.autoSmooth(angle:)` and `defaultSmoothingAngle` are in degrees,
   as every setting's angle is; Vixen's are in radians.
 - **A face's normal and area do not depend on where the mesh is** (#86).

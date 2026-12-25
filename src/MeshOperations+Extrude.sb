@@ -27,8 +27,7 @@ import Sable.Math.Geometry
 /// assert((mesh.area(0) - 1).abs() < 1e-5)
 /// ```
 extension MeshOperations {
-    /// Pulls faces out along the region's area-weighted normal, walling in
-    /// the gap behind them, and gives the faces that moved in the
+    /// Pulls faces out along their area-weighted normal, walling in the gap behind them, and gives the faces that moved in the
     /// renumbered table: what stays selected.
     ///
     /// Every position the region covers is copied, the region's faces are
@@ -49,6 +48,12 @@ extension MeshOperations {
     /// as by every verb that rebuilds (`MeshOperations`). The normal of a
     /// region with no area is +y.
     ///
+    /// Each part of the region, the faces that share positions, goes along
+    /// its own normal, so the top and the bottom of a box each go out of it.
+    /// A part whose normals cancel, as a whole closed mesh's or a tube's do,
+    /// faces no way: it is left as it is, and is not among the faces given.
+    /// Give an offset, or `individually`, to move one.
+    ///
     /// ```sable
     /// let mesh = EditMesh()
     /// for (x, z) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
@@ -64,7 +69,7 @@ extension MeshOperations {
         if individually {
             return MeshOperations.separately(mesh, faces) { each, face in
                 let along = MeshOperations.facing(each, [face]) * distance
-                return MeshOperations.raise(each, [face]) { $0 + along }
+                return MeshOperations.raise(each, [face]) { _, position in position + along }
             }
         }
 
@@ -73,8 +78,12 @@ extension MeshOperations {
             return []
         }
 
-        let along = MeshOperations.facing(mesh, chosen) * distance
-        return MeshOperations.raise(mesh, chosen) { $0 + along }.made
+        let (moving, ways) = MeshOperations.ways(mesh, chosen)
+        if moving.isEmpty {
+            return []
+        }
+
+        return MeshOperations.raise(mesh, moving) { corner, position in position + ways[corner]! * distance }.made
     }
 
     /// Pulls faces along an offset, in the mesh's own space, rather than
@@ -97,7 +106,7 @@ extension MeshOperations {
             return []
         }
 
-        return MeshOperations.raise(mesh, chosen) { $0 + offset }.made
+        return MeshOperations.raise(mesh, chosen) { _, position in position + offset }.made
     }
 
     /// Shrinks faces towards their middle, walling in the ring left behind,
@@ -143,7 +152,7 @@ extension MeshOperations {
     private static fn insetting(_ mesh: EditMesh, _ chosen: Int[:], _ amount: F32) -> (made: Int[], renumbered: Int[]) {
         let center = MeshOperations.middle(mesh, chosen)
         let normal = MeshOperations.facing(mesh, chosen)
-        return MeshOperations.raise(mesh, chosen) { MeshOperations.towards($0, center, normal, amount) }
+        return MeshOperations.raise(mesh, chosen) { _, position in MeshOperations.towards(position, center, normal, amount) }
     }
 
     // The region's normal, weighted by area, so a region of one big wall and
@@ -183,11 +192,84 @@ extension MeshOperations {
         return reach <= amount || reach <= 0 ? center + height : position - across / reach * amount
     }
 
+    // The faces of a region that have somewhere to go, and which way each
+    // position they cover goes: every part of the region, the faces that
+    // share positions, along its own normal.
+    private static fn ways(_ mesh: EditMesh, _ chosen: Int[:]) -> (moving: Int[], ways: [Int: Vector3]) {
+        var touching: [Int: Int[]] = [:]
+        for at in 0..<chosen.count {
+            for corner in mesh.corners(of: chosen[at]) {
+                touching[corner, default: []].append(at)
+            }
+        }
+
+        var moves = Bool[](repeating: false, count: chosen.count)
+        var seen = Bool[](repeating: false, count: chosen.count)
+        var ways: [Int: Vector3] = [:]
+        for seed in 0..<chosen.count {
+            if seen[seed] {
+                continue
+            }
+
+            var part = [seed]
+            seen[seed] = true
+            var next = 0
+            while next < part.count {
+                for corner in mesh.corners(of: chosen[part[next]]) {
+                    for other in touching[corner]! {
+                        if !seen[other] {
+                            seen[other] = true
+                            part.append(other)
+                        }
+                    }
+                }
+
+                next += 1
+            }
+
+            // In the region's order, so the sum is the region's own when it
+            // is all one part.
+            part.sort()
+            let faces = part.map { chosen[$0] }.toArray()
+            var area: F32 = 0
+            var total = Vector3.zero
+            for face in faces {
+                area += mesh.area(face)
+                total = total + mesh.normal(face) * mesh.area(face)
+            }
+
+            if area > 0 && total.length <= area * MeshOperations.canceled {
+                continue
+            }
+
+            let way = MeshOperations.facing(mesh, faces)
+            for at in part {
+                moves[at] = true
+                for corner in mesh.corners(of: chosen[at]) {
+                    ways[corner] = way
+                }
+            }
+        }
+
+        var moving: Int[] = []
+        for at in 0..<chosen.count {
+            if moves[at] {
+                moving.append(chosen[at])
+            }
+        }
+
+        return (moving: moving, ways: ways)
+    }
+
+    // The share of a part's area its summed normals must come to before
+    // they say a direction: less is what rounding leaves of a closed surface.
+    private static var canceled: F32 => 0.001
+
     // Detaches a region, walls in its rim, rebuilds, and moves the copies:
     // the extrude and the inset both. Gives the moved faces, and the face
     // each face of the mesh became (a region face, its moved one; -1 for
     // one the rebuild dropped).
-    private static fn raise(_ mesh: EditMesh, _ chosen: Int[:], _ shift: (Vector3) -> Vector3) -> (made: Int[], renumbered: Int[]) {
+    private static fn raise(_ mesh: EditMesh, _ chosen: Int[:], _ shift: (Int, Vector3) -> Vector3) -> (made: Int[], renumbered: Int[]) {
         var selected = Set<Int>()
         for face in chosen {
             selected.insert(face)
@@ -219,13 +301,13 @@ extension MeshOperations {
 
         // A copy of each position the region covers, in the order first seen.
         var copies: [Int: Int] = [:]
-        var made: Int[] = []
+        var made: (Int, Int)[] = []
         for face in chosen {
             for corner in mesh.corners(of: face) {
                 if copies[corner] == none {
                     let copy = mesh.addPosition(mesh.positions[corner])
                     copies[corner] = copy
-                    made.append(copy)
+                    made.append((corner, copy))
                 }
             }
         }
@@ -260,8 +342,8 @@ extension MeshOperations {
         }
 
         let placed = MeshOperations.replace(mesh, table)
-        for copy in made {
-            mesh.movePosition(copy, to: shift(mesh.positions[copy]))
+        for (corner, copy) in made {
+            mesh.movePosition(copy, to: shift(corner, mesh.positions[copy]))
         }
 
         return (made: MeshOperations.placed(moved, placed), renumbered: entries.map { placed[$0] })
