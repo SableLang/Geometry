@@ -9,6 +9,8 @@ user of Vixen's output would notice.
 
 ### `Geometry`: normals, verbs and booleans
 
+- **`EditMesh.triangulate` leaves a face's holes open** (#84): one loop that
+  runs to a hole and back along an edge was fanned across it.
 - **A mesh placed by a transform that mirrors faces outward still** (#97), in
   `MeshOperations.append` and as an operand of `MeshBoolean`; Vixen left it
   inside out, and a boolean took it for the space around it.
