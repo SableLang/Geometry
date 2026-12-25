@@ -29,17 +29,19 @@ import Sable.Time
 ///    is kept with a warning. A guard of `faces + maxDepth + 8` levels
 ///    keeps every pending region with a warning: a split always makes
 ///    smaller parts, so reaching it is a defect and not a hard input.
-/// 3. **Merge back**, up to 32 rounds while there are two charts or more:
-///    the adjacent chart pairs, in edge order, not across an assigned group
-///    boundary, largest union first (then lower, then higher chart), taken
-///    greedily while disjoint, are flattened in one call; every pair whose
-///    union passes is merged. A round that merges none ends the pass.
+/// 3. **Merge back**, in rounds while there is a pair to try: the adjacent
+///    chart pairs, in edge order, not across an assigned group boundary,
+///    largest union first (then lower, then higher chart), taken greedily
+///    while disjoint, are flattened in one call; every pair whose union passes
+///    is merged. One that failed is not tried again while its two charts are
+///    as they were, so the next get their turn, and in the end no two adjacent
+///    charts are left whose union passes. (`MergeBack` has what Vixen did.)
 /// 4. **Number**: charts ordered by their lowest face.
 ///
 /// Every decision runs in index order on the calling thread: the threads
 /// are the flattener's, with `grain` passed down, so the
-/// answer is the same bits at any thread count. The one hash set, the
-/// merge's seen pairs, is only probed.
+/// answer is the same bits at any thread count. The hash sets, the
+/// merge's seen and failed pairs, are only probed.
 ///
 /// Marked seams (`UvSettings.seams`) are no links of the graph, so a region
 /// never grows, splits or merges across one; `UvSettings.keep` is the
@@ -68,15 +70,13 @@ import Sable.Time
 /// assert(outcome.report.stages[0].stage == UvStage.Chart && outcome.report.stages[0].elements == 1)
 /// ```
 package enum Charter {
-    /// How many merge-back rounds may run: a guard against a cycle, not a
-    /// budget (a round merging nothing ends the pass).
+    /// How many merge-back rounds Vixen's may run.
     package static let mergeRounds = 32
 
-    /// Charts a mesh: `mergeBack` off is a measurement of the recursion
-    /// alone, not a setting. Checks nothing: the public verb does. The first
+    /// Charts a mesh: `mergeBack` is for measuring, not a setting. Checks nothing: the public verb does. The first
     /// half of `work` is the faces whose region is settled, the second the
     /// merge's rounds; once it is canceled this throws `Canceled`.
-    package static fn run(_ mesh: EditMesh, _ settings: UvSettings, grain: Int = 1, mergeBack: Bool = true, _ work: UnwrapWork = UnwrapWork()) throws(UvError) -> ChartOutcome {
+    package static fn run(_ mesh: EditMesh, _ settings: UvSettings, grain: Int = 1, mergeBack: MergeBack = .Every, _ work: UnwrapWork = UnwrapWork()) throws(UvError) -> ChartOutcome {
         let watch = Stopwatch()
         var warnings: String[] = []
         if mesh.faceCount == 0 {
@@ -90,8 +90,8 @@ package enum Charter {
 
         var accepted = try Charter.recurse(graph, mesh, settings, grain, work, &warnings)
         let before = accepted.count
-        if mergeBack {
-            accepted = try Charter.merge(mesh, graph, settings, grain, work, accepted, &warnings)
+        if mergeBack != .None {
+            accepted = try Charter.merge(mesh, graph, settings, grain, work, accepted, asVixen: mergeBack == .Vixen, &warnings)
         }
 
         let chartOfFace = Charter.number(mesh, &accepted)
@@ -217,14 +217,20 @@ package enum Charter {
 
     // Step four: adjacent charts whose union still passes are merged,
     // greedily, largest first, a round's disjoint pairs flattened at once.
-    private static fn merge(_ mesh: EditMesh, _ graph: SeamGraph, _ settings: UvSettings, _ grain: Int, _ work: UnwrapWork, _ start: Int[][], _ warnings: inout String[]) throws(UvError) -> Int[][] {
+    private static fn merge(_ mesh: EditMesh, _ graph: SeamGraph, _ settings: UvSettings, _ grain: Int, _ work: UnwrapWork, _ start: Int[][], asVixen: Bool, _ warnings: inout String[]) throws(UvError) -> Int[][] {
         var charts = start
         var merged = 0
         var round = 0
-        work.progress?.span(from: 0.5, to: 1, total: Charter.mergeRounds)
-        while round < Charter.mergeRounds && charts.count > 1 {
+        // Each chart's number, a new one for each that a merge makes, and the
+        // pairs of them whose union failed.
+        var names = (0..<charts.count).toArray()
+        var made = charts.count
+        var failed = Set<Int>()
+        // At most a merge for every chart but one.
+        work.progress?.span(from: 0.5, to: 1, total: charts.count - 1)
+        while charts.count > 1 && (!asVixen || round < Charter.mergeRounds) {
             round += 1
-            let pairs = Charter.pairs(graph, mesh, settings, charts)
+            let pairs = Charter.pairs(graph, mesh, settings, charts, names, failed)
             if pairs.isEmpty {
                 break
             }
@@ -250,36 +256,42 @@ package enum Charter {
                 }
             }
 
-            if !mergedAny {
+            if asVixen && !mergedAny {
                 break
             }
 
             var taken = Bool[](repeating: false, count: charts.count)
-            var next: Int[][] = []
+            var next: (faces: Int[], name: Int)[] = []
             for pair in 0..<pairs.count {
+                let (left, right) = pairs[pair]
                 if !passed[pair] {
+                    if !asVixen {
+                        failed.insert(Charter.both(names[left], names[right]))
+                    }
+
                     continue
                 }
 
-                let (left, right) = pairs[pair]
                 var joined = charts[left]
                 joined.append(contentsOf: charts[right])
                 joined.sort()
                 taken[left] = true
                 taken[right] = true
-                next.append(joined)
+                next.append((faces: joined, name: made))
+                made += 1
                 merged += 1
             }
 
             for chart in 0..<charts.count {
                 if !taken[chart] {
-                    next.append(charts[chart])
+                    next.append((faces: charts[chart], name: names[chart]))
                 }
             }
 
-            next.sort(by: { $0[0] < $1[0] })
-            charts = next
-            work.progress?.finish()
+            next.sort(by: { $0.faces[0] < $1.faces[0] })
+            work.progress?.finish(charts.count - next.count)
+            charts = next.map { $0.faces }.toArray()
+            names = next.map { $0.name }.toArray()
         }
 
         if merged > 0 {
@@ -289,9 +301,12 @@ package enum Charter {
         return charts
     }
 
-    // The disjoint adjacent pairs a round proposes, largest union first:
-    // found in edge order, the seen set only probed.
-    private static fn pairs(_ graph: SeamGraph, _ mesh: EditMesh, _ settings: UvSettings, _ charts: Int[][:]) -> (Int, Int)[] {
+    // Two charts' names as one number, whichever is first.
+    private static fn both(_ one: Int, _ other: Int) -> Int => one.min(other) << 32 | one.max(other)
+
+    // The disjoint adjacent pairs a round proposes, largest union first, but
+    // for those that failed: found in edge order, the sets only probed.
+    private static fn pairs(_ graph: SeamGraph, _ mesh: EditMesh, _ settings: UvSettings, _ charts: Int[][:], _ names: Int[:], _ failed: Set<Int>) -> (Int, Int)[] {
         var chartOfFace = Int[](repeating: -1, count: mesh.faceCount)
         for chart in 0..<charts.count {
             for face in charts[chart] {
@@ -317,7 +332,7 @@ package enum Charter {
 
             let low = one.min(other)
             let high = one.max(other)
-            if !seen.insert(low * charts.count + high) {
+            if !seen.insert(low * charts.count + high) || failed.contains(Charter.both(names[low], names[high])) {
                 continue
             }
 
