@@ -26,6 +26,15 @@ user of Vixen's output would notice.
 - **A boolean operand whose faces are all flat or not finite is empty**
   (#176): Vixen gave the other operand, or it inside out.
 
+### `Geometry`: the simplifier
+
+- **An open mesh is not pinched to a point** (#189), and the last triangle
+  of a separate piece stays (#188); Vixen removed the piece at an error of 0.
+- **The unit does not matter** (#198), and a position that is not finite
+  spoils only its own triangles (#190).
+- **It takes positions and corners alone** (#191), locks the border unless
+  told not to, and can stop at an error (#200).
+
 ### `Geometry.Remeshing`: the patch layout
 
 - **A tube and a torus are laid out whole** (#292, #294): Vixen dropped a
