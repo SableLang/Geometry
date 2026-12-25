@@ -31,10 +31,14 @@ import Sable.Math.Geometry
 /// so a concave footprint is accepted and stamps its own shape. The name is
 /// kept.
 ///
+/// Constant data, like the bake's other inputs, where Vixen's is a class.
+/// Decoding does not check: `validate` is what a reader calls.
+///
 /// Ported from Vixen's `NavAreaVolume` (`NavAreaVolume.cs:30`). The C#'s
 /// `ArgumentException`s are `NavMeshBuildError.InvalidVolume` here, and
-/// `cylinder` also refuses a NaN radius or height, which the C#'s
-/// `ThrowIfNegativeOrZero` let through.
+/// `convex` and `cylinder` also refuse a corner, a centre, a radius or a
+/// height that is not finite and an area that is not one, which the C# let
+/// through.
 ///
 /// ```sable
 /// let water: U8 = 9
@@ -42,8 +46,9 @@ import Sable.Math.Geometry
 /// assert(pond.area == water && pond.minimumY == -1 && pond.maximumY == 3 && pond.shape.count == 4)
 /// assert(pond.contains(Vector3(10, 0, 10)) && !pond.contains(Vector3(10, 5, 10)))
 /// ```
-public final class NavAreaVolume {
-    /// The area id stamped onto everything inside.
+@derive(Equatable, Hashable, Debug, Serializable)
+public struct NavAreaVolume: Sendable {
+    /// The area id stamped onto everything inside; below `NavArea.count`.
     public let area: U8
 
     /// The lowest surface height it affects.
@@ -57,15 +62,14 @@ public final class NavAreaVolume {
     public let shape: Vector3[]
 
     /// What the footprint spans. Its Y is the footprint's, not
-    /// `minimumY...maximumY`.
-    public let bounds: BoundingBox
+    /// `minimumY...maximumY`. Worked out from the footprint each time.
+    public var bounds: BoundingBox => BoundingBox(containing: shape)
 
     private init(shape: Vector3[], minimumY: F32, maximumY: F32, area: U8) {
         self.shape = shape
         self.minimumY = minimumY
         self.maximumY = maximumY
         self.area = area
-        self.bounds = BoundingBox(containing: shape)
     }
 
     /// A volume shaped like a box: the footprint `(minX, minZ)`,
@@ -74,6 +78,9 @@ public final class NavAreaVolume {
     /// box inverted in Y contains nothing, and one inverted in X or Z stamps
     /// the same area as the right way round, since either winding is a
     /// footprint.
+    ///
+    /// The area is not checked either: `validate` refuses a box that is not one
+    /// or an area of `NavArea.count` or more.
     ///
     /// Ported from `NavAreaVolume.cs:60`.
     ///
@@ -89,8 +96,9 @@ public final class NavAreaVolume {
     }
 
     /// A volume shaped like a prism over a footprint in XZ, in either
-    /// winding; Y is ignored. Throws `InvalidVolume` for fewer than three
-    /// points, or a height range that runs backwards (or is NaN).
+    /// winding; Y is ignored. Throws `InvalidVolume` for what `validate`
+    /// refuses. The height range may be infinite, for a volume that reaches
+    /// through every floor.
     ///
     /// Convexity is not checked, and need not be: see the type's comment.
     ///
@@ -102,15 +110,38 @@ public final class NavAreaVolume {
     /// assert(volume.contains(Vector3(1, 0, 1)) && !volume.contains(Vector3(2, 0, 3)))
     /// ```
     public static fn convex(footprint: Vector3[:], minimumY: F32, maximumY: F32, area: U8) throws(NavMeshBuildError) -> NavAreaVolume {
-        if footprint.count < 3 {
-            throw .InvalidVolume(message: "A footprint needs at least three points and has \(footprint.count).")
+        let volume = NavAreaVolume(shape: footprint.toArray(), minimumY: minimumY, maximumY: maximumY, area: area)
+        try volume.validate()
+        return volume
+    }
+
+    /// Throws `InvalidVolume` for a volume that is not one: fewer than three
+    /// points, a point whose X or Z is not finite, a height range that runs
+    /// backwards or is NaN, or an area of `NavArea.count` or more. What a
+    /// reader calls on a volume it has decoded.
+    ///
+    /// ```sable
+    /// do {
+    ///     try NavAreaVolume.box(BoundingBox(Vector3(0, 0, 0), Vector3(1, 1, 1)), area: 64).validate()
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error == NavMeshBuildError.InvalidVolume(message: "The area has to be below 64, and is 64."))
+    /// }
+    /// ```
+    public fn validate() throws(NavMeshBuildError) {
+        if shape.count < 3 {
+            throw .InvalidVolume(message: "A footprint needs at least three points and has \(shape.count).")
+        }
+
+        for point in shape {
+            if !point.x.isFinite || !point.z.isFinite {
+                throw .InvalidVolume(message: "A footprint's points have to be finite, and one is at \(point.x), \(point.z).")
+            }
         }
 
         if !(maximumY >= minimumY) {
             throw .InvalidVolume(message: "The height range runs from \(minimumY) to \(maximumY), which is backwards.")
         }
-
-        return NavAreaVolume(shape: footprint.toArray(), minimumY: minimumY, maximumY: maximumY, area: area)
     }
 
     /// A volume shaped like an upright cylinder standing on `centre`,
@@ -118,7 +149,8 @@ public final class NavAreaVolume {
     /// its corners at `radius / cos(π / segments)` from the centre, corner
     /// `i` at the angle `i / segments · τ` from +X towards +Z, so the
     /// circle touches the middle of every side. Throws `InvalidVolume` for
-    /// a radius or height that is not positive, or fewer than three
+    /// a radius or height that is not positive or not finite, a centre that
+    /// is not finite, an area of `NavArea.count` or more, or fewer than three
     /// segments.
     ///
     /// A polygon rather than a circle, so that there is one containment
@@ -148,6 +180,10 @@ public final class NavAreaVolume {
             throw .InvalidVolume(message: "segments has to be at least 3, and is \(segments).")
         }
 
+        if !radius.isFinite || !height.isFinite || !centre.isFinite {
+            throw .InvalidVolume(message: "A cylinder has to be finite, and is \(radius) by \(height) at \(centre).")
+        }
+
         let outer = radius / cos(F32.pi / F32(segments))
         var footprint: Vector3[] = []
         footprint.reserveCapacity(segments)
@@ -156,7 +192,7 @@ public final class NavAreaVolume {
             footprint.append(Vector3(centre.x + outer * cos(angle), centre.y, centre.z + outer * sin(angle)))
         }
 
-        return NavAreaVolume(shape: footprint, minimumY: centre.y, maximumY: centre.y + height, area: area)
+        return try .convex(footprint: footprint, minimumY: centre.y, maximumY: centre.y + height, area: area)
     }
 
     /// Whether a point on the surface is inside the volume: its height in
