@@ -4,15 +4,16 @@ import Sable.Collections
 import Sable.Math.Geometry
 
 /// Extrude and inset: a region detached from the faces round it, walled in
-/// along its rim, and moved — out along a direction, or in towards its
-/// middle.
+/// along its rim, and moved — out along a direction, or in from its rim.
 ///
 /// A small region goes the way it faces: Vixen's direction is zero for one
 /// about a hundredth of a unit across, which then does not move.
 ///
 /// Ported from Vixen's `Extrude`, `ExtrudeAlong` and `Inset`
-/// (`MeshOperations.cs:120–254`) and their helpers `Raise`, `Facing`,
-/// `Middle` and `Towards` (:1449–1590).
+/// (`MeshOperations.cs:120–254`) and their helpers `Raise` and `Facing`
+/// (:1449–1590). Vixen's inset moves each corner by the amount towards the mean
+/// of the region's positions, which gives a border of uneven width and folds a
+/// concave face over itself; here the rim's edges move (#155).
 ///
 /// ```sable
 /// let mesh = EditMesh()
@@ -20,8 +21,8 @@ import Sable.Math.Geometry
 ///     _ = mesh.addPosition(Vector3(F32(x), 0, F32(z)))
 /// }
 /// _ = try! mesh.addFace([0, 3, 2, 1])
-/// // Each corner moves half a diagonal towards the middle: a unit square is left.
-/// let inner = MeshOperations.inset(mesh, faces: [0], amount: F32(2).squareRoot() / 2)
+/// // Each side moves half a unit in: a unit square is left.
+/// let inner = MeshOperations.inset(mesh, faces: [0], amount: 0.5)
 /// // The inner face, and a wall quad for each of the four rim edges.
 /// assert(inner == [0] && mesh.faceCount == 5)
 /// assert((mesh.area(0) - 1).abs() < 1e-5)
@@ -74,7 +75,7 @@ extension MeshOperations {
         if individually {
             return MeshOperations.raiseEach(mesh, faces) { face in
                 let along = MeshOperations.facing(mesh, [face]) * distance
-                return { (position) in position + along }
+                return { _, position in position + along }
             }
         }
 
@@ -115,21 +116,31 @@ extension MeshOperations {
         return MeshOperations.raise(mesh, chosen) { _, position in position + offset }
     }
 
-    /// Shrinks faces towards their middle, walling in the ring left behind,
-    /// and gives the inner faces: the construction of an extrude, with the
-    /// copies moved sideways instead of out.
+    /// Shrinks faces from their rim, walling in the ring left behind, and
+    /// gives the inner faces: the construction of an extrude, with the copies
+    /// moved sideways instead of out.
     ///
-    /// Each copy moves by `amount`, in world units, towards the mean of the
-    /// region's distinct positions, **in the region's plane** (the plane of
-    /// its area-weighted normal): the part of the way along the normal is
-    /// kept, so an inset of a curved region does not pull its corners off
-    /// the surface. A corner that is `amount` or less from the middle, in
-    /// that plane, goes to the middle: past the middle the ring collapses to
-    /// a point rather than turning into a bow tie. `individually` insets
-    /// each face towards its own middle. A negative amount moves the corners
-    /// away from the middle; NaN and minus infinity do nothing and give
-    /// nothing. The per-corner layers are
-    /// discarded, as by every verb that rebuilds.
+    /// Each edge of the region's rim moves in by `amount`, in world units and
+    /// in the plane of its own face, and a corner goes where its two moved
+    /// edges meet: the border is `amount` wide everywhere, along the long
+    /// sides of a face and the short, round a hole and at a concave corner.
+    /// Positions inside the region stay. A corner between two faces of the
+    /// region slides along the edge they share, so an inset round the side of a
+    /// box stays on it. `individually` insets each face from its own edges.
+    ///
+    /// An amount that would shrink an edge of the region past nothing stops
+    /// where the first one is nothing, for each part of the region (the faces
+    /// that share positions) on its own: a square ends as a point, a
+    /// rectangle as a line. A concave corner can still pass the far side of a
+    /// face that is narrow there and has no edge across it. A position the
+    /// rim passes twice, where two faces of the region touch at a corner only,
+    /// stays, and so does one whose two edges fold back on each other.
+    ///
+    /// A negative amount moves the rim out; NaN and minus infinity do nothing
+    /// and give nothing. A part without a rim, a whole closed surface, has
+    /// nothing to be inset from: it is left as it is, and is not among the
+    /// faces given. The per-corner layers are discarded, as by every verb
+    /// that rebuilds.
     ///
     /// ```sable
     /// let mesh = EditMesh()
@@ -148,9 +159,8 @@ extension MeshOperations {
 
         if individually {
             return MeshOperations.raiseEach(mesh, faces) { face in
-                let center = MeshOperations.middle(mesh, [face])
-                let normal = MeshOperations.facing(mesh, [face])
-                return { (position) in MeshOperations.towards(position, center, normal, amount) }
+                let moves = MeshOperations.insetting(mesh, [face], amount).moves
+                return { corner, position in position + (moves[corner] ?? .zero) }
             }
         }
 
@@ -159,9 +169,105 @@ extension MeshOperations {
             return []
         }
 
-        let center = MeshOperations.middle(mesh, chosen)
-        let normal = MeshOperations.facing(mesh, chosen)
-        return MeshOperations.raise(mesh, chosen) { _, position in MeshOperations.towards(position, center, normal, amount) }
+        let (moving, moves) = MeshOperations.insetting(mesh, chosen, amount)
+        if moving.isEmpty {
+            return []
+        }
+
+        return MeshOperations.raise(mesh, moving) { corner, position in position + (moves[corner] ?? .zero) }
+    }
+
+    // The faces of a region that have a rim to be inset from, and how far
+    // each position of that rim moves.
+    private static fn insetting(_ mesh: EditMesh, _ chosen: Int[:], _ amount: F32) -> (moving: Int[], moves: [Int: Vector3]) {
+        // The way in from each rim edge, at both its ends.
+        var inwards: [Int: Vector3[]] = [:]
+        for (face, from, to) in MeshOperations.rim(mesh, chosen) {
+            let inward = ScaleSafe.unit(mesh.normal(face).cross(ScaleSafe.unit(mesh.positions[to] - mesh.positions[from])))
+            inwards[from, default: []].append(inward)
+            inwards[to, default: []].append(inward)
+        }
+
+        // Where a corner goes for an inset of one: the shortest way that is
+        // one along both. It is their sum, scaled; so far for edges that all
+        // but fold back that they collapse at once, and nothing for those
+        // that do.
+        var ways: [Int: Vector3] = [:]
+        for (corner, both) in inwards {
+            if both.count == 2 && both[0] != .zero && both[1] != .zero {
+                let along = 1 + both[0].dot(both[1])
+                ways[corner] = along > 1e-6 ? (both[0] + both[1]) / along : .zero
+            }
+        }
+
+        var moves: [Int: Vector3] = [:]
+        var moving: Int[] = []
+        for part in MeshOperations.parts(mesh, chosen) {
+            var rimmed = false
+            var reach = amount.abs()
+            for at in part {
+                let loop = mesh.corners(of: chosen[at])
+                for corner in 0..<loop.count {
+                    let from = loop[corner]
+                    let to = loop[(corner + 1) % loop.count]
+                    rimmed = rimmed || inwards[from] != none
+                    let edge = mesh.positions[to] - mesh.positions[from]
+                    let shrinks = ((ways[from] ?? .zero) - (ways[to] ?? .zero)).dot(ScaleSafe.unit(edge)) * (amount < 0 ? -1 : 1)
+                    if shrinks > 0 {
+                        reach = reach.minimum(edge.length / shrinks)
+                    }
+                }
+            }
+
+            if !rimmed {
+                continue
+            }
+
+            // Endless only where nothing shrinks, which has no end to go to.
+            let far = reach.isFinite ? (amount < 0 ? -reach : reach) : 0
+            for at in part {
+                moving.append(chosen[at])
+                for corner in mesh.corners(of: chosen[at]) {
+                    if let way = ways[corner] {
+                        moves[corner] = way * far
+                    }
+                }
+            }
+        }
+
+        moving.sort()
+        return (moving: moving, moves: moves)
+    }
+
+    // The rim of a region: each edge of a region face with no other region
+    // face across it, walked as its face walks it, in region then corner order.
+    private static fn rim(_ mesh: EditMesh, _ chosen: Int[:]) -> (face: Int, from: Int, to: Int)[] {
+        let selected = Set(chosen)
+        var rim: (face: Int, from: Int, to: Int)[] = []
+        for face in chosen {
+            let loop = mesh.corners(of: face)
+            for corner in 0..<loop.count {
+                let from = loop[corner]
+                let to = loop[(corner + 1) % loop.count]
+                let edge = mesh.edge(between: from, to)
+                if edge < 0 {
+                    continue
+                }
+
+                // The edge that joins a face's hole to its rim has the face on
+                // both sides.
+                var inside = MeshOperations.before(loop, to, from)
+                for neighbor in mesh.faces(of: edge) {
+                    inside = inside || (neighbor != face && selected.contains(neighbor))
+                }
+
+                if !inside {
+                    rim.append((face: face, from: from, to: to))
+                }
+            }
+        }
+
+        return rim
     }
 
     // The region's normal, weighted by area, so a region of one big wall and
@@ -175,36 +281,9 @@ extension MeshOperations {
         return total.lengthSquared > 0 ? total.normalized() : .unitY
     }
 
-    // The mean of the distinct positions a region covers.
-    private static fn middle(_ mesh: EditMesh, _ chosen: Int[:]) -> Vector3 {
-        var seen = Set<Int>()
-        var total = Vector3.zero
-        for face in chosen {
-            for corner in mesh.corners(of: face) {
-                if seen.insert(corner) {
-                    total = total + mesh.positions[corner]
-                }
-            }
-        }
-
-        return seen.isEmpty ? .zero : total / F32(seen.count)
-    }
-
-    // Where a position goes when it is inset towards a center: the part of
-    // it across the normal shortened by 'amount', or gone when that is all
-    // there is of it.
-    private static fn towards(_ position: Vector3, _ center: Vector3, _ normal: Vector3, _ amount: F32) -> Vector3 {
-        let arm = position - center
-        let height = normal * arm.dot(normal)
-        let across = arm - height
-        let reach = across.length
-        return reach <= amount || reach <= 0 ? center + height : position - across / reach * amount
-    }
-
-    // The faces of a region that have somewhere to go, and which way each
-    // position they cover goes: every part of the region, the faces that
-    // share positions, along its own normal.
-    private static fn ways(_ mesh: EditMesh, _ chosen: Int[:]) -> (moving: Int[], ways: [Int: Vector3]) {
+    // A region's parts, the faces that share positions, each as indices into
+    // the region, ascending.
+    private static fn parts(_ mesh: EditMesh, _ chosen: Int[:]) -> Int[][] {
         var touching: [Int: Int[]] = [:]
         for at in 0..<chosen.count {
             for corner in mesh.corners(of: chosen[at]) {
@@ -212,9 +291,8 @@ extension MeshOperations {
             }
         }
 
-        var moves = Bool[](repeating: false, count: chosen.count)
+        var parts: Int[][] = []
         var seen = Bool[](repeating: false, count: chosen.count)
-        var ways: [Int: Vector3] = [:]
         for seed in 0..<chosen.count {
             if seen[seed] {
                 continue
@@ -225,20 +303,36 @@ extension MeshOperations {
             var next = 0
             while next < part.count {
                 for corner in mesh.corners(of: chosen[part[next]]) {
-                    for other in touching[corner]! {
+                    // Emptied once walked: each position is, once.
+                    for other in touching[corner] ?? [] {
                         if !seen[other] {
                             seen[other] = true
                             part.append(other)
                         }
                     }
+
+                    touching[corner] = []
                 }
 
                 next += 1
             }
 
+            part.sort()
+            parts.append(part)
+        }
+
+        return parts
+    }
+
+    // The faces of a region that have somewhere to go, and which way each
+    // position they cover goes: every part of the region, the faces that
+    // share positions, along its own normal.
+    private static fn ways(_ mesh: EditMesh, _ chosen: Int[:]) -> (moving: Int[], ways: [Int: Vector3]) {
+        var moves = Bool[](repeating: false, count: chosen.count)
+        var ways: [Int: Vector3] = [:]
+        for part in MeshOperations.parts(mesh, chosen) {
             // In the region's order, so the sum is the region's own when it
             // is all one part.
-            part.sort()
             let faces = part.map { chosen[$0] }.toArray()
             var area: F32 = 0
             var total = Vector3.zero
@@ -277,36 +371,8 @@ extension MeshOperations {
     // Detaches a region, walls in its rim, rebuilds, and moves the copies:
     // the extrude and the inset both. Gives the moved faces.
     private static fn raise(_ mesh: EditMesh, _ chosen: Int[:], _ shift: (Int, Vector3) -> Vector3) -> Int[] {
-        var selected = Set<Int>()
-        for face in chosen {
-            selected.insert(face)
-        }
-
-        // The rim: each edge of a region face with no selected face across
-        // it, walked as the face walks it, in region then corner order.
-        var rim: (Int, Int)[] = []
-        for face in chosen {
-            let loop = mesh.corners(of: face)
-            for corner in 0..<loop.count {
-                let from = loop[corner]
-                let to = loop[(corner + 1) % loop.count]
-                let edge = mesh.edge(between: from, to)
-                if edge < 0 {
-                    continue
-                }
-
-                // The edge that joins a face's hole to its rim has the face on
-                // both sides.
-                var inside = MeshOperations.before(loop, to, from)
-                for neighbor in mesh.faces(of: edge) {
-                    inside = inside || (neighbor != face && selected.contains(neighbor))
-                }
-
-                if !inside {
-                    rim.append((from, to))
-                }
-            }
-        }
+        let selected = Set(chosen)
+        let rim = MeshOperations.rim(mesh, chosen)
 
         // A copy of each position the region covers, in the order first seen.
         var copies: [Int: Int] = [:]
@@ -344,7 +410,7 @@ extension MeshOperations {
         // Added to the first, as there may be no group after the last.
         let group = MeshOperations.unused(mesh, rim.count)
         for at in 0..<rim.count {
-            let (from, to) = rim[at]
+            let (_, from, to) = rim[at]
             table.append(MeshLoop([from, to, copies[to]!, copies[from]!], group: group + at))
         }
 
@@ -365,7 +431,7 @@ extension MeshOperations {
     //
     // `shifting` gives where a face's copies go, asked before anything
     // changes.
-    private static fn raiseEach(_ mesh: EditMesh, _ faces: Int[:], _ shifting: (Int) -> ((Vector3) -> Vector3)) -> Int[] {
+    private static fn raiseEach(_ mesh: EditMesh, _ faces: Int[:], _ shifting: (Int) -> ((Int, Vector3) -> Vector3)) -> Int[] {
         let chosen = MeshOperations.region(mesh, faces)
         if chosen.isEmpty {
             return []
@@ -391,7 +457,7 @@ extension MeshOperations {
             var copies: [Int: Int] = [:]
             for corner in entry.loop {
                 if copies[corner] == none {
-                    copies[corner] = mesh.addPosition(shift(mesh.positions[corner]))
+                    copies[corner] = mesh.addPosition(shift(corner, mesh.positions[corner]))
                 }
             }
 

@@ -13,6 +13,12 @@ user of Vixen's output would notice.
   the top and the bottom of a box both go out. Vixen moved both along the sum
   of their normals, which was +y or rounding noise where they cancel; a part
   whose own normals cancel is now left as it is.
+- **An inset moves the rim's edges in by the amount** (#155), so the border is
+  that wide on every side, at a concave corner and round a hole. Vixen moved
+  each corner by the amount towards the middle of the region. An amount too
+  large stops where the first edge is nothing: a rectangle ends as a line.
+- **A dissolve takes out what would be a line walked out and back** (#152),
+  and **a knife's cut that runs outside its face is refused** (#156).
 - `MeshSurfaces.autoSmooth(angle:)` and `defaultSmoothingAngle` are in degrees,
   as every setting's angle is; Vixen's are in radians.
 - **A face's normal and area do not depend on where the mesh is** (#86).
