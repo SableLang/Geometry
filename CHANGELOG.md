@@ -83,6 +83,8 @@ user of Vixen's output would notice.
 
 ### `Geometry.Uv`
 
+- **A card with a front and a back over the same positions is charted** (#220);
+  Vixen could not tell the two apart and gave it no island.
 - **A chart whose parts meet only at a point inside it is refused** (#221), as
   a bowtie is; Vixen laid two cones on one tip over each other.
 
