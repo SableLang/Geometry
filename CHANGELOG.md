@@ -9,6 +9,8 @@ user of Vixen's output would notice.
 
 ### `Geometry`: normals, verbs and booleans
 
+- `MeshSurfaces.autoSmooth(angle:)` and `defaultSmoothingAngle` are in degrees,
+  as every setting's angle is; Vixen's are in radians.
 - **A face's normal and area do not depend on where the mesh is** (#86).
   Vixen's lose their digits away from the origin, so a flat wall of 1 cm
   faces a kilometer out fell into hundreds of groups. A face some 1e20
