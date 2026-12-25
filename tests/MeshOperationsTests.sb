@@ -941,7 +941,7 @@ fn aWeldSkipsWhatIsNotAPositionAndCountsADuplicateOnce() {
 }
 
 @test
-fn aDissolveSkipsAnEdgeOfOneFaceWalkingItTwiceOrOfThreeFaces() {
+fn aDissolveSkipsAnEdgeOfThreeFacesOrOfTwoWoundAlike() {
     // A non-manifold fan: three triangles on 0–1.
     let fan = EditMesh()
     for position in [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, -1, 0), Vector3(0, 0, 1)] {
@@ -961,8 +961,9 @@ fn aDissolveSkipsAnEdgeOfOneFaceWalkingItTwiceOrOfThreeFaces() {
 
     _ = try! folded.addFace([0, 1, 2, 0, 3, 1])
     expect(folded.faces(of: folded.edge(between: 0, 1)).count == 2)
-    expect(MeshOperations.dissolve(folded, edges: [folded.edge(between: 0, 1)]).removed == 0)
-    expect(folded.faceCount == 1)
+    // Out to 0 along it and straight back, which is a spur, and goes (#152).
+    expect(MeshOperations.dissolve(folded, edges: [folded.edge(between: 0, 1)]).removed == 1)
+    expect(folded.faceCount == 1 && folded.faces[0].count == 4)
     // Two faces wound alike on 0–1: neither walks it back.
     let alike = EditMesh()
     for position in [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, -1, 0)] {
@@ -1824,11 +1825,31 @@ fn compareCleanupWithVixen(_ name: String, in root: String) throws -> (exact: In
 
         let result = try runCleanup(input, verb, arguments, cuts: cuts, source: require(source).editMesh())
         var differences: String[] = []
+        var expected = require(meshes.mesh(named: fields[1]))
+        if verb == "dissolve" {
+            // The edges Vixen left as spurs are taken out here, and counted.
+            let was = expected.corners.count
+            if takeOutSpurs(&expected) {
+                theirs[0] += (was - expected.corners.count) / 2
+                expected.report = require(meshes.mesh(named: fields[1])).report
+                expected.report.reversed = []
+                expected.report.orphans = input.validate().orphans
+                // Taken out at the end or on the way, a loop starts elsewhere.
+                for face in expected.faces where face.start + face.count <= input.cornerCount {
+                    let loop = expected.corners[face.start..<face.start + face.count].toArray()
+                    if let turn = loop.firstIndex(of: input.corners[face.start]) {
+                        for corner in 0..<loop.count {
+                            expected.corners[face.start + corner] = loop[(corner + turn) % loop.count]
+                        }
+                    }
+                }
+            }
+        }
+
         if result.made.toArray() != theirs {
             differences.append("made \(result.made), Vixen \(theirs)")
         }
 
-        var expected = require(meshes.mesh(named: fields[1]))
         if fields[1] == "knife-refused-insert" {
             // Vixen's orphan midpoint, the last position.
             ruled += 1
@@ -2121,4 +2142,62 @@ fn theTopAndTheBottomOfABoxEachGoOut() {
     expect(mesh.bounds == BoundingBox(Vector3(-1, -1.25, -1), Vector3(1, 1.25, 1)), "\(mesh.bounds)")
     expect((Invariants.volume(mesh) - 10).abs() < 5e-4)
     Invariants.expectSolid(mesh, allowingOrphans: true)
+}
+
+// The four inner edges of a patch: the last is walked out and back by the
+// one face the others leave, and goes with the third (#152).
+@test
+fn dissolvingTheInnerEdgesOfAPatchLeavesItsOutline() {
+    let mesh = TestShapes.grid(width: 2, depth: 2)
+    let middle = require((0..<9).first { mesh.edges(at: $0).count == 4 })
+    let (faces, removed) = MeshOperations.dissolve(mesh, edges: mesh.edges(at: middle).toArray())
+    expect(removed == 4 && faces == [0] && mesh.faceCount == 1)
+    expect(mesh.faces[0].count == 8 && !mesh.corners(of: 0).contains(middle))
+    expect((mesh.area(0) - 4).abs() < 1e-5 && mesh.validate().reversed.isEmpty)
+}
+
+@test
+fn dissolvingHalfOfASplitEdgeTakesTheOtherHalf() {
+    for both in [false, true] {
+        let mesh = EditMesh()
+        for point in [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(1, 1, 0), Vector3(1, 2, 0), Vector3(0, 2, 0), Vector3(2, 0, 0), Vector3(2, 2, 0)] {
+            _ = mesh.addPosition(point)
+        }
+
+        _ = try! mesh.addFace([0, 1, 2, 3, 4])
+        _ = try! mesh.addFace([1, 5, 6, 3, 2])
+        let lower = mesh.edge(between: 1, 2)
+        let (_, removed) = MeshOperations.dissolve(mesh, edges: both ? [lower, mesh.edge(between: 2, 3)] : [lower])
+        expect(removed == 2 && mesh.faceCount == 1 && mesh.faces[0].count == 6)
+    }
+}
+
+// A spur a face came with goes when its edge is named; the edge that joins
+// a hole to the rim does not.
+@test
+fn dissolvingAnEdgeOneFaceWalksTwiceTakesASpurAndLeavesABridge() {
+    let spurred = EditMesh()
+    for point in [Vector3(0, 0, 0), Vector3(2, 0, 0), Vector3(2, 2, 0), Vector3(0, 2, 0), Vector3(1, 1, 0)] {
+        _ = spurred.addPosition(point)
+    }
+
+    _ = try! spurred.addFace([0, 1, 4, 1, 2, 3])
+    expect(MeshOperations.dissolve(spurred, edges: [spurred.edge(between: 1, 4)]) == (faces: [0], removed: 1))
+    expect(spurred.faces[0].count == 4)
+    let ring = ringed()
+    let was = ring.corners.toArray()
+    expect(MeshOperations.dissolve(ring, edges: [ring.edge(between: 4, 5)]).removed == 0 && ring.corners.toArray() == was)
+}
+
+// A square ring as one face, its hole joined to its rim by the edge 4–5,
+// and the quad in the hole, a grid's 16 positions row by row.
+fn ringed() -> EditMesh {
+    let mesh = EditMesh()
+    for at in 0..<16 {
+        _ = mesh.addPosition(Vector3(F32(at % 4), 0, F32(at / 4)))
+    }
+
+    _ = try! mesh.addFace([5, 9, 10, 6])
+    _ = try! mesh.addFace([9, 5, 4, 8, 12, 13, 14, 15, 11, 7, 3, 2, 1, 0, 4, 5, 6, 10])
+    return mesh
 }
