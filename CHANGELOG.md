@@ -115,6 +115,8 @@ own area only (#122). On broken input it differs in two ways:
   masked out, already turned every ray off that line.
 - **A corner that is not finite spoils no other face's curvature** (#248), and
   one too far off the atlas claims no texel it does not touch (#250).
+- **A rounded edge does not darken the occlusion** (#232): it is measured on
+  the surface as it stands, and the bent normal is turned with the normal.
 - **A bake's distances are shares of the box its source's triangles fill**
   (#233), not of every position's, so a stray position changes nothing. A
   triangle with a corner that is not finite, or beyond `1e18`, is left out with
