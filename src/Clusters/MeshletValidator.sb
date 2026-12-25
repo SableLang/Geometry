@@ -22,9 +22,17 @@ import Sable.Math.Geometry
 /// self-consistently wrong.
 ///
 /// Ported from Vixen's `MeshletValidator` (`MeshletValidator.cs:37`), its
-/// messages word for word. One check is added: a group naming a cluster
-/// that does not exist is reported with the ranges, where Vixen read past
-/// the array and threw.
+/// messages word for word. Added are what Vixen passed: a group naming a
+/// cluster that does not exist, reported with the ranges, where Vixen read
+/// past the array and threw; a group without children or parents, or listing
+/// a cluster that does not name it; an error that is not finite; a fallback
+/// that is not whole triangles of the mesh's vertices; a level count that is
+/// not the highest level's plus one; a vertex outside its cluster's bounds and
+/// a normal outside its cone.
+///
+/// Not checked: whether an error is as large as the surface moved, how good a
+/// coarse surface or the fallback is, bones and materials, and bounds or
+/// cones wider than they need be, which only cull less.
 ///
 /// ```sable
 /// let mesh = MeshletBuildInput(positions: [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 0, 1)], indices: [0, 2, 1])
@@ -42,6 +50,8 @@ public enum MeshletValidator {
                 problems.append("The mesh has \(source.triangleCount) triangles and the DAG has no clusters.")
             }
 
+            MeshletValidator.checkFallback(mesh, source, &problems)
+            MeshletValidator.checkLevels(mesh, &problems)
             return problems
         }
 
@@ -54,7 +64,112 @@ public enum MeshletValidator {
         MeshletValidator.checkErrors(mesh, &problems)
         MeshletValidator.checkCoverage(mesh, source, &problems)
         MeshletValidator.checkBoundaries(mesh, source, &problems)
+        MeshletValidator.checkGroups(mesh, &problems)
+        MeshletValidator.checkFallback(mesh, source, &problems)
+        MeshletValidator.checkLevels(mesh, &problems)
+        MeshletValidator.checkCulling(mesh, source, &problems)
         return problems
+    }
+
+    // Every group replaces something by something at a finite error, and the
+    // clusters it lists name it.
+    private static fn checkGroups(_ mesh: MeshletMesh, _ problems: inout String[]) {
+        for index in 0..<mesh.groups.count {
+            let group = mesh.groups[index]
+            if group.children.isEmpty || group.parents.isEmpty {
+                problems.append("Group \(index) has \(group.children.count) children and \(group.parents.count) parents.")
+            }
+
+            if !group.error.isFinite {
+                problems.append("Group \(index) has an error of \(group.error), which no threshold reaches.")
+            }
+
+            for child in group.children {
+                let meshlet = mesh.meshlets[child]
+                if meshlet.group != index {
+                    problems.append("Group \(index) lists cluster \(child), which says it is in group \(meshlet.group).")
+                }
+
+                if meshlet.level != group.level {
+                    problems.append("Group \(index) is of level \(group.level) and its child cluster \(child) is at level \(meshlet.level).")
+                }
+            }
+
+            for parent in group.parents {
+                if mesh.meshlets[parent].source != index {
+                    problems.append("Group \(index) lists cluster \(parent) as its product, which says group \(mesh.meshlets[parent].source) produced it.")
+                }
+            }
+        }
+
+        for index in 0..<mesh.meshlets.count {
+            if !mesh.meshlets[index].error.isFinite {
+                problems.append("Cluster \(index) has an error of \(mesh.meshlets[index].error), which no threshold reaches.")
+            }
+        }
+    }
+
+    // The fallback is an index buffer over the mesh's vertices.
+    private static fn checkFallback(_ mesh: MeshletMesh, _ source: MeshletBuildInput, _ problems: inout String[]) {
+        if mesh.fallback.count % 3 != 0 {
+            problems.append("The fallback has \(mesh.fallback.count) indices, which are not whole triangles.")
+        }
+
+        for vertex in mesh.fallback {
+            if vertex < 0 || vertex >= source.vertexCount {
+                problems.append("The fallback names vertex \(vertex), which the mesh does not have.")
+                break
+            }
+        }
+    }
+
+    // As many levels as the clusters are at, none for no clusters.
+    private static fn checkLevels(_ mesh: MeshletMesh, _ problems: inout String[]) {
+        // Compared from below: a level is untrusted, and Int's largest has no
+        // next.
+        var highest = -1
+        for meshlet in mesh.meshlets {
+            highest = highest.max(meshlet.level)
+        }
+
+        if mesh.levelCount < 0 || mesh.levelCount - 1 != highest {
+            problems.append("The DAG says it has \(mesh.levelCount) levels and its highest cluster is at level \(highest).")
+        }
+    }
+
+    // What a renderer culls by contains what it would cull: every vertex in
+    // its cluster's bounds, every normal in its cone. One problem of each a
+    // cluster.
+    private static fn checkCulling(_ mesh: MeshletMesh, _ source: MeshletBuildInput, _ problems: inout String[]) {
+        for index in 0..<mesh.meshlets.count {
+            let meshlet = mesh.meshlets[index]
+            for entry in 0..<meshlet.vertexCount {
+                let vertex = mesh.vertices[meshlet.vertexOffset + entry]
+                if !meshlet.bounds.contains(source.positions[vertex]) {
+                    problems.append("Cluster \(index)'s bounds do not hold its vertex \(vertex).")
+                    break
+                }
+            }
+
+            // A negative cosine says there is no cone to be inside.
+            if meshlet.coneCosine < 0 {
+                continue
+            }
+
+            for triangle in 0..<meshlet.triangleCount {
+                let at = (meshlet.triangleOffset + triangle) * 3
+                let a = source.positions[mesh.vertices[meshlet.vertexOffset + Int(mesh.triangles[at])]]
+                let b = source.positions[mesh.vertices[meshlet.vertexOffset + Int(mesh.triangles[at + 1])]]
+                let c = source.positions[mesh.vertices[meshlet.vertexOffset + Int(mesh.triangles[at + 2])]]
+                let normal = ScaleSafe.unit((b - a).cross(c - a))
+
+                // Written so that a NaN cone holds nothing.
+                if normal != .zero && !(meshlet.coneAxis.dot(normal) >= meshlet.coneCosine - 1e-4) {
+                    problems.append("Cluster \(index)'s cone does not hold the normal of its triangle \(triangle).")
+                    break
+                }
+            }
+        }
     }
 
     // Every offset, count and index addresses something that exists
