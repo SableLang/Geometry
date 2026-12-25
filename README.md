@@ -54,7 +54,8 @@ a result is numerical the Sable answer is compared with what the C# made of
 the same input, stage by stage, to the tolerance each issue states. Bit-for-bit
 agreement with .NET is not the aim (the two maths libraries differ); within
 Sable, every result is the same bits on every run, in every mode and at every
-thread count.
+thread count of one platform. Between platforms the last bits may differ where
+a sine or a cosine is taken, since those are the platform's own.
 
 ## Building
 
