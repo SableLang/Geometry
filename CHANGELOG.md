@@ -9,6 +9,9 @@ user of Vixen's output would notice.
 
 ### `Geometry`: normals, verbs and booleans
 
+- **A mesh placed by a transform that mirrors faces outward still** (#97), in
+  `MeshOperations.append` and as an operand of `MeshBoolean`; Vixen left it
+  inside out, and a boolean took it for the space around it.
 - **A corner that is not finite no longer stops the tangents' weld** (#187): it
   is left out of it, where nearly every tangent of the mesh changed.
 - **A capsule lower than it is wide is a flattened ball** (#179) within its
