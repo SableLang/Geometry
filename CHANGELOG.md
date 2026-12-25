@@ -115,6 +115,10 @@ own area only (#122). On broken input it differs in two ways:
   masked out, already turned every ray off that line.
 - **A corner that is not finite spoils no other face's curvature** (#248), and
   one too far off the atlas claims no texel it does not touch (#250).
+- **A chart claims the texels it is inside of, not those it only touches**
+  (#244): two charts that meet on a line of texels keep their own, and one in
+  the next tile takes no column of this one. A chart with no area has what it
+  touches and no other is inside.
 - **A rounded edge does not darken the occlusion** (#232): it is measured on
   the surface as it stands, and the bent normal is turned with the normal.
 - **A bake's distances are shares of the box its source's triangles fill**

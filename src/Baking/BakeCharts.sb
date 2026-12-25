@@ -8,9 +8,13 @@ import Sable.Math.Geometry
 /// owns each texel.
 ///
 /// **Claiming comes before casting, and the lowest triangle wins.** A texel
-/// is claimed by every triangle that touches its square (`AtlasRaster`
+/// is claimed by every triangle with a part of it inside (`AtlasRaster`
 /// says why a pixel-center rule loses a chart's outer row); its owner is
-/// the lowest of them in face order. A sample of a texel on an edge two
+/// the lowest of them in face order. **One that is inside none**, with no area
+/// or all of it along a texel's edge, claims those it touches, where no other
+/// is inside. In Vixen a touch was a claim, so of two charts that meet on a
+/// line of texels the lower took the first row of the other, and a chart in
+/// the next tile the last column of this one (#244). A sample of a texel on an edge two
 /// triangles share is taken from the side it really lies on (`holder`), the
 /// lowest triangle that holds it, rather than from the shared edge the owner
 /// would clamp it to. Two charts overlapping in the atlas are a packing
@@ -32,8 +36,9 @@ import Sable.Math.Geometry
 /// kept in the atomic arrays they were made in, and read from them, rather
 /// than copied out.
 ///
-/// Each texel's owner and other are 32-bit, as Vixen's were: a target of
-/// `I32.max` triangles or more traps.
+/// Each texel's owner and other are 32-bit, as Vixen's were, one bit of them
+/// saying whether the claim is only a touch: a target of `2^30` triangles or
+/// more traps.
 ///
 /// What it does with odd input: a target face of fewer than three corners
 /// makes no triangle. A triangle with a corner that is not finite in the
@@ -99,26 +104,39 @@ package final class BakeCharts: Sendable {
     /// splits it, in face order.
     package var triangles: ChartTriangle[:] => chartTriangles
 
+    // Added to the number of an owner whose claim is only a touch, and taken
+    // off that of such an other, so that the least and the greatest of a
+    // texel's claims are of those inside it wherever there is one.
+    private static let touch = 1_073_741_824
+
+    // The number an owner's or an other's claim is of.
+    private static fn number(_ claim: I32) -> Int {
+        return Int(claim) & (BakeCharts.touch - 1)
+    }
+
     /// The triangle owning a texel, or `none` where none touches it.
     package fn owner(_ index: Int) -> ChartTriangle? {
         let owner = owners.load(at: index, ordering: .Relaxed)
-        return owner == .max ? none : chartTriangles[Int(owner)]
+        return owner == .max ? none : chartTriangles[BakeCharts.number(owner)]
     }
 
     /// The highest triangle touching a texel, or `none` where the owner is
     /// the only one.
     package fn other(_ index: Int) -> ChartTriangle? {
-        return isShared(index) ? chartTriangles[Int(others.load(at: index, ordering: .Relaxed))] : none
+        return isShared(index) ? chartTriangles[claim(index).other] : none
     }
 
     /// Whether more triangles than its owner touch a texel.
-    package fn isShared(_ index: Int) -> Bool => others.load(at: index, ordering: .Relaxed) > owners.load(at: index, ordering: .Relaxed)
+    package fn isShared(_ index: Int) -> Bool {
+        let (owner, other) = claim(index)
+        return other > owner
+    }
 
     /// The triangle a point of a texel is baked from: the lowest of those
     /// touching the texel that holds the point, or the owner where none does,
     /// which clamps it. The texel has an owner.
     package fn holder(_ index: Int, _ place: Vector2) -> ChartTriangle {
-        let owner = chartTriangles[Int(owners.load(at: index, ordering: .Relaxed))]
+        let owner = chartTriangles[claim(index).owner]
         if !isShared(index) || TexelBake.holds(owner, place) {
             return owner
         }
@@ -133,14 +151,19 @@ package final class BakeCharts: Sendable {
             at += 1
         }
 
-        let last = chartTriangles[Int(others.load(at: index, ordering: .Relaxed))]
+        let last = chartTriangles[claim(index).other]
         return TexelBake.holds(last, place) ? last : owner
     }
 
     /// A texel's owner and other as numbers, as Vixen held them: the owner
     /// `unclaimed` and the other -1 where no triangle touches it.
     package fn claim(_ index: Int) -> (owner: Int, other: Int) {
-        return (owner: Int(owners.load(at: index, ordering: .Relaxed)), other: Int(others.load(at: index, ordering: .Relaxed)))
+        let owner = owners.load(at: index, ordering: .Relaxed)
+        if owner == .max {
+            return (owner: BakeCharts.unclaimed, other: -1)
+        }
+
+        return (owner: BakeCharts.number(owner), other: BakeCharts.number(others.load(at: index, ordering: .Relaxed)))
     }
 
     /// Whether a row of the atlas holds no chart at all, so can be skipped.
@@ -201,12 +224,13 @@ package final class BakeCharts: Sendable {
         let shading = flat.isEmpty ? target.normals : flat
         let averaged = averaged(target, shading)
         let triangles = chartTriangles(target, resolution, rows, BakeCharts.wantsIslands(settings), BakeCharts.wantsTangents(settings), cage, parts, shading, averaged)
-        precondition(triangles.count < Int(I32.max), "\(triangles.count) triangles are too many for a 32-bit claim")
+        precondition(triangles.count < BakeCharts.touch, "\(triangles.count) triangles are too many for a 32-bit claim")
         let owners = AtomicArray(count: resolution * rows, repeating: I32.max)
-        let others = AtomicArray<I32>(count: resolution * rows, repeating: -1)
+        let others = AtomicArray(count: resolution * rows, repeating: I32.min)
         let flags = AtomicArray(count: rows, repeating: false)
-        raster(triangles, resolution, rows, degree, cancel, owners, others, flags)
-        return BakeCharts(resolution: resolution, rows: rows, triangles: triangles, owners: owners, others: others, rowHasContent: flags.toArray(), between: settings.holdsAsVixen ? [] : crowded(triangles, resolution, rows, degree, cancel, owners, others))
+        let touching = AtomicArray(count: triangles.count, repeating: false)
+        raster(triangles, resolution, rows, settings, cancel, owners, others, flags, touching)
+        return BakeCharts(resolution: resolution, rows: rows, triangles: triangles, owners: owners, others: others, rowHasContent: flags.toArray(), between: settings.holdsAsVixen ? [] : crowded(triangles, resolution, rows, degree, cancel, owners, others, touching))
     }
 
     // Whether the triangles need their islands: for a map of them, or for
@@ -439,55 +463,78 @@ package final class BakeCharts: Sendable {
         return made
     }
 
-    // Claims every texel each triangle touches, the triangles in parallel:
-    // owner the lowest, other the highest, and the texel's row flagged
-    // (BakeCharts.cs:127-199). A canceled build begins no more triangles.
-    private static fn raster(_ triangles: ChartTriangle[], _ resolution: Int, _ rows: Int, _ degree: Int, _ cancel: CancellationToken, _ owners: AtomicArray<I32>, _ others: AtomicArray<I32>, _ flags: AtomicArray<Bool>) {
+    // Claims the texels of each triangle, the triangles in parallel: owner
+    // the lowest, other the highest, and the texel's row flagged
+    // (BakeCharts.cs:127-199). One that is inside no texel is flagged in
+    // `touching` and claims those it touches. A canceled build begins no more
+    // triangles.
+    private static fn raster(_ triangles: ChartTriangle[], _ width: Int, _ height: Int, _ settings: BakeSettings, _ cancel: CancellationToken, _ owners: AtomicArray<I32>, _ others: AtomicArray<I32>, _ flags: AtomicArray<Bool>, _ touching: AtomicArray<Bool>) {
         if owners.count == 0 || triangles.isEmpty {
             return
         }
 
-        let width = resolution
-        let height = rows
-        let chart = triangles
-        parallelFor(0..<chart.count, degree: degree) { triangle in
+        let asVixen = settings.holdsAsVixen
+        parallelFor(0..<triangles.count, degree: settings.threads) { triangle in
             if cancel.isCancellationRequested {
                 return
             }
 
-            let scaled = chart[triangle].scaled
-            let a = scaled[0]
-            let b = scaled[1]
-            let c = scaled[2]
-            guard let box = texelBox(a, b, c, width, height) else {
+            let scaled = triangles[triangle].scaled
+            guard let box = texelBox(scaled[0], scaled[1], scaled[2], width, height) else {
                 return
             }
 
             let claim = I32(triangle)
-            let outline = AtlasOutline(a, b, c)
-            for y in box.y0...box.y1 {
-                let low = F32(y)
-                let high = F32(y + 1)
-                var touched = false
-                for x in box.x0...box.x1 {
-                    if outline.overlaps(Vector2(F32(x), low), Vector2(F32(x + 1), high)) {
-                        let index = y * width + x
-                        owners.min(claim, at: index, ordering: .Relaxed)
-                        others.max(claim, at: index, ordering: .Relaxed)
-                        touched = true
-                    }
+            let outline = AtlasOutline(scaled[0], scaled[1], scaled[2])
+            if !asVixen {
+                if hasArea(scaled) && claimed(outline, box, width, entering: true, claim, claim, owners, others, flags) {
+                    return
                 }
 
-                if touched {
-                    flags.store(true, at: y, ordering: .Relaxed)
+                touching.store(true, at: triangle, ordering: .Relaxed)
+            }
+
+            let loose: I32 = asVixen ? 0 : I32(BakeCharts.touch)
+            _ = claimed(outline, box, width, entering: false, claim + loose, claim - loose, owners, others, flags)
+        }
+    }
+
+    // Whether a triangle has an area in the atlas.
+    private static fn hasArea(_ scaled: Vector2[3]) -> Bool {
+        let one = (x: F64(scaled[1].x) - F64(scaled[0].x), y: F64(scaled[1].y) - F64(scaled[0].y))
+        let two = (x: F64(scaled[2].x) - F64(scaled[0].x), y: F64(scaled[2].y) - F64(scaled[0].y))
+        return one.x * two.y != one.y * two.x
+    }
+
+    // Claims the texels of a box a triangle enters, or touches, and says
+    // whether there was one.
+    private static fn claimed(_ outline: AtlasOutline, _ box: (x0: Int, y0: Int, x1: Int, y1: Int), _ width: Int, entering: Bool, _ owner: I32, _ other: I32, _ owners: AtomicArray<I32>, _ others: AtomicArray<I32>, _ flags: AtomicArray<Bool>) -> Bool {
+        var any = false
+        for y in box.y0...box.y1 {
+            var touched = false
+            for x in box.x0...box.x1 {
+                let low = Vector2(F32(x), F32(y))
+                let high = Vector2(F32(x + 1), F32(y + 1))
+                if entering ? outline.enters(low, high) : outline.overlaps(low, high) {
+                    let index = y * width + x
+                    owners.min(owner, at: index, ordering: .Relaxed)
+                    others.max(other, at: index, ordering: .Relaxed)
+                    touched = true
                 }
             }
+
+            if touched {
+                flags.store(true, at: y, ordering: .Relaxed)
+                any = true
+            }
         }
+
+        return any
     }
 
     // The triangles between the owner and the other of each texel its owner
     // does not cover, as 'between' holds them, once every texel is claimed.
-    private static fn crowded(_ triangles: ChartTriangle[], _ resolution: Int, _ rows: Int, _ degree: Int, _ cancel: CancellationToken, _ owners: AtomicArray<I32>, _ others: AtomicArray<I32>) -> Int[] {
+    private static fn crowded(_ triangles: ChartTriangle[], _ resolution: Int, _ rows: Int, _ degree: Int, _ cancel: CancellationToken, _ owners: AtomicArray<I32>, _ others: AtomicArray<I32>, _ touching: AtomicArray<Bool>) -> Int[] {
         if owners.count == 0 || triangles.count < 3 {
             return []
         }
@@ -505,16 +552,22 @@ package final class BakeCharts: Sendable {
                     continue
                 }
 
+                // Against the claims of its own kind: the texels that others
+                // are inside of are not a triangle's that only touches them.
+                let touches = touching.load(at: triangle, ordering: .Relaxed)
+                let loose = touches ? BakeCharts.touch : 0
                 let outline = AtlasOutline(scaled[0], scaled[1], scaled[2])
                 for y in box.y0...box.y1 {
                     for x in box.x0...box.x1 {
                         let index = y * resolution + x
-                        let owner = Int(owners.load(at: index, ordering: .Relaxed))
-                        if owner >= triangle || Int(others.load(at: index, ordering: .Relaxed)) <= triangle {
+                        let owner = Int(owners.load(at: index, ordering: .Relaxed)) - loose
+                        if owner < 0 || owner >= triangle || Int(others.load(at: index, ordering: .Relaxed)) + loose <= triangle {
                             continue
                         }
 
-                        if outline.overlaps(Vector2(F32(x), F32(y)), Vector2(F32(x + 1), F32(y + 1))) && !covers(triangles[owner], x, y) {
+                        let low = Vector2(F32(x), F32(y))
+                        let high = Vector2(F32(x + 1), F32(y + 1))
+                        if (touches ? outline.overlaps(low, high) : outline.enters(low, high)) && !covers(triangles[owner], x, y) {
                             made.append(index << 32 | triangle)
                         }
                     }
@@ -561,6 +614,11 @@ package final class BakeCharts: Sendable {
         let wide = F32(width)
         let tall = F32(height)
         if maximum.x < 0 || maximum.y < 0 || minimum.x > wide || minimum.y > tall {
+            return none
+        }
+
+        // A chart of the next tile, up to the line between the two.
+        if (maximum.x <= 0 || minimum.x >= wide) && minimum.x < maximum.x || (maximum.y <= 0 || minimum.y >= tall) && minimum.y < maximum.y {
             return none
         }
 
