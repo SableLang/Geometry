@@ -86,6 +86,8 @@ user of Vixen's output would notice.
 - **An island names its chart and the report lists the charts without one**
   (#225): `UvIsland.chart`, `UvReport.refused`, with `ChartRefused` and
   `ChartRefusal` public. Before, only the warnings' sentences said it.
+- **A sliver no longer folds the chart it is on** (#271): the
+  weights of a triangle no longer depend on the shape of another.
 - **A chart that only ARAP folds keeps its conformal layout** (#270), with a
   warning, where it was refused.
 - **A flat chart is laid out flat whatever its size** (#134): LSCM's equations
