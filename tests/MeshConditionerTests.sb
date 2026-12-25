@@ -98,6 +98,100 @@ fn anInsideOutFaceIsFloodFilledBackIntoAgreement() {
     expect(report.mesh.isConsistent, describe(report.mesh))
 }
 
+// A mesh with the faces 'backwards' names wound the other way.
+fn rewound(_ mesh: EditMesh, _ backwards: (Int) -> Bool) -> EditMesh {
+    let made = EditMesh()
+    for position in mesh.positions {
+        _ = made.addPosition(position)
+    }
+
+    for face in 0..<mesh.faceCount {
+        var corners = mesh.corners(of: face).toArray()
+        if backwards(face) {
+            corners.reverse()
+        }
+
+        _ = try! made.addFace(corners)
+    }
+
+    return made
+}
+
+// Whichever faces are backwards, a closed surface comes out facing outward, and
+// the count is of those that were.
+@test
+fn aClosedSurfaceFacesOutwardWhicheverFacesWereBackwards() {
+    let sphere = MeshShapes.create(.Sphere)
+    let volume = Invariants.volume(condition(sphere, bare()).view.toEditMesh())
+    require(volume > 0)
+    for (name, backwards) in [("none", { _ in false }), ("face 0", { $0 == 0 }), ("all", { _ in true }), ("all but face 0", { $0 != 0 }), ("every third", { $0 % 3 == 0 })] as (String, (Int) -> Bool)[] {
+        let source = rewound(sphere, backwards)
+        let (view, report) = condition(source, bare())
+        let expected = (0..<sphere.faceCount).reduce(0) { $0 + (backwards($1) ? sphere.faces[$1].count - 2 : 0) }
+        expect(report.mesh.isSolid && report.reoriented == expected, "\(name): \(report.reoriented) turned, not \(expected)")
+        expect((Invariants.volume(view.toEditMesh()) - volume).abs() < 1e-4 * volume, name)
+    }
+}
+
+// An open sheet has no outside: it keeps the way most of its area faced.
+@test
+fn anOpenSheetFacesAsMostOfItsAreaDid() {
+    let sheet = EditMesh()
+    for index in 0..<16 {
+        _ = sheet.addPosition(Vector3(F32(index % 4), 0, F32(index / 4)))
+    }
+
+    for index in 0..<9 {
+        let corner = index / 3 * 4 + index % 3
+        _ = try! sheet.addFace([corner, corner + 4, corner + 5, corner + 1])
+    }
+
+    for (backwards, up, turned) in [({ $0 == 0 }, true, 2), ({ $0 != 4 }, false, 2), ({ _ in true }, false, 0)] as ((Int) -> Bool, Bool, Int)[] {
+        let (view, report) = condition(rewound(sheet, backwards), bare())
+        expect(report.reoriented == turned && report.mesh.isConsistent)
+        let mesh = view.toEditMesh()
+        for face in 0..<mesh.faceCount {
+            expect((mesh.normal(face).y > 0) == up, "face \(face)")
+        }
+    }
+}
+
+// A box in a box is a cavity or a solid by how it faces against the one around
+// it, and stays that when either has a face backwards or the whole is inside out.
+@test
+fn aCavityStaysACavityAndASolidInASolidASolid() {
+    let half = Matrix4x4(scale: Vector3(0.5, 0.5, 0.5), rotation: .identity, translation: Vector3(0, 0.5, 0))
+    let box = MeshShapes.create(.Box)
+    for (inner, volume) in [(rewound(box) { _ in true }, 7), (box, 9)] as (EditMesh, F32)[] {
+        for order in 0..<2 {
+            let both = EditMesh()
+            for part in 0..<2 {
+                if part == order {
+                    MeshOperations.append(both, box)
+                } else {
+                    MeshOperations.append(both, inner, transform: half)
+                }
+            }
+
+            for backwards in [{ _ in false }, { $0 == 0 || $0 == 6 }, { _ in true }, { $0 != 3 }] as ((Int) -> Bool)[] {
+                let made = condition(rewound(both, backwards), bare()).view.toEditMesh()
+                expect((Invariants.volume(made) - volume).abs() < 1e-4, "\(Invariants.volume(made)) against \(volume)")
+            }
+        }
+    }
+}
+
+// Two boxes side by side each face outward, whatever the other did.
+@test
+fn componentsBesideOneAnotherAreEachTurnedOutward() {
+    let both = EditMesh()
+    let box = MeshShapes.create(.Box)
+    MeshOperations.append(both, box)
+    MeshOperations.append(both, rewound(box) { _ in true }, transform: Matrix4x4(translation: Vector3(5, 0, 0)))
+    let (view, report) = condition(both, bare())
+    expect(report.reoriented == 12 && (Invariants.volume(view.toEditMesh()) - 16).abs() < 1e-3)
+}
+
 @test
 fn aMobiusBandIsReportedUnorientableRatherThanRepaired() {
     let before = BrokenMeshes.mobius()
@@ -531,9 +625,38 @@ fn expectSameCounts(_ name: String, _ report: ConditioningReport, _ view: Manifo
     expect(report.mesh.isClosed == expected.isClosed && report.mesh.isConsistent == expected.isConsistent && report.mesh.isSolid == expected.isSolid && report.mesh.isManifold == expected.isManifold, "\(name) \(expected.label): \(describe(report.mesh)) against Vixen's closed \(expected.isClosed), consistent \(expected.isConsistent), solid \(expected.isSolid), manifold \(expected.isManifold)")
 }
 
+// The one mesh Vixen gives inside out: face 0 of its box is wound backwards, and
+// Vixen turned the eight triangles that were right to agree with it. Here the two
+// that were wrong are turned (#128), so each triangle is Vixen's the other way.
+let insideOutInVixen: String = "inconsistent-winding"
+
+@test
+fn aBoxVixenTurnedInsideOutFacesOutward() throws {
+    let (data, source) = try vixensSource(insideOutInVixen)
+    for (label, settings) in [("bare", bare()), ("filled", ConditioningSettings(fillHoles: true, holeSize: 0.3, preRemeshIterations: 0))] {
+        let (view, report) = condition(source, settings)
+        let theirs = require(data.mesh(named: label))
+        let mine = view.toEditMesh()
+        let counts = try vixens(insideOutInVixen, label)
+        expect(counts.reoriented == 8 && report.reoriented == 2 && report.unorientable == 0)
+        expect(report.triangles == counts.triangles && view.vertexCount == counts.vertices)
+        require(mine.faceCount * 3 == theirs.corners.count)
+        for face in 0..<mine.faceCount {
+            let corners = mine.corners(of: face).map { mine.positions[$0] }.toArray()
+            expect(corners == [0, 2, 1].map { theirs.positions[theirs.corners[face * 3 + $0]] }.toArray(), "\(label) face \(face)")
+        }
+
+        expect(Invariants.volume(mine) > 0 && Invariants.volume(theirs.editMesh()) < 0)
+    }
+}
+
 @test(arguments: oracleNames)
 fn conditionsAsVixenDidWithNoPreRemeshRound(_ name: String) throws {
     let (data, source) = try vixensSource(name)
+    if name == insideOutInVixen {
+        return
+    }
+
     for (label, settings) in [("bare", bare()), ("filled", ConditioningSettings(fillHoles: true, holeSize: 0.3, preRemeshIterations: 0))] {
         let (view, report) = condition(source, settings)
         let expected = require(data.mesh(named: label))
@@ -560,7 +683,8 @@ fn conditionsAsVixenDidWithFiveRoundsWithinTwoPercent(_ name: String) throws {
     near(name, "triangles", report.triangles, expected.triangles, 0.02)
     near(name, "vertices", view.vertexCount, expected.vertices, 0.02)
     expectSameFlags(name, report, expected)
-    let mine = [report.welded, report.reoriented, report.unorientable, report.despecked, report.cut, report.filled]
+    // Of that box's ten triangles Vixen turned the ones not turned here.
+    let mine = [report.welded, name == insideOutInVixen ? 10 - report.reoriented : report.reoriented, report.unorientable, report.despecked, report.cut, report.filled]
     let theirs = [expected.welded, expected.reoriented, expected.unorientable, expected.despecked, expected.cut, expected.filled]
     expect(mine == theirs, "\(name): the steps' counts are \(mine), Vixen's \(theirs)")
 }

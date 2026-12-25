@@ -1,0 +1,157 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Math.Geometry
+
+/// Which way each component of a consistently wound surface faces, decided for
+/// the component as a whole once a flood has made its faces agree with its first
+/// (`MeshConditioner.orient`). Vixen left it at that: one backwards face at the
+/// start turned every other, and a closed mesh inside out stayed so (#128).
+///
+/// - **An open component** faces as most of its area did when it arrived.
+/// - **A closed one** faces outward, by the sign of its volume.
+/// - **A closed one inside another** may be the wall of a cavity, which faces
+///   inward, or a solid within a solid. It keeps the way most of its area
+///   faced, relative to the component around it: turned as a whole when that
+///   one was. So does one of no volume, such as a doubled sheet.
+///
+/// One component is inside another when the other's winding number is above a
+/// half at each of its corners. The one around it is the smallest such.
+///
+/// ```sable
+/// // A box, every triangle turned: closed, so it is turned back.
+/// let soup = TriangleSoup.from(Geometry.MeshShapes.create(Geometry.ShapeKind.Box))
+/// for triangle in 0..<soup.triangleCount {
+///     OutwardWinding.turn(soup, triangle)
+/// }
+/// var turned = Bool[](repeating: false, count: soup.triangleCount)
+/// OutwardWinding.settle(soup, [WoundComponent(faces: (0..<soup.triangleCount).toArray(), isClosed: true)], &turned)
+/// assert(turned.allSatisfy { $0 })
+/// ```
+package enum OutwardWinding {
+    /// Turns whole components of `soup`. `turned` says of each face whether its
+    /// winding is no longer the one it arrived with, and is kept so.
+    package static fn settle(_ soup: TriangleSoup, _ components: WoundComponent[:], _ turned: inout Bool[]) {
+        var volume = F64[](repeating: 0, count: components.count)
+        var inverted = Bool[](repeating: false, count: components.count)
+        var solids: Int[] = []
+        for index in 0..<components.count {
+            let component = components[index]
+            var changed = 0.0
+            var total = 0.0
+            // About a corner of its own: far from the origin the volume is the
+            // difference of large numbers.
+            let origin = soup.positions[soup.triangles[component.faces[0] * 3]]
+            for face in component.faces {
+                let a = OutwardWinding.from(origin, soup.positions[soup.triangles[face * 3]])
+                let b = OutwardWinding.from(origin, soup.positions[soup.triangles[face * 3 + 1]])
+                let c = OutwardWinding.from(origin, soup.positions[soup.triangles[face * 3 + 2]])
+                let cross = (b - a).cross(c - a)
+                let area = cross.dot(cross).squareRoot()
+                total += area
+                changed += turned[face] ? area : 0
+                volume[index] += a.dot(b.cross(c))
+            }
+
+            // Six volumes against two areas: a cube's are 1 and 14.7.
+            let flat = !(volume[index].abs() > 1e-6 * total * total.squareRoot())
+            // A tie keeps the winding of the first face.
+            inverted[index] = changed > total - changed
+            if component.isClosed && !flat {
+                solids.append(index)
+            }
+        }
+
+        // The largest first, so that what is around a component is settled
+        // before it.
+        solids.sort(by: { volume[$0].abs() > volume[$1].abs() || (volume[$0].abs() == volume[$1].abs() && $0 < $1) })
+        let around = OutwardWinding.enclosing(soup, components, solids)
+        var wasTurned = Bool[](repeating: false, count: components.count)
+        for at in 0..<solids.count {
+            let index = solids[at]
+            if around[at] < 0 {
+                let outward = volume[index] < 0
+                wasTurned[index] = outward != inverted[index]
+                inverted[index] = outward
+            } else {
+                wasTurned[index] = wasTurned[around[at]]
+                inverted[index] = inverted[index] != wasTurned[index]
+            }
+        }
+
+        for index in 0..<components.count where inverted[index] {
+            for face in components[index].faces {
+                OutwardWinding.turn(soup, face)
+                turned[face] = !turned[face]
+            }
+        }
+    }
+
+    /// Winds one face the other way, from its first corner.
+    package static fn turn(_ soup: TriangleSoup, _ face: Int) {
+        soup.triangles.swapAt(face * 3 + 1, face * 3 + 2)
+    }
+
+    // Of each solid, given the largest first, the smallest that it lies inside
+    // of, as an index into 'components', or -1.
+    private static fn enclosing(_ soup: TriangleSoup, _ components: WoundComponent[:], _ solids: Int[:]) -> Int[] {
+        var around = Int[](repeating: -1, count: solids.count)
+        if solids.count < 2 {
+            return around
+        }
+
+        let boxes = solids.map { solid in OutwardWinding.box(soup, components[solid]) }.toArray()
+        let tree = BoundingVolumeHierarchy((0..<solids.count).toArray(), bounds: boxes)
+        var fields = WindingNumberField?[](repeating: none, count: solids.count)
+        var candidates: Int[] = []
+        for at in 1..<solids.count {
+            candidates.removeAll()
+            let own = boxes[at]
+            _ = tree.visit(overlapping: own) { other in
+                if other < at && boxes[other].minimum.min(own.minimum) == boxes[other].minimum && boxes[other].maximum.max(own.maximum) == boxes[other].maximum {
+                    candidates.append(other)
+                }
+
+                return true
+            }
+
+            // The smallest is the last.
+            candidates.sort(by: { $0 > $1 })
+            for other in candidates {
+                if fields[other] == none {
+                    let faces = components[solids[other]].faces
+                    fields[other] = .build(positions: soup.positions, triangles: faces.flatMap { [soup.triangles[$0 * 3], soup.triangles[$0 * 3 + 1], soup.triangles[$0 * 3 + 2]] }.toArray())
+                }
+
+                let field = fields[other]!
+                let isInside = components[solids[at]].faces.allSatisfy { face in
+                    (0..<3).allSatisfy { field.at(soup.positions[soup.triangles[face * 3 + $0]]).abs() > 0.5 }
+                }
+
+                if isInside {
+                    around[at] = solids[other]
+                    break
+                }
+            }
+        }
+
+        return around
+    }
+
+    private static fn box(_ soup: TriangleSoup, _ component: WoundComponent) -> BoundingBox {
+        var low = soup.positions[soup.triangles[component.faces[0] * 3]]
+        var high = low
+        for face in component.faces {
+            for corner in 0..<3 {
+                low = low.min(soup.positions[soup.triangles[face * 3 + corner]])
+                high = high.max(soup.positions[soup.triangles[face * 3 + corner]])
+            }
+        }
+
+        return BoundingBox(low, high)
+    }
+
+    private static fn from(_ origin: Vector3, _ point: Vector3) -> Vector3D {
+        return Vector3D(F64(point.x) - F64(origin.x), F64(point.y) - F64(origin.y), F64(point.z) - F64(origin.z))
+    }
+}

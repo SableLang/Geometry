@@ -56,6 +56,10 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the conditioning
 
+- **A closed component comes out facing outward, and an open one as most of its
+  area did** (#128). Vixen turned each to agree with its first face, so a mesh
+  whose face 0 was backwards was turned inside out, and one inside out stayed
+  so. A cavity stays a cavity.
 - **The pre-remesh keeps corners and sharp edges** (#129), where Vixen's cut
   a plain box down to half its volume. `ConditioningSettings.keepCreases`
   off is Vixen's.
