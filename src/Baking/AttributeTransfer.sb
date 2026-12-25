@@ -43,8 +43,10 @@ import Sable.Math.Geometry
 /// vertex whose kept weights sum to zero, or whose query misses, is left
 /// unbound and counted.
 ///
-/// Single-threaded and deterministic: vote lists rather than hash maps,
-/// total sort keys, and the flood's fixed order.
+/// Deterministic, to the bit at any `threads`: every face, corner and
+/// position is asked about on its own and writes its own place, with vote
+/// lists rather than hash maps and total sort keys, and the flood and the
+/// sums of normals run in a fixed order on the calling thread.
 ///
 /// What it does with broken input: a color or weight channel of the wrong
 /// length is a `TransferError`, and nothing is written. No target faces, or
@@ -97,7 +99,12 @@ public enum AttributeTransfer {
     /// them), and giving back the channels the mesh has no room for.
     /// Throws, writing nothing, for a channel not one per source corner
     /// (colors) or position (weights).
-    public static fn transfer(_ source: EditMesh, _ attributes: SourceAttributes, onto target: EditMesh, _ settings: TransferSettings = TransferSettings()) throws(TransferError) -> TransferResult {
+    ///
+    /// `progress` is told what share of the queries is done, from any thread,
+    /// one call at a time, rising and ending at one. Once `cancel` is canceled
+    /// it is told nothing more and the transfer throws `Canceled`, the target
+    /// as it was: nothing is written to it before everything is known.
+    public static fn transfer(_ source: EditMesh, _ attributes: SourceAttributes, onto target: EditMesh, _ settings: TransferSettings = TransferSettings(), progress: @escaping @Sendable (F32) -> Void = { (_: F32) -> Void in }, cancel: CancellationToken = .never) throws(TransferError) -> TransferResult {
         if !attributes.colors.isEmpty && attributes.colors.count != source.cornerCount {
             throw .LengthMismatch(name: "colors", expected: source.cornerCount, actual: attributes.colors.count)
         }
@@ -112,78 +119,47 @@ public enum AttributeTransfer {
             throw .BindingShape(influences: binding.influences.count, stride: binding.stride)
         }
 
+        let threads = settings.threads.max(0)
+        let faces = TransferTarget(target)
+        let work = WorkProgress(progress, total: faces.queries + target.cornerCount + (binding.isEmpty ? 0 : target.positionCount), cancel: cancel)
+        try AttributeTransfer.proceed(work)
         var warnings: String[] = []
         if target.faceCount == 0 || source.faceCount == 0 {
             if source.faceCount == 0 {
                 warnings.append("The source had no faces, so nothing was transferred.")
             }
 
+            work.done()
             return TransferResult(warnings: warnings)
         }
 
         let surface = SourceSurface.from(source)
         if surface.triangleCount == 0 {
             warnings.append("The source triangulated to nothing, so nothing was transferred.")
+            work.done()
             return TransferResult(warnings: warnings)
         }
 
+        // Built here, before the threads that share it start.
+        _ = surface.tree
         // Asked only where the nearest triangle faces away.
         let sided = Lazy { surface.rayTree(degree: 1) }
 
         // 1. Face groups and the source's own smoothing, by covered area.
-        let (groups, smoothing) = AttributeTransfer.areas(surface, sided, target)
-        if settings.transferGroups {
-            for face in 0..<target.faceCount {
-                target.setGroup(face, groups[face])
-            }
-        }
+        let areas = AttributeTransfer.areas(surface, sided, faces, threads, work)
+        try AttributeTransfer.proceed(work)
 
         // 2. The shading partition: the source's smoothing first, then the fold.
-        let shading = AttributeTransfer.shading(target, smoothing, settings.smoothingAngle)
-        var components = 0
-        for face in 0..<target.faceCount {
-            components = components.max(shading[face] + 1)
-            // From one: zero is no group, but a face with hard edges.
-            target.setSmoothing(face, shading[face] + 1)
-        }
+        let shading = AttributeTransfer.shading(target, faces.normals, areas.map { $0.smoothing }.toArray(), settings.smoothingAngle)
 
         // 3. Everything per corner, asked from the corner's side of any crease.
-        var normals = Vector3[](repeating: .zero, count: target.cornerCount)
-        var coordinates = Vector2[](repeating: .zero, count: target.cornerCount)
-        var colors = attributes.colors.isEmpty ? [] : Vector4[](repeating: .zero, count: target.cornerCount)
         let wantsCoordinates = settings.keepTexCoords && surface.hasTexCoords
-        for face in 0..<target.faceCount {
-            let side = SourceSide(surface, sided, target, face)
-            let entry = target.faces[face]
-            let loop = target.corners(of: face)
-            let centroid = AttributeTransfer.centroid(target, face)
-            for index in 0..<loop.count {
-                let corner = entry.start + index
-                let position = target.positions[loop[index]]
-                guard let hit = side.closest(position + (centroid - position) * cornerInset) else {
-                    continue
-                }
-
-                normals[corner] = surface.normalAt(hit.triangle, hit.barycentric)
-                if wantsCoordinates {
-                    coordinates[corner] = surface.texCoordAt(hit.triangle, hit.barycentric)
-                }
-
-                if !colors.isEmpty {
-                    let slots = surface.cornersOf(hit.triangle)
-                    colors[corner] = attributes.colors[slots[0]] * hit.barycentric.x + attributes.colors[slots[1]] * hit.barycentric.y + attributes.colors[slots[2]] * hit.barycentric.z
-                }
-            }
-        }
+        let samples = AttributeTransfer.corners(surface, sided, faces, attributes.colors, texCoords: wantsCoordinates, threads, work)
+        try AttributeTransfer.proceed(work)
 
         // 4. Corners at one position in one shading group share one normal.
+        var normals = samples.map { $0.normal }.toArray()
         AttributeTransfer.reconcile(target, shading, &normals)
-        try! target.setNormals(normals)
-        if wantsCoordinates {
-            try! target.setTexCoords(coordinates)
-        } else if settings.keepTexCoords && !surface.hasTexCoords {
-            warnings.append("Texture coordinates were asked for and the source had none.")
-        }
 
         // 5. Weights, per position, clamped to what the target can hold.
         var weights = SkinBinding()
@@ -193,16 +169,54 @@ public enum AttributeTransfer {
             // times the source's cannot be filled.
             let most = binding.stride > .max / 3 ? .max : (binding.stride * 3).max(1)
             let limit = settings.maxInfluences > AttributeTransfer.freeInfluences ? settings.maxInfluences.min(most.max(AttributeTransfer.freeInfluences)) : settings.maxInfluences.max(1)
-            let (skinned, missed) = AttributeTransfer.skin(surface, binding, target, limit)
-            weights = skinned
-            unbound = missed
-            if settings.maxInfluences < 1 {
-                warnings.append("An influence limit below one is not a limit; one was used.")
+            weights = AttributeTransfer.skin(surface, binding, faces.positions, limit, threads, work)
+            try AttributeTransfer.proceed(work)
+
+            // Sorted by weight, so a vertex whose first is none has none.
+            for vertex in 0..<target.positionCount {
+                unbound += weights.influences[vertex * limit].weight > 0 ? 0 : 1
             }
         }
 
+        // Nothing is written to the target before this.
+        var components = 0
+        for face in 0..<target.faceCount {
+            if settings.transferGroups {
+                target.setGroup(face, areas[face].group)
+            }
+
+            components = components.max(shading[face] + 1)
+            // From one: zero is no group, but a face with hard edges.
+            target.setSmoothing(face, shading[face] + 1)
+        }
+
+        try! target.setNormals(normals)
+        if wantsCoordinates {
+            try! target.setTexCoords(samples.map { $0.texCoord }.toArray())
+        } else if settings.keepTexCoords {
+            warnings.append("Texture coordinates were asked for and the source had none.")
+        }
+
+        if !binding.isEmpty && settings.maxInfluences < 1 {
+            warnings.append("An influence limit below one is not a limit; one was used.")
+        }
+
+        let colors = attributes.colors.isEmpty ? [] : samples.map { $0.color }.toArray()
+        work.done()
         return TransferResult(colors: colors, weights: weights, unboundVertices: unbound, smoothingGroups: components, warnings: warnings)
     }
+
+    // Throws once the transfer is canceled.
+    private static fn proceed(_ work: WorkProgress) throws(TransferError) {
+        if work.isCanceled {
+            throw .Canceled
+        }
+    }
+
+    // How many faces, corners or positions a thread takes at a time: some
+    // hundred microseconds of queries.
+    private static let facesAPiece = 16
+    private static let pointsAPiece = 256
 
     // The limit up to which a binding has the slots asked for, filled or
     // not, as Vixen's has: what a vertex buffer of eight holds.
@@ -210,8 +224,6 @@ public enum AttributeTransfer {
 
     // The closest point of the source, or none for a point that is not
     // finite, which the tree is not asked about.
-    fileprivate
-
     static fn closest(_ tree: TriangleTree, _ point: Vector3) -> (triangle: Int, point: Vector3, distanceSquared: F32, barycentric: Vector3)? {
         if !point.x.isFinite || !point.y.isFinite || !point.z.isFinite {
             return none
@@ -243,60 +255,102 @@ public enum AttributeTransfer {
 
     // The face group and smoothing group covering the most of each target
     // face's area ('Areas', :371).
-    private static fn areas(_ surface: SourceSurface, _ sided: Lazy<BakeTree>, _ target: EditMesh) -> (Int[], Int[]) {
-        var groups = Int[](repeating: 0, count: target.faceCount)
-        var smoothing = Int[](repeating: 0, count: target.faceCount)
-        var groupVotes: (Int, F32)[] = []
-        var smoothingVotes: (Int, F32)[] = []
+    private static fn areas(_ surface: SourceSurface, _ sided: Lazy<BakeTree>, _ target: TransferTarget, _ threads: Int, _ work: WorkProgress) -> (group: Int, smoothing: Int)[] {
+        var found = (group: Int, smoothing: Int)[](repeating: (group: 0, smoothing: 0), count: target.faces.count)
         let share: F32 = 1 / F32(areaSamples * areaSamples)
-        let exact = target.triangulate()
-        var owned = 0
-        for face in 0..<target.faceCount {
-            groupVotes.removeAll(keepingCapacity: true)
-            smoothingVotes.removeAll(keepingCapacity: true)
-            let loop = target.corners(of: face)
-            let side = SourceSide(surface, sided, target, face)
-            let first = owned
-            owned += (loop.count - 2).max(0)
-            // The fan covers a face it does not fold on, as Vixen's did any;
-            // over a notch it would count ground outside the face.
-            let fanned = AttributeTransfer.fans(target, face)
-            var corner = 1
-            while corner + 1 < loop.count {
-                let slot = (first + corner - 1) * 3
-                let a = target.positions[fanned ? loop[0] : exact[slot]]
-                let b = target.positions[fanned ? loop[corner] : exact[slot + 1]]
-                let c = target.positions[fanned ? loop[corner + 1] : exact[slot + 2]]
-                corner += 1
-                let area = (b - a).cross(c - a).length * 0.5
-                if !(area > 0) {
-                    continue
+        let lattice = AttributeTransfer.lattice
+        found.parallelModifyChunks(of: AttributeTransfer.facesAPiece, degree: threads) { chunk in
+            var groupVotes: (Int, F32)[] = []
+            var smoothingVotes: (Int, F32)[] = []
+            var asked = 0
+            for at in 0..<chunk.count {
+                if work.isCanceled {
+                    return
                 }
 
-                // Vixen divides the area by sixteen; a multiply by 1/16 is the same bits.
-                let vote = area * share
-                for (u, v) in lattice {
-                    guard let hit = side.closest(a + (b - a) * u + (c - a) * v) else {
+                let face = chunk.startIndex + at
+                groupVotes.removeAll(keepingCapacity: true)
+                smoothingVotes.removeAll(keepingCapacity: true)
+                let side = SourceSide(surface, sided, target, face)
+                for triangle in target.firstTriangle[face]..<target.firstTriangle[face + 1] {
+                    asked += lattice.count
+                    let a = target.positions[target.triangles[triangle * 3]]
+                    let b = target.positions[target.triangles[triangle * 3 + 1]]
+                    let c = target.positions[target.triangles[triangle * 3 + 2]]
+                    let area = (b - a).cross(c - a).length * 0.5
+                    if !(area > 0) {
                         continue
                     }
 
-                    AttributeTransfer.vote(&groupVotes, surface.groupOf(hit.triangle), vote)
-                    AttributeTransfer.vote(&smoothingVotes, surface.smoothingOf(hit.triangle), vote)
+                    // Vixen divides the area by sixteen; a multiply by 1/16 is the same bits.
+                    let vote = area * share
+                    for (u, v) in lattice {
+                        guard let hit = side.closest(a + (b - a) * u + (c - a) * v) else {
+                            continue
+                        }
+
+                        AttributeTransfer.vote(&groupVotes, surface.groupOf(hit.triangle), vote)
+                        AttributeTransfer.vote(&smoothingVotes, surface.smoothingOf(hit.triangle), vote)
+                    }
+                }
+
+                let own = target.faces[face]
+                chunk[at] = (group: AttributeTransfer.winner(groupVotes, own.group), smoothing: AttributeTransfer.winner(smoothingVotes, own.smoothing))
+            }
+
+            work.finish(asked)
+        }
+
+        return found
+    }
+
+    // What each target corner reads off the source, zeros where it misses.
+    private static fn corners(_ surface: SourceSurface, _ sided: Lazy<BakeTree>, _ target: TransferTarget, _ colors: Vector4[], texCoords: Bool, _ threads: Int, _ work: WorkProgress) -> CornerSample[] {
+        var samples = CornerSample[](repeating: CornerSample(), count: target.corners.count)
+        samples.parallelModifyChunks(of: AttributeTransfer.pointsAPiece, degree: threads) { chunk in
+            var at = 0
+            while at < chunk.count {
+                if work.isCanceled {
+                    return
+                }
+
+                // The rest of one face, or of the piece.
+                let face = target.faceOf[chunk.startIndex + at]
+                let entry = target.faces[face]
+                let side = SourceSide(surface, sided, target, face)
+                let centroid = target.centroid(face)
+                let end = (entry.start + entry.count - chunk.startIndex).min(chunk.count)
+                while at < end {
+                    let position = target.positions[target.corners[chunk.startIndex + at]]
+                    if let hit = side.closest(position + (centroid - position) * cornerInset) {
+                        var sample = CornerSample()
+                        sample.normal = surface.normalAt(hit.triangle, hit.barycentric)
+                        if texCoords {
+                            sample.texCoord = surface.texCoordAt(hit.triangle, hit.barycentric)
+                        }
+
+                        if !colors.isEmpty {
+                            let slots = surface.cornersOf(hit.triangle)
+                            sample.color = colors[slots[0]] * hit.barycentric.x + colors[slots[1]] * hit.barycentric.y + colors[slots[2]] * hit.barycentric.z
+                        }
+
+                        chunk[at] = sample
+                    }
+
+                    at += 1
                 }
             }
 
-            groups[face] = AttributeTransfer.winner(groupVotes, target.faces[face].group)
-            smoothing[face] = AttributeTransfer.winner(smoothingVotes, target.faces[face].smoothing)
+            work.finish(chunk.count)
         }
 
-        return (groups, smoothing)
+        return samples
     }
 
     // Whether the triangles from a face's first corner all turn its way, and
     // so cover the face and nothing else.
-    private static fn fans(_ mesh: EditMesh, _ face: Int) -> Bool {
+    static fn fans(_ mesh: EditMesh, _ face: Int, _ normal: Vector3) -> Bool {
         let loop = mesh.corners(of: face)
-        let normal = mesh.normal(face)
         for corner in 1..<(loop.count - 1).max(1) {
             let a = mesh.positions[loop[0]]
             if (mesh.positions[loop[corner]] - a).cross(mesh.positions[loop[corner + 1]] - a).dot(normal) < 0 {
@@ -334,32 +388,15 @@ public enum AttributeTransfer {
         return best
     }
 
-    // A face's centroid, the mean of its corners: Vixen's 'sum / count',
-    // which multiplies by the reciprocal.
-    private static fn centroid(_ mesh: EditMesh, _ face: Int) -> Vector3 {
-        let loop = mesh.corners(of: face)
-        var sum = Vector3.zero
-        for position in loop {
-            sum = sum + mesh.positions[position]
-        }
-
-        return loop.isEmpty ? .zero : sum * (1 / F32(loop.count))
-    }
-
     // Which target faces may share a normal ('Shading', :509): a flood in
     // face order with a stack, across an edge only between faces of one
     // smoothing group whose normals are within the angle. The angle is
     // clamped to [0, 180] by comparisons, so a NaN stays NaN and, as in
     // Vixen, never splits.
-    private static fn shading(_ target: EditMesh, _ smoothing: Int[:], _ angle: F32) -> Int[] {
+    private static fn shading(_ target: EditMesh, _ normals: Vector3[:], _ smoothing: Int[:], _ angle: F32) -> Int[] {
         var component = Int[](repeating: -1, count: target.faceCount)
         let clamped: F32 = angle < 0 ? 0 : (angle > 180 ? 180 : angle)
         let limit = cos(clamped * (F32.pi / 180))
-        var normals = Vector3[](repeating: .zero, count: target.faceCount)
-        for face in 0..<target.faceCount {
-            normals[face] = target.normal(face)
-        }
-
         var next = 0
         var stack: Int[] = []
         for seed in 0..<target.faceCount {
@@ -434,62 +471,69 @@ public enum AttributeTransfer {
     }
 
     // The weights blended onto each target position, sorted, clamped to the
-    // limit and renormalized ('Skin', :619).
-    private static fn skin(_ surface: SourceSurface, _ source: SkinBinding, _ target: EditMesh, _ limit: Int) -> (SkinBinding, Int) {
-        var influences = SkinInfluence[](repeating: SkinInfluence(), count: target.positionCount * limit)
-        var unbound = 0
-        var gathered: (Int, F32)[] = []
+    // limit and renormalized ('Skin', :619). A vertex bound to nothing keeps
+    // its empty slots.
+    private static fn skin(_ surface: SourceSurface, _ source: SkinBinding, _ positions: Vector3[], _ limit: Int, _ threads: Int, _ work: WorkProgress) -> SkinBinding {
+        var influences = SkinInfluence[](repeating: SkinInfluence(), count: positions.count * limit)
         let tree = surface.tree
-        for vertex in 0..<target.positionCount {
-            guard let hit = AttributeTransfer.closest(tree, target.positions[vertex]) else {
-                unbound += 1
-                continue
-            }
+        influences.parallelModifyChunks(of: AttributeTransfer.pointsAPiece * limit, degree: threads) { chunk in
+            var gathered: (Int, F32)[] = []
+            let first = chunk.startIndex / limit
+            for vertex in 0..<chunk.count / limit {
+                if work.isCanceled {
+                    return
+                }
 
-            let slots = surface.positionsOf(hit.triangle)
-            var kept = 0
-            var total: F32 = 0
-            // Again, made smaller, where the sum is past an F32: only the
-            // weights' proportions are kept.
-            for share in [1, AttributeTransfer.shrink] as F32[] {
-                gathered.removeAll(keepingCapacity: true)
-                for corner in 0..<3 {
-                    let weight = (corner == 0 ? hit.barycentric.x : (corner == 1 ? hit.barycentric.y : hit.barycentric.z)) * share
-                    if weight == 0 {
-                        continue
-                    }
+                guard let hit = AttributeTransfer.closest(tree, positions[first + vertex]) else {
+                    continue
+                }
 
-                    for slot in 0..<source.stride {
-                        let influence = source.influences[slots[corner] * source.stride + slot]
-                        if AttributeTransfer.holds(influence) {
-                            AttributeTransfer.accumulate(&gathered, influence.bone, influence.weight * weight)
+                let slots = surface.positionsOf(hit.triangle)
+                var kept = 0
+                var total: F32 = 0
+                // Again, made smaller, where the sum is past an F32: only the
+                // weights' proportions are kept.
+                for share in [1, AttributeTransfer.shrink] as F32[] {
+                    gathered.removeAll(keepingCapacity: true)
+                    for corner in 0..<3 {
+                        let weight = (corner == 0 ? hit.barycentric.x : (corner == 1 ? hit.barycentric.y : hit.barycentric.z)) * share
+                        if weight == 0 {
+                            continue
+                        }
+
+                        for slot in 0..<source.stride {
+                            let influence = source.influences[slots[corner] * source.stride + slot]
+                            if AttributeTransfer.holds(influence) {
+                                AttributeTransfer.accumulate(&gathered, influence.bone, influence.weight * weight)
+                            }
                         }
                     }
+
+                    AttributeTransfer.order(&gathered)
+                    kept = gathered.count.min(limit)
+                    total = 0
+                    for slot in 0..<kept {
+                        total += gathered[slot].1
+                    }
+
+                    if total.isFinite {
+                        break
+                    }
                 }
 
-                AttributeTransfer.order(&gathered)
-                kept = gathered.count.min(limit)
-                total = 0
+                if !(total > 0) {
+                    continue
+                }
+
                 for slot in 0..<kept {
-                    total += gathered[slot].1
-                }
-
-                if total.isFinite {
-                    break
+                    chunk[vertex * limit + slot] = SkinInfluence(bone: gathered[slot].0, weight: gathered[slot].1 / total)
                 }
             }
 
-            if !(total > 0) {
-                unbound += 1
-                continue
-            }
-
-            for slot in 0..<kept {
-                influences[vertex * limit + slot] = SkinInfluence(bone: gathered[slot].0, weight: gathered[slot].1 / total)
-            }
+            work.finish(chunk.count / limit)
         }
 
-        return (SkinBinding(influences: influences, stride: limit), unbound)
+        return SkinBinding(influences: influences, stride: limit)
     }
 
     /// What weights are multiplied by when their sum is past an F32: 2⁻⁶⁴,
@@ -522,6 +566,81 @@ public enum AttributeTransfer {
     }
 }
 
+// What one target corner reads off the source.
+private struct CornerSample: Sendable {
+    var normal: Vector3 = .zero
+    var texCoord: Vector2 = .zero
+    var color: Vector4 = .zero
+}
+
+// The target as the threads read it, for an EditMesh is not shared across
+// them: its arrays, each corner's face, each face's normal, and the triangles
+// its area is asked about on.
+private struct TransferTarget: Sendable {
+    let positions: Vector3[]
+    let corners: Int[]
+    let faces: MeshFace[]
+    let faceOf: Int[]
+    let normals: Vector3[]
+    let triangles: Int[]
+    let firstTriangle: Int[]
+
+    init(_ mesh: EditMesh) {
+        positions = mesh.positions.toArray()
+        corners = mesh.corners.toArray()
+        faces = mesh.faces.toArray()
+        var faceOf = Int[](repeating: 0, count: mesh.cornerCount)
+        var normals: Vector3[] = []
+        normals.reserveCapacity(mesh.faceCount)
+        var triangles = mesh.triangulate()
+        var firstTriangle = [0]
+        firstTriangle.reserveCapacity(mesh.faceCount + 1)
+        for face in 0..<mesh.faceCount {
+            let entry = mesh.faces[face]
+            for corner in entry.start..<entry.start + entry.count {
+                faceOf[corner] = face
+            }
+
+            let normal = mesh.normal(face)
+            normals.append(normal)
+            let first = firstTriangle[face]
+            let count = (entry.count - 2).max(0)
+            // The fan covers a face it does not fold on, as Vixen's did any;
+            // over a notch it would count ground outside the face.
+            if AttributeTransfer.fans(mesh, face, normal) {
+                let loop = mesh.corners(of: face)
+                for at in 0..<count {
+                    triangles[(first + at) * 3] = loop[0]
+                    triangles[(first + at) * 3 + 1] = loop[at + 1]
+                    triangles[(first + at) * 3 + 2] = loop[at + 2]
+                }
+            }
+
+            firstTriangle.append(first + count)
+        }
+
+        self.faceOf = faceOf
+        self.normals = normals
+        self.triangles = triangles
+        self.firstTriangle = firstTriangle
+    }
+
+    // How many points the faces' areas are asked about at.
+    var queries: Int => triangles.count / 3 * AttributeTransfer.areaSamples * AttributeTransfer.areaSamples
+
+    // A face's centroid, the mean of its corners: Vixen's 'sum / count',
+    // which multiplies by the reciprocal.
+    fn centroid(_ face: Int) -> Vector3 {
+        let entry = faces[face]
+        var sum = Vector3.zero
+        for corner in entry.start..<entry.start + entry.count {
+            sum = sum + positions[corners[corner]]
+        }
+
+        return entry.count == 0 ? .zero : sum * (1 / F32(entry.count))
+    }
+}
+
 // The source as one target face asks it.
 private struct SourceSide {
     let surface: SourceSurface
@@ -529,14 +648,14 @@ private struct SourceSide {
     let normal: Vector3
     let size: F32
 
-    init(_ surface: SourceSurface, _ sided: Lazy<BakeTree>, _ target: EditMesh, _ face: Int) {
+    init(_ surface: SourceSurface, _ sided: Lazy<BakeTree>, _ target: TransferTarget, _ face: Int) {
         self.surface = surface
         self.sided = sided
-        normal = target.normal(face)
-        let loop = target.corners(of: face)
+        normal = target.normals[face]
+        let entry = target.faces[face]
         var longest: F32 = 0
-        for corner in loop {
-            longest = longest.maximum(target.positions[corner].distance(to: target.positions[loop[0]]))
+        for corner in entry.start..<entry.start + entry.count {
+            longest = longest.maximum(target.positions[target.corners[corner]].distance(to: target.positions[target.corners[entry.start]]))
         }
 
         size = longest

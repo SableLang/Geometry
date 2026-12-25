@@ -35,7 +35,7 @@ import Sable.Math.Geometry
 /// **Deterministic, to the byte.** Welded ids are the lowest index, the
 /// partition breaks ties by index, the simplifier's order is total, every
 /// dictionary or set walked here only accumulates or is sorted first, and
-/// the groups of a level, simplified on several threads when `parallel`,
+/// the groups of a level, simplified on up to `threads` threads,
 /// are placed by group index and folded in group order. Every group of a
 /// level sees the vertex errors as they were before the level, in both
 /// paths.
@@ -62,14 +62,24 @@ public enum MeshletBuilder {
     /// The settings are validated, then the mesh; either throws what is
     /// wrong. A mesh of no triangles is an empty DAG: no clusters, no
     /// levels, no fallback.
-    public static fn build(_ mesh: MeshletBuildInput, settings: MeshletBuildSettings = MeshletBuildSettings()) throws(MeshletBuildError) -> MeshletMesh {
+    ///
+    /// `progress` is told about how much is done, from any thread, one call at
+    /// a time, rising and ending at one: a level's share is a guess from the
+    /// ratio it aims at, for how many there will be is not known before they
+    /// are made. Once `cancel` is canceled it is told nothing more and the
+    /// build throws `Canceled`, looked for before each group and between a
+    /// level's stages.
+    public static fn build(_ mesh: MeshletBuildInput, settings: MeshletBuildSettings = MeshletBuildSettings(), progress: @escaping @Sendable (F32) -> Void = { (_: F32) -> Void in }, cancel: CancellationToken = .never) throws(MeshletBuildError) -> MeshletMesh {
         try settings.validate()
         try mesh.validate()
-        if mesh.triangleCount == 0 {
-            return MeshletMesh()
+        let work = WorkProgress(progress, cancel: cancel)
+        if work.isCanceled {
+            throw .Canceled
         }
 
-        return BuildSession(mesh, settings).run()
+        let built = mesh.triangleCount == 0 ? MeshletMesh() : try BuildSession(mesh, settings, work).run()
+        work.done()
+        return built
     }
 }
 
@@ -88,6 +98,7 @@ private struct BuildCluster: Sendable {
 private class BuildSession {
     let mesh: MeshletBuildInput
     let settings: MeshletBuildSettings
+    let work: WorkProgress
     let welded: Int[]
     let seam: Bool[]
     var vertexError: F32[]
@@ -102,8 +113,9 @@ private class BuildSession {
     var vertices: Int[] = []
     var triangles: U8[] = []
 
-    init(_ mesh: MeshletBuildInput, _ settings: MeshletBuildSettings) {
+    init(_ mesh: MeshletBuildInput, _ settings: MeshletBuildSettings, _ work: WorkProgress) {
         self.mesh = mesh
+        self.work = work
         self.settings = settings
         welded = Topology.weld(mesh.positions)
         seam = Topology.findSeams(welded, normals: mesh.normals, tangents: mesh.tangents, texCoords: mesh.texCoords, boneIndices: mesh.boneIndices, boneWeights: mesh.boneWeights)
@@ -111,12 +123,17 @@ private class BuildSession {
     }
 
     // Builds to a root and cuts the fallback from it ('MeshletBuilder.cs:93').
-    fn run() -> MeshletMesh {
+    fn run() throws(MeshletBuildError) -> MeshletMesh {
+        try proceed()
         var current = split(mesh.indices, level: 0, source: -1, error: 0)
+        let first = current.count
         var levels = 1
         var level = 1
         while level < settings.maxLevels && current.count > 1 {
-            let next = simplify(current, level: level)
+            // The clusters left are the work left, and a level is expected to
+            // leave the ratio of them.
+            let before = 1 - F32(current.count) / F32(first)
+            let next = try simplify(current, level: level, from: before, to: before + (1 - before) * (1 - settings.simplifyRatio))
             if next.isEmpty {
                 // No group reduced: the clusters left are a wide root, which
                 // is a valid DAG that does not go as coarse as it might.
@@ -128,6 +145,7 @@ private class BuildSession {
             level += 1
         }
 
+        try proceed()
         var records: Meshlet[] = []
         records.reserveCapacity(meshlets.count)
         var roots: Int[] = []
@@ -141,6 +159,13 @@ private class BuildSession {
         let built = MeshletMesh(meshlets: records, groups: groups, vertices: vertices, triangles: triangles, roots: roots, levelCount: levels)
         let fallback = MeshletCut.flatten(built, MeshletCut.selectByBudget(built, triangleBudget: settings.fallbackTriangles))
         return MeshletMesh(meshlets: records, groups: groups, vertices: vertices, triangles: triangles, roots: roots, levelCount: levels, fallback: fallback)
+    }
+
+    // Throws once the build is canceled.
+    fn proceed() throws(MeshletBuildError) {
+        if work.isCanceled {
+            throw .Canceled
+        }
     }
 
     // A meshlet as emitted, with the group it went into and that group's
@@ -166,9 +191,12 @@ private class BuildSession {
     }
 
     // Simplifies one level's clusters in groups and splits the results into
-    // the next level's ('MeshletBuilder.cs:137').
-    fn simplify(_ current: BuildCluster[], level: Int) -> BuildCluster[] {
+    // the next level's ('MeshletBuilder.cs:137'), its share of the progress
+    // from one fraction to the other.
+    fn simplify(_ current: BuildCluster[], level: Int, from start: F32, to end: F32) throws(MeshletBuildError) -> BuildCluster[] {
+        try proceed()
         let (members, shared) = groupClusters(current)
+        try proceed()
 
         // Every simplification reads the vertex errors as they were before
         // the level and writes nothing shared, so the groups may run side by
@@ -178,16 +206,19 @@ private class BuildSession {
         let seam = self.seam
         let vertexError = self.vertexError
         let settings = self.settings
-        var results: SimplifyResult?[] = []
-        if settings.parallel && members.count > 1 {
-            results = (0..<members.count).parallel.map { index in
-                BuildSession.simplifyGroup(current, members[index], shared, positions, welded, seam, vertexError, settings)
+        let work = self.work
+        work.span(from: start, to: end, total: members.count)
+        let results = (0..<members.count).parallel.withDegree(settings.threads).map { (index) -> SimplifyResult? in
+            if work.isCanceled {
+                return none
             }
-        } else {
-            for group in members {
-                results.append(BuildSession.simplifyGroup(current, group, shared, positions, welded, seam, vertexError, settings))
-            }
+
+            let result = BuildSession.simplifyGroup(current, members[index], shared, positions, welded, seam, vertexError, settings)
+            work.finish()
+            return result
         }
+
+        try proceed()
 
         // Emission is in group order whatever the simplification did: the
         // meshlet and group indices and the shared arrays are positional.

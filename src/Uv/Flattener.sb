@@ -8,7 +8,7 @@ import Sable.Time
 /// The flattening ladder: each chart of a mesh climbs it on its own.
 ///
 /// `run` extracts the charts (`ChartMesh.extract`) and climbs each in a
-/// parallel loop over the shared pool (at most `degree` threads, `grain`
+/// parallel loop over the shared pool (at most `UvSettings.threads`, `grain`
 /// charts at a time), each index writing only its own result, and collects
 /// them in index order; so the islands are the same bits at any thread
 /// count. The climb:
@@ -42,7 +42,7 @@ import Sable.Time
 ///     _ = mesh.addPosition(Vector3(F32(x), 0, F32(z)))
 /// }
 /// _ = try! mesh.addFace([0, 1, 2, 3])
-/// let outcome = Flattener.run(mesh, [7], UvSettings())
+/// let outcome = try! Flattener.run(mesh, [7], UvSettings())
 /// assert(outcome.islands.count == 1 && outcome.chartOfIsland == [7] && outcome.report.isInjective)
 /// assert(outcome.report.stages[0].stage == UvStage.Flatten && outcome.report.stages[0].elements == 2)
 /// ```
@@ -56,21 +56,29 @@ package enum Flattener {
 
     /// Flattens every chart of a mesh, `chartOfFace` one entry a face (a
     /// negative one leaves the face out). Checks nothing: the public verb
-    /// does.
-    package static fn run(_ mesh: EditMesh, _ chartOfFace: Int[:], _ settings: UvSettings, degree: Int = 0, grain: Int = 1) -> FlattenOutcome {
+    /// does. `work` counts the triangles of the charts done; once it is
+    /// canceled, which is looked for before each chart and each iteration
+    /// inside one, this throws `Canceled`.
+    package static fn run(_ mesh: EditMesh, _ chartOfFace: Int[:], _ settings: UvSettings, grain: Int = 1, _ work: UnwrapWork = UnwrapWork()) throws(UvError) -> FlattenOutcome {
         let watch = Stopwatch()
         let charts = ChartMesh.extract(mesh, chartOfFace, seams: settings.seams)
         var results = FlattenAttempt[](repeating: FlattenAttempt(), count: charts.count)
-        if charts.count > 1 && degree != 1 {
-            results.parallelModifyChunks(of: 1, degree: degree, grain: grain.max(1)) { chunk in
-                for at in 0..<chunk.count {
-                    chunk[at] = Flattener.climb(charts[chunk.startIndex + at], settings)
+        let threads = settings.threads
+        work.begin(charts.reduce(0) { $0 + $1.triangleCount })
+        results.parallelModifyChunks(of: 1, degree: threads, grain: grain.max(1)) { chunk in
+            for at in 0..<chunk.count {
+                if work.isCanceled {
+                    return
                 }
+
+                let chart = charts[chunk.startIndex + at]
+                chunk[at] = Flattener.climb(chart, settings, work.cancel)
+                work.finish(chart.triangleCount)
             }
-        } else {
-            for index in 0..<charts.count {
-                results[index] = Flattener.climb(charts[index], settings)
-            }
+        }
+
+        if work.isCanceled {
+            throw .Canceled
         }
 
         var islands: UvIsland[] = []
@@ -112,13 +120,13 @@ package enum Flattener {
     /// frees the neighborhood of the folds and runs ARAP over it, until no
     /// triangle is folded or the passes run out. Gives the last measure;
     /// `coordinates` and `rounded` are left as it measured them.
-    package static fn repair(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ weights: CotangentWeights, _ settings: UvSettings, anchor: Int, _ measure: MeasuredDistortion, _ coordinates: inout F64[], _ rounded: inout Vector2[]) -> MeasuredDistortion {
+    package static fn repair(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ weights: CotangentWeights, _ settings: UvSettings, anchor: Int, _ measure: MeasuredDistortion, _ coordinates: inout F64[], _ rounded: inout Vector2[], cancel: CancellationToken = .never) -> MeasuredDistortion {
         var measured = measure
         var pass = 0
-        while pass < Flattener.repairPasses && measured.distortion.flipped > 0 {
+        while pass < Flattener.repairPasses && measured.distortion.flipped > 0 && !cancel.isCancellationRequested {
             var movable = Flattener.neighborhood(chart, rounded, Flattener.repairRing + pass)
             movable[anchor] = false
-            _ = Arap.solve(chart, frames, weights, movable, &coordinates, iterations: settings.flattenIterations, solverIterations: settings.solverIterations)
+            _ = Arap.solve(chart, frames, weights, movable, &coordinates, iterations: settings.flattenIterations, solverIterations: settings.solverIterations, cancel: cancel)
             Flattener.round(coordinates, &rounded)
             measured = Distortion.measure(chart, frames, coordinates, rounded)
             pass += 1
@@ -135,7 +143,7 @@ package enum Flattener {
     }
 
     // One chart up the ladder ('Flattener.cs:202').
-    private static fn climb(_ chart: ChartMesh, _ settings: UvSettings) -> FlattenAttempt {
+    private static fn climb(_ chart: ChartMesh, _ settings: UvSettings, _ cancel: CancellationToken) -> FlattenAttempt {
         if chart.topology != .None {
             return FlattenAttempt(refusal: chart.topology)
         }
@@ -169,11 +177,11 @@ package enum Flattener {
             worst = weights.worst
             var movable = Bool[](repeating: true, count: chart.vertexCount)
             movable[anchor] = false
-            _ = Arap.solve(chart, frames, weights, movable, &coordinates, iterations: settings.flattenIterations, solverIterations: settings.solverIterations)
+            _ = Arap.solve(chart, frames, weights, movable, &coordinates, iterations: settings.flattenIterations, solverIterations: settings.solverIterations, cancel: cancel)
             Flattener.round(coordinates, &rounded)
             measure = Distortion.measure(chart, frames, coordinates, rounded)
             if measure.distortion.flipped > 0 {
-                measure = Flattener.repair(chart, frames, weights, settings, anchor: anchor, measure, &coordinates, &rounded)
+                measure = Flattener.repair(chart, frames, weights, settings, anchor: anchor, measure, &coordinates, &rounded, cancel: cancel)
             }
         }
 

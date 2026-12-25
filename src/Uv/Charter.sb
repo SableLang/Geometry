@@ -37,7 +37,7 @@ import Sable.Time
 /// 4. **Number**: charts ordered by their lowest face.
 ///
 /// Every decision runs in index order on the calling thread: the threads
-/// are the flattener's, with `degree` and `grain` passed down, so the
+/// are the flattener's, with `grain` passed down, so the
 /// answer is the same bits at any thread count. The one hash set, the
 /// merge's seen pairs, is only probed.
 ///
@@ -63,7 +63,7 @@ import Sable.Time
 /// }
 /// _ = try! mesh.addFace([0, 1, 3, 2])
 /// _ = try! mesh.addFace([2, 3, 5, 4])
-/// let outcome = Charter.run(mesh, UvSettings())
+/// let outcome = try! Charter.run(mesh, UvSettings())
 /// assert(outcome.chartOfFace == [0, 0] && outcome.chartCount == 1 && outcome.seamLength == 0)
 /// assert(outcome.report.stages[0].stage == UvStage.Chart && outcome.report.stages[0].elements == 1)
 /// ```
@@ -73,19 +73,25 @@ package enum Charter {
     package static let mergeRounds = 32
 
     /// Charts a mesh: `mergeBack` off is a measurement of the recursion
-    /// alone, not a setting. Checks nothing: the public verb does.
-    package static fn run(_ mesh: EditMesh, _ settings: UvSettings, degree: Int = 0, grain: Int = 1, mergeBack: Bool = true) -> ChartOutcome {
+    /// alone, not a setting. Checks nothing: the public verb does. The first
+    /// half of `work` is the faces whose region is settled, the second the
+    /// merge's rounds; once it is canceled this throws `Canceled`.
+    package static fn run(_ mesh: EditMesh, _ settings: UvSettings, grain: Int = 1, mergeBack: Bool = true, _ work: UnwrapWork = UnwrapWork()) throws(UvError) -> ChartOutcome {
         let watch = Stopwatch()
         var warnings: String[] = []
         if mesh.faceCount == 0 {
             return ChartOutcome(report: UvReport(stages: [UvStageTiming(stage: .Chart, elapsed: watch.elapsed, elements: 0)]))
         }
 
-        let graph = SeamGraph.build(mesh, settings, degree: degree)
-        var accepted = Charter.recurse(graph, mesh, settings, degree, grain, &warnings)
+        let graph = SeamGraph.build(mesh, settings, degree: settings.threads, cancel: work.cancel)
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        var accepted = try Charter.recurse(graph, mesh, settings, grain, work, &warnings)
         let before = accepted.count
         if mergeBack {
-            accepted = Charter.merge(mesh, graph, settings, degree, grain, accepted, &warnings)
+            accepted = try Charter.merge(mesh, graph, settings, grain, work, accepted, &warnings)
         }
 
         let chartOfFace = Charter.number(mesh, &accepted)
@@ -109,7 +115,7 @@ package enum Charter {
     }
 
     // Steps one to three: seed, flatten, and accept or split.
-    private static fn recurse(_ graph: SeamGraph, _ mesh: EditMesh, _ settings: UvSettings, _ degree: Int, _ grain: Int, _ warnings: inout String[]) -> Int[][] {
+    private static fn recurse(_ graph: SeamGraph, _ mesh: EditMesh, _ settings: UvSettings, _ grain: Int, _ work: UnwrapWork, _ warnings: inout String[]) throws(UvError) -> Int[][] {
         // A split makes strictly smaller parts, so no region is deeper than
         // the mesh has faces, and a limit past that is none.
         let depthLimit = settings.maxDepth.clamped(to: 0...mesh.faceCount)
@@ -124,6 +130,7 @@ package enum Charter {
         // A split always makes strictly smaller parts, so the levels cannot
         // outnumber the faces: the guard turns a defect into a warning, not
         // a hang.
+        work.progress?.span(from: 0, to: 0.5, total: mesh.faceCount)
         var rounds = 0
         let roundLimit = mesh.faceCount + depthLimit + 8
         while !pending.isEmpty {
@@ -144,7 +151,7 @@ package enum Charter {
                 }
             }
 
-            let outcome = Flattener.run(mesh, chartOfFace, settings, degree: degree, grain: grain)
+            let outcome = try Flattener.run(mesh, chartOfFace, settings, grain: grain, work.silent)
             var flattened = Bool[](repeating: false, count: pending.count)
             var passed = Bool[](repeating: false, count: pending.count)
             for island in 0..<outcome.chartOfIsland.count {
@@ -163,6 +170,10 @@ package enum Charter {
 
             var next: (faces: Int[], depth: Int)[] = []
             for at in 0..<pending.count {
+                if work.isCanceled {
+                    throw .Canceled
+                }
+
                 let faces = pending[at].faces
                 if empty[at] {
                     accepted.append(faces)
@@ -197,6 +208,7 @@ package enum Charter {
                 }
             }
 
+            work.progress?.finish(pending.reduce(0) { $0 + $1.faces.count } - next.reduce(0) { $0 + $1.faces.count })
             pending = next
         }
 
@@ -205,10 +217,11 @@ package enum Charter {
 
     // Step four: adjacent charts whose union still passes are merged,
     // greedily, largest first, a round's disjoint pairs flattened at once.
-    private static fn merge(_ mesh: EditMesh, _ graph: SeamGraph, _ settings: UvSettings, _ degree: Int, _ grain: Int, _ start: Int[][], _ warnings: inout String[]) -> Int[][] {
+    private static fn merge(_ mesh: EditMesh, _ graph: SeamGraph, _ settings: UvSettings, _ grain: Int, _ work: UnwrapWork, _ start: Int[][], _ warnings: inout String[]) throws(UvError) -> Int[][] {
         var charts = start
         var merged = 0
         var round = 0
+        work.progress?.span(from: 0.5, to: 1, total: Charter.mergeRounds)
         while round < Charter.mergeRounds && charts.count > 1 {
             round += 1
             let pairs = Charter.pairs(graph, mesh, settings, charts)
@@ -227,7 +240,7 @@ package enum Charter {
                 }
             }
 
-            let outcome = Flattener.run(mesh, chartOfFace, settings, degree: degree, grain: grain)
+            let outcome = try Flattener.run(mesh, chartOfFace, settings, grain: grain, work.silent)
             var passed = Bool[](repeating: false, count: pairs.count)
             var mergedAny = false
             for island in 0..<outcome.chartOfIsland.count {
@@ -266,6 +279,7 @@ package enum Charter {
 
             next.sort(by: { $0[0] < $1[0] })
             charts = next
+            work.progress?.finish()
         }
 
         if merged > 0 {

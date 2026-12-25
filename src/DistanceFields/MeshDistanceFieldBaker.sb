@@ -2,6 +2,8 @@ module Geometry.DistanceFields
 
 import Sable.Concurrency
 import Sable.Math
+import Geometry
+import Sable.Concurrency
 import Sable.Math.Geometry
 
 /// Turns a triangle soup into a `MeshDistanceField`: the exact distance to
@@ -35,7 +37,7 @@ import Sable.Math.Geometry
 /// `signRayCount` of 1 is the exception: its one ray is `+x`.
 ///
 /// **Parallelism does not change the answer.** Samples do not read each
-/// other; one Z slice is one piece of work, and a parallel bake is
+/// other, so a bake on any number of threads is
 /// byte-identical to a serial one.
 ///
 /// Ported from Vixen's `MeshDistanceFieldBaker`
@@ -76,7 +78,12 @@ public enum MeshDistanceFieldBaker {
     /// vertices. A degenerate triangle is baked as it is, and one with a NaN
     /// is never the closest nor struck. `BoxNotFinite` for a vertex in use
     /// that is infinite, or numbers so large that the box is.
-    public static fn bake(vertices: Vector3[:], indices: Int[:], settings: DistanceFieldBuildSettings = DistanceFieldBuildSettings()) throws(DistanceFieldError) -> MeshDistanceField {
+    ///
+    /// `progress` is told what share of the rows of samples is done, from any
+    /// thread, one call at a time, rising and ending at one. Once `cancel` is
+    /// canceled it is told nothing more and the bake throws `Canceled`, looked
+    /// for before each row; building the tree is outside both.
+    public static fn bake(vertices: Vector3[:], indices: Int[:], settings: DistanceFieldBuildSettings = DistanceFieldBuildSettings(), progress: @escaping @Sendable (F32) -> Void = { (_: F32) -> Void in }, cancel: CancellationToken = .never) throws(DistanceFieldError) -> MeshDistanceField {
         try settings.validate()
         if indices.isEmpty {
             throw .NoTriangles
@@ -92,7 +99,11 @@ public enum MeshDistanceFieldBaker {
             }
         }
 
-        let tree = TriangleTree(vertices: vertices.toArray(), indices: indices.toArray())
+        if cancel.isCancellationRequested {
+            throw .Canceled
+        }
+
+        let tree = TriangleTree(vertices: vertices.toArray(), indices: indices.toArray(), degree: settings.threads)
         let bounds = expand(tree.bounds, settings.boundsExpansion)
         if !bounds.minimum.isFinite || !bounds.maximum.isFinite || !bounds.size.isFinite {
             throw .BoxNotFinite
@@ -110,10 +121,17 @@ public enum MeshDistanceFieldBaker {
         // the one tree: the samples never read each other, so how they are
         // shared out changes nothing. Vixen's pieces are Z slices, of which a
         // mesh thin along Z has two or three.
-        let rows = settings.parallel ? (samplesAPiece / rx).max(1) : ry * Int(resolution.z)
-        field.distances.parallelModifyChunks(of: rx * rows, degree: settings.parallel ? 0 : 1) { chunk in
-            bakeRows(chunk, tree, chunk.startIndex / rx, chunk.count / rx, rx, ry, minimum, cell, directions, threshold)
+        let rows = (samplesAPiece / rx).max(1)
+        let work = WorkProgress(progress, total: ry * Int(resolution.z), cancel: cancel)
+        field.distances.parallelModifyChunks(of: rx * rows, degree: settings.threads) { chunk in
+            bakeRows(chunk, tree, chunk.startIndex / rx, chunk.count / rx, rx, ry, minimum, cell, directions, threshold, work)
         }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
 
         return field
     }
@@ -148,8 +166,12 @@ let samplesAPiece = 256
 
 // Bakes `count` rows of X from `first`, counted through Y and then Z, into
 // the chunk, which starts at the first's first sample.
-fn bakeRows(_ chunk: ArrayChunk<F32>, _ tree: TriangleTree, _ first: Int, _ count: Int, _ rx: Int, _ ry: Int, _ minimum: Vector3, _ cell: Vector3, _ directions: Vector3[:], _ threshold: F32) {
+fn bakeRows(_ chunk: ArrayChunk<F32>, _ tree: TriangleTree, _ first: Int, _ count: Int, _ rx: Int, _ ry: Int, _ minimum: Vector3, _ cell: Vector3, _ directions: Vector3[:], _ threshold: F32, _ work: WorkProgress) {
     for row in 0..<count {
+        if work.isCanceled {
+            return
+        }
+
         let y = (first + row) % ry
         let z = (first + row) / ry
         for x in 0..<rx {
@@ -158,6 +180,8 @@ fn bakeRows(_ chunk: ArrayChunk<F32>, _ tree: TriangleTree, _ first: Int, _ coun
             chunk[x + rx * row] = isInside(tree, position, directions, threshold) ? -distance : distance
         }
     }
+
+    work.finish(count)
 }
 
 // Whether enough of the sphere, seen from the point, is a face seen from
