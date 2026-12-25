@@ -8,7 +8,7 @@ namespace Geometry.BenchVixen;
 
 /// <summary>
 ///     Vixen's <c>PatchLayout.Build</c> on the inputs of <c>benches/PatchLayoutBench.sb</c> (#39): a sphere of 128 sides
-///     and 98 steps and a torus of 128 by 97, each view built straight from the shape's triangles, at
+///     and 98 steps, its view built straight from the shape's triangles, at
 ///     <see cref="RemeshSettings" />' defaults, given its feature graph, its solved (serial) and placed field, its
 ///     density and its singularities. The layout and what it reads are internal to the remesher's project, so they
 ///     are compiled here (<c>BenchVixen.csproj</c>).
@@ -20,7 +20,6 @@ public class PatchLayoutBench {
     [GlobalSetup]
     public void Setup() {
         inputs["sphere-25k"] = Prepare(Inputs.Sphere(128, 98));
-        inputs["torus-25k"] = Prepare(Inputs.Torus(128, 97));
     }
 
     static (ManifoldMesh, CrossField, FeatureGraph, DensityField, List<FieldSingularity>) Prepare(EditMesh shape) {
@@ -36,7 +35,6 @@ public class PatchLayoutBench {
 
     [Benchmark]
     [Arguments("sphere-25k")]
-    [Arguments("torus-25k")]
     public int Build(string input) {
         var (view, field, features, density, singularities) = inputs[input];
 
