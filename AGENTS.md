@@ -148,7 +148,10 @@ sable fmt --check
   `Vixen.Rendering.DistanceFields`' bake is `Geometry.DistanceFields`. An
   interface loses its `I`.
 - Vixen's serialization and reflection attributes are not ported as
-  attributes: a settings type is a plain `Sendable` struct, and what the
+  attributes: a settings type is a plain `Sendable` struct with a public
+  `validate()` that throws the module's error and is the one place its ranges
+  are written; only the shapes', the remesher's and the transfer's are
+  clamped where they are read instead, and their comments say to what. What the
   engine needs to serialize it is the engine's.
 - Port bottom-up: `Geometry` first; then `Geometry.Uv` and `Geometry.Baking`; then
   `Geometry.Remeshing`, which imports both. `Geometry.Clusters`,
