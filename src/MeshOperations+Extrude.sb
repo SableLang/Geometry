@@ -72,9 +72,9 @@ extension MeshOperations {
         }
 
         if individually {
-            return MeshOperations.separately(mesh, faces) { each, face in
-                let along = MeshOperations.facing(each, [face]) * distance
-                return MeshOperations.raise(each, [face]) { _, position in position + along }
+            return MeshOperations.raiseEach(mesh, faces) { face in
+                let along = MeshOperations.facing(mesh, [face]) * distance
+                return { (position) in position + along }
             }
         }
 
@@ -88,7 +88,7 @@ extension MeshOperations {
             return []
         }
 
-        return MeshOperations.raise(mesh, moving) { corner, position in position + ways[corner]! * distance }.made
+        return MeshOperations.raise(mesh, moving) { corner, position in position + ways[corner]! * distance }
     }
 
     /// Pulls faces along an offset, in the mesh's own space, rather than
@@ -112,7 +112,7 @@ extension MeshOperations {
             return []
         }
 
-        return MeshOperations.raise(mesh, chosen) { _, position in position + offset }.made
+        return MeshOperations.raise(mesh, chosen) { _, position in position + offset }
     }
 
     /// Shrinks faces towards their middle, walling in the ring left behind,
@@ -147,8 +147,10 @@ extension MeshOperations {
         }
 
         if individually {
-            return MeshOperations.separately(mesh, faces) { each, face in
-                MeshOperations.insetting(each, [face], amount)
+            return MeshOperations.raiseEach(mesh, faces) { face in
+                let center = MeshOperations.middle(mesh, [face])
+                let normal = MeshOperations.facing(mesh, [face])
+                return { (position) in MeshOperations.towards(position, center, normal, amount) }
             }
         }
 
@@ -157,11 +159,6 @@ extension MeshOperations {
             return []
         }
 
-        return MeshOperations.insetting(mesh, chosen, amount).made
-    }
-
-    // An inset of a region that is not empty.
-    private static fn insetting(_ mesh: EditMesh, _ chosen: Int[:], _ amount: F32) -> (made: Int[], renumbered: Int[]) {
         let center = MeshOperations.middle(mesh, chosen)
         let normal = MeshOperations.facing(mesh, chosen)
         return MeshOperations.raise(mesh, chosen) { _, position in MeshOperations.towards(position, center, normal, amount) }
@@ -278,10 +275,8 @@ extension MeshOperations {
     private static var canceled: F32 => 0.001
 
     // Detaches a region, walls in its rim, rebuilds, and moves the copies:
-    // the extrude and the inset both. Gives the moved faces, and the face
-    // each face of the mesh became (a region face, its moved one; -1 for
-    // one the rebuild dropped).
-    private static fn raise(_ mesh: EditMesh, _ chosen: Int[:], _ shift: (Int, Vector3) -> Vector3) -> (made: Int[], renumbered: Int[]) {
+    // the extrude and the inset both. Gives the moved faces.
+    private static fn raise(_ mesh: EditMesh, _ chosen: Int[:], _ shift: (Int, Vector3) -> Vector3) -> Int[] {
         var selected = Set<Int>()
         for face in chosen {
             selected.insert(face)
@@ -327,10 +322,8 @@ extension MeshOperations {
         }
 
         var table: MeshLoop[] = []
-        var entries = Int[](repeating: -1, count: mesh.faceCount)
         for face in 0..<mesh.faceCount {
             if !selected.contains(face) {
-                entries[face] = table.count
                 table.append(MeshOperations.entry(mesh, face))
             }
         }
@@ -342,17 +335,17 @@ extension MeshOperations {
                 entry.loop[corner] = copies[entry.loop[corner]]!
             }
 
-            entries[face] = table.count
             moved.append(table.count)
             table.append(entry)
         }
 
         // Each wall walks its rim edge as the region face did, so it faces
         // out: the stored low-to-high order would turn half of them inside out.
-        var group = MeshOperations.unused(mesh, rim.count)
-        for (from, to) in rim {
-            table.append(MeshLoop([from, to, copies[to]!, copies[from]!], group: group))
-            group += 1
+        // Added to the first, as there may be no group after the last.
+        let group = MeshOperations.unused(mesh, rim.count)
+        for at in 0..<rim.count {
+            let (from, to) = rim[at]
+            table.append(MeshLoop([from, to, copies[to]!, copies[from]!], group: group + at))
         }
 
         let placed = MeshOperations.replace(mesh, table)
@@ -360,6 +353,94 @@ extension MeshOperations {
             mesh.movePosition(copy, to: shift(corner, mesh.positions[copy]))
         }
 
-        return (made: MeshOperations.placed(moved, placed), renumbered: entries.map { placed[$0] })
+        return MeshOperations.placed(moved, placed)
+    }
+
+    // `raise` of each face of a selection as a region of its own, the highest
+    // first, with one rebuild at the end: a face's walls and copies touch no
+    // other face, and no position the mesh has moves. The table is what a
+    // rebuild after each would leave: the faces not chosen, then each chosen
+    // one with its walls after it. A face of fewer than three different
+    // positions is left out, as by every rebuild.
+    //
+    // `shifting` gives where a face's copies go, asked before anything
+    // changes.
+    private static fn raiseEach(_ mesh: EditMesh, _ faces: Int[:], _ shifting: (Int) -> ((Vector3) -> Vector3)) -> Int[] {
+        let chosen = MeshOperations.region(mesh, faces)
+        if chosen.isEmpty {
+            return []
+        }
+
+        let selected = Set(chosen)
+        var table: MeshLoop[] = []
+        for face in 0..<mesh.faceCount {
+            if !selected.contains(face) {
+                table.append(MeshOperations.entry(mesh, face))
+            }
+        }
+
+        var groups = MeshGroups(mesh)
+        var moved: Int[] = []
+        for face in chosen.reversed() {
+            let entry = MeshOperations.entry(mesh, face)
+            if !MeshOperations.namesThree(entry.loop) {
+                continue
+            }
+
+            let shift = shifting(face)
+            var copies: [Int: Int] = [:]
+            for corner in entry.loop {
+                if copies[corner] == none {
+                    copies[corner] = mesh.addPosition(shift(mesh.positions[corner]))
+                }
+            }
+
+            moved.append(table.count)
+            table.append(MeshLoop(entry.loop.map { copies[$0]! }.toArray(), group: entry.group, smooth: entry.smooth))
+
+            // Every edge of the face is its rim, but one that joins a hole to
+            // it, which it walks both ways.
+            var rim: (Int, Int)[] = []
+            for corner in 0..<entry.loop.count {
+                let from = entry.loop[corner]
+                let to = entry.loop[(corner + 1) % entry.loop.count]
+                if from != to && !MeshOperations.before(entry.loop, to, from) {
+                    rim.append((from, to))
+                }
+            }
+
+            let group = groups.take(rim.count)
+            for at in 0..<rim.count {
+                let (from, to) = rim[at]
+                table.append(MeshLoop([from, to, copies[to]!, copies[from]!], group: group + at))
+            }
+        }
+
+        return MeshOperations.placed(moved, MeshOperations.replace(mesh, table))
+    }
+}
+
+// The groups of a mesh with new ones taken from it, run by run, as
+// `MeshOperations.unused` gives each with the runs before it in the mesh.
+private struct MeshGroups {
+    private var used: Int[] = []
+    private var highest = -1
+
+    init(_ mesh: EditMesh) {
+        used = mesh.faces.map { $0.group }.toArray()
+        highest = MeshOperations.highest(mesh)
+    }
+
+    mutating fn take(_ count: Int) -> Int {
+        let first = MeshOperations.unused(used, highest: highest, count)
+        for at in 0..<count {
+            used.append(first + at)
+        }
+
+        if count > 0 {
+            highest = highest.max(first + (count - 1))
+        }
+
+        return first
     }
 }
