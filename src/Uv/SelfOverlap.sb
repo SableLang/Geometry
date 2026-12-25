@@ -1,0 +1,232 @@
+module Geometry.Uv
+
+import Geometry
+import Sable.Math.Geometry
+
+/// Whether a chart laid out without a fold still lies over itself, as a spiral
+/// ramp of more than one turn does.
+///
+/// Triangles that all keep their winding make a one-to-one map only when the
+/// chart's boundary does not meet itself. So the boundary is looked at first,
+/// exactly: where no two of its edges meet but at the vertex they share, that is
+/// all. Where some do, they may only touch, as the two sides of a slit in a
+/// plate do, and rounding lets such sides cross by a digit. The chart lies over
+/// itself then when two boundary edges cross, or the middle of a triangle or of
+/// a boundary edge lies in another triangle, deeper than `depth` of the chart's
+/// size: a tenth of a texel in an atlas of 8,192.
+///
+/// Neighbors that are wound against each other lie on one side of their edge,
+/// each unfolded, whatever the boundary does, so a chart with such an edge is
+/// looked at in the same way.
+///
+/// Triangles without area are left out. A tree is asked for what is near, so a
+/// boundary costs about its length.
+///
+/// Vixen has no such test, and called the ramp injective (#133).
+///
+/// ```sable
+/// let mesh = EditMesh()
+/// for (x, z) in [(0, 0), (1, 0), (1, 1), (0, 1)] {
+///     _ = mesh.addPosition(Vector3(F32(x), 0, F32(z)))
+/// }
+/// _ = try! mesh.addFace([0, 1, 2, 3])
+/// let chart = ChartMesh.extract(mesh, [0])[0]
+/// assert(!SelfOverlap.isFound(chart, TriangleFrame.frames(chart), [Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 1)]))
+/// ```
+package enum SelfOverlap {
+    /// How deep, over the larger side of the chart's bounds, a point has to lie
+    /// in another triangle.
+    package static let depth: F64 = 1e-5
+
+    // How many boundary edges are compared each with each, without a tree.
+    private static let few = 24
+
+    /// Whether the layout, one point a vertex and no triangle with area folded,
+    /// covers a part of the plane twice.
+    package static fn isFound(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ layout: Vector2[:]) -> Bool {
+        if chart.triangleCount < 2 {
+            return false
+        }
+
+        let (boundary, isTurned) = SelfOverlap.boundary(chart, frames)
+        var low = Vector2(.infinity, .infinity)
+        var high = Vector2(-F32.infinity, -F32.infinity)
+        for (from, to) in boundary {
+            low = low.min(layout[from]).min(layout[to])
+            high = high.max(layout[from]).max(layout[to])
+        }
+
+        let size = high - low
+        let least = SelfOverlap.depth * F64(size.x.max(size.y))
+        var touches = isTurned
+        var crosses = false
+        // Looks at one pair, and gives whether to go on.
+        let look = { (one: Int, other: Int) in
+            if let depth = SelfOverlap.meeting(boundary[one], boundary[other], layout) {
+                touches = true
+                crosses = crosses || depth > least
+            }
+
+            return !crosses
+        }
+
+        if boundary.count <= SelfOverlap.few {
+            for one in 0..<boundary.count {
+                for other in one + 1..<boundary.count {
+                    if !look(one, other) {
+                        return true
+                    }
+                }
+            }
+        } else {
+            let boxes = boundary.map { SelfOverlap.box([layout[$0.0], layout[$0.1]]) }.toArray()
+            let tree = BoundingVolumeHierarchy((0..<boundary.count).toArray(), bounds: boxes)
+            for one in 0..<boundary.count {
+                _ = tree.visit(overlapping: boxes[one]) { other in other <= one || look(one, other) }
+                if crosses {
+                    return true
+                }
+            }
+        }
+
+        return touches && SelfOverlap.isCovered(chart, frames, layout, boundary, least)
+    }
+
+    // The edges of one triangle with area, ascending, and whether two triangles
+    // go along an edge the same way.
+    private static fn boundary(_ chart: ChartMesh, _ frames: TriangleFrame[:]) -> (edges: (Int, Int)[], isTurned: Bool) {
+        var keys: Int[] = []
+        for triangle in 0..<chart.triangleCount where !frames[triangle].isDegenerate {
+            for side in 0..<3 {
+                let from = chart.triangles[triangle * 3 + side]
+                let to = chart.triangles[triangle * 3 + (side + 1) % 3]
+                keys.append(from.min(to) << 32 | from.max(to) << 1 | (from < to ? 1 : 0))
+            }
+        }
+
+        keys.sort()
+        var edges: (Int, Int)[] = []
+        var isTurned = false
+        var start = 0
+        while start < keys.count {
+            var end = start + 1
+            while end < keys.count && keys[end] >> 1 == keys[start] >> 1 {
+                end += 1
+            }
+
+            if end - start == 1 {
+                edges.append((keys[start] >> 32, (keys[start] & 0xFFFF_FFFF) >> 1))
+            } else {
+                isTurned = isTurned || keys[start] == keys[start + 1]
+            }
+
+            start = end
+        }
+
+        return (edges: edges, isTurned: isTurned)
+    }
+
+    // How deep two edges cross, 0 where they only touch or lie on each other;
+    // none where they do not meet, or only at the vertex they share.
+    private static fn meeting(_ one: (Int, Int), _ other: (Int, Int), _ layout: Vector2[:]) -> F64? {
+        if one.0 == other.0 || one.0 == other.1 || one.1 == other.0 || one.1 == other.1 {
+            let shared = one.0 == other.0 || one.0 == other.1 ? one.0 : one.1
+            let a = SelfOverlap.wide(layout[one.0 == shared ? one.1 : one.0])
+            let b = SelfOverlap.wide(layout[other.0 == shared ? other.1 : other.0])
+            let at = SelfOverlap.wide(layout[shared])
+            let along = (a.0 - at.0) * (b.0 - at.0) + (a.1 - at.1) * (b.1 - at.1)
+            return along > 0 && orient2D(at, a, b) == 0 ? 0 : none
+        }
+
+        let a = SelfOverlap.wide(layout[one.0])
+        let b = SelfOverlap.wide(layout[one.1])
+        let c = SelfOverlap.wide(layout[other.0])
+        let d = SelfOverlap.wide(layout[other.1])
+        let (left, right) = (orient2D(a, b, c), orient2D(a, b, d))
+        let (before, after) = (orient2D(c, d, a), orient2D(c, d, b))
+        if (left > 0 && right > 0) || (left < 0 && right < 0) || (before > 0 && after > 0) || (before < 0 && after < 0) {
+            return none
+        }
+
+        if left == 0 && right == 0 {
+            // On one line: they meet where their boxes do.
+            let apart = a.0.max(b.0) < c.0.min(d.0) || c.0.max(d.0) < a.0.min(b.0) || a.1.max(b.1) < c.1.min(d.1) || c.1.max(d.1) < a.1.min(b.1)
+            return apart ? none : 0
+        }
+
+        let first = left.abs().min(right.abs()) / SelfOverlap.distance(a, b)
+        let second = before.abs().min(after.abs()) / SelfOverlap.distance(c, d)
+        return first.min(second)
+    }
+
+    // Whether the middle of a triangle, or of a boundary edge, lies in another
+    // triangle by more than `least`.
+    private static fn isCovered(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ layout: Vector2[:], _ boundary: (Int, Int)[:], _ least: F64) -> Bool {
+        let solid = (0..<chart.triangleCount).filter { !frames[$0].isDegenerate }.toArray()
+        let boxes = solid.map { triangle in
+            SelfOverlap.box((0..<3).map { layout[chart.triangles[triangle * 3 + $0]] }.toArray())
+        }.toArray()
+
+        let tree = BoundingVolumeHierarchy(solid, bounds: boxes)
+        // Whether a triangle other than `own` holds a point.
+        let isHeld = { (point: (F64, F64), own: Int) in
+            let at = Vector3(F32(point.0), F32(point.1), 0)
+            var held = false
+            _ = tree.visit(overlapping: BoundingBox(at, at)) { triangle in
+                held = triangle != own && SelfOverlap.holds(chart, triangle, layout, point, least)
+                return !held
+            }
+
+            return held
+        }
+
+        for triangle in solid {
+            var x = 0.0
+            var y = 0.0
+            for corner in 0..<3 {
+                let point = layout[chart.triangles[triangle * 3 + corner]]
+                x += F64(point.x) / 3
+                y += F64(point.y) / 3
+            }
+
+            if isHeld((x, y), triangle) {
+                return true
+            }
+        }
+
+        // An edge's own triangle has its middle on a side, at no depth.
+        return boundary.contains { edge in
+            let a = SelfOverlap.wide(layout[edge.0])
+            let b = SelfOverlap.wide(layout[edge.1])
+            return isHeld(((a.0 + b.0) / 2, (a.1 + b.1) / 2), -1)
+        }
+    }
+
+    // Whether a point is farther than `least` inside each side of a triangle.
+    private static fn holds(_ chart: ChartMesh, _ triangle: Int, _ layout: Vector2[:], _ point: (F64, F64), _ least: F64) -> Bool {
+        for side in 0..<3 {
+            let a = SelfOverlap.wide(layout[chart.triangles[triangle * 3 + side]])
+            let b = SelfOverlap.wide(layout[chart.triangles[triangle * 3 + (side + 1) % 3]])
+            if !(orient2D(a, b, point) > least * SelfOverlap.distance(a, b)) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    private static fn box(_ points: Vector2[]) -> BoundingBox {
+        var low = points[0]
+        var high = points[0]
+        for point in points {
+            low = low.min(point)
+            high = high.max(point)
+        }
+
+        return BoundingBox(Vector3(low.x, low.y, 0), Vector3(high.x, high.y, 0))
+    }
+
+    private static fn wide(_ point: Vector2) -> (F64, F64) => (F64(point.x), F64(point.y))
+
+    private static fn distance(_ a: (F64, F64), _ b: (F64, F64)) -> F64 => ((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)).squareRoot()
+}

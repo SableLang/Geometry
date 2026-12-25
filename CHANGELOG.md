@@ -86,6 +86,8 @@ user of Vixen's output would notice.
 - **An island names its chart and the report lists the charts without one**
   (#225): `UvIsland.chart`, `UvReport.refused`, with `ChartRefused` and
   `ChartRefusal` public. Before, only the warnings' sentences said it.
+- **A chart that lies over itself is refused, and the charter cuts it** (#133):
+  a spiral ramp of two turns has no fold, and Vixen called it injective.
 - **A vertex that only triangles without area touch is placed on its edge**
   (#268), or between its neighbors; Vixen put it at the origin, over the chart.
 - **A sliver no longer folds the chart it is on** (#271): the
