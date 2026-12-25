@@ -7,6 +7,25 @@ user of Vixen's output would notice.
 
 ## Unreleased
 
+### `Geometry`: normals, verbs and booleans
+
+- **A face's normal and area do not depend on where the mesh is** (#86).
+  Vixen's lose their digits away from the origin, so a flat wall of 1 cm
+  faces a kilometre out fell into hundreds of groups. A face some 1e20
+  across has a normal, and one with a corner that is not finite has a zero
+  normal and not NaN (#93).
+- **`autoSmooth` never joins two faces that meet at the angle itself**
+  (#181): a cylinder of twelve sides is hard all round at the default, where
+  Vixen made four patches. An angle of zero joins nothing.
+- **`weld` and `mergeByDistance` take out a line walked out and back**
+  (#165): a quad with two opposite corners joined goes.
+- **`loopCut` with no quad beside the edge does nothing** (#167); Vixen
+  added positions to the faces and gave an empty list.
+- **Groups stay apart** when a mesh with negative groups is appended or
+  combined, and a new group never overflows (#169).
+- **A boolean operand whose faces are all flat or not finite is empty**
+  (#176): Vixen gave the other operand, or it inside out.
+
 ### `Geometry.Baking`: the attribute transfer (#34)
 
 `AttributeTransfer.transfer` gives Vixen's answers on Vixen's own fixtures
