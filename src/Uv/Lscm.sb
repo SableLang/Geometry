@@ -5,7 +5,7 @@ import Sable.Math.Geometry
 import Sable.Math.Sparse
 
 /// The ladder's first rung: least-squares conformal maps, in complex form,
-/// with two pins, solved by CGLS.
+/// with two pins.
 ///
 /// `Pins.choose`'s first pin goes to the origin and its second onto the
 /// abscissa at their world distance (or 1 when that is 0), so the chart
@@ -14,13 +14,21 @@ import Sable.Math.Sparse
 /// `1/sqrt(doubleArea)`, the coefficients of its corners `[x2 − x1, −x2,
 /// x1]` and `[y2, −y2, 0]` in its frame; a pinned corner moves to the
 /// right-hand side, and a triangle with no area gives two empty rows (a
-/// vertex only such triangles touch is an empty column, which the solver
-/// leaves where the warm start put it).
+/// vertex only such triangles touch is no unknown, and stays where
+/// `coordinates` has it).
 ///
-/// The system is solved by `Sable.Math.Sparse`'s `LeastSquaresSolver`
-/// (Jacobi column scaling) from what `coordinates` holds, in at most
-/// `settings.solverIterations · coldBudget` iterations: a cold start is
-/// further from the answer than ARAP's warm ones. Then the chart is
+/// The normal equations are factored (`SparseCholesky`) and solved, and the
+/// solution refined `refinements` times by the residual of the system itself,
+/// since the condition number of the normal equations is the square of the
+/// system's: a flat strip of 10,000 quads is laid out flat. The count is fixed,
+/// so no comparison of a residual decides the answer. Vixen iterated CGLS a
+/// thousand times whatever the chart's size, about one ring of triangles each,
+/// and took what a longer one had by then: a flat strip of 1,000 quads was
+/// refused as folded (#134). `LeastSquaresSolver` stays, from what `coordinates`
+/// holds and in at most `settings.solverIterations · coldBudget` iterations, for
+/// a system without a factor: a chart whose parts with area hang together by
+/// one vertex or by triangles without any, of which the pins hold but one.
+/// Then the chart is
 /// unmirrored: if its summed signed area is negative, every y is negated,
 /// so a chart always comes back counter-clockwise.
 ///
@@ -41,20 +49,28 @@ import Sable.Math.Sparse
 /// assert((ab - 1).abs() < 1e-9)
 /// ```
 package enum Lscm {
-    /// How many times the per-solve budget a cold start is given.
+    /// How many times the per-solve budget a cold start is given, where the
+    /// system has no factor.
     package static let coldBudget = 16
 
-    /// Lays a chart flat into `coordinates` (x and y a vertex, the warm
-    /// start), and gives the solver's report.
-    package static fn solve(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ settings: UvSettings, _ coordinates: inout F64[]) -> SolveReport {
+    /// How many times a solution is refined: a strip of 10,000 quads settles
+    /// after four, and a grid after one.
+    package static let refinements = 5
+
+    /// Lays a chart flat into `coordinates` (x and y a vertex, the start of an
+    /// iterated solve), and gives whether that is the system's answer: the last
+    /// refinement moved nothing by a millionth of the pins' distance, or the
+    /// iteration ran out of anything to do before its budget.
+    package static fn solve(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ settings: UvSettings, _ coordinates: inout F64[]) -> Bool {
         let (first, second, distance) = Pins.choose(chart, frames)
         let vertexCount = chart.vertexCount
         var pinned = F64[](repeating: 0, count: vertexCount * 2)
         pinned[second * 2] = distance > 0 ? distance : 1.0
         var free = Int[](repeating: -1, count: vertexCount)
+        let solid = TriangleFrame.touched(chart, frames)
         var unknowns = 0
         for vertex in 0..<vertexCount {
-            if vertex != first && vertex != second {
+            if solid[vertex] && vertex != first && vertex != second {
                 free[vertex] = unknowns
                 unknowns += 1
             }
@@ -112,16 +128,76 @@ package enum Lscm {
             }
         }
 
-        let solver = LeastSquaresSolver(builder.build())
-        let report = solver.solve(right, &solution, iterations: Lscm.budget(settings.solverIterations))
+        let matrix = builder.build()
+        var settled = false
+        if let refined = Lscm.refined(matrix, right) {
+            solution = refined.solution
+            settled = refined.step <= 1e-6 * pinned[second * 2]
+        } else {
+            settled = LeastSquaresSolver(matrix).solve(right, &solution, iterations: Lscm.budget(settings.solverIterations)).stoppedEarly
+        }
+
         for vertex in 0..<vertexCount {
             let column = free[vertex]
-            coordinates[vertex * 2] = column < 0 ? pinned[vertex * 2] : solution[column * 2]
-            coordinates[vertex * 2 + 1] = column < 0 ? pinned[vertex * 2 + 1] : solution[column * 2 + 1]
+            if column >= 0 {
+                coordinates[vertex * 2] = solution[column * 2]
+                coordinates[vertex * 2 + 1] = solution[column * 2 + 1]
+            } else if vertex == first || vertex == second {
+                coordinates[vertex * 2] = pinned[vertex * 2]
+                coordinates[vertex * 2 + 1] = pinned[vertex * 2 + 1]
+            }
         }
 
         Lscm.unmirror(chart, frames, &coordinates)
-        return report
+        return settled
+    }
+
+    // The least-squares solution by the factored normal equations, and the
+    // largest number of the last refinement's step; none where they have no
+    // factor or it gives no numbers.
+    private static fn refined(_ matrix: SparseMatrix<F64>, _ right: F64[:]) -> (solution: F64[], step: F64)? {
+        let columns = matrix.columnCount
+        var solution = F64[](repeating: 0, count: columns)
+        // A single triangle has its two pins and a vertex; two pins alone are
+        // no triangle with area.
+        if columns == 0 {
+            return (solution: solution, step: 0)
+        }
+
+        let transpose = matrix.transposed()
+        // An ordering costs a chart of a few triangles more than the fill.
+        let ordering = columns <= 64 ? .Natural : SparseOrdering.ApproximateMinimumDegree
+        guard let factored = SparseCholesky.factor(transpose * matrix, ordering: ordering) else {
+            return none
+        }
+
+        var residual = right.toArray()
+        var gradient = F64[](repeating: 0, count: columns)
+        var step = F64[](repeating: 0, count: columns)
+        var product = F64[](repeating: 0, count: matrix.rowCount)
+        for _ in 0...Lscm.refinements {
+            transpose.multiply(residual, into: &gradient)
+            factored.solve(gradient, into: &step)
+            for index in 0..<columns {
+                solution[index] += step[index]
+            }
+
+            matrix.multiply(solution, into: &product)
+            for index in 0..<product.count {
+                residual[index] = right[index] - product[index]
+            }
+        }
+
+        var largest = 0.0
+        for index in 0..<columns {
+            if !solution[index].isFinite {
+                return none
+            }
+
+            largest = largest.max(step[index].abs())
+        }
+
+        return (solution: solution, step: largest)
     }
 
     // The cold budget, saturating rather than overflowing on a huge count

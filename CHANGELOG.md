@@ -86,6 +86,9 @@ user of Vixen's output would notice.
 - **An island names its chart and the report lists the charts without one**
   (#225): `UvIsland.chart`, `UvReport.refused`, with `ChartRefused` and
   `ChartRefusal` public. Before, only the warnings' sentences said it.
+- **A flat chart is laid out flat whatever its size** (#134): LSCM's equations
+  are factored and solved, where Vixen iterates a thousand times and refuses a
+  flat strip of 1,000 quads as folded.
 - **ARAP factors its matrix once** (#272) in place of 64 conjugate-gradient
   solves: a flattening takes a third of the time and no longer matches Vixen's
   to the last bit.
