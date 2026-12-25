@@ -115,6 +115,10 @@ own area only (#122). On broken input it differs in two ways:
   masked out, already turned every ray off that line.
 - **A corner that is not finite spoils no other face's curvature** (#248), and
   one too far off the atlas claims no texel it does not touch (#250).
+- **The bake splits a face as `EditMesh.triangulate` does** (#245), a convex
+  quad across its second and last corners. Vixen fanned every face from its
+  first corner, so a concave one claimed texels outside itself, and its
+  tangents were not those of the triangles a renderer is given.
 - **An island goes across an edge whose positions are doubled** (#246), as a
   file splits them at a hard edge, where the coordinates agree; Vixen's
   islands, borders and bounds maps showed a seam there.
