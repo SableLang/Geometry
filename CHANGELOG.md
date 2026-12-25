@@ -9,6 +9,8 @@ user of Vixen's output would notice.
 
 ### `Geometry`: normals, verbs and booleans
 
+- **A tilted plane cut is closed** (#99): the two faces of an edge now make one
+  position where the plane crosses it, and about one cut in fifty had a gap.
 - **`EditMesh.triangulate` leaves a face's holes open** (#84): one loop that
   runs to a hole and back along an edge was fanned across it.
 - **A mesh placed by a transform that mirrors faces outward still** (#97), in
