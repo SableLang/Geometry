@@ -115,6 +115,9 @@ own area only (#122). On broken input it differs in two ways:
   masked out, already turned every ray off that line.
 - **A corner that is not finite spoils no other face's curvature** (#248), and
   one too far off the atlas claims no texel it does not touch (#250).
+- **The curvature of the normal map is over the texel's own lengths** (#234).
+  Vixen used one length for the whole target, wrong on an atlas that is not
+  square and wherever a chart was off the atlas or shared its place.
 - **A texel on an edge is sampled from the lowest triangle that holds it**
   (#249). Vixen asked only the texel's lowest and highest: where two charts
   share a place in the atlas the diagonals of the one read the other, and

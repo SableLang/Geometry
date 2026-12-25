@@ -4,8 +4,7 @@ import Geometry
 import Sable.Math.Geometry
 
 /// A curvature map from the baked normals, as `CurvatureSource.NormalMap`
-/// asks: half the divergence of the tangent-space normal across the atlas,
-/// over one texel's length on the model.
+/// asks: half the divergence of the tangent-space normal over the model.
 ///
 /// **Half the divergence**: how fast the normal's x turns along the rows
 /// plus how fast its y turns up the image, which is minus its slope down
@@ -15,9 +14,14 @@ import Sable.Math.Geometry
 /// divergence of a unit normal is the sum of the principal curvatures and
 /// the map holds their mean.
 ///
-/// **Per texel, then over a texel's length**, the square root of the
-/// target's area over the texels its charts cover: right where the
-/// layout's texel density is even, which a layout means it to be.
+/// **Over the texel's own lengths**: how far a texel across and a texel down
+/// go on the triangle the texel is baked from, and which way, so a texel that
+/// is not square there, on an atlas that is not or in a stretched or a leaning
+/// chart, has its two slopes each over its own. Vixen divided both by one
+/// length, the root of the target's whole area over the covered texels, which
+/// a chart off the atlas, or under another, made too long everywhere (#234).
+/// A texel whose triangle has no area on the model or in the atlas, or a
+/// corner that is not finite, reads nothing.
 ///
 /// **Only between covered texels.** A slope is central where both
 /// neighbors are covered, one-sided where one is, and nothing where
@@ -31,8 +35,7 @@ import Sable.Math.Geometry
 ///
 /// Ported from Vixen's `NormalMapCurvature` (`Core/Vixen.Geometry.
 /// Remeshing/Transfer/NormalMapCurvature.cs`). After the casting and
-/// before the gutter, on one thread. The target's area is summed in
-/// `F64`, as Vixen's was.
+/// before the gutter, on one thread.
 ///
 /// ```sable
 /// let target = EditMesh()
@@ -40,6 +43,7 @@ import Sable.Math.Geometry
 ///     _ = target.addPosition(Vector3(x, y, 0))
 /// }
 /// _ = try! target.addFace([0, 1, 2, 3])
+/// try! target.setTexCoords([Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 1)])
 /// var settings = BakeSettings(resolution: 2, height: 1)
 /// settings.maps = .Curvature
 /// settings.curvatureSource = .NormalMap
@@ -48,30 +52,21 @@ import Sable.Math.Geometry
 /// buffers.covered = 2
 /// buffers.normals = [Vector3(-0.1, 0, 1), Vector3(0.1, 0, 1)]
 /// var curvature = F32[](repeating: 0, count: 2)
-/// let sharpest = NormalMapCurvature.fill(&curvature, buffers, settings, target)
-/// // A texel is √(1/2) long, and the normal turns 0.2 over it.
-/// assert((curvature[0] - 0.1 / F32(0.5).squareRoot()).abs() < 1e-6 && curvature[1] == curvature[0] && sharpest == curvature[0])
+/// let sharpest = NormalMapCurvature.fill(&curvature, buffers, settings, BakeCharts.build(target, settings))
+/// // A texel is a half across, and the normal turns 0.2 over it.
+/// assert((curvature[0] - 0.1 / 0.5).abs() < 1e-6 && curvature[1] == curvature[0] && sharpest == curvature[0])
 /// ```
 package enum NormalMapCurvature {
     /// Writes the curvature of the baked normals into `curvature` at every
-    /// covered texel, and gives the largest magnitude written; clears it
-    /// and gives nothing where a texel has no length. `islands` is the island
-    /// each texel's normal is of (`BakeCharts.shadedIslands`); empty, all are
-    /// one.
-    package static fn fill(_ curvature: inout F32[], _ buffers: BakeBuffers, _ settings: BakeSettings, _ target: EditMesh, islands: Int[:] = []) -> F32 {
+    /// covered texel, and gives the largest magnitude written. `charts` are
+    /// those the normals were baked on; without islands in them, every texel is
+    /// of one.
+    package static fn fill(_ curvature: inout F32[], _ buffers: BakeBuffers, _ settings: BakeSettings, _ charts: BakeCharts) -> F32 {
         let normals = buffers.tangentNormals ?? buffers.normals
         let coverage = buffers.coverage
+        let islands = charts.shadedIslands()
         let width = settings.resolution
         let rows = settings.rows
-        let texel = NormalMapCurvature.texelLength(target, buffers.covered)
-        if texel <= 0 {
-            for index in 0..<curvature.count {
-                curvature[index] = 0
-            }
-
-            return 0
-        }
-
         var sharpest: F32 = 0
         for y in 0..<rows {
             for x in 0..<width {
@@ -82,9 +77,7 @@ package enum NormalMapCurvature {
 
                 let across = NormalMapCurvature.slope(normals, coverage, islands, index, x > 0 ? index - 1 : -1, x + 1 < width ? index + 1 : -1)
                 let down = NormalMapCurvature.slope(normals, coverage, islands, index, y > 0 ? index - width : -1, y + 1 < rows ? index + width : -1)
-                // Minus the slope down the rows: v runs down the image and
-                // the bitangent up it (MikkTSpace).
-                let value = 0.5 * (across.x - down.y) / texel
+                let value = 0.5 * NormalMapCurvature.divergence(charts.holder(index, Vector2(F32(x) + 0.5, F32(y) + 0.5)), across, down)
                 curvature[index] = value
                 sharpest = sharpest.maximum(value.abs())
             }
@@ -113,31 +106,25 @@ package enum NormalMapCurvature {
         return .zero
     }
 
-    // A texel's side on the model: the root of the target's area over the
-    // texels it covers, its faces fanned from their first corner. A triangle
-    // whose area is no number, of a corner that is not finite or too far off,
-    // is left out: its texels have a length like the others'.
-    private static fn texelLength(_ target: EditMesh, _ covered: Int) -> F32 {
-        if covered <= 0 {
-            return 0
-        }
-
-        let positions = target.positions
-        var area: F64 = 0
-        for face in 0..<target.faceCount {
-            let loop = target.corners(of: face)
-            if loop.count < 3 {
-                continue
-            }
-
-            let first = positions[loop[0]]
-            for corner in 1..<loop.count - 1 {
-                let edge = (positions[loop[corner]] - first).cross(positions[loop[corner + 1]] - first)
-                let twice = F64(edge.length)
-                area += twice.isFinite ? 0.5 * twice : 0
-            }
-        }
-
-        return F32((area / F64(covered)).squareRoot())
+    // The divergence on the model of a normal that turns `across` over a texel
+    // along the rows and `down` over one down them, on a triangle; zero where
+    // the triangle does not say how long a texel is.
+    private static fn divergence(_ triangle: ChartTriangle, _ across: Vector3, _ down: Vector3) -> F32 {
+        let one = triangle.scaled[1] - triangle.scaled[0]
+        let two = triangle.scaled[2] - triangle.scaled[0]
+        let area = one.x * two.y - one.y * two.x
+        let first = triangle.points[1] - triangle.points[0]
+        let second = triangle.points[2] - triangle.points[0]
+        // A texel across and one down, on the triangle's plane.
+        let right = (first * two.y - second * one.y) * (1 / area)
+        let below = (second * one.x - first * two.x) * (1 / area)
+        let wide = right.length
+        // The part of the way down that is not across.
+        let lean = below.dot(right) / wide
+        let tall = right.cross(below).length / wide
+        // Minus the slope down the rows: v runs down the image and the
+        // bitangent up it (MikkTSpace).
+        let value = (across.x - (down.y - across.y * (lean / wide)) * (wide / tall)) / wide
+        return value.isFinite ? value : 0
     }
 }
