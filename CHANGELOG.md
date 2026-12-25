@@ -115,6 +115,11 @@ own area only (#122). On broken input it differs in two ways:
   masked out, already turned every ray off that line.
 - **A corner that is not finite spoils no other face's curvature** (#248), and
   one too far off the atlas claims no texel it does not touch (#250).
+- **A texel on an edge is sampled from the lowest triangle that holds it**
+  (#249). Vixen asked only the texel's lowest and highest: where two charts
+  share a place in the atlas the diagonals of the one read the other, and
+  round a vertex the sample was clamped to an edge it is not on. At 32 × 32 a
+  baked sphere's normals change in some 40% of the texels, by up to an eighth.
 - **The bake splits a face as `EditMesh.triangulate` does** (#245), a convex
   quad across its second and last corners. Vixen fanned every face from its
   first corner, so a concave one claimed texels outside itself, and its
