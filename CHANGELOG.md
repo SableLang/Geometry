@@ -86,6 +86,8 @@ user of Vixen's output would notice.
 - **An island names its chart and the report lists the charts without one**
   (#225): `UvIsland.chart`, `UvReport.refused`, with `ChartRefused` and
   `ChartRefusal` public. Before, only the warnings' sentences said it.
+- **A vertex that only triangles without area touch is no pin** (#269): a flat
+  strip with such triangles on its end came back distorted.
 - **Charts are merged until no two adjacent ones pass together** (#106). Vixen
   tried a pair that had failed again and again, and stopped at the first round
   with no merge, so a torus kept two to three times the charts it needs.
