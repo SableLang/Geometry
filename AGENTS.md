@@ -65,8 +65,9 @@ commands; this file is what to hold to while changing things.
   keeps `<Type>.sb` and the index is `src/<Module>/<Segment>Module.sb`.
 - **Every module is core or an extension,** listed in `package.sb`. A core
   module never imports an extension one, even through another (S3239); a new
-  module gets a tier. `tests/PackageLayoutTests.sb` checks the listing and
-  the index files.
+  module gets a tier. `tests/PackageLayoutTests.sb` checks the listing
+  and that an index file holds only its module, comments and imports. That a file holds
+  one public type, named after it, is not checked.
 
 ## Building and testing
 
