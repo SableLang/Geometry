@@ -26,6 +26,17 @@ user of Vixen's output would notice.
 - **A boolean operand whose faces are all flat or not finite is empty**
   (#176): Vixen gave the other operand, or it inside out.
 
+### `Geometry.Remeshing`: the patch layout
+
+- **A tube and a torus are laid out whole** (#292, #294): Vixen dropped a
+  patch that met itself along a cut, and a component whose only cuts
+  divided nothing, and gave no mesh, or two quads.
+- **A layout that covers less than nine tenths of the surface is not
+  usable** (#295), and says how much it covers; Vixen's was usable with one
+  patch.
+- **A ring is opened along its own edges** (#291), and not through a band one
+  edge wide beside it.
+
 ### `Geometry.Baking`: the attribute transfer (#34)
 
 `AttributeTransfer.transfer` gives Vixen's answers on Vixen's own fixtures
