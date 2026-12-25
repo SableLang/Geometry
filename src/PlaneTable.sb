@@ -14,12 +14,12 @@ import Sable.Math.Geometry
 /// Planes are told apart exactly: two are the same surface when each of
 /// three points is coplanar with the other's three by `orient3D`. The float
 /// normal only buckets the candidates — rounded on a grid of 1/64 per axis
-/// — so the comparison is not quadratic. **Only the one bucket is
-/// searched**, as in Vixen: two exactly coplanar planes whose float normals
-/// round into neighboring buckets are recorded as two surfaces, and lose
-/// the exact "on it" record between them. Classification still falls back
-/// to `orient3D`, exact for an original vertex; a vertex a split made on
-/// one of the two is then classified against the other in floating point.
+/// — so the comparison is not quadratic. The buckets around are searched too,
+/// where Vixen searched the one and could record a surface twice.
+///
+/// Faces that lie in one plane until they are turned are off it by a rounding
+/// after, so a face can be given a reach, within which it takes a plane that is
+/// there (#98).
 ///
 /// Ported from Vixen's `PlaneTable` (`MeshBoolean.cs:730`).
 ///
@@ -39,6 +39,7 @@ package final class PlaneTable {
     private var exactA: Vector3D[] = []
     private var exactB: Vector3D[] = []
     private var exactC: Vector3D[] = []
+    private var exactNormals: Vector3D[] = []
     private var normals: Vector3[] = []
     private var offsets: F32[] = []
     private var geometries: Int[] = []
@@ -56,21 +57,25 @@ package final class PlaneTable {
     /// shares its geometric plane with the same surface facing the other way
     /// if that is recorded.
     ///
+    /// With `corners`, those of a face the three are of, it is also the plane
+    /// recorded that each of them is within `reach` of.
+    ///
     /// Three points in a line are a caller's bug (Vixen gave −1, which no
     /// caller could reach): every caller has checked for them.
-    package fn add(_ first: Vector3, _ second: Vector3, _ third: Vector3) -> Int {
+    package fn add(_ first: Vector3, _ second: Vector3, _ third: Vector3, corners: BooleanVertex[:] = [], reach: F64 = 0) -> Int {
         let cross = (second - first).cross(third - first)
         assert(!cross.isZero, "PlaneTable.add: three points in a line")
         // Past some 1e19 the products overflow F32: taken in F64, there and
         // only there.
         let normal = cross.isFinite ? cross.normalized() : PlaneTable.wideDirection(first, second, third)
-        let key = PlaneTable.bucket(normal)
-        if let candidates = buckets[key] {
-            for plane in candidates {
-                if same(plane, first, second, third) && normals[plane].dot(normal) > 0 {
-                    return plane
-                }
-            }
+        let known = find(normal) { same($0, first, second, third) || isNear($0, corners, reach) }
+        if known >= 0 {
+            return known
+        }
+
+        let facing = find(-normal) { same($0, first, second, third) || isNear($0, corners, reach) }
+        if facing >= 0 && opposites[facing] >= 0 {
+            return opposites[facing]
         }
 
         let made = normals.count
@@ -80,26 +85,20 @@ package final class PlaneTable {
         exactA.append(Vector3D(first))
         exactB.append(Vector3D(second))
         exactC.append(Vector3D(third))
+        exactNormals.append((Vector3D(second) - Vector3D(first)).cross(Vector3D(third) - Vector3D(first)).normalized())
         normals.append(normal)
         offsets.append(-normal.dot(first))
         opposites.append(-1)
 
         // The geometric identity is shared with whatever plane is already on
         // this surface facing the other way, and minted otherwise.
-        var shared = -1
-        if let others = buckets[PlaneTable.bucket(-normal)] {
-            for plane in others {
-                if same(plane, first, second, third) {
-                    shared = geometries[plane]
-                    opposites[plane] = made
-                    opposites[made] = plane
-                    break
-                }
-            }
+        if facing >= 0 {
+            opposites[facing] = made
+            opposites[made] = facing
         }
 
-        geometries.append(shared >= 0 ? shared : made)
-        buckets[key, default: []].append(made)
+        geometries.append(facing >= 0 ? geometries[facing] : made)
+        buckets[PlaneTable.bucket(normal), default: []].append(made)
         return made
     }
 
@@ -122,6 +121,11 @@ package final class PlaneTable {
     /// The plane's unit normal, in floating point: for bucketing and for
     /// telling which way two planes on one surface face, never for a side.
     package fn normal(of plane: Int) -> Vector3 => normals[plane]
+
+    /// How far a point is from a plane.
+    package fn distance(_ plane: Int, _ point: Vector3) -> F64 {
+        return (Vector3D(point) - exactA[plane]).dot(exactNormals[plane]).abs()
+    }
 
     /// Whether two oriented planes are the same, or on the same surface
     /// facing the same way.
@@ -171,12 +175,39 @@ package final class PlaneTable {
         let geometry = geometries[plane]
         var shared = [geometry]
         for carried in from.planes {
-            if carried != geometry && to.lies(on: carried) {
+            if to.lies(on: carried) && !shared.contains(carried) {
                 shared.append(carried)
             }
         }
 
         return BooleanVertex(position: start.lerp(to: end, by: at), planes: shared)
+    }
+
+    // The first plane recorded that faces about as 'normal' does and that
+    // 'matches', or -1: of the buckets round the normal's, in a fixed order.
+    private fn find(_ normal: Vector3, _ matches: (Int) -> Bool) -> Int {
+        let middle = PlaneTable.bucket(normal)
+        for cell in 0..<27 {
+            // The middle one first.
+            let at = I64((cell + 13) % 27)
+            let key = middle + (at / 9 - 1) * 1_000_000 + (at / 3 % 3 - 1) * 1_000 + at % 3 - 1
+            guard let candidates = buckets[key] else {
+                continue
+            }
+
+            for plane in candidates {
+                if normals[plane].dot(normal) > 0 && matches(plane) {
+                    return plane
+                }
+            }
+        }
+
+        return -1
+    }
+
+    // Whether every corner of a face is that near a plane.
+    private fn isNear(_ plane: Int, _ corners: BooleanVertex[:], _ reach: F64) -> Bool {
+        return !corners.isEmpty && corners.allSatisfy { distance(plane, $0.position) <= reach }
     }
 
     // Whether one position comes before another, by x, then y, then z.

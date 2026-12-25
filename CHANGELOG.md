@@ -9,6 +9,9 @@ user of Vixen's output would notice.
 
 ### `Geometry`: normals, verbs and booleans
 
+- **A boolean of a turned operand has the right volume** (#98). Vixen lost some
+  of it for two thirds of the pairs of boxes, and could swallow one that was
+  meters away.
 - **A tilted plane cut is closed** (#99): the two faces of an edge now make one
   position where the plane crosses it, and about one cut in fifty had a gap.
 - **`EditMesh.triangulate` leaves a face's holes open** (#84): one loop that

@@ -17,7 +17,9 @@ import Sable.Math.Geometry
 ///   original vertex against an original plane is one exact `orient3D`.
 /// - **A vertex a split made records the planes it lies on**
 ///   (`BooleanVertex`), so asked about one of them it answers "on it" from
-///   the record, for ever, rather than from a subtraction.
+///   the record, for ever, rather than from a subtraction. So does a corner
+///   of an operand about the planes of the faces round it, which it is off by
+///   a rounding once the operand is turned.
 ///
 /// What that does not make exact is a split vertex against a plane it was
 /// not made on: its position is arithmetic, and so is that answer.
@@ -50,6 +52,11 @@ public enum MeshBoolean {
     /// material given to a cut face survives the next cut. It can collide
     /// with a mesh that already uses group 1000, as in Vixen.
     public static let capGroup: Int = 1000
+
+    // How far a corner may be off the plane of its face, as a share of the
+    // largest coordinate: some sixteen times what F32 rounds by, for the few
+    // roundings of a transform and what they come to at the far end of a face.
+    private static let rounding: F64 = 1e-6
 
     // What `split` did with a face: in the plane facing its way, in it
     // facing the other way, wholly in front, wholly behind, or across it.
@@ -91,8 +98,7 @@ public enum MeshBoolean {
         }
 
         let table = PlaneTable()
-        let first = MeshBoolean.read(left, table)
-        let second = MeshBoolean.read(right, table, transform: transform, groups: MeshBoolean.groups(right, past: left))
+        let (first, second) = MeshBoolean.read(left, right, table, transform: transform)
         // An operand of which no face can be read is as empty as one with none.
         if first.isEmpty {
             return operation == .Union && !second.isEmpty ? MeshBoolean.copy(right, transform, MeshBoolean.groups(right, past: left)) : none
@@ -273,8 +279,9 @@ public enum MeshBoolean {
         let table = PlaneTable()
         let kept = BspTree()
         let against = BspTree()
-        kept.build(table, MeshBoolean.read(mesh, table))
-        against.build(table, MeshBoolean.read(cutter, table, transform: transform, groups: MeshBoolean.groups(cutter, past: mesh)))
+        let (first, second) = MeshBoolean.read(mesh, cutter, table, transform: transform)
+        kept.build(table, first)
+        against.build(table, second)
 
         // A subtract with its last steps left off.
         kept.invert(table)
@@ -289,8 +296,26 @@ public enum MeshBoolean {
     /// `transform` mirrors, to face outward still. A face of fewer than three corners, with a corner
     /// that is not finite, or with no three corners that span an area is
     /// dropped. The plane is through the first corner and the two that span
-    /// the most area with it.
+    /// the most area with it, or one recorded that the face is in up to the
+    /// rounding of its coordinates (`place`).
     package static fn read(_ mesh: EditMesh, _ table: PlaneTable, transform: Matrix4x4? = none, groups: Int[]? = none) -> BooleanFace[] {
+        var faces = MeshBoolean.gather(mesh, transform: transform, groups: groups)
+        MeshBoolean.place(table, &faces)
+        return faces
+    }
+
+    // Two operands' faces, placed together: a face of one may lie in the plane
+    // of a face of the other.
+    private static fn read(_ left: EditMesh, _ right: EditMesh, _ table: PlaneTable, transform: Matrix4x4?) -> (BooleanFace[], BooleanFace[]) {
+        var faces = MeshBoolean.gather(left, transform: none, groups: none)
+        let count = faces.count
+        faces.append(contentsOf: MeshBoolean.gather(right, transform: transform, groups: MeshBoolean.groups(right, past: left)))
+        MeshBoolean.place(table, &faces)
+        return (faces[..<count].toArray(), faces[count...].toArray())
+    }
+
+    // The faces 'read' keeps, with no plane yet.
+    private static fn gather(_ mesh: EditMesh, transform: Matrix4x4?, groups: Int[]?) -> BooleanFace[] {
         var faces: BooleanFace[] = []
         let positions = mesh.positions
         let mirrors = transform?.isMirroring ?? false
@@ -312,7 +337,7 @@ public enum MeshBoolean {
                 corners.append(BooleanVertex(position: position, planes: []))
             }
 
-            if !finite {
+            if !finite || MeshBoolean.spanning(corners) == none {
                 continue
             }
 
@@ -320,20 +345,66 @@ public enum MeshBoolean {
                 corners[1...].reverse()
             }
 
-            guard let (b, c) = MeshBoolean.spanning(corners) else {
-                continue
-            }
-
-            let plane = table.add(corners[0].position, corners[b].position, corners[c].position)
-            let geometry = table.geometry(of: plane)
-            for corner in 0..<corners.count {
-                corners[corner].planes = [geometry]
-            }
-
-            faces.append(BooleanFace(corners: corners, plane: plane, group: groups?[face] ?? entry.group, smoothing: entry.smoothing))
+            faces.append(BooleanFace(corners: corners, plane: -1, group: groups?[face] ?? entry.group, smoothing: entry.smoothing))
         }
 
         return faces
+    }
+
+    // Gives each face its plane, and each corner every plane it lies on: those
+    // of all the faces with a corner there.
+    //
+    // A mesh turned has its coordinates rounded, so a corner of three faces is
+    // on none of their planes but one it defines, and faces of one plane are in
+    // several. Taken at their word, a face was split by its neighbor's plane,
+    // and the sliver in front of it made the tree call all the space behind it
+    // solid (Vixen; #98). So a face within a rounding of a plane recorded takes
+    // that one, the largest faces recording theirs first, as a small one's is
+    // the less certain the further from it.
+    private static fn place(_ table: PlaneTable, _ faces: inout BooleanFace[]) {
+        var largest: F32 = 0
+        var spans: (b: Int, c: Int, area: F64)[] = []
+        for face in faces {
+            for corner in face.corners {
+                largest = largest.max(corner.position.x.abs()).max(corner.position.y.abs()).max(corner.position.z.abs())
+            }
+
+            let (b, c) = MeshBoolean.spanning(face.corners)!
+            let origin = Vector3D(face.corners[0].position)
+            let cross = (Vector3D(face.corners[b].position) - origin).cross(Vector3D(face.corners[c].position) - origin)
+            spans.append((b: b, c: c, area: cross.length))
+        }
+
+        let reach = F64(largest) * MeshBoolean.rounding
+        var order = (0..<faces.count).toArray()
+        order.sort(by: { spans[$0].area > spans[$1].area || (spans[$0].area == spans[$1].area && $0 < $1) })
+        for face in order {
+            let corners = faces[face].corners
+            faces[face].plane = table.add(corners[0].position, corners[spans[face].b].position, corners[spans[face].c].position, corners: corners, reach: reach)
+        }
+
+        var on: [Vector3: Int[]] = [:]
+        for face in faces {
+            let geometry = table.geometry(of: face.plane)
+            for corner in face.corners where table.distance(face.plane, corner.position) <= reach {
+                // Adding zero makes −0 and 0 one key.
+                on[corner.position + .zero, default: []].append(geometry)
+            }
+        }
+
+        for face in 0..<faces.count {
+            let geometry = table.geometry(of: faces[face].plane)
+            for corner in 0..<faces[face].corners.count {
+                var planes = on[faces[face].corners[corner].position + .zero] ?? []
+                // A face that is not flat has corners off its plane, and these
+                // are on it for that face alone.
+                if !planes.contains(geometry) {
+                    planes.append(geometry)
+                }
+
+                faces[face].corners[corner].planes = planes
+            }
+        }
     }
 
     /// Splits a face by a plane. `side` says where it went — `coplanarFront`
