@@ -10,7 +10,9 @@ tools/oracle/export.sh --vixen ~/Projects/Vixen
 ```
 
 Two runs write the same bytes. Every file is text, one record per line, with
-floats as C#'s `float.ToString("R")`. There is no one format: soups and
+floats as C#'s `float.ToString("R")`, and ends with `end N`, N the number of
+records before it: a reader refuses a file without it. (`known-values.txt`,
+Vixen's own, and `golden.txt`, written by hand, have none.) There is no one format: soups and
 meshes are in `Geometry.Testing`'s `OracleData`, which `OracleData.read`
 reads, and more than half of the folders have a format of their own. The
 table says which, and `src/Testing/Testing.sb` names the reader of each.

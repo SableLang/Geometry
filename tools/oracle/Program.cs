@@ -87,8 +87,19 @@ static class Program {
             var full = Path.Combine(directory, path);
 
             Directory.CreateDirectory(Path.GetDirectoryName(full)!);
-            File.WriteAllText(full, text);
+            File.WriteAllText(full, path == "mikk/known-values.txt" ? text : Ended(text));
         }
+    }
+
+    // The text with `end N` after it, N the number of its records (every line but the blank ones and the
+    // comments), by which a reader knows a file cut short.
+    static string Ended(string text) {
+        if (!text.EndsWith('\n')) {
+            text += "\n";
+        }
+
+        var records = text.Split('\n').Count(line => line.Length > 0 && line[0] != '#');
+        return FormattableString.Invariant($"{text}end {records}\n");
     }
 
     static int Usage() {
