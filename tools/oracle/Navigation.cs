@@ -42,6 +42,12 @@ namespace Geometry.Oracle;
 ///         <c>cells</c> (<c>index count</c> per column) and <c>spans</c> (<c>y drop height connections</c>
 ///         per span); the distance stage writes <c>distances</c> and <c>maximum-distance</c>.
 ///     </para>
+///     <para>
+///         A second file a fixture, <c>navigation-regions/{name}.txt</c>, holds the partition of that last
+///         field (#47): per setting <c>regions PARTITIONING MINIMUM MERGE COUNT</c> (<c>minRegionArea</c>,
+///         <c>mergeRegionArea</c> and <c>RegionCount</c> after it), then <c>ids</c>, the spans' regions,
+///         and <c>areas</c>, their areas after it, both as runs, <c>value length ...</c>.
+///     </para>
 /// </remarks>
 static class Navigation {
     const byte Water = 9;
@@ -62,7 +68,7 @@ static class Navigation {
         var fine = defaults with { CellSize = 0.2f, CellHeight = 0.1f };
 
         void Bake(SortedDictionary<string, string> into, string name, NavTestGeometry geometry, NavMeshBuildSettings settings, NavAreaVolume[]? volumes = null, BoundingBox? bounds = null) =>
-            into[$"navigation/{name}.txt"] = Write(commit, geometry.Vertices.ToArray(), geometry.Indices.ToArray(), bounds ?? NavMeshBaker.Volume(geometry.Vertices, settings), settings, volumes ?? []);
+            Write(into, name, commit, geometry.Vertices.ToArray(), geometry.Indices.ToArray(), bounds ?? NavMeshBaker.Volume(geometry.Vertices, settings), settings, volumes ?? []);
 
         Bake(files, "floor-3", new NavTestGeometry().Floor(0, 0, 3, 3), defaults);
         Bake(files, "steep-wall", new NavTestGeometry().Wall(new(0, 0, 0), new(4, 10, 4)), defaults);
@@ -120,7 +126,7 @@ static class Navigation {
             foreach (var cell in (float[])[0.2f, 0.3f]) {
                 var settings = new NavMeshBuildSettings { CellSize = cell, CellHeight = cell / 2, AgentRadius = 0.6f };
 
-                sweep[$"navigation/level-{Float(size)}-{Float(cell)}.txt"] = Write(commit, vertices, indices, NavMeshBaker.Volume(vertices, settings), settings, []);
+                Write(sweep, $"level-{Float(size)}-{Float(cell)}", commit, vertices, indices, NavMeshBaker.Volume(vertices, settings), settings, []);
             }
         }
     }
@@ -165,7 +171,7 @@ static class Navigation {
         );
     }
 
-    static string Write(string commit, Vector3[] vertices, int[] indices, BoundingBox bounds, NavMeshBuildSettings settings, NavAreaVolume[] volumes) {
+    static void Write(SortedDictionary<string, string> into, string name, string commit, Vector3[] vertices, int[] indices, BoundingBox bounds, NavMeshBuildSettings settings, NavAreaVolume[] volumes) {
         var text = new StringBuilder();
 
         text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
@@ -234,8 +240,45 @@ static class Navigation {
         Call(compact, "BuildDistanceField");
         Line(text, "distances", [..((ushort[])Get(compact, "Distances")).Select(static value => Int(value))]);
         Line(text, "maximum-distance", Int((ushort)Get(compact, "MaximumDistance")));
+        into[$"navigation/{name}.txt"] = text.ToString();
+        into[$"navigation-regions/{name}.txt"] = Regions(commit, compact);
+    }
+
+    /// <summary>The field's partition at every setting, its areas put back between two.</summary>
+    static string Regions(string commit, object compact) {
+        var text = new StringBuilder();
+        var areas = (byte[])Get(compact, "Areas");
+        var painted = (byte[])areas.Clone();
+
+        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+
+        foreach (var partitioning in (string[])["Watershed", "Monotone"]) {
+            foreach (var minimum in (int[])[0, 8]) {
+                foreach (var merge in (int[])[0, 20, 4000]) {
+                    painted.CopyTo(areas, 0);
+                    Call(compact, "BuildRegions" + partitioning, minimum, merge);
+                    Line(text, "regions", partitioning, Int(minimum), Int(merge), Int((int)Get(compact, "RegionCount")));
+                    Line(text, "ids", Runs(((Array)Get(compact, "Spans")).Cast<object>().Select(static span => (int)(ushort)Field(span, "Region"))));
+                    Line(text, "areas", Runs(areas.Select(static area => (int)area)));
+                }
+            }
+        }
 
         return text.ToString();
+    }
+
+    static string[] Runs(IEnumerable<int> values) {
+        var runs = new List<(int Value, int Length)>();
+
+        foreach (var value in values) {
+            if (runs.Count > 0 && runs[^1].Value == value) {
+                runs[^1] = (value, runs[^1].Length + 1);
+            } else {
+                runs.Add((value, 1));
+            }
+        }
+
+        return [..runs.SelectMany(static run => (string[])[Int(run.Value), Int(run.Length)])];
     }
 
     static void Heightfield(StringBuilder text, string stage, object field, bool whole) {

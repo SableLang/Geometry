@@ -1,0 +1,351 @@
+module Geometry.Navigation
+
+/// Absorbs the regions too small to be worth polygons of their own into the
+/// ones beside them, and discards the ones that lead nowhere.
+///
+/// A partition is a means: a sweep that leaves a sliver of two cells beside
+/// every doorway gives a mesh whose polygon count is mostly shapes no agent
+/// will notice. Merging those costs nothing at run time and takes the polygon
+/// and its search node away.
+///
+/// **The single-connection rule keeps this safe.** Two regions are merged
+/// only where each touches the other along one stretch of boundary. Two
+/// stretches enclose something, and the merged region would have a hole.
+/// Regions that share a column, one above the other, are refused likewise.
+///
+/// Recast's `mergeAndFilterRegions`, re-derived. Where this departs:
+///
+/// | here | Vixen | Recast |
+/// |---|---|---|
+/// | regions of different areas are not merged (#4) | they are, and the smaller's area is lost: a small patch of water in a floor became floor | not merged |
+/// | the count given back is one more than the regions there are | two more: it also counts an empty region past the last id | the largest id |
+/// | the border of a tile is null before the partition, so there are no border regions and a small region cut by the tile's edge can be discarded | the same | a region touching the border is never discarded |
+/// | a group of small regions touching only each other is discarded together | the same | the same |
+///
+/// Ported from Vixen's `RegionMerge` (`RegionMerge.cs`).
+package enum RegionMerge {
+    /// Filters and merges the regions of a partition, renumbers what is left
+    /// from 1, and gives one more than the number of regions.
+    ///
+    /// A region in a group of fewer than `minRegionArea` spans is discarded,
+    /// and its spans are no longer walkable. A region of at most
+    /// `mergeRegionArea` spans, or one that touches no wall, is absorbed into
+    /// the smallest neighbor it can be. `regionCount` is one more than the
+    /// largest id in `regions`. `acrossAreas` merges as Vixen did, for the
+    /// comparison with it.
+    ///
+    /// Ported from `RegionMerge.Apply` (`RegionMerge.cs:45`).
+    package static fn apply(_ field: CompactHeightfield, regions: inout U16[], regionCount: Int, minRegionArea: Int, mergeRegionArea: Int, acrossAreas: Bool = false) -> Int {
+        var pool = describe(field, regions, regionCount: regionCount)
+        discard(&pool, minRegionArea: minRegionArea)
+        merge(&pool, mergeRegionArea: mergeRegionArea, acrossAreas: acrossAreas)
+        return renumber(field, &regions, pool)
+    }
+
+    // Counts each region's spans, and finds what is beside and above it
+    // (RegionMerge.cs:64).
+    private static fn describe(_ field: CompactHeightfield, _ regions: U16[], regionCount: Int) -> Region[] {
+        var pool: Region[] = []
+        pool.reserveCapacity(regionCount)
+        for id in 0..<regionCount {
+            pool.append(Region(id: id as U16))
+        }
+
+        for z in 0..<field.depth {
+            for x in 0..<field.width {
+                let cell = field.cells[x + z * field.width]
+                let column = (cell.index as Int)..<((cell.index + cell.count) as Int)
+                for index in column {
+                    let id = regions[index] as Int
+                    if id == 0 {
+                        continue
+                    }
+
+                    pool[id].spanCount += 1
+                    // What else is in this column is a floor above or below. A
+                    // region twice in one column overlaps itself, and is
+                    // merged into nothing.
+                    for other in column {
+                        let floor = regions[other]
+                        if other == index || floor == 0 {
+                            continue
+                        }
+
+                        if floor as Int == id {
+                            pool[id].overlaps = true
+                        } else if !pool[id].floors.contains(floor) {
+                            pool[id].floors.append(floor)
+                        }
+                    }
+
+                    if !pool[id].connections.isEmpty {
+                        continue
+                    }
+
+                    pool[id].area = field.areas[index]
+                    for direction in 0..<4 {
+                        if across(field, regions, index: index, x: x, z: z, direction: direction) != regions[index] {
+                            pool[id].connections = walkBoundary(field, regions, x: x, z: z, index: index, direction: direction)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        // An id no span has is no region, and takes no number.
+        for id in 1..<pool.count {
+            if pool[id].spanCount == 0 {
+                pool[id].id = 0
+            }
+        }
+
+        return pool
+    }
+
+    // Groups, not single regions: three slivers that touch only each other go
+    // together (RegionMerge.cs:124).
+    private static fn discard(_ pool: inout Region[], minRegionArea: Int) {
+        if minRegionArea <= 0 {
+            return
+        }
+
+        var visited = Bool[](repeating: false, count: pool.count)
+        for index in 1..<pool.count {
+            if pool[index].spanCount == 0 || visited[index] {
+                continue
+            }
+
+            visited[index] = true
+            var group = [index]
+            var next = 0
+            var spans = 0
+            while next < group.count {
+                let current = group[next]
+                next += 1
+                spans += pool[current].spanCount
+                for connection in pool[current].connections {
+                    if connection != 0 && !visited[connection as Int] {
+                        visited[connection as Int] = true
+                        group.append(connection as Int)
+                    }
+                }
+            }
+
+            if spans < minRegionArea {
+                for member in group {
+                    pool[member].id = 0
+                    pool[member].spanCount = 0
+                }
+            }
+        }
+    }
+
+    // Sweeps until one merges nothing. A tie for the smallest neighbor goes to
+    // the first along the boundary (RegionMerge.cs:177).
+    private static fn merge(_ pool: inout Region[], mergeRegionArea: Int, acrossAreas: Bool) {
+        var merged = true
+        while merged {
+            merged = false
+            for index in 1..<pool.count {
+                let patch = pool[index]
+                if patch.id == 0 || patch.spanCount == 0 || patch.overlaps {
+                    continue
+                }
+
+                // Big enough and against a wall: a piece of the level in its
+                // own right.
+                if patch.spanCount > mergeRegionArea && patch.connections.contains(0) {
+                    continue
+                }
+
+                var smallest = Int.max
+                var target = patch.id
+                for connection in patch.connections {
+                    if connection == 0 {
+                        continue
+                    }
+
+                    let candidate = pool[connection as Int]
+                    if candidate.id == 0 || candidate.overlaps || candidate.spanCount >= smallest || (!acrossAreas && candidate.area != patch.area) {
+                        continue
+                    }
+
+                    if patch.canMerge(candidate) && candidate.canMerge(patch) {
+                        smallest = candidate.spanCount
+                        target = candidate.id
+                    }
+                }
+
+                if target == patch.id || !pool[target as Int].absorb(patch) {
+                    continue
+                }
+
+                pool[index].spanCount = 0
+                pool[index].connections = []
+                for other in 0..<pool.count {
+                    if pool[other].id == 0 {
+                        continue
+                    }
+
+                    if pool[other].id == patch.id {
+                        pool[other].id = target
+                    }
+
+                    replace(&pool[other].connections, patch.id, with: target)
+                    replace(&pool[other].floors, patch.id, with: target)
+                }
+
+                merged = true
+            }
+        }
+    }
+
+    // The ids left, from 1 in the order of the pool; a span whose region was
+    // discarded is walkable no longer (RegionMerge.cs:242).
+    private static fn renumber(_ field: CompactHeightfield, _ regions: inout U16[], _ pool: Region[]) -> Int {
+        var renumbered = U16[](repeating: 0, count: pool.count)
+        var next = 1
+        for patch in pool {
+            if patch.id != 0 && renumbered[patch.id as Int] == 0 {
+                renumbered[patch.id as Int] = next as U16
+                next += 1
+            }
+        }
+
+        for index in 0..<regions.count {
+            if regions[index] == 0 {
+                continue
+            }
+
+            regions[index] = renumbered[pool[regions[index] as Int].id as Int]
+            if regions[index] == 0 {
+                field.areas[index] = NavArea.null
+            }
+        }
+
+        return next
+    }
+
+    private static fn replace(_ ids: inout U16[], _ old: U16, with new: U16) {
+        for index in 0..<ids.count {
+            if ids[index] == old {
+                ids[index] = new
+            }
+        }
+    }
+
+    // The region across an edge of a span, 0 for a wall.
+    private static fn across(_ field: CompactHeightfield, _ regions: U16[], index: Int, x: Int, z: Int, direction: Int) -> U16 {
+        let neighbor = field.neighbor(index: index, x: x, z: z, direction: direction)
+        return neighbor >= 0 ? regions[neighbor] : 0
+    }
+
+    // The regions met along a region's outline, in order, each stretch once
+    // (RegionMerge.cs:364). The steps are bounded, as in Vixen: a field whose
+    // connections do not agree could be walked for ever.
+    private static fn walkBoundary(_ field: CompactHeightfield, _ regions: U16[], x startX: Int, z startZ: Int, index start: Int, direction startDirection: Int) -> U16[] {
+        var x = startX
+        var z = startZ
+        var index = start
+        var direction = startDirection
+        var current = across(field, regions, index: index, x: x, z: z, direction: direction)
+        var connections = [current]
+        for _ in 0..<40_000 {
+            let other = across(field, regions, index: index, x: x, z: z, direction: direction)
+            if other != regions[index] {
+                if other != current {
+                    current = other
+                    connections.append(current)
+                }
+
+                direction = (direction + 1) & 3
+            } else {
+                index = field.neighbor(index: index, x: x, z: z, direction: direction)
+                x += CompactHeightfield.offsetX[direction]
+                z += CompactHeightfield.offsetZ[direction]
+                direction = (direction + 3) & 3
+            }
+
+            if index == start && direction == startDirection {
+                break
+            }
+        }
+
+        Region.removeAdjacentDuplicates(&connections)
+        return connections
+    }
+}
+
+private struct Region {
+    var id: U16
+
+    var spanCount = 0
+
+    var area: U8 = 0
+
+    // Whether it is twice in one column.
+    var overlaps = false
+
+    // The regions around it in the order of its outline, 0 for a wall.
+    var connections: U16[] = []
+
+    // The regions above and below it.
+    var floors: U16[] = []
+
+    init(id: U16) {
+        self.id = id
+    }
+
+    fn canMerge(_ other: Region) -> Bool {
+        var touching = 0
+        for connection in connections {
+            if connection == other.id {
+                touching += 1
+            }
+        }
+
+        return touching <= 1 && !floors.contains(other.id)
+    }
+
+    // Takes a neighbor's spans, and its outline in place of the stretch the
+    // two share. False, and nothing changed, if they share none
+    // (RegionMerge.cs:304).
+    mutating fn absorb(_ patch: Region) -> Bool {
+        guard let insertion = connections.firstIndex(of: patch.id), let source = patch.connections.firstIndex(of: id) else {
+            return false
+        }
+
+        var merged: U16[] = []
+        for index in 1..<connections.count {
+            merged.append(connections[(insertion + index) % connections.count])
+        }
+
+        for index in 1..<patch.connections.count {
+            merged.append(patch.connections[(source + index) % patch.connections.count])
+        }
+
+        Region.removeAdjacentDuplicates(&merged)
+        connections = merged
+        for floor in patch.floors {
+            if !floors.contains(floor) {
+                floors.append(floor)
+            }
+        }
+
+        spanCount += patch.spanCount
+        return true
+    }
+
+    // Round the ring: the last is beside the first.
+    static fn removeAdjacentDuplicates(_ ids: inout U16[]) {
+        var index = 0
+        while index < ids.count && ids.count > 1 {
+            if ids[index] == ids[(index + 1) % ids.count] {
+                ids.remove(at: index)
+            } else {
+                index += 1
+            }
+        }
+    }
+}

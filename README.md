@@ -26,9 +26,8 @@ Most of it is ported and held to Vixen's own output. What is not there yet:
   ([#42](https://github.com/SableLang/Geometry/issues/42)); symmetry and the
   layout atlas ([#43](https://github.com/SableLang/Geometry/issues/43)). The
   stages themselves are there, internal to the package.
-- `Geometry.Navigation`: everything after the compact heightfield: regions,
-  contours, detail and the bake itself
-  ([#47](https://github.com/SableLang/Geometry/issues/47) to
+- `Geometry.Navigation`: everything after the regions: contours, detail and
+  the bake itself ([#48](https://github.com/SableLang/Geometry/issues/48) to
   [#50](https://github.com/SableLang/Geometry/issues/50)). The tile format is
   there.
 

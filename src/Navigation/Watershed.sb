@@ -1,0 +1,215 @@
+module Geometry.Navigation
+
+/// Grows regions out from the ridges of the distance field, one water level
+/// at a time.
+///
+/// Every decision here follows from the picture the name comes from.
+/// `CompactHeightfield.distances` is a terrain whose peaks are the places
+/// furthest from a wall: the middle of a room, the center line of a
+/// corridor. The water starts above the highest peak and drops two
+/// half-voxels at a time. At each level the land that has just emerged joins
+/// a region that already reaches it or, where none does, becomes a new
+/// region. Two regions growing towards each other stop where they meet, and
+/// that line is the boundary.
+///
+/// **Expand before flood, always.** Growing the existing regions first means
+/// a newly emerged strip beside a room joins the room; seeding first would
+/// make it a region of its own to be merged away again, and the partition
+/// hundreds of small regions where there should be one.
+///
+/// **A flood refuses to touch a region that is not its own.** That mostly
+/// stops the water of two peaks from running together round both sides of a
+/// pillar. Not entirely: a region that grows round an obstacle and meets
+/// only itself has broken no rule here, which is why holes are merged into
+/// their outline later (#48).
+///
+/// Recast's `rcBuildRegions`, re-derived as Vixen's was, but for its eight
+/// stacks of spans sorted by level: every level here looks at every span, as
+/// Vixen's does. The stacks would change the order spans are visited in and
+/// so the regions.
+///
+/// Here only, a field that is border all over, a path no more than two
+/// columns wide, is partitioned like any other. Vixen's water started at
+/// level 0 there and nothing was ever flooded, so a tile holding only the
+/// path lost it, where one with a wider place beside it kept it.
+///
+/// Ported from Vixen's `Watershed` (`Watershed.cs`).
+package enum Watershed {
+    /// The region of every span, 0 where there is none, and one more than the
+    /// largest region issued.
+    ///
+    /// `field.distances` must have been built. There can be 65,535 regions;
+    /// at the last one the partition stops, and what is left has none.
+    ///
+    /// Ported from `Watershed.Partition` (`Watershed.cs:51`).
+    package static fn partition(_ field: CompactHeightfield) -> (regions: U16[], regionCount: Int) {
+        var state = WatershedState(regions: U16[](repeating: 0, count: field.spans.count), reach: U16[](repeating: 0, count: field.spans.count), pending: [], claims: [], stack: [])
+        var identifier = 1
+        var level = (((field.maximumDistance as Int) + 1) & ~1).max(2)
+        while level > 0 {
+            level = (level - 2).max(0)
+            state.expand(field, level: level)
+            for z in 0..<field.depth {
+                for x in 0..<field.width {
+                    let cell = field.cells[x + z * field.width]
+                    for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
+                        if (field.distances[index] as Int) < level || state.regions[index] != 0 || field.areas[index] == NavArea.null {
+                            continue
+                        }
+
+                        if state.flood(field, x: x, z: z, index: index, level: level, identifier: identifier as U16) {
+                            // So many regions in one tile means the settings
+                            // are wrong. Going on would wrap the id round and
+                            // join two unrelated parts of the level.
+                            if identifier == 0xffff {
+                                return (regions: state.regions, regionCount: identifier + 1)
+                            }
+
+                            identifier += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        // With the water fully drained, so that what every flood refused,
+        // anything within a voxel of a wall, ends in the region beside it.
+        state.expand(field, level: 0)
+        return (regions: state.regions, regionCount: identifier)
+    }
+}
+
+// The regions so far and the buffers the two steps use again.
+private struct WatershedState {
+    // How often a level's regions are grown before the rest of what emerged
+    // may seed its own; at level 0 they grow until nothing is claimed. Growth
+    // is a voxel a pass. Eight is Recast's number.
+    private static let expandIterations = 8
+
+    var regions: U16[]
+
+    // How far each span is from the seed of the region that claimed it, not
+    // from a wall: an expansion prefers the closest claim.
+    var reach: U16[]
+
+    var pending: (x: Int, z: Int, index: Int)[]
+
+    var claims: (index: Int, regionId: U16, reach: U16)[]
+
+    var stack: (x: Int, z: Int, index: Int)[]
+
+    // Grows every region into the ground that has emerged at this level: what
+    // is unclaimed is collected once, and each pass is over what is left. The
+    // claims are written after the pass, so that a region cannot grow two
+    // voxels in one and no order of visiting matters (Watershed.cs:117).
+    mutating fn expand(_ field: CompactHeightfield, level: Int) {
+        pending.removeAll(keepingCapacity: true)
+        for z in 0..<field.depth {
+            for x in 0..<field.width {
+                let cell = field.cells[x + z * field.width]
+                for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
+                    if (field.distances[index] as Int) >= level && regions[index] == 0 && field.areas[index] != NavArea.null {
+                        pending.append((x: x, z: z, index: index))
+                    }
+                }
+            }
+        }
+
+        var pass = 0
+        while !pending.isEmpty {
+            claims.removeAll(keepingCapacity: true)
+            var left = 0
+            for entry in 0..<pending.count {
+                let span = pending[entry]
+                let area = field.areas[span.index]
+                var claim: U16 = 0
+                var claimed = 0xffff
+                for direction in 0..<4 {
+                    let neighbor = field.neighbor(index: span.index, x: span.x, z: span.z, direction: direction)
+                    if neighbor < 0 || field.areas[neighbor] != area || regions[neighbor] == 0 {
+                        continue
+                    }
+
+                    let distance = (reach[neighbor] as Int) + 2
+                    if distance < claimed {
+                        claim = regions[neighbor]
+                        claimed = distance
+                    }
+                }
+
+                if claim == 0 {
+                    pending[left] = span
+                    left += 1
+                } else {
+                    claims.append((index: span.index, regionId: claim, reach: claimed as U16))
+                }
+            }
+
+            for claim in claims {
+                regions[claim.index] = claim.regionId
+                reach[claim.index] = claim.reach
+            }
+
+            pending.removeLast(pending.count - left)
+            pass += 1
+            if claims.isEmpty || (level > 0 && pass >= WatershedState.expandIterations) {
+                break
+            }
+        }
+    }
+
+    // Seeds a region at a span and lets it fill what is above the water line.
+    // False if the seed touched another region and nothing was claimed. A
+    // span beside another region, diagonally too, is given back: two regions
+    // that met at a corner would leave a contour walked twice
+    // (Watershed.cs:220).
+    mutating fn flood(_ field: CompactHeightfield, x: Int, z: Int, index: Int, level: Int, identifier: U16) -> Bool {
+        let area = field.areas[index]
+        let floor = (level - 2).max(0)
+        var claimed = false
+        stack.removeAll(keepingCapacity: true)
+        stack.append((x: x, z: z, index: index))
+        regions[index] = identifier
+        reach[index] = 0
+        while let span = stack.popLast() {
+            if touchesAnother(field, span, area: area, identifier: identifier) {
+                regions[span.index] = 0
+                continue
+            }
+
+            claimed = true
+            for direction in 0..<4 {
+                let neighbor = field.neighbor(index: span.index, x: span.x, z: span.z, direction: direction)
+                if neighbor < 0 || field.areas[neighbor] != area || (field.distances[neighbor] as Int) < floor || regions[neighbor] != 0 {
+                    continue
+                }
+
+                regions[neighbor] = identifier
+                reach[neighbor] = 0
+                stack.append((x: span.x + CompactHeightfield.offsetX[direction], z: span.z + CompactHeightfield.offsetZ[direction], index: neighbor))
+            }
+        }
+
+        return claimed
+    }
+
+    private fn touchesAnother(_ field: CompactHeightfield, _ span: (x: Int, z: Int, index: Int), area: U8, identifier: U16) -> Bool {
+        for direction in 0..<4 {
+            let neighbor = field.neighbor(index: span.index, x: span.x, z: span.z, direction: direction)
+            if neighbor < 0 || field.areas[neighbor] != area {
+                continue
+            }
+
+            if regions[neighbor] != 0 && regions[neighbor] != identifier {
+                return true
+            }
+
+            let diagonal = field.neighbor(index: neighbor, x: span.x + CompactHeightfield.offsetX[direction], z: span.z + CompactHeightfield.offsetZ[direction], direction: (direction + 1) & 3)
+            if diagonal >= 0 && field.areas[diagonal] == area && regions[diagonal] != 0 && regions[diagonal] != identifier {
+                return true
+            }
+        }
+
+        return false
+    }
+}
