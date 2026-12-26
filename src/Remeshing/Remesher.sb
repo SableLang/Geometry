@@ -21,7 +21,8 @@ import Sable.Time
 /// report's `elapsed` times are the one exception.
 ///
 /// Ported from Vixen's `Remesher` (`Remesher.cs`). Mirrored remeshing and the
-/// output's own atlas are #43's. A layout that covers less than nine tenths of
+/// output's own atlas are #43's. The budget is met, where Vixen's was up to
+/// 1.6 times over and only warned (#413). A layout that covers less than nine tenths of
 /// the surface is refused, where Vixen went on with any patch at all (#295).
 ///
 /// ```sable
@@ -38,12 +39,10 @@ public enum Remesher {
     /// warning says so.
     public static let budgetTolerance: F32 = 1.35
 
-    /// How many times over the budget a plan may be before its sides are scaled
-    /// down: the net under a layout gone wrong, not a way to meet the budget.
-    public static let runawayMultiple: F32 = 64
-
-    /// How many times it is scaled down before it is taken as it is.
-    public static let brakeAttempts = 4
+    /// How many times a plan is scaled towards the budget, and how near is near
+    /// enough.
+    package static let budgetAttempts = 6
+    package static let closeEnough: F64 = 1.05
 
     /// Remeshes a mesh that has no colors or weights to bring along, on at most
     /// `degree` threads (`none`: as many as there are workers).
@@ -96,13 +95,7 @@ public enum Remesher {
         let solved = CrossFieldSolver.solve(mesh, settings, features, curvature, degree: degree)
         let (field, _) = SingularityPass.place(mesh, settings, features, curvature, solved)
         let singularities = SingularityPass.extract(mesh, field, features: features)
-        var paint: F32[:]? = none
-        if !settings.densityMask.isEmpty && settings.densityMask.count == source.positionCount {
-            let moved = DensityField.resample(positions: source.positions, triangles: soup.triangles, mask: settings.densityMask, mesh)
-            paint = moved[0..<moved.count]
-        }
-
-        let density = DensityField.build(mesh, settings, features, curvature, paint: paint)
+        let density = Remesher.density(source, soup, mesh, settings, features, curvature)
         stages.append(RemeshStageTiming(.Field, elapsed: clock.restart(), elements: singularities.count))
 
         let layout = PatchLayout.build(mesh, field, features, density, singularities)
@@ -112,7 +105,7 @@ public enum Remesher {
             return refused("The layout stage refused: no usable patch decomposition.")
         }
 
-        let quantization = Remesher.braked(layout, settings, &warnings)
+        let quantization = Remesher.budgeted(layout, settings)
         stages.append(RemeshStageTiming(.Quantize, elapsed: clock.restart(), elements: layout.arcs.count))
         warnings.append(contentsOf: quantization.warnings)
         if !quantization.isFeasible {
@@ -176,6 +169,16 @@ public enum Remesher {
         return area > 0 ? (area / F32(settings.targetQuads.max(1))).squareRoot() : 0
     }
 
+    /// The density field, with a mask on the source's positions moved onto the
+    /// conditioned surface.
+    package static fn density(_ source: EditMesh, _ soup: TriangleSoup, _ mesh: ManifoldMesh, _ settings: RemeshSettings, _ features: FeatureGraph, _ curvature: CurvatureField) -> DensityField {
+        if settings.densityMask.isEmpty || settings.densityMask.count != source.positionCount {
+            return .build(mesh, settings, features, curvature)
+        }
+
+        return .build(mesh, settings, features, curvature, paint: DensityField.resample(positions: source.positions, triangles: soup.triangles, mask: settings.densityMask, mesh))
+    }
+
     /// Warns where a budget was given and the output is well over it.
     package static fn overspent(_ faces: Int, _ settings: RemeshSettings, _ warnings: inout String[]) {
         if settings.targetQuads <= 0 || settings.targetEdgeLength > 0 {
@@ -183,45 +186,47 @@ public enum Remesher {
         }
 
         if F32(faces) > F32(settings.targetQuads) * Remesher.budgetTolerance {
-            warnings.append("The budget was not met: \(faces) quads against \(settings.targetQuads) asked for, because the partition's patches are longer round than they are wide.")
+            warnings.append("The budget was not met: \(faces) quads against \(settings.targetQuads) asked for, and its patches cannot be filled with many fewer.")
         }
     }
 
-    // The quantization, its sides scaled down where it plans many times the budget.
-    // An edge length that was asked for is the density itself, and is let be.
-    private static fn braked(_ layout: PatchLayout, _ settings: RemeshSettings, _ warnings: inout String[]) -> Quantization {
-        var solved = Quantizer.solve(layout)
-        if settings.targetQuads <= 0 || settings.targetEdgeLength > 0 || !solved.isFeasible {
-            return solved
+    /// The quantization, its sides scaled together until it plans the budget. The
+    /// density field asks for the budget too, but over the surface, and a side's
+    /// count comes from the lengths along it: sides lie on creases, where they are
+    /// shortest, and carry that across the whole patch (#413). Counts are whole and
+    /// patches share theirs, so the budget is met as near as they allow, and the
+    /// nearest plan is taken. An edge length that was asked for is let be.
+    package static fn budgeted(_ layout: PatchLayout, _ settings: RemeshSettings) -> Quantization {
+        let first = Quantizer.solve(layout)
+        if settings.targetQuads <= 0 || settings.targetEdgeLength > 0 || !first.isFeasible {
+            return first
         }
 
-        // As a number no budget overflows.
-        let allowed = F64(settings.targetQuads) * F64(Remesher.runawayMultiple)
-        var scale: F32 = 1
-        for attempt in 0..<Remesher.brakeAttempts {
-            let planned = Quantizer.quadCount(layout, solved)
-            if F64(planned) <= allowed {
-                if attempt > 0 {
-                    warnings.append("The quantization planned more than \(Remesher.runawayMultiple:.0f)× the budget, so every arc target was scaled by \(Remesher.decimals(scale)) and it now plans \(planned).")
-                }
-
-                return solved
-            }
-
-            // Quads go as the square of the sides, and half again off, as a side
-            // that is rounded has never too few.
-            scale *= (F32(allowed) / F32(planned)).squareRoot() * 0.5
-            let smaller = Quantizer.solve(layout, mode: .Exact, scale: scale)
-            if !smaller.isFeasible {
+        let budget = F64(settings.targetQuads)
+        var nearest = first
+        var planned = F64(Quantizer.quadCount(layout, first))
+        var least = Remesher.miss(planned, budget)
+        var scale: F64 = 1
+        for _ in 0..<Remesher.budgetAttempts where planned > 0 && Remesher.miss(planned, budget) > Remesher.closeEnough {
+            // Quads go as the square of the sides.
+            scale *= (budget / planned).squareRoot()
+            let next = Quantizer.solve(layout, mode: .Exact, scale: F32(scale))
+            if !next.isFeasible {
                 break
             }
 
-            solved = smaller
+            planned = F64(Quantizer.quadCount(layout, next))
+            if Remesher.miss(planned, budget) < least {
+                least = Remesher.miss(planned, budget)
+                nearest = next
+            }
         }
 
-        warnings.append("The quantization planned \(Quantizer.quadCount(layout, solved)) quads against \(settings.targetQuads) asked for and would not come down in \(Remesher.brakeAttempts) attempts. The partition is unusable rather than merely coarse.")
-        return solved
+        return nearest
     }
+
+    // How many times over or under the budget a plan is.
+    private static fn miss(_ planned: F64, _ budget: F64) -> F64 => planned > budget ? planned / budget : planned > 0 ? budget / planned : .infinity
 
     // Which of the output's defects the conditioned surface had, and which it had
     // not.
@@ -244,11 +249,5 @@ public enum Remesher {
         if !made.isEmpty {
             warnings.append("The result has \(made.joined(separator: ", ")) that the conditioned surface did not, so this much of it was lost here rather than arriving that way.")
         }
-    }
-
-    // A number to four places, without the zeros at its end.
-    private static fn decimals(_ value: F32) -> String {
-        let text = "\(F64(value):.4f)".trimmedEnd(where: { $0 == '0' })
-        return text.trimmedEnd(where: { $0 == '.' })
     }
 }

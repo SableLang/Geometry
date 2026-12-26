@@ -172,6 +172,11 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the remesher
 
+- **`RemeshSettings.targetQuads` is met** (#413), within a few percent wherever
+  the patches can be filled with so few. Vixen's output was up to 1.6 times over
+  it, and only warned. `Remesher.runawayMultiple` and its warnings are gone.
+- **`RemeshDump` shows what the remesher does**, with a density mask on the
+  source and the counts scaled to the budget.
 - **`Remesher` refuses a layout that covers less than nine tenths of the
   surface** (#295), where Vixen filled what patches there were.
 - Colors or weights of another number than the mesh's are refused before the
