@@ -12,6 +12,8 @@ user of Vixen's output would notice.
 - **A boolean's corners are welded by distance** (#105), within 1e-5 or 1e-6 of
   the largest coordinate, and worked out in F64: Vixen's grid left cracks in one
   turned cut in eight, and in nearly all of them 100 m from the origin.
+- **A plane cut far from the origin is on its plane** (#177): at 10 km Vixen's
+  was 20 cm off, and a plane 10^9 m out stopped a development build.
 - **Slopes flush with each other are one surface to a boolean** (#175),
   whichever way their normals round.
 - **A boolean of a turned operand has the right volume** (#98). Vixen lost some
