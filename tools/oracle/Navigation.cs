@@ -94,6 +94,12 @@ static class Navigation {
         Bake(files, "step-2.5", new NavTestGeometry().Floor(0, 0, 10, 5).Floor(0, 5, 10, 10, 2.5f).Wall(new(0, 0, 5), new(10, 2.5f, 5)), defaults);
         // Ground that is not flat, small enough to commit: a hill and a dip steeper than Vixen's.
         Bake(files, "terrain-small", new NavTestGeometry().Terrain(0, 0, 9, 9, 18, static (x, z) => 0.9f * MathF.Sin(x / 1.5f) * MathF.Sin(z / 1.5f)), defaults);
+        // Bars over the floor, of which those a step can reach are ground after all, and ramps a degree under and
+        // over the slope an agent stands on; for the default agent, and for a small one that climbs less (#275).
+        Bake(files, "curb-ramps", CurbRamps(45f), defaults);
+        Bake(files, "curb-ramps-agent", CurbRamps(30f), new() {
+            CellSize = 0.25f, CellHeight = 0.1f, AgentHeight = 1.2f, AgentRadius = 0.25f, AgentMaxClimb = 0.45f, AgentMaxSlope = 30f, WalkableArea = 7
+        });
         Bake(sweep, "divided-room", new NavTestGeometry().Floor(0, 0, 20, 20).Box(new(0, 0, 9.5f), new(8, 2, 10.5f)).Box(new(12, 0, 9.5f), new(20, 2, 10.5f)), defaults);
         Bake(sweep, "terrain-hill", new NavTestGeometry().Terrain(0, 0, 24, 24, 48, static (x, z) => 1.5f * MathF.Sin(x / 6f) * MathF.Sin(z / 6f)), defaults);
         Bake(sweep, "island", new NavTestGeometry().Floor(0, 0, 20, 20).Floor(40, 0, 41, 41.5f), defaults);
@@ -145,6 +151,23 @@ static class Navigation {
                 Write(sweep, $"level-{Float(size)}-{Float(cell)}", commit, vertices, indices, NavMeshBaker.Volume(vertices, settings), settings, []);
             }
         }
+    }
+
+    /// <summary>An 8 m floor under four bars, from 0.45 m up to 0.48, 0.7, 0.95 and 1.6 m, beside ramps of a slope's degrees less one and more one.</summary>
+    static NavTestGeometry CurbRamps(float slope) {
+        var geometry = new NavTestGeometry().Floor(0, 0, 8, 8);
+
+        foreach (var (at, top) in (ReadOnlySpan<(float, float)>)[(1f, 0.48f), (2f, 0.7f), (3f, 0.95f), (4f, 1.6f)]) {
+            geometry.Wall(new(1, 0.45f, at), new(7, top, at));
+        }
+
+        foreach (var (at, degrees) in (ReadOnlySpan<(float, float)>)[(0f, slope - 1f), (4f, slope + 1f)]) {
+            var rise = MathF.Tan(degrees * MathF.PI / 180f);
+
+            geometry.Terrain(8, at, 11, at + 4, 4, (x, _) => (x - 8f) * rise);
+        }
+
+        return geometry;
     }
 
     /// <summary><c>WatershedTests.Level</c>: a 40 m floor with sixteen 1.5 × 3 m pillars.</summary>
