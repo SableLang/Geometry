@@ -90,6 +90,10 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the conditioning
 
+- **The shrinkwrap follows the surface** (#260): its vertices are where the
+  grid meets the surface, not near the middle of the grid's edges, so that a
+  flat wall stays flat and a finer grid is smoother. Vixen's leans by about
+  twelve degrees at any size.
 - **A vertex of a thin wall stays on its side** (#262): the pre-remesh projects
   onto the surface that faces the way it does, not onto the nearest of both.
 - **A small tetrahedron stays one** (#258), where Vixen's pre-remesh left one

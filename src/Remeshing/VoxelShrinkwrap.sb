@@ -5,7 +5,7 @@ import Sable.Math.Geometry
 
 /// Conditioning's last resort: sample the winding number on a grid and
 /// extract a fresh surface where it crosses a half, by dual contouring
-/// with one vertex per cell.
+/// with one vertex per cell, where the grid's edges meet the surface.
 ///
 /// **For input nothing else will run on, and never the default.**
 /// Interpenetrating parts, a self-intersecting blockout, a surface with no
@@ -21,8 +21,14 @@ import Sable.Math.Geometry
 /// so a surface touching its box still has an outside. Each cell with a
 /// change of side (`inside` is a winding number of a half or more) on any
 /// of its twelve edges gets one vertex, at the mean of the edges'
-/// crossings, each placed linearly toward the half and clamped to the edge
-/// — a mid-edge vertex would be a staircase, the very thing this removes.
+/// crossings, each **where the grid edge meets the surface**: the first
+/// triangle a ray along the edge hits from its outer end. The winding number
+/// says which side a point is on and not how far from the surface it is, so
+/// it places a crossing only where the edge meets no triangle, in the
+/// mouth of a hole the field closes over. Vixen places every crossing by it,
+/// which puts them near the middle of their edges and gives a staircase
+/// whatever the cell: about twelve degrees between a sphere's faces and the
+/// sphere.
 /// Each grid edge with a change of side, among the four cells round it,
 /// becomes a quad of two triangles in group 0, wound from inside to out.
 ///
@@ -61,8 +67,9 @@ package enum VoxelShrinkwrap {
     /// the longest side), compacted, and gives whether that has a
     /// triangle; leaves the soup as it was, and gives `false`, when there
     /// is nothing to extract. On at most `degree` threads, 0 for as many as
-    /// there are workers.
-    package static fn run(_ soup: TriangleSoup, targetEdgeLength: F32, degree: Int = 0) -> Bool {
+    /// there are workers. `asVixen` places the crossings by the winding
+    /// number, as Vixen does: for the comparison with it only.
+    package static fn run(_ soup: TriangleSoup, targetEdgeLength: F32, degree: Int = 0, asVixen: Bool = false) -> Bool {
         if soup.triangleCount == 0 {
             return false
         }
@@ -95,13 +102,41 @@ package enum VoxelShrinkwrap {
             }
         }
 
+        // Where each edge that changes side is crossed, as a share of it from
+        // its first sample: three to a sample, one along each axis.
+        let tree = asVixen ? none : VoxelShrinkwrap.tree(soup)
+        let samples = values
+        var crossings = F32[](repeating: 0, count: samples.count * 3)
+        crossings.parallelModifyChunks(of: counts.x * counts.y * 3, degree: degree) { chunk in
+            for at in 0..<chunk.count {
+                let index = chunk.startIndex + at
+                let sample = index / 3
+                let axis = index % 3
+                let x = sample % counts.x
+                let y = sample / counts.x % counts.y
+                let z = sample / (counts.x * counts.y)
+                let end = (x + (axis == 0 ? 1 : 0), y + (axis == 1 ? 1 : 0), z + (axis == 2 ? 1 : 0))
+                if end.0 >= counts.x || end.1 >= counts.y || end.2 >= counts.z {
+                    continue
+                }
+
+                let one = samples[sample]
+                let two = samples[counts.index(end.0, end.1, end.2)]
+                if VoxelShrinkwrap.inside(one) != VoxelShrinkwrap.inside(two) {
+                    let from = origin + Vector3(F32(x) * spacing, F32(y) * spacing, F32(z) * spacing)
+                    let to = origin + Vector3(F32(end.0) * spacing, F32(end.1) * spacing, F32(end.2) * spacing)
+                    chunk[at] = VoxelShrinkwrap.crossing(tree, from, to, one, two)
+                }
+            }
+        }
+
         let cells = Counts(x: counts.x - 1, y: counts.y - 1, z: counts.z - 1)
         var vertices = Int[](repeating: -1, count: cells.x * cells.y * cells.z)
         var points: Vector3[] = []
         for z in 0..<cells.z {
             for y in 0..<cells.y {
                 for x in 0..<cells.x {
-                    if let point = VoxelShrinkwrap.place(values, counts, origin, spacing, x, y, z) {
+                    if let point = VoxelShrinkwrap.place(values, crossings, counts, origin, spacing, x, y, z) {
                         vertices[cells.index(x, y, z)] = points.count
                         points.append(point)
                     }
@@ -149,7 +184,7 @@ package enum VoxelShrinkwrap {
 
     // A cell's vertex: the mean of the crossings on its twelve edges, or
     // none when no edge changes side.
-    private static fn place(_ values: F32[:], _ counts: Counts, _ origin: Vector3, _ spacing: F32, _ x: Int, _ y: Int, _ z: Int) -> Vector3? {
+    private static fn place(_ values: F32[:], _ crossings: F32[:], _ counts: Counts, _ origin: Vector3, _ spacing: F32, _ x: Int, _ y: Int, _ z: Int) -> Vector3? {
         var total = Vector3.zero
         var found = 0
         for corner in 0..<8 {
@@ -170,9 +205,7 @@ package enum VoxelShrinkwrap {
                     continue
                 }
 
-                // Linear in the winding number toward the half.
-                let span = two - one
-                let amount = (span != 0 ? (0.5 - one) / span : 0.5).clamped(to: 0...1)
+                let amount = crossings[counts.index(ax, ay, az) * 3 + axis]
                 let from = origin + Vector3(F32(ax) * spacing, F32(ay) * spacing, F32(az) * spacing)
                 let to = origin + Vector3(F32(bx) * spacing, F32(by) * spacing, F32(bz) * spacing)
 
@@ -184,6 +217,44 @@ package enum VoxelShrinkwrap {
 
         // Vixen's Vector3 / float multiplies by the reciprocal.
         return found == 0 ? none : total * (1 / F32(found))
+    }
+
+    // How far past an edge's ends its ray looks, as a share of the edge: a
+    // wall through a sample is on both of the edges that meet there, and
+    // rounding would put it on neither.
+    private static let slack: F32 = 1e-3
+
+    // Where the edge between two samples on either side meets the surface, as
+    // a share of it from the first.
+    private static fn crossing(_ tree: TriangleTree?, _ from: Vector3, _ to: Vector3, _ one: F32, _ two: F32) -> F32 {
+        let turned = VoxelShrinkwrap.inside(one)
+        let outer = turned ? to : from
+        let along = turned ? from - to : to - from
+        let length = along.length
+        let direction = along * (1 / length)
+        let margin = length * VoxelShrinkwrap.slack
+        if let hit = tree?.raycast(Ray(outer - direction * margin, direction), within: length + margin * 2) {
+            let amount = ((hit.distance - margin) / length).clamped(to: 0...1)
+            return turned ? 1 - amount : amount
+        }
+
+        // Linear in the winding number toward the half, as Vixen's are.
+        let span = two - one
+        return (span != 0 ? (0.5 - one) / span : 0.5).clamped(to: 0...1)
+    }
+
+    // The soup's triangles to cast at, without those naming no position.
+    private static fn tree(_ soup: TriangleSoup) -> TriangleTree {
+        var indices: Int[] = []
+        indices.reserveCapacity(soup.triangles.count)
+        for triangle in 0..<soup.triangleCount {
+            let corners = soup.triangles[triangle * 3..<triangle * 3 + 3]
+            if corners.allSatisfy({ $0 >= 0 && $0 < soup.positions.count }) {
+                indices.append(contentsOf: corners)
+            }
+        }
+
+        return TriangleTree(vertices: soup.positions, indices: indices)
     }
 
     private static fn quad(_ soup: TriangleSoup, _ vertices: Int[:], _ cells: Counts, _ forward: Bool, _ a: (Int, Int, Int), _ b: (Int, Int, Int), _ c: (Int, Int, Int), _ d: (Int, Int, Int)) {
