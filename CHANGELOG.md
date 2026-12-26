@@ -158,6 +158,9 @@ user of Vixen's output would notice.
 - **Where features meet, the one that runs straight through sets the direction**
   (#317), and a guide never turns a crease it ends on. Vixen took whichever was
   listed first.
+- **The edges of a small square hole stay** (#414), and of a slot or a post, for
+  leading to each other; Vixen's quads run straight across its rim. A voxel
+  surface keeps a few lines more.
 - **Short features that were asked for stay** (#316): the rim of a small hole, a
   crease, a group, a seam, a guide; and so do the short edges at the ends of a
   long box. Vixen pruned whatever was shorter than 15% of the diagonal.
