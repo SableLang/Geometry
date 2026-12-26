@@ -111,6 +111,9 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the fields
 
+- **Short features that were asked for stay** (#316): the rim of a small hole, a
+  crease, a group, a seam, a guide; and so do the short edges at the ends of a
+  long box. Vixen pruned whatever was shorter than 15% of the diagonal.
 - **A feature's direction at a sharp corner is one of its two sides** (#315).
   Vixen's was the diagonal between them, 45° off both, and every flat square got
   four singularities.
