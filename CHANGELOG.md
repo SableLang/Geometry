@@ -12,6 +12,8 @@ user of Vixen's output would notice.
 - **A boolean's corners are welded by distance** (#105), within 1e-5 or 1e-6 of
   the largest coordinate, and worked out in F64: Vixen's grid left cracks in one
   turned cut in eight, and in nearly all of them 100 m from the origin.
+- **Slopes flush with each other are one surface to a boolean** (#175),
+  whichever way their normals round.
 - **A boolean of a turned operand has the right volume** (#98). Vixen lost some
   of it for two thirds of the pairs of boxes, and could swallow one that was
   meters away.
