@@ -90,6 +90,8 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the conditioning
 
+- **A small tetrahedron stays one** (#258), where Vixen's pre-remesh left one
+  triangle twice, back to back.
 - **A closed component comes out facing outward, and an open one as most of its
   area did** (#128). Vixen turned each to agree with its first face, so a mesh
   whose face 0 was backwards was turned inside out, and one inside out stayed
