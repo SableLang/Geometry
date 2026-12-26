@@ -42,6 +42,15 @@ static class DistanceFields {
         Bake("quad-12-64-quarter", (quad, [0, 1, 2, 0, 2, 3]), new() { Resolution = 12, SignRayCount = 64, BackfaceThreshold = 0.25f });
         Bake("flat-quad-8", (flat, [0, 2, 1, 0, 3, 2]), new() { Resolution = 8 });
         Bake("long-box-32", Shapes.Box(new(2f, 0.25f, 0.25f)), new() { Resolution = 32 });
+
+        // The other expansions, and meshes that are not round the origin (#287).
+        Bake("box-16-no-expansion", box, new() { Resolution = 16, BoundsExpansion = 0f });
+        Bake("box-16-wide", box, new() { Resolution = 16, BoundsExpansion = 1.5f });
+        Bake("box-16-away", Moved(box), new() { Resolution = 16 });
+        Bake("sphere-16-24-away", Moved(Shapes.Sphere(1f, 16, 24)), new() { Resolution = 16, BoundsExpansion = 0.35f });
+
+        static (Vector3[] Vertices, int[] Indices) Moved((Vector3[] Vertices, int[] Indices) mesh) =>
+            ([..mesh.Vertices.Select(static vertex => vertex + new Vector3(7.25f, -3.1f, 12.7f))], mesh.Indices);
     }
 
     static string Write(string commit, Vector3[] vertices, int[] indices, DistanceFieldBuildSettings settings) {
