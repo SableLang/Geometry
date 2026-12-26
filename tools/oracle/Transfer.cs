@@ -31,7 +31,10 @@ namespace Geometry.Oracle;
 ///         <c>Ramp</c> binding, and colors ramping along x, onto the 9-cell grid jittered by 0.3;
 ///         <c>fold</c>, its <c>Fold(12)</c> onto <c>Fold(5)</c>; <c>layers</c>, a 16-cell grid with texture
 ///         coordinates, leaning normals and colors onto a 5-cell grid jittered by 0.25; and, at one scale,
-///         <c>over-full</c>, eight influences a vertex onto a limit of four.
+///         <c>over-full</c>, eight influences a vertex onto a limit of four; and a case for each other setting
+///         (#276): that onto one and two (<c>influences-1</c>, <c>influences-2</c>), the fold in no smoothing group at
+///         60 and 120 degrees (<c>angle-60</c>, <c>angle-120</c>), groups and texture coordinates there and not
+///         taken (<c>groups-left</c>, <c>texcoords-left</c>), and a source bound over half of it (<c>unbound</c>).
 ///     </para>
 /// </remarks>
 static class Transfer {
@@ -100,6 +103,47 @@ static class Transfer {
                 TransferFixtures.Grid(2, 2f, static _ => 0),
                 new() { MaxInfluences = 4 }
             );
+
+            // The other settings, one at a time (#276).
+            foreach (var limit in (int[])[1, 2]) {
+                Case(
+                    commit,
+                    files,
+                    $"influences-{limit}",
+                    source,
+                    new() { Weights = new() { Influences = influences, Stride = 8 } },
+                    TransferFixtures.Grid(2, 2f, static _ => 0),
+                    new() { MaxInfluences = limit }
+                );
+            }
+        }
+
+        foreach (var angle in (float[])[60f, 120f]) {
+            Case(commit, files, $"angle-{Float(angle)}", Unsmoothed(Fold(12)), SourceAttributes.None, Unsmoothed(Fold(5)), new() { SmoothingAngle = angle });
+        }
+
+        Case(commit, files, "groups-left", TransferFixtures.TwoGroups(12, 2f), SourceAttributes.None, TransferFixtures.Grid(9, 2f, static _ => 0, 0.3f), new() { TransferGroups = false });
+
+        {
+            var source = TransferFixtures.Grid(8, 2f, static _ => 0);
+
+            source.SetTexCoords([..source.Corners.ToArray().Select(corner => new Vector2(source.Positions[corner].X / 2f + 0.5f, source.Positions[corner].Y / 2f + 0.5f))]);
+            Case(commit, files, "texcoords-left", source, SourceAttributes.None, TransferFixtures.Grid(5, 2f, static _ => 0, 0.25f), new() { KeepTexCoords = false });
+        }
+
+        {
+            // Half of the source's vertices are bound to nothing.
+            var source = TransferFixtures.Grid(8, 2f, static _ => 0);
+            var given = TransferFixtures.Ramp(source, 2f);
+            var influences = given.Influences.ToArray();
+
+            for (var vertex = 0; vertex < source.PositionCount; vertex++) {
+                if (source.Positions[vertex].X > 0f) {
+                    Array.Clear(influences, vertex * given.Stride, given.Stride);
+                }
+            }
+
+            Case(commit, files, "unbound", source, new() { Weights = new() { Influences = influences, Stride = given.Stride } }, TransferFixtures.Grid(5, 2f, static _ => 0, 0.25f), new());
         }
     }
 
@@ -172,6 +216,14 @@ static class Transfer {
         }
 
         return colors;
+    }
+
+    static EditMesh Unsmoothed(EditMesh mesh) {
+        for (var face = 0; face < mesh.FaceCount; face++) {
+            mesh.SetSmoothing(face, 0);
+        }
+
+        return mesh;
     }
 
     /// <summary>AttributeTransferTests.Fold, which is private to Vixen's test class, as it is.</summary>
