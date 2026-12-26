@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: Apache-2.0
+
+using BenchmarkDotNet.Attributes;
+using Vixen.Core.Mathematics;
+using Vixen.Geometry;
+using Vixen.Geometry.Remeshing;
+
+namespace Geometry.BenchVixen;
+
+/// <summary>
+///     Vixen's <see cref="Remesher" /> on the inputs of <c>benches/RemesherBench.sb</c> (#42), <c>RemesherTests.Fixture</c>'s
+///     sphere, difference and stairs, at the default budget. Serial, and without the atlas the port does not have yet.
+/// </summary>
+[Config(typeof(InProcessConfig))]
+public class RemesherBench {
+    readonly Dictionary<string, EditMesh> sources = new() {
+        ["sphere"] = MeshShapes.Create(ShapeParameters.Default(ShapeKind.Sphere) with { Sides = 24, Steps = 12 }),
+        ["difference"] = MeshBoolean.Apply(
+            MeshShapes.Create(ShapeKind.Box),
+            MeshShapes.Create(ShapeKind.Box),
+            BooleanOperation.Difference,
+            Matrix4x4.FromTranslation(new(0.6f, 0.4f, 0.3f))
+        )!,
+        ["stairs"] = MeshShapes.Create(ShapeKind.Stairs)
+    };
+
+    [Benchmark]
+    [Arguments("sphere")]
+    [Arguments("difference")]
+    [Arguments("stairs")]
+    public int Remesh(string name) => Remesher.Remesh(sources[name], new() { GenerateUvs = false }, out _).FaceCount;
+}
