@@ -127,6 +127,9 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the quad counts
 
+- **A patch with very uneven sides is laid out** (#379), where Vixen refused 10
+  quads against 340. One too uneven for the steps allowed says that, not that the
+  layout has no solution.
 - **The counts are as close to the density asked for as they can be** (#378), but
   for a rare layout. Vixen's search missed that in one of thirteen small layouts and
   on nearly every test shape, and let feature edges collapse in layouts that
