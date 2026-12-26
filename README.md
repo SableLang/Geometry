@@ -20,10 +20,8 @@ repository of the port plan in
 
 ## Status
 
-Most of it is ported and held to Vixen's own output. What is not there yet:
-
-- `Geometry.Remeshing`: symmetry and the output's own atlas
-  ([#43](https://github.com/SableLang/Geometry/issues/43)).
+Every module is ported and held to Vixen's own output. What is left is in the
+issues.
 
 [#1](https://github.com/SableLang/Geometry/issues/1) tracks the work module by
 module, in the order it has to happen, and lists what is waiting on Sable.

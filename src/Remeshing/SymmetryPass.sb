@@ -1,0 +1,268 @@
+module Geometry.Remeshing
+
+import Geometry
+import Geometry.Baking
+import Sable.Math.Geometry
+import Sable.Time
+
+/// The remesh of a mesh about a plane: the half behind it, and that half again,
+/// reflected.
+///
+/// The two halves are joined and not welded: a position within `seamTolerance` of
+/// the plane is put on it, and both halves use it. About a plane through the origin
+/// along an axis every other position has a twin of the same bits but for a sign.
+///
+/// **The half kept is the one behind the plane**, the side its normal points away
+/// from. A plane turned round is another choice of half, and of a mesh that is not
+/// symmetric another model.
+///
+/// Ported from Vixen's `SymmetryPass` (`SymmetryPass.cs`). Different from it (#43),
+/// each where Vixen's output was not what was asked for:
+/// - the half is given half the budget, where Vixen's whole had twice the quads;
+/// - a density mask is read off the source, where Vixen lost it with the cut, and a
+///   guide in front of the plane is reflected, where Vixen's was taken for one along
+///   the rim;
+/// - a face lying in the plane is left out, where Vixen's was a wall inside the
+///   solid, twice;
+/// - a shrinkwrap is of the whole and cut after, where Vixen's closed the opening;
+/// - the report is of the whole mesh, its singularities and shares of the diagonal
+///   too, and does not call the half's opening a defect.
+package enum SymmetryPass {
+    /// How near the plane a position is put on it, as a share of the half's
+    /// diagonal.
+    package static let seamTolerance: F32 = 1e-3
+
+    /// The half behind the plane as the remesher is to be given it, and the
+    /// settings for it; none where the plane leaves nothing.
+    package static fn half(_ source: EditMesh, _ settings: RemeshSettings, _ plane: Plane) -> (mesh: EditMesh, settings: RemeshSettings)? {
+        if !(plane.normal.isFinite && plane.d.isFinite) || plane.normal.isZero {
+            return none
+        }
+
+        let mirror = plane.normalized()
+        var inner = settings
+        inner.symmetry = none
+        inner.targetQuads = settings.targetQuads > 0 ? (settings.targetQuads + 1) / 2 : settings.targetQuads
+        // The two halves meet along the rim the cut leaves.
+        inner.freezeBorder = true
+        inner.guides = settings.guides.flatMap { SymmetryPass.behind($0, mirror) }.toArray()
+        var whole = source
+        if settings.conditioning.shrinkwrap {
+            // The opening of a half would be closed with the holes.
+            let wrapped = MeshConditioner.condition(source, settings.conditioning, targetEdgeLength: Remesher.baseLength(.from(source), settings))
+            whole = wrapped.view.toEditMesh()
+            inner.conditioning.shrinkwrap = false
+        }
+
+        guard let cut = MeshBoolean.planeCut(whole, plane: mirror, keepFront: false, cap: false) else {
+            return none
+        }
+
+        let open = SymmetryPass.withoutWalls(cut, mirror)
+        return open.isEmpty ? none : (mesh: open, settings: inner)
+    }
+
+    /// The whole of a remeshed half: its own faces and then their reflections, wound
+    /// the other way, with how each position and corner came to be. A face that lies
+    /// in the plane is in neither. `plane` has a unit normal, and `axis` is `axis(of:)`'s.
+    ///
+    /// ```sable
+    /// import Geometry
+    ///
+    /// // A square with one side on the plane x = 0.
+    /// let half = EditMesh()
+    /// for point in [Vector3(-1, 0, 0), Vector3(0, 0, 0), Vector3(0, 1, 0), Vector3(-1, 1, 0)] {
+    ///     _ = half.addPosition(point)
+    /// }
+    ///
+    /// _ = try! half.addFace([0, 1, 2, 3])
+    /// let plane = Plane(Vector3.unitX, 0)
+    /// let (whole, map) = SymmetryPass.reflect(half, plane, axis: SymmetryPass.axis(of: plane))
+    /// assert(whole.positionCount == 6 && whole.faceCount == 2)
+    /// assert(map.positionIsSeam == [false, true, true, false, false, false])
+    /// assert(whole.positions[map.positionSource.count - 1] == Vector3(1, 1, 0))
+    /// ```
+    package static fn reflect(_ half: EditMesh, _ plane: Plane, axis: Int) -> (whole: EditMesh, map: MirrorCorrespondence) {
+        let built = EditMesh()
+        built.groupSource = half.groupSource
+        let tolerance = half.bounds.size.length * SymmetryPass.seamTolerance
+        let count = half.positionCount
+        var image = Int[](repeating: 0, count: count)
+        var isSeam = Bool[](repeating: false, count: count)
+        for index in 0..<count {
+            let position = half.positions[index]
+            isSeam[index] = plane.dotCoordinate(position).abs() <= tolerance
+            image[index] = built.addPosition(isSeam[index] ? SymmetryPass.snapped(position, plane, axis: axis) : position)
+        }
+
+        var source = (0..<count).toArray()
+        for index in 0..<count where !isSeam[index] {
+            image[index] = built.addPosition(SymmetryPass.mirrored(half.positions[index], plane, axis: axis))
+            source.append(index)
+        }
+
+        let isMirror = (0..<source.count).map { $0 >= count }.toArray()
+        isSeam.append(contentsOf: Bool[](repeating: false, count: source.count - count))
+
+        var cornerSource: Int[] = []
+        var cornerIsMirror: Bool[] = []
+        for face in 0..<half.faceCount {
+            let entry = half.faces[face]
+            let loop = half.corners(of: face).toArray()
+            if loop.allSatisfy({ isSeam[$0] }) {
+                continue
+            }
+
+            _ = try! built.addFace(loop, group: entry.group, smoothing: entry.smoothing)
+            _ = try! built.addFace(loop.reversed().map { image[$0] }.toArray(), group: entry.group, smoothing: entry.smoothing)
+            for corner in 0..<loop.count {
+                cornerSource.append(entry.start + corner)
+                cornerIsMirror.append(false)
+            }
+
+            // The corners' layers follow the turn.
+            for corner in 0..<loop.count {
+                cornerSource.append(entry.start + loop.count - 1 - corner)
+                cornerIsMirror.append(true)
+            }
+        }
+
+        return (whole: built, map: MirrorCorrespondence(positionSource: source, positionIsMirror: isMirror, positionIsSeam: isSeam, cornerSource: cornerSource, cornerIsMirror: cornerIsMirror))
+    }
+
+    /// Which axis a plane is across, where a reflection in it is one sign turned:
+    /// 0, 1 or 2 through the origin, and -1 for any other plane.
+    package static fn axis(of plane: Plane) -> Int {
+        let normal = plane.normal
+        if plane.d != 0 {
+            return -1
+        }
+
+        if normal.y == 0 && normal.z == 0 && normal.x.abs() == 1 {
+            return 0
+        }
+
+        if normal.x == 0 && normal.z == 0 && normal.y.abs() == 1 {
+            return 1
+        }
+
+        return normal.x == 0 && normal.y == 0 && normal.z.abs() == 1 ? 2 : -1
+    }
+
+    /// `Remesher.remesh` with `settings.symmetry` a plane.
+    package static fn remesh(_ source: EditMesh, _ attributes: SourceAttributes, _ settings: RemeshSettings, _ plane: Plane, degree: Int?) throws(TransferError) -> (mesh: EditMesh, report: RemeshReport, transferred: TransferResult) {
+        guard let (half, inner) = SymmetryPass.half(source, settings, plane) else {
+            var whole = settings
+            whole.symmetry = none
+            var made = try Remesher.remesh(source, attributes: attributes, whole, degree: degree)
+            made.report.warnings.append("Symmetry was requested and the plane cut left nothing to solve on, so the whole mesh was remeshed without it.")
+            return made
+        }
+
+        let mirror = plane.normalized()
+        let axis = SymmetryPass.axis(of: mirror)
+        var warnings: String[] = []
+        if axis < 0 {
+            warnings.append("Symmetry was applied about a plane that is not an axis through the origin, so the mirror is a rounded reflection rather than a sign flip and the halves do not match bit-for-bit.")
+        }
+
+        let solved = Remesher.solve(half, inner, painted: source, degree: degree)
+        var report = solved.report
+        if solved.mesh.isEmpty {
+            report.warnings.append("Symmetry was requested and the half the plane cut refused to remesh.")
+            return (mesh: solved.mesh, report: report, transferred: TransferResult())
+        }
+
+        let clock = Stopwatch()
+        let refusal = settings.transfersAttributes ? AttributeMirror.refusal(attributes) : none
+        var carried = TransferResult()
+        if settings.transfersAttributes {
+            // Off the source itself, not the half of it.
+            carried = try AttributeTransfer.transfer(source, refusal == none ? attributes : .empty, onto: solved.mesh, settings.transferred)
+        }
+
+        report.stages.append(RemeshStageTiming(.Transfer, elapsed: clock.elapsed, elements: settings.transfersAttributes ? 2 * solved.mesh.cornerCount : 0))
+        Remesher.unfold(solved.mesh, solved.grids, settings, &report)
+
+        let (built, map) = SymmetryPass.reflect(solved.mesh, mirror, axis: axis)
+        AttributeMirror.layers(solved.mesh, built, map, mirror, axis: axis)
+        var transferred = AttributeMirror.reflect(carried, map, bones: attributes.boneMirror)
+        if let refusal = refusal {
+            transferred.warnings.append(refusal)
+        }
+
+        warnings.append(contentsOf: transferred.warnings)
+
+        // The surface the half was made of, whole again: what the result is held to.
+        let (conditioned, _) = SymmetryPass.reflect(solved.view.toEditMesh(), mirror, axis: axis)
+        report.conditioning.mesh = conditioned.validate()
+        report.conditioning.triangles = conditioned.faceCount
+        report.conditioning.shrinkwrapped = settings.conditioning.shrinkwrap
+        let share = solved.view.diagonal / conditioned.bounds.size.length
+        if share.isFinite {
+            report.maxDeviation *= share
+            report.meanDeviation *= share
+            report.featureReproductionError *= share
+        }
+
+        (report.quadCount, report.nonQuadCount) = RemeshMetrics.faces(built)
+        report.singularities = RemeshMetrics.singular(built)
+        report.singularitiesOnFeatures *= 2
+        report.mesh = built.validate()
+        report.warnings.append(contentsOf: warnings)
+        Remesher.overspent(built.faceCount, settings, &report.warnings)
+        Remesher.attribute(report.conditioning.mesh, report.mesh, &report.warnings)
+        return (mesh: built, report: report, transferred: transferred)
+    }
+
+    // The runs of a guide behind the plane, and those in front of it reflected: the
+    // half stands for both.
+    private static fn behind(_ guide: RemeshGuide, _ plane: Plane) -> RemeshGuide[] {
+        var runs: RemeshGuide[] = []
+        var run: Vector3[] = []
+        for at in 0..<guide.points.count {
+            let point = guide.points[at]
+            let height = plane.dotCoordinate(point)
+            if at > 0 {
+                let last = guide.points[at - 1]
+                let before = plane.dotCoordinate(last)
+                if (before > 0 && height < 0) || (before < 0 && height > 0) {
+                    let crossing = last.lerp(to: point, by: before / (before - height))
+                    run.append(crossing)
+                    runs.append(RemeshGuide(points: run, strength: guide.strength))
+                    run = [crossing]
+                }
+            }
+
+            run.append(height > 0 ? point - plane.normal * (2 * height) : point)
+        }
+
+        runs.append(RemeshGuide(points: run, strength: guide.strength))
+        return runs
+    }
+
+    // The half without its faces in the plane.
+    private static fn withoutWalls(_ half: EditMesh, _ plane: Plane) -> EditMesh {
+        let tolerance = half.bounds.size.length * SymmetryPass.seamTolerance
+        let isIn = half.positions.map { plane.dotCoordinate($0).abs() <= tolerance }.toArray()
+        let walls = (0..<half.faceCount).filter { half.corners(of: $0).allSatisfy { isIn[$0] } }.toArray()
+        if !walls.isEmpty {
+            MeshOperations.delete(half, faces: walls)
+        }
+
+        return half
+    }
+
+    private static fn snapped(_ position: Vector3, _ plane: Plane, axis: Int) -> Vector3 {
+        switch axis {
+            case 0: return Vector3(0, position.y, position.z)
+            case 1: return Vector3(position.x, 0, position.z)
+            case 2: return Vector3(position.x, position.y, 0)
+            default: return position - plane.normal * plane.dotCoordinate(position)
+        }
+    }
+
+    private static fn mirrored(_ position: Vector3, _ plane: Plane, axis: Int) -> Vector3 {
+        return axis >= 0 ? AttributeMirror.mirrorDirection(position, plane, axis: axis) : position - plane.normal * (2 * plane.dotCoordinate(position))
+    }
+}

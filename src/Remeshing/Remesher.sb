@@ -8,10 +8,11 @@ import Sable.Time
 
 /// Turns any mesh into one of quads that follow its shape.
 ///
-/// Seven stages (`RemeshStage`), each on what the one before it made: the source
+/// Eight stages (`RemeshStage`), each on what the one before it made: the source
 /// is conditioned, its features are found, a cross field is laid along them, the
 /// surface is cut into four-sided patches, every side is given a whole number of
-/// quads, the patches are filled, and the source's attributes are brought over.
+/// quads, the patches are filled, the source's attributes are brought over, and the
+/// output gets an atlas of its own.
 ///
 /// **A stage that has no usable answer refuses, and never throws**: the result is
 /// a mesh with nothing in it, and the report's last warning says which stage and
@@ -20,8 +21,10 @@ import Sable.Time
 /// The same source and settings give the same bits, on any number of threads. The
 /// report's `elapsed` times are the one exception.
 ///
-/// Ported from Vixen's `Remesher` (`Remesher.cs`). Mirrored remeshing and the
-/// output's own atlas are #43's. The budget is met, where Vixen's was up to
+/// With `RemeshSettings.symmetry` a plane, the half behind it is remeshed and
+/// reflected, and the output is the same on both sides.
+///
+/// Ported from Vixen's `Remesher` (`Remesher.cs`). The budget is met, where Vixen's was up to
 /// 1.6 times over and only warned (#413). A layout that covers less than nine tenths of
 /// the surface is refused, where Vixen went on with any patch at all (#295).
 ///
@@ -73,15 +76,57 @@ public enum Remesher {
             _ = try AttributeTransfer.transfer(source, attributes, onto: EditMesh(), settings.transfer)
         }
 
+        if let plane = settings.symmetry {
+            return try SymmetryPass.remesh(source, attributes, settings, plane, degree: degree)
+        }
+
+        let solved = Remesher.solve(source, settings, painted: source, degree: degree)
+        var report = solved.report
+        if solved.mesh.isEmpty {
+            return (mesh: solved.mesh, report: report, transferred: TransferResult())
+        }
+
+        let clock = Stopwatch()
+        var transferred = TransferResult()
+        if settings.transfersAttributes {
+            transferred = try AttributeTransfer.transfer(source, attributes, onto: solved.mesh, settings.transferred)
+            report.warnings.append(contentsOf: transferred.warnings)
+        }
+
+        report.stages.append(RemeshStageTiming(.Transfer, elapsed: clock.elapsed, elements: settings.transfersAttributes ? solved.mesh.cornerCount : 0))
+        Remesher.unfold(solved.mesh, solved.grids, settings, &report)
+        Remesher.overspent(solved.mesh.faceCount, settings, &report.warnings)
+        Remesher.attribute(report.conditioning.mesh, report.mesh, &report.warnings)
+        return (mesh: solved.mesh, report: report, transferred: transferred)
+    }
+
+    /// Gives a remeshed mesh its atlas, where one is asked for.
+    package static fn unfold(_ mesh: EditMesh, _ grids: PatchGrid[:], _ settings: RemeshSettings, _ report: inout RemeshReport) {
+        if !settings.generatesUvs {
+            return
+        }
+
+        let clock = Stopwatch()
+        let (charts, refused) = LayoutAtlas.build(mesh, grids, settings.atlas, threads: settings.transfer.threads)
+        report.stages.append(RemeshStageTiming(.Atlas, elapsed: clock.elapsed, elements: charts))
+        if let refused = refused {
+            report.warnings.append(refused)
+        }
+    }
+
+    /// The stages up to the quads, and the surface they were made on: the remesh but
+    /// for the attributes and what is said of the whole. `painted` is the mesh the
+    /// density mask is on.
+    package static fn solve(_ source: EditMesh, _ settings: RemeshSettings, painted: EditMesh, degree: Int?) -> (mesh: EditMesh, view: ManifoldMesh, grids: PatchGrid[], report: RemeshReport) {
         var stages: RemeshStageTiming[] = []
         var warnings: String[] = []
         var clock = Stopwatch()
         let soup = TriangleSoup.from(source)
         let (mesh, conditioning) = MeshConditioner.condition(source, settings.conditioning, targetEdgeLength: Remesher.baseLength(soup, settings))
         stages.append(RemeshStageTiming(.Condition, elapsed: clock.restart(), elements: mesh.triangleCount))
-        fn refused(_ why: String) -> (mesh: EditMesh, report: RemeshReport, transferred: TransferResult) {
+        fn refused(_ why: String) -> (mesh: EditMesh, view: ManifoldMesh, grids: PatchGrid[], report: RemeshReport) {
             warnings.append(why)
-            return (mesh: EditMesh(), report: RemeshReport(conditioning: conditioning, mesh: EditMesh().validate(), stages: stages, warnings: warnings), transferred: TransferResult())
+            return (mesh: EditMesh(), view: mesh, grids: [], report: RemeshReport(conditioning: conditioning, mesh: EditMesh().validate(), stages: stages, warnings: warnings))
         }
 
         if mesh.triangleCount == 0 {
@@ -95,7 +140,7 @@ public enum Remesher {
         let solved = CrossFieldSolver.solve(mesh, settings, features, curvature, degree: degree)
         let (field, _) = SingularityPass.place(mesh, settings, features, curvature, solved)
         let singularities = SingularityPass.extract(mesh, field, features: features)
-        let density = Remesher.density(source, soup, mesh, settings, features, curvature)
+        let density = Remesher.density(painted, mesh, settings, features, curvature)
         stages.append(RemeshStageTiming(.Field, elapsed: clock.restart(), elements: singularities.count))
 
         let layout = PatchLayout.build(mesh, field, features, density, singularities)
@@ -122,20 +167,9 @@ public enum Remesher {
             return refused("The extract stage produced no faces.")
         }
 
-        var transferred = TransferResult()
-        if settings.transfersAttributes {
-            transferred = try AttributeTransfer.transfer(source, attributes, onto: output, settings.transfer)
-            warnings.append(contentsOf: transferred.warnings)
-        }
-
-        stages.append(RemeshStageTiming(.Transfer, elapsed: clock.restart(), elements: settings.transfersAttributes ? output.cornerCount : 0))
-
         let (quads, others) = RemeshMetrics.faces(output)
         let (found, onFeatures) = RemeshMetrics.singularities(output, extraction, layout, features)
         let (most, mean) = RemeshMetrics.deviation(output, projector, diagonal: mesh.diagonal)
-        let validated = output.validate()
-        Remesher.overspent(quads + others, settings, &warnings)
-        Remesher.attribute(conditioning.mesh, validated, &warnings)
         let report = RemeshReport(
             quadCount: quads,
             nonQuadCount: others,
@@ -146,11 +180,11 @@ public enum Remesher {
             minScaledJacobian: RemeshMetrics.scaledJacobian(output),
             featureReproductionError: RemeshMetrics.featureError(mesh, output, layout, extraction, diagonal: mesh.diagonal),
             conditioning: conditioning,
-            mesh: validated,
+            mesh: output.validate(),
             stages: stages,
             warnings: warnings,
         )
-        return (mesh: output, report: report, transferred: transferred)
+        return (mesh: output, view: mesh, grids: extraction.grids, report: report)
     }
 
     /// The edge length conditioning works to: the one asked for, or that of as many
@@ -171,12 +205,12 @@ public enum Remesher {
 
     /// The density field, with a mask on the source's positions moved onto the
     /// conditioned surface.
-    package static fn density(_ source: EditMesh, _ soup: TriangleSoup, _ mesh: ManifoldMesh, _ settings: RemeshSettings, _ features: FeatureGraph, _ curvature: CurvatureField) -> DensityField {
+    package static fn density(_ source: EditMesh, _ mesh: ManifoldMesh, _ settings: RemeshSettings, _ features: FeatureGraph, _ curvature: CurvatureField) -> DensityField {
         if settings.densityMask.isEmpty || settings.densityMask.count != source.positionCount {
             return .build(mesh, settings, features, curvature)
         }
 
-        return .build(mesh, settings, features, curvature, paint: DensityField.resample(positions: source.positions, triangles: soup.triangles, mask: settings.densityMask, mesh))
+        return .build(mesh, settings, features, curvature, paint: DensityField.resample(positions: source.positions, triangles: TriangleSoup.from(source).triangles, mask: settings.densityMask, mesh))
     }
 
     /// Warns where a budget was given and the output is well over it.
@@ -230,7 +264,7 @@ public enum Remesher {
 
     // Which of the output's defects the conditioned surface had, and which it had
     // not.
-    private static fn attribute(_ conditioned: MeshReport, _ output: MeshReport, _ warnings: inout String[]) {
+    package static fn attribute(_ conditioned: MeshReport, _ output: MeshReport, _ warnings: inout String[]) {
         if !conditioned.isSolid {
             warnings.append("The conditioned surface was not a closed solid to begin with — \(conditioned.describe() ?? "") — so the result inherits that much. Set ConditioningSettings.fillHoles to close a rim.")
         }

@@ -77,6 +77,7 @@ static class Program {
         Quantizations.Export(commit, files, sweep);
         Extractions.Export(commit, files, sweep);
         Remeshes.Export(commit, files);
+        Atlases.Export(commit, files);
         Ids.Export(commit, files);
 
         Write(output, files);

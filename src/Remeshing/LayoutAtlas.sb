@@ -1,0 +1,356 @@
+module Geometry.Remeshing
+
+import Geometry
+import Geometry.Uv
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The output's texture coordinates, off the grids it was made of.
+///
+/// A patch is already a rectangle of squares, so nothing has to be flattened: the
+/// rectangles are laid side by side on a lattice, each turned by quarters to fit the
+/// one it is joined to, and the charts that gives are packed. Every quad is a square
+/// of the atlas, and all of a chart's are of one size, the mean of its patches'.
+///
+/// Patches are joined from the largest on, always the one that fits best: across a
+/// smooth side rather than a feature, then the nearest in the size of its quads,
+/// then the larger, then the first; and only where it covers none of the chart.
+///
+/// Ported from Vixen's `LayoutAtlas` (`Atlas/LayoutAtlas.cs`), with the same charts.
+package enum LayoutAtlas {
+    /// Two grids' sides that are the same chain of positions.
+    private struct Seam {
+        let one: Int
+        let two: Int
+        let chain: Int[]
+        let length: F32
+        let isFeature: Bool
+    }
+
+    /// Which chart each grid is in, and where on its chart's lattice.
+    package struct Charts: Sendable {
+        /// How many charts there are.
+        package var count = 0
+
+        /// A chart for each grid.
+        package var chartOf: Int[]
+
+        /// A placement for each grid.
+        package var placements: LatticePlacement[]
+
+        /// The length of the seams left between patches, over that of all edges.
+        package var seamRatio: F32 = 0
+    }
+
+    /// Gives the output its coordinates: how many charts it has, or why it has none.
+    /// Without an answer the output is left as it was.
+    package static fn build(_ output: EditMesh, _ grids: PatchGrid[:], _ settings: AtlasSettings, threads: Int = 0) -> (charts: Int, refused: String?) {
+        if grids.isEmpty || output.faceCount == 0 {
+            return (charts: 0, refused: "The layout produced no patch grids, so there is no atlas to derive.")
+        }
+
+        let cells = grids.map { LayoutAtlas.cell(output, $0) }.toArray()
+        let charts = LayoutAtlas.merged(output, grids, cells, settings)
+        let islands = LayoutAtlas.islands(output, grids, charts, cells)
+        let pack = PackSettings(resolution: settings.resolution.max(1), margin: settings.margin.max(0), overflow: .Scale, threads: threads)
+        do {
+            let placements = try UvUnwrap.pack(islands, settings: pack)
+            var coordinates = Vector2[](repeating: .zero, count: output.cornerCount)
+            for index in 0..<islands.count {
+                let (island, placement) = (islands[index], placements[index])
+                for at in 0..<island.corners.count {
+                    coordinates[island.corners[at]] = placement.apply(island, island.coordinates[at])
+                }
+            }
+
+            try! output.setTexCoords(coordinates)
+            return (charts: charts.count, refused: none)
+        } catch {
+            return (charts: 0, refused: "The packer refused: \(error.description())")
+        }
+    }
+
+    /// The grids joined into charts. `cells` is the size of each one's quads.
+    package static fn merged(_ output: EditMesh, _ grids: PatchGrid[:], _ cells: F32[:], _ settings: AtlasSettings) -> Charts {
+        let seams = LayoutAtlas.seams(output, grids)
+        var beside = Int[][](repeating: [], count: grids.count)
+        var left: F64 = 0
+        for (at, seam) in seams.enumerated() {
+            beside[seam.one].append(at)
+            beside[seam.two].append(at)
+            left += F64(seam.length)
+        }
+
+        var total: F64 = 0
+        for edge in output.edges {
+            total += F64(output.positions[edge.a].distance(to: output.positions[edge.b]))
+        }
+
+        let locals = grids.map { LayoutAtlas.local($0) }.toArray()
+        let budget = F64(settings.seamBudget > 0 ? settings.seamBudget.min(1) : 0) * total
+        var charts = Charts(chartOf: Int[](repeating: -1, count: grids.count), placements: LatticePlacement[](repeating: LatticePlacement(), count: grids.count))
+        let order = (0..<grids.count).toArray().sorted { one, two in
+            let (large, small) = (grids[one].wide * grids[one].tall, grids[two].wide * grids[two].tall)
+            return large != small ? large > small : one < two
+        }
+
+        for seed in order where charts.chartOf[seed] < 0 {
+            var occupied = Set<Int2>()
+            // The chart's sides that may still have a grid joined to them, each by
+            // the member it is a side of. One that does not fit now never will: a
+            // chart only grows.
+            var open: (seam: Int, inside: Int)[] = []
+            var joining = seed
+            var placement = LatticePlacement()
+            while true {
+                charts.chartOf[joining] = charts.count
+                charts.placements[joining] = placement
+                _ = LayoutAtlas.each(grids[joining], placement) { cell in
+                    occupied.insert(cell)
+                    return true
+                }
+
+                for at in beside[joining] {
+                    let seam = seams[at]
+                    let other = seam.one == joining ? seam.two : seam.one
+                    if charts.chartOf[other] == charts.count {
+                        left -= F64(seam.length)
+                    } else if charts.chartOf[other] < 0 {
+                        open.append((seam: at, inside: joining))
+                    }
+                }
+
+                // Of all the lengths together a rounding may be left.
+                if left <= budget || left <= total * 1e-9 {
+                    break
+                }
+
+                guard let best = LayoutAtlas.best(grids, locals, seams, cells, charts, occupied, &open, settings.prefersFeatureSeams) else {
+                    break
+                }
+
+                (joining, placement) = best
+            }
+
+            charts.count += 1
+        }
+
+        charts.seamRatio = total > 0 ? F32((left / total).max(0)) : 0
+        return charts
+    }
+
+    // The grid to join next and where it goes; takes what cannot be joined off the
+    // open sides.
+    private static fn best(_ grids: PatchGrid[:], _ locals: [Int: Int2][:], _ seams: Seam[:], _ cells: F32[:], _ charts: Charts, _ occupied: Set<Int2>, _ open: inout (seam: Int, inside: Int)[], _ prefersFeatures: Bool) -> (Int, LatticePlacement)? {
+        var found: (Int, LatticePlacement)? = none
+        var rank = (feature: 2, mismatch: F32.infinity, area: 0, index: Int.max)
+        var kept: (seam: Int, inside: Int)[] = []
+        for side in open {
+            let seam = seams[side.seam]
+            let outside = seam.one == side.inside ? seam.two : seam.one
+            if charts.chartOf[outside] >= 0 {
+                continue
+            }
+
+            guard let placement = LayoutAtlas.glued(locals[side.inside], charts.placements[side.inside], locals[outside], seam.chain) else {
+                continue
+            }
+
+            if !LayoutAtlas.each(grids[outside], placement, { !occupied.contains($0) }) {
+                continue
+            }
+
+            kept.append(side)
+            let area = grids[outside].wide * grids[outside].tall
+            let next = (feature: prefersFeatures && seam.isFeature ? 1 : 0, mismatch: F32.log(cells[outside] / cells[side.inside]).abs(), area: area, index: outside)
+            let isBetter = next.feature != rank.feature ? next.feature < rank.feature : next.mismatch != rank.mismatch ? next.mismatch < rank.mismatch : next.area != rank.area ? next.area > rank.area : next.index < rank.index
+            if isBetter {
+                rank = next
+                found = (outside, placement)
+            }
+        }
+
+        open = kept
+        return found
+    }
+
+    // Where a grid goes for a chain of its positions to lie on the same chain of one
+    // that is placed: by the chain's first position, for a turn that its last and
+    // middle ones agree with.
+    private static fn glued(_ here: [Int: Int2], _ anchor: LatticePlacement, _ there: [Int: Int2], _ chain: Int[]) -> LatticePlacement? {
+        var goals: Int2[] = []
+        var points: Int2[] = []
+        for at in [0, chain.count - 1, chain.count / 2] {
+            guard let mine = here[chain[at]], let theirs = there[chain[at]] else {
+                return none
+            }
+
+            goals.append(anchor.apply(Int(mine.x), Int(mine.y)))
+            points.append(theirs)
+        }
+
+        for turns in 0..<4 {
+            let turned = LatticePlacement(turns: turns).apply(Int(points[0].x), Int(points[0].y))
+            let placement = LatticePlacement(turns: turns, x: Int(goals[0].x - turned.x), y: Int(goals[0].y - turned.y))
+            if (1..<3).allSatisfy({ placement.apply(Int(points[$0].x), Int(points[$0].y)) == goals[$0] }) {
+                return placement
+            }
+        }
+
+        return none
+    }
+
+    // The sides two grids have in common, by the numbers of their ends.
+    private static fn seams(_ output: EditMesh, _ grids: PatchGrid[:]) -> Seam[] {
+        var sides: (low: Int, high: Int, grid: Int, side: Int)[] = []
+        for grid in 0..<grids.count {
+            for side in 0..<4 {
+                let chain = grids[grid].sides[side]
+                if chain.count > 1 {
+                    let (first, last) = (chain[0], chain[chain.count - 1])
+                    sides.append((low: first.min(last), high: first.max(last), grid: grid, side: side))
+                }
+            }
+        }
+
+        sides.sort { one, two in
+            if one.low != two.low || one.high != two.high {
+                return one.low != two.low ? one.low < two.low : one.high < two.high
+            }
+
+            return one.grid != two.grid ? one.grid < two.grid : one.side < two.side
+        }
+
+        var seams: Seam[] = []
+        for one in 0..<sides.count {
+            for two in one + 1..<sides.count.max(one + 1) {
+                let (a, b) = (sides[one], sides[two])
+                if a.low != b.low || a.high != b.high {
+                    break
+                }
+
+                let chain = grids[a.grid].sides[a.side]
+                let other = grids[b.grid].sides[b.side]
+                if a.grid == b.grid || (chain != other && chain != other.reversed().toArray()) {
+                    continue
+                }
+
+                var length: F32 = 0
+                for at in 1..<chain.count {
+                    length += output.positions[chain[at - 1]].distance(to: output.positions[chain[at]])
+                }
+
+                seams.append(Seam(one: a.grid, two: b.grid, chain: chain, length: length, isFeature: grids[a.grid].isFeature[a.side] || grids[b.grid].isFeature[b.side]))
+            }
+        }
+
+        return seams
+    }
+
+    // Where each of a grid's positions is in it: the first place of one that is there
+    // twice.
+    private static fn local(_ grid: PatchGrid) -> [Int: Int2] {
+        var places: [Int: Int2] = [:]
+        for i in 0...grid.wide {
+            for j in 0...grid.tall {
+                places.insert(Int2(I32(i), I32(j)), forKey: grid.vertices[i][j])
+            }
+        }
+
+        return places
+    }
+
+    // The cells a placed grid covers, until the visitor says false; whether it never
+    // did.
+    private static fn each(_ grid: PatchGrid, _ placement: LatticePlacement, _ visitor: (Int2) -> Bool) -> Bool {
+        for i in 0..<grid.wide {
+            for j in 0..<grid.tall {
+                if !visitor(placement.cell(i, j)) {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    /// The mean length of a grid's edges, and 1 where that is none.
+    package static fn cell(_ output: EditMesh, _ grid: PatchGrid) -> F32 {
+        var total: F32 = 0
+        var count = 0
+        for i in 0...grid.wide {
+            for j in 0...grid.tall {
+                let here = output.positions[grid.vertices[i][j]]
+                if i < grid.wide {
+                    total += here.distance(to: output.positions[grid.vertices[i + 1][j]])
+                    count += 1
+                }
+
+                if j < grid.tall {
+                    total += here.distance(to: output.positions[grid.vertices[i][j + 1]])
+                    count += 1
+                }
+            }
+        }
+
+        return count > 0 && total > 0 && total.isFinite ? total / F32(count) : 1
+    }
+
+    // The charts as the packer takes them, two triangles a quad, the longest of all
+    // of them of length 1.
+    private static fn islands(_ output: EditMesh, _ grids: PatchGrid[:], _ charts: Charts, _ cells: F32[:]) -> UvIsland[] {
+        var members = Int[][](repeating: [], count: charts.count)
+        for grid in 0..<grids.count {
+            members[charts.chartOf[grid]].append(grid)
+        }
+
+        var islands: UvIsland[] = []
+        var extent: F32 = 0
+        for (chart, all) in members.enumerated() {
+            var weight: F32 = 0
+            var size: F32 = 0
+            for grid in all {
+                let quads = F32(grids[grid].wide * grids[grid].tall)
+                size += cells[grid] * quads
+                weight += quads
+            }
+
+            size = size / weight
+            var island = UvIsland(minimum: Vector2(.infinity, .infinity), maximum: Vector2(-F32.infinity, -F32.infinity), scale: 1, chart: chart)
+            for at in all {
+                let (grid, placement) = (grids[at], charts.placements[at])
+                for i in 0..<grid.wide {
+                    for j in 0..<grid.tall {
+                        let start = output.faces[grid.firstFace + i * grid.tall + j].start
+                        for slot in [0, 1, 2, 0, 2, 3] {
+                            let place = placement.apply(i + (slot == 1 || slot == 2 ? 1 : 0), j + (slot >= 2 ? 1 : 0))
+                            let point = Vector2(F32(place.x) * size, F32(place.y) * size)
+                            island.coordinates.append(point)
+                            island.corners.append(start + slot)
+                            island.minimum = island.minimum.min(point)
+                            island.maximum = island.maximum.max(point)
+                        }
+                    }
+                }
+            }
+
+            extent = extent.max(island.size.x).max(island.size.y)
+            islands.append(island)
+        }
+
+        if !(extent > 0) || !extent.isFinite {
+            return islands
+        }
+
+        let share = 1 / extent
+        for at in 0..<islands.count {
+            islands[at].coordinates = islands[at].coordinates.map { $0 * share }.toArray()
+            islands[at].minimum = islands[at].minimum * share
+            islands[at].maximum = islands[at].maximum * share
+            islands[at].scale = share
+        }
+
+        return islands
+    }
+}

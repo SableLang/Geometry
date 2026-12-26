@@ -1,0 +1,206 @@
+module SymmetryPassTests
+
+// Mirrored remeshing (#43), with Vixen's SymmetryTests
+// (Core/Vixen.Geometry.Remeshing.Tests/SymmetryTests.cs). Its SymmetryTransferTests
+// are in AttributeMirrorTests.
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.Collections
+import Sable.Math.Geometry
+import Sable.Testing
+
+let across = Plane(Vector3.unitX, 0)
+
+fn mirrored(_ source: EditMesh, _ quads: Int = 200, _ plane: Plane = across) -> (mesh: EditMesh, report: RemeshReport) {
+    let made = Remesher.remesh(source, RemeshSettings(targetQuads: quads, symmetry: plane))
+    require(made.mesh.faceCount > 0, made.report.warnings.joined(separator: " · "))
+    return made
+}
+
+// A fixture moved to have as much of it on either side of x = 0: the plate and the
+// stairs are not made so.
+fn centered(_ name: String) -> EditMesh {
+    let mesh = RemesherFixtures.fixture(name)
+    let bounds = mesh.bounds
+    let by = Vector3(-(bounds.minimum.x + bounds.maximum.x) / 2, 0, 0)
+    for position in 0..<mesh.positionCount {
+        mesh.movePosition(position, to: mesh.positions[position] + by)
+    }
+
+    return mesh
+}
+
+fn bits(_ position: Vector3) -> Int3 => Int3(.truncating(position.x.bits), .truncating(position.y.bits), .truncating(position.z.bits))
+
+fn box(_ from: Vector3, _ to: Vector3) -> EditMesh {
+    let mesh = MeshShapes.create(ShapeParameters(kind: .Box, size: to - from))
+    let by = from - mesh.bounds.minimum
+    for position in 0..<mesh.positionCount {
+        mesh.movePosition(position, to: mesh.positions[position] + by)
+    }
+
+    return mesh
+}
+
+// ---- Vixen's tests ----
+
+@test(arguments: ["box", "sphere", "cylinder", "stairs", "plate", "union", "difference"])
+fn everyVertexIsOnThePlaneOrHasAnExactMirror(_ name: String) {
+    let (mesh, _) = mirrored(centered(name))
+    var all = Set<Int3>()
+    for position in mesh.positions {
+        all.insert(bits(position))
+    }
+
+    var seam = 0
+    for position in mesh.positions {
+        if position.x.bits == 0 {
+            seam += 1
+            continue
+        }
+
+        expect(position.x != 0 && all.contains(bits(Vector3(-position.x, position.y, position.z))), "\(name): \(position) has no mirror")
+    }
+
+    expect(seam > 0, name)
+}
+
+@test
+fn theSeamIsSharedRatherThanWelded() {
+    let (mesh, _) = mirrored(RemesherFixtures.fixture("box"))
+    var seen = Set<Int3>()
+    for position in mesh.positions where position.x == 0 {
+        expect(seen.insert(bits(position)), "\(position) twice")
+    }
+
+    expect(!seen.isEmpty)
+}
+
+@test
+fn turningSymmetryOnChangesTheOutput() {
+    let source = RemesherFixtures.fixture("cylinder")
+    let (plain, _) = Remesher.remesh(source, RemeshSettings(targetQuads: 200))
+    expect(plain.positions != mirrored(source).mesh.positions)
+}
+
+@test
+fn anObliquePlaneIsReportedAsNotBitExact() {
+    let (_, report) = mirrored(RemesherFixtures.fixture("box"), 200, Plane(Vector3(1, 0.35, 0), 0))
+    expect(report.warnings.contains(where: { $0.contains("bit-for-bit") }))
+}
+
+@test
+fn aMirroredResultIsStillAllQuads() {
+    let (mesh, report) = mirrored(RemesherFixtures.fixture("sphere"), 300)
+    expect(report.nonQuadCount == 0 && report.quadCount == mesh.faceCount)
+    expect(mesh.faces.allSatisfy { $0.count == 4 })
+}
+
+// ---- Beyond Vixen's ----
+
+// The whole of a closed source is closed, for the quads asked for and as near it as
+// a remesh without a plane, and nothing calls the opening of its half a defect.
+@test(arguments: ["box", "sphere", "cylinder", "stairs", "plate", "union", "difference"])
+fn theHalvesMeet(_ name: String) {
+    let (mesh, report) = mirrored(centered(name), 600)
+    expect(report.mesh.isSolid, "\(name): \(report.mesh.describe() ?? "")")
+    expect(report.conditioning.mesh.isSolid, "\(name): \(report.conditioning.mesh.describe() ?? "")")
+    expect(mesh.faceCount > 450 && mesh.faceCount < 800, "\(name): \(mesh.faceCount)")
+    expect(report.maxDeviation < 0.02, "\(name): \(report.maxDeviation)")
+    // Every edge has two faces, so the turns add up to Euler's number.
+    var turns = 0
+    for singularity in report.singularities {
+        turns += 4 - singularity.valence
+    }
+
+    expect(turns == 4 * (mesh.positionCount - mesh.edges.count + mesh.faceCount), "\(name): \(turns)")
+}
+
+@test
+fn everyPlaneAcrossAnAxisIsExact() {
+    for (axis, plane) in [(0, Plane(-Vector3.unitX, 0)), (1, Plane(.unitY, 0)), (2, Plane(Vector3(0, 0, 3), 0)), (-1, Plane(.unitX, 0.1)), (-1, Plane(Vector3(1, 1, 0), 0))] {
+        expect(SymmetryPass.axis(of: plane.normalized()) == axis, "\(plane)")
+        let (_, report) = mirrored(RemesherFixtures.fixture("sphere"), 200, plane)
+        expect(report.warnings.contains(where: { $0.contains("bit-for-bit") }) == (axis < 0), "\(plane)")
+        expect(report.mesh.isSolid, "\(plane): \(report.mesh.describe() ?? "")")
+    }
+}
+
+// What is behind the plane is what counts, and which side that is is the plane's.
+@test
+fn thePlaneSaysWhichHalfIsKept() {
+    let source = box(Vector3(-1, -1, -1), Vector3(3, 1, 1))
+    expect((mirrored(source).mesh.bounds.size.x - 2).abs() < 1e-4)
+    expect((mirrored(source, 200, Plane(-Vector3.unitX, 0)).mesh.bounds.size.x - 6).abs() < 1e-4)
+}
+
+@test(arguments: [Plane(Vector3.zero, 0), Plane(Vector3(F32.nan, 0, 0), 0), Plane(Vector3.unitX, 100), Plane(Vector3.unitX, F32.infinity)])
+fn aPlaneThatLeavesNothingIsLeftOut(_ plane: Plane) {
+    let source = RemesherFixtures.fixture("box")
+    let (mesh, report) = mirrored(source, 200, plane)
+    expect(mesh.positions == Remesher.remesh(source, RemeshSettings(targetQuads: 200)).mesh.positions)
+    expect(report.warnings.contains(where: { $0.contains("left nothing to solve on") }))
+}
+
+// A solid that ends at the plane has a face in it: the two halves are one solid, with
+// no wall between them.
+@test
+fn aFaceInThePlaneIsNoWallInside() {
+    let (mesh, report) = mirrored(box(Vector3(-2, -1, -1), Vector3(0, 1, 1)))
+    expect(report.mesh.isSolid && (mesh.bounds.size.x - 4).abs() < 1e-4, report.mesh.describe() ?? "")
+    for face in 0..<mesh.faceCount {
+        expect(!mesh.corners(of: face).allSatisfy { mesh.positions[$0].x == 0 }, "\(face)")
+    }
+}
+
+// Vixen asked for the mask by the cut half's positions, which it is not on.
+@test
+fn aDensityMaskReachesTheHalf() {
+    let source = RemesherFixtures.fixture("sphere")
+    let mask = source.positions.map { $0.y > 0.5 ? F32(3) : 1 }.toArray()
+    fn above(_ mask: F32[]) -> F32 {
+        let (mesh, _) = Remesher.remesh(source, RemeshSettings(targetQuads: 800, densityMask: mask, symmetry: across))
+        return F32(mesh.positions.count(where: { $0.y > 0.5 })) / F32(mesh.positionCount)
+    }
+
+    let (without, with) = (above([]), above(mask))
+    expect(with > without + 0.02, "\(with) for \(without)")
+}
+
+@test
+fn aGuideInFrontCountsBehind() {
+    let source = box(Vector3(-1, -0.02, -1), Vector3(1, 0.02, 1))
+    var settings = RemeshSettings(targetQuads: 200, symmetry: across)
+    settings.guides = [RemeshGuide(points: [Vector3(-0.2, 0.02, 0), Vector3(0.6, 0.02, 0.4)], strength: 1)]
+    let (_, inner) = require(SymmetryPass.half(source, settings, across))
+    require(inner.guides.count == 2 && inner.symmetry == none && inner.targetQuads == 100)
+    expect(inner.guides[0].points[0] == Vector3(-0.2, 0.02, 0) && inner.guides[0].points[1].x.abs() < 1e-6)
+    expect(inner.guides[1].points[0].x.abs() < 1e-6 && inner.guides[1].points[1] == Vector3(-0.6, 0.02, 0.4))
+}
+
+@test(arguments: ["box", "sphere", "difference"])
+fn aShrinkwrapIsOfTheWhole(_ name: String) {
+    var settings = RemeshSettings(targetQuads: 300, symmetry: across)
+    settings.conditioning.shrinkwrap = true
+    let (mesh, report) = Remesher.remesh(RemesherFixtures.fixture(name), settings)
+    expect(report.conditioning.shrinkwrapped && mesh.faceCount > 0, report.warnings.joined(separator: " · "))
+    expect(report.mesh.isSolid, report.mesh.describe() ?? "")
+}
+
+@test
+fn brokenMeshesAreMirroredOrRefused() {
+    for (name, source) in BrokenMeshes.corpus() {
+        let (mesh, report) = Remesher.remesh(source, RemeshSettings(targetQuads: 200, symmetry: across))
+        expect(mesh.faceCount == report.quadCount + report.nonQuadCount, name)
+        expect(mesh.faceCount > 0 || !report.warnings.isEmpty, name)
+    }
+}
+
+@test
+fn aDumpIsOfTheHalf() {
+    let source = RemesherFixtures.fixture("sphere")
+    let dump = RemeshDump.capture(source, RemeshSettings(targetQuads: 200, symmetry: across))
+    expect(!dump.layout.isEmpty && dump.conditioned.bounds.maximum.x < 1e-3 && dump.conditioned.bounds.minimum.x < -0.4)
+}

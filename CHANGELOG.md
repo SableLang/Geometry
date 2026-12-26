@@ -177,6 +177,14 @@ user of Vixen's output would notice.
   it, and only warned. `Remesher.runawayMultiple` and its warnings are gone.
 - **`RemeshDump` shows what the remesher does**, with a density mask on the
   source and the counts scaled to the budget.
+- **`RemeshSettings.symmetry`** (#43) remeshes the half behind a plane and
+  reflects it. Unlike Vixen's: the whole has the quads asked for and not twice as
+  many; a density mask and guides in front of the plane count; a solid that ends at
+  the plane has no wall inside; a shrinkwrap is of the whole; and the report is of
+  the whole mesh and does not call the half's opening a defect.
+- **`RemeshSettings.generatesUvs`** (#43), on by default as Vixen's, gives the output
+  an atlas of its own (`AtlasSettings`). Its time and how many charts it has are a
+  stage of the report, `RemeshStage.Atlas`, and not part of `Transfer`.
 - **`Remesher` refuses a layout that covers less than nine tenths of the
   surface** (#295), where Vixen filled what patches there were.
 - Colors or weights of another number than the mesh's are refused before the

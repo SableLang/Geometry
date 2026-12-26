@@ -1,0 +1,241 @@
+module LayoutAtlasTests
+
+// The output's own atlas (#43), with Vixen's LayoutAtlasTests
+// (Core/Vixen.Geometry.Remeshing.Tests/LayoutAtlasTests.cs).
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.Collections
+import Sable.IO
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn unfolded(_ source: EditMesh, _ quads: Int, _ atlas: AtlasSettings = AtlasSettings()) -> (mesh: EditMesh, charts: Int) {
+    let (mesh, report) = Remesher.remesh(source, RemeshSettings(targetQuads: quads, atlas: atlas))
+    require(report.quadCount > 0 && mesh.texCoords.count == mesh.cornerCount, report.warnings.joined(separator: " · "))
+    return (mesh: mesh, charts: require(report.stages.last).elements)
+}
+
+fn expectSquares(_ mesh: EditMesh, _ name: String) {
+    let uv = mesh.texCoords
+    for face in 0..<mesh.faceCount {
+        let at = mesh.faces[face].start
+        let sides = [uv[at + 1] - uv[at], uv[at + 2] - uv[at + 1], uv[at + 3] - uv[at + 2], uv[at] - uv[at + 3]]
+        require(sides[0].length > 1e-6, "\(name): face \(face) has no size")
+        for side in sides {
+            expect((side.length - sides[0].length).abs() < 1e-4, "\(name): face \(face)")
+        }
+
+        expect(sides[0].dot(sides[1]).abs() < 1e-6, "\(name): face \(face)")
+    }
+}
+
+fn expectOnTheSheet(_ mesh: EditMesh, _ name: String) {
+    for point in mesh.texCoords {
+        expect(point.x >= -1e-4 && point.x <= 1.0001 && point.y >= -1e-4 && point.y <= 1.0001, "\(name): \(point)")
+    }
+}
+
+// ---- Vixen's tests ----
+
+@test(arguments: ["box", "sphere", "cylinder", "stairs", "plate"])
+fn everyCornerGetsACoordinateInsideTheSheet(_ name: String) {
+    expectOnTheSheet(unfolded(RemesherFixtures.fixture(name), 400).mesh, name)
+}
+
+@test(arguments: ["box", "cylinder", "plate"])
+fn aQuadIsASquareInTheAtlas(_ name: String) {
+    expectSquares(unfolded(RemesherFixtures.fixture(name), 300).mesh, name)
+}
+
+@test
+fn mergingLeavesFarFewerChartsThanThereWerePatches() {
+    let source = RemesherFixtures.fixture("cylinder")
+    let (merged, alone) = (unfolded(source, 300, AtlasSettings(seamBudget: 0)).charts, unfolded(source, 300, AtlasSettings(seamBudget: 1)).charts)
+    expect(alone > 1 && merged < alone, "\(merged) of \(alone)")
+}
+
+@test
+fn aTighterSeamBudgetNeverLeavesMoreCharts() {
+    var previous = Int.max
+    for budget in [1, 0.5, 0.2, 0.05, 0] as F32[] {
+        let charts = unfolded(RemesherFixtures.fixture("box"), 300, AtlasSettings(seamBudget: budget)).charts
+        expect(charts <= previous, "\(charts) at \(budget), \(previous) before")
+        previous = charts
+    }
+}
+
+@test
+fn aSeamIsOnePositionCarryingTwoCoordinates() {
+    let (mesh, _) = unfolded(RemesherFixtures.fixture("cylinder"), 300, AtlasSettings(seamBudget: 1))
+    var first: [Int: Vector2] = [:]
+    var split = 0
+    for corner in 0..<mesh.cornerCount {
+        if let there = first[mesh.corners[corner]] {
+            split += there.distance(to: mesh.texCoords[corner]) > 1e-5 ? 1 : 0
+        } else {
+            first[mesh.corners[corner]] = mesh.texCoords[corner]
+        }
+    }
+
+    expect(split > 0)
+}
+
+@test
+fn theAtlasHoldsItsShapeAtAThousandthAndAThousandTimesScale() {
+    for scale in [1e-3, 1, 1e3] as F32[] {
+        let (mesh, _) = unfolded(BrokenMeshes.scaled(RemesherFixtures.fixture("box"), scale), 200)
+        expectOnTheSheet(mesh, "\(scale)")
+        expectSquares(mesh, "\(scale)")
+    }
+}
+
+@test
+fn aResolutionTooSmallToFitRefusesInTheReportRatherThanThrowing() {
+    let (mesh, report) = Remesher.remesh(RemesherFixtures.fixture("plate"), RemeshSettings(targetQuads: 300, atlas: AtlasSettings(resolution: 16, margin: 2)))
+    expect(report.quadCount > 0 && report.nonQuadCount == 0)
+    expect(report.warnings.contains(where: { $0.contains("packer") }), report.warnings.joined(separator: " · "))
+    expect(mesh.texCoords.isEmpty)
+}
+
+// ---- Against Vixen's ----
+
+// Vixen's output and grids (tests/data/extract), a chain a side.
+fn extracted(_ name: String) throws -> (mesh: EditMesh, grids: PatchGrid[]) {
+    let oracle = try OracleExtraction.read("tests/data/extract/\(name).txt")
+    let mesh = EditMesh()
+    for position in oracle.positions {
+        _ = mesh.addPosition(position)
+    }
+
+    for face in oracle.faces {
+        _ = try mesh.addFace(face.corners, group: face.group)
+    }
+
+    let grids = oracle.grids.map { grid in
+        let vertices = (0...grid.wide).map { i in grid.cells[i * (grid.tall + 1)..<(i + 1) * (grid.tall + 1)].toArray() }.toArray()
+        let sides = [
+            vertices.map { $0[0] }.toArray(),
+            vertices[grid.wide],
+            vertices.reversed().map { $0[grid.tall] }.toArray(),
+            vertices[0].reversed().toArray(),
+        ]
+        return PatchGrid(patch: grid.patch, wide: grid.wide, tall: grid.tall, vertices: vertices, firstFace: grid.firstFace, sides: sides, isFeature: grid.isFeature, blended: grid.blended)
+    }.toArray()
+
+    return (mesh: mesh, grids: grids)
+}
+
+// The same charts, laid out alike, on the same grids, and packed to the same place
+// (tools/oracle/Atlases.cs).
+@test(arguments: ["box", "sphere", "cylinder", "stairs", "plate", "union", "difference"])
+fn theChartsAreVixens(_ name: String) throws {
+    let (mesh, grids) = try extracted("remesher-\(name)")
+    let cells = grids.map { LayoutAtlas.cell(mesh, $0) }.toArray()
+    var charts: LayoutAtlas.Charts? = none
+    var grid = 0
+    var corner = 0
+    var moved: Int[] = []
+    _ = LayoutAtlas.build(mesh, grids, AtlasSettings())
+    for line in try File.readLines("tests/data/atlas/remesher-\(name).txt") {
+        let words = line.split(separator: ' ').toArray()
+        if words[0] == "budget" {
+            let made = LayoutAtlas.merged(mesh, grids, cells, AtlasSettings(seamBudget: try F32.parse(words[1])))
+            expect(made.count == try Int.parse(words[2]), "\(name) at \(words[1])")
+            expect((made.seamRatio - try F32.parse(words[3])).abs() < 1e-5, "\(name) at \(words[1]): \(made.seamRatio)")
+            charts = made
+            grid = 0
+        } else if words[0] == "chart" {
+            let numbers = try words[1...].map { try Int.parse($0) }.toArray()
+            let made = require(charts)
+            let placement = made.placements[grid]
+            expect(made.chartOf[grid] == numbers[0], "\(name): grid \(grid)")
+            for (i, j) in [(0, 0), (1, 0), (0, 1)] {
+                let ours = placement.apply(i, j)
+                expect(Int(ours.x) == numbers[1] * i + numbers[2] * j + numbers[5] && Int(ours.y) == numbers[3] * i + numbers[4] * j + numbers[6], "\(name): grid \(grid)")
+            }
+
+            grid += 1
+        } else if words[0] == "uv" {
+            let theirs = Vector2(try F32.parse(words[1]), try F32.parse(words[2]))
+            if mesh.texCoords[corner].distance(to: theirs) >= 1e-6 {
+                moved.append(corner / 4)
+            }
+
+            corner += 1
+        }
+    }
+
+    expect(grid == grids.count && corner == mesh.cornerCount)
+    // Two of the cylinder's charts are one quad each and cover the same texels. The
+    // packer takes the one first whose coordinates' bits hash lower, and those are
+    // off in the last place: they have each other's place.
+    expect(moved == (name == "cylinder" ? [70, 70, 70, 70, 656, 656, 656, 656] : []), "\(name): faces \(moved)")
+}
+
+// ---- Beyond Vixen's ----
+
+// No texel of the sheet is of two quads, by their middles and corners pulled in.
+@test(arguments: ["box", "sphere", "cylinder", "stairs", "plate", "union", "difference"])
+fn noTwoQuadsShareAPlace(_ name: String) {
+    let (mesh, _) = unfolded(RemesherFixtures.fixture(name), 400)
+    let boxes = (0..<mesh.faceCount).map { face in
+        let at = mesh.faces[face].start
+        let points = mesh.texCoords[at..<at + 4]
+        let low = points[0].min(points[1]).min(points[2]).min(points[3])
+        let high = points[0].max(points[1]).max(points[2]).max(points[3])
+        let inset = (high - low) * 0.01
+        return (low + inset, high - inset)
+    }.toArray()
+
+    for one in 0..<boxes.count {
+        for two in one + 1..<boxes.count.max(one + 1) {
+            let ((a, b), (c, d)) = (boxes[one], boxes[two])
+            expect(a.x >= d.x || c.x >= b.x || a.y >= d.y || c.y >= b.y, "\(name): \(one) and \(two)")
+        }
+    }
+}
+
+@test
+fn withoutAnAtlasTheSourcesCoordinatesComeOver() {
+    let source = RemesherFixtures.fixture("sphere")
+    try! source.setTexCoords(Vector2[](repeating: Vector2(0.25, 0.75), count: source.cornerCount))
+    let (own, _) = Remesher.remesh(source, RemeshSettings(targetQuads: 200))
+    let (kept, report) = Remesher.remesh(source, RemeshSettings(targetQuads: 200, generatesUvs: false))
+    expect(kept.texCoords.allSatisfy { $0.distance(to: Vector2(0.25, 0.75)) < 1e-4 } && report.stages.last?.stage == .Transfer)
+    expect(!own.texCoords.allSatisfy { $0.distance(to: Vector2(0.25, 0.75)) < 1e-4 })
+}
+
+@test
+fn bothHalvesOfAMirroredMeshHaveTheSameAtlas() {
+    let source = RemesherFixtures.fixture("box")
+    let (mesh, _) = Remesher.remesh(source, RemeshSettings(targetQuads: 200, symmetry: Plane(.unitX, 0)))
+    require(mesh.texCoords.count == mesh.cornerCount)
+    expectSquares(mesh, "box")
+    var here: [Vector3: Set<Vector2>] = [:]
+    for corner in 0..<mesh.cornerCount {
+        let position = mesh.positions[mesh.corners[corner]]
+        here[position, default: Set<Vector2>()].insert(mesh.texCoords[corner])
+    }
+
+    for (position, all) in here {
+        expect(here[Vector3(-position.x, position.y, position.z)] == all, "\(position)")
+    }
+}
+
+@test
+fn nothingHasNoAtlas() {
+    let mesh = EditMesh()
+    let (charts, refused) = LayoutAtlas.build(mesh, [], AtlasSettings())
+    expect(charts == 0 && refused != none && mesh.texCoords.isEmpty)
+}
+
+// Sides that are one chain, and settings that are no numbers.
+@test(arguments: [F32.nan, -1, 5, F32.infinity])
+fn anySeamBudgetIsClamped(_ budget: F32) {
+    let source = RemesherFixtures.fixture("box")
+    let like = unfolded(source, 200, AtlasSettings(seamBudget: budget > 1 ? 1 : 0))
+    let (mesh, charts) = unfolded(source, 200, AtlasSettings(seamBudget: budget))
+    expect(charts == like.charts && mesh.texCoords == like.mesh.texCoords)
+}
