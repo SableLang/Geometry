@@ -93,6 +93,9 @@ user of Vixen's output would notice.
 - **The last strip of a level is kept** (#47, #50). A tile whose floor is no
   more than two columns wide was empty by the watershed: a 20 m floor in tiles
   of 64 cells lost a strip along two of its sides.
+- **Tiles stay joined at their borders** (#408). An outline could be simplified
+  off the border, and its edge was then joined to nothing: of a 40 m floor with
+  16 pillars in tiles of 32 cells, Vixen's agent reached 22 places in 369.
 - **An area too small for a region of its own keeps its cost** (#4): it was
   merged into the ground around it, and its cost lost.
 - **A tile rebuilt around an obstacle is the tile a bake would give** (#4).
