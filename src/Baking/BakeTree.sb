@@ -131,13 +131,17 @@ package final class BakeTree: Sendable {
 
     // 'occluded' on a stack of zeros with the places the tree needs.
     private fn any<N: Int>(from origin: Vector3, along direction: Vector3, _ facing: RayFacing, _ stack: inout BakeStack<N>) -> Bool {
+        // Read once: these are beside the tree's reference count, which every
+        // thread of a bake writes to.
+        let nodes = nodes
+        let blocks = blocks
         let ray = BakeRay(origin, direction)
         let whole = SIMD<F32, 4>(repeating: 1)
         var order: F32[4] = [0, 0, 0, 0]
         var depth = 1
         while depth > 0 {
             depth -= 1
-            let child = stack.child[depth]
+            let child = Int(stack.child[depth])
             if child < 0 {
                 if occludes(blocks[~child], ray, facing) {
                     return true
@@ -163,7 +167,7 @@ package final class BakeTree: Sendable {
                 }
 
                 order[at - from] = enter
-                stack.child[at] = Int(node.children[slot])
+                stack.child[at] = node.children[slot]
             }
         }
 
@@ -189,13 +193,15 @@ package final class BakeTree: Sendable {
 
     // 'raycast' on a stack of zeros with the places the tree needs.
     private fn nearest<N: Int>(from origin: Vector3, along direction: Vector3, _ facing: RayFacing, _ stack: inout BakeStack<N>) -> BakeHit? {
+        let nodes = nodes
+        let blocks = blocks
         let ray = BakeRay(origin, direction)
         var nearest: F32 = 1
         var best: BakeHit? = none
         var depth = 1
         while depth > 0 {
             depth -= 1
-            let child = stack.child[depth]
+            let child = Int(stack.child[depth])
             // Tested again on the way off: a hit since it was pushed may
             // have brought the bound in past it.
             if stack.entry[depth] > nearest {
@@ -238,7 +244,7 @@ package final class BakeTree: Sendable {
                 }
 
                 stack.entry[at] = enter
-                stack.child[at] = Int(node.children[slot])
+                stack.child[at] = node.children[slot]
             }
         }
 
@@ -276,7 +282,7 @@ package final class BakeTree: Sendable {
         let zero = SIMD<F32, 4>()
         while depth > 0 {
             depth -= 1
-            let child = stack.child[depth]
+            let child = Int(stack.child[depth])
             if stack.entry[depth] >= bound {
                 continue
             }
@@ -330,7 +336,7 @@ package final class BakeTree: Sendable {
                 }
 
                 stack.entry[at] = entry
-                stack.child[at] = Int(node.children[slot])
+                stack.child[at] = node.children[slot]
             }
         }
 
@@ -481,18 +487,18 @@ private const bakeAbsent: I32 = 2147483647
 // A traversal's stack: the nodes and blocks waiting, and how far along the
 // ray (or from the point) each begins. It starts with the root alone.
 private struct BakeStack<N: Int> {
-    var child: Int[N]
+    var child: I32[N]
     var entry: F32[N]
 }
 
 // For any tree: a wide node takes a binary level at least and pushes at
 // most three siblings past itself, so bakeMaxDepth · 3 + 4.
-private let bakeDeepStack = BakeStack<196>(child: Int[196](repeating: 0), entry: F32[196](repeating: 0))
+private let bakeDeepStack = BakeStack<196>(child: I32[196](repeating: 0), entry: F32[196](repeating: 0))
 
 // The stack of a tree that needs no more than this, as any but a chain of
 // slivers does.
 private const bakeShallowDepth = 48
-private let bakeShallowStack = BakeStack<48>(child: Int[48](repeating: 0), entry: F32[48](repeating: 0))
+private let bakeShallowStack = BakeStack<48>(child: I32[48](repeating: 0), entry: F32[48](repeating: 0))
 
 // ---- Layout ----
 
@@ -611,10 +617,9 @@ private fn bakeBlock(_ triangles: (Vector3, Vector3, Vector3, Int)[:]) -> BakeBl
 // ---- The four-wide tests ----
 
 // Which of a node's four children the ray enters short of the limit, as
-// bits, and where it enters each (BakeTree.cs:361). Vixen's MinNative and
-// MaxNative differ from these only with a NaN, and a ray's inverses are
+// bits, and where it enters each (BakeTree.cs:361). A ray's inverses are
 // finite stand-ins for a zero component, so a NaN comes only of a NaN or
-// infinite query, which then misses either way.
+// infinite query, which no triangle's test then lets strike.
 private fn slabs(_ node: BakeNode, _ ray: BakeRay, _ limit: SIMD<F32, 4>) -> (U64, SIMD<F32, 4>) {
     let lowX = (node.minX - ray.originX) * ray.inverseX
     let highX = (node.maxX - ray.upperX) * ray.inverseX
@@ -622,12 +627,19 @@ private fn slabs(_ node: BakeNode, _ ray: BakeRay, _ limit: SIMD<F32, 4>) -> (U6
     let highY = (node.maxY - ray.upperY) * ray.inverseY
     let lowZ = (node.minZ - ray.originZ) * ray.inverseZ
     let highZ = (node.maxZ - ray.upperZ) * ray.inverseZ
-    let near = lowX.min(highX).max(lowY.min(highY)).max(lowZ.min(highZ))
-    let far = lowX.max(highX).min(lowY.max(highY)).min(lowZ.max(highZ))
-    let entering = near.max(SIMD())
-    let inside = entering.lanesLessOrEqual(to: far.min(limit)) & node.children.lanesNotEqual(SIMD(repeating: bakeAbsent))
+    let near = greater(greater(lesser(lowX, highX), lesser(lowY, highY)), lesser(lowZ, highZ))
+    let far = lesser(lesser(greater(lowX, highX), greater(lowY, highY)), greater(lowZ, highZ))
+    let entering = greater(near, SIMD())
+    let inside = entering.lanesLessOrEqual(to: lesser(far, limit)) & node.children.lanesNotEqual(SIMD(repeating: bakeAbsent))
     return (inside.bits, entering)
 }
+
+// The smaller of each pair of lanes, the second where either is a NaN: one
+// instruction, where `min` takes several to answer for the NaN. Vixen's
+// MinNative, and MaxNative below.
+private fn lesser(_ a: SIMD<F32, 4>, _ b: SIMD<F32, 4>) -> SIMD<F32, 4> => .select(a.lanesLess(than: b), a, b)
+
+private fn greater(_ a: SIMD<F32, 4>, _ b: SIMD<F32, 4>) -> SIMD<F32, 4> => .select(a.lanesGreater(than: b), a, b)
 
 // Which of a block's triangles the ray may strike short of the limit, as
 // bits (BakeTree.cs:400): Möller–Trumbore with the comparisons multiplied
