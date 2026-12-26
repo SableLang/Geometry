@@ -81,6 +81,10 @@ user of Vixen's output would notice.
   long, so every level is half the one below. A sphere of 327,680 triangles ends
   at one root in 13 levels, where Vixen kept 49,932 triangles in its fallback and
   stored the mesh seven times over.
+- **A group that loses less than 15% of its triangles is not made a level**
+  (`leastReduction`, #218): its clusters are roots. Vixen stored a mesh that
+  barely simplifies ten times over. A `simplifyRatio` above 0.85 needs a smaller
+  `leastReduction`.
 - **Many triangles on one edge no longer stall the cluster build** (#104): it
   takes time in proportion to them, and not their cube.
 
