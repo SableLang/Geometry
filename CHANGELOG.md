@@ -125,6 +125,11 @@ user of Vixen's output would notice.
 - **A principal direction is not taken from rounding** (#326): on a fine tube
   Vixen's were up to 41° off, and one corner of a box had noise for one.
 
+### `Geometry.Remeshing`: the extraction
+
+- **An open mesh keeps its border with `freezeBorder` off** (#375): the rim's quads
+  slide along it. In Vixen the mesh shrank from it, a square to 27% of its area.
+
 ### `Geometry.Remeshing`: the patch layout
 
 - **A patch border goes on from the corner of a hole** (#405), and from every
