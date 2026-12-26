@@ -116,6 +116,9 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the patch layout
 
+- **A patch border goes on from the corner of a hole** (#405), and from every
+  corner of features three right angles wide on one side. Vixen's started at the
+  field's singularities only, and the patch beside such a corner folded.
 - **A tube and a torus are laid out whole** (#292, #294): Vixen dropped a
   patch that met itself along a cut, and a component whose only cuts
   divided nothing, and gave no mesh, or two quads.
