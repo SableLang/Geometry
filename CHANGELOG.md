@@ -90,6 +90,8 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the conditioning
 
+- **A vertex of a thin wall stays on its side** (#262): the pre-remesh projects
+  onto the surface that faces the way it does, not onto the nearest of both.
 - **A small tetrahedron stays one** (#258), where Vixen's pre-remesh left one
   triangle twice, back to back.
 - **A closed component comes out facing outward, and an open one as most of its
