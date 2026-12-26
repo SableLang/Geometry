@@ -125,6 +125,13 @@ user of Vixen's output would notice.
 - **A principal direction is not taken from rounding** (#326): on a fine tube
   Vixen's were up to 41° off, and one corner of a box had noise for one.
 
+### `Geometry.Remeshing`: the quad counts
+
+- **The counts are as close to the density asked for as they can be** (#378), but
+  for a rare layout. Vixen's search missed that in one of thirteen small layouts and
+  on nearly every test shape, and let feature edges collapse in layouts that
+  could keep them. It takes milliseconds longer.
+
 ### `Geometry.Remeshing`: the extraction
 
 - **Fewer folded quads** (#377, #405, #315, #316): a patch with a corner merged by
