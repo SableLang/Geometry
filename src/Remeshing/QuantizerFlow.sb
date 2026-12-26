@@ -308,6 +308,13 @@ private final class Search {
     // Whether a variable has been left out since the last `improve` began.
     var hasLeftOut: Bool = false
     var seen: Bool[]
+
+    // The counts the potentials are right for, but for the states in `queue`:
+    // empty while they are right for none.
+    var settled: Int[] = []
+
+    // The variables that were left out when they were made right.
+    var wasOut: Bool[] = []
     var queue: Deque<Int> = Deque()
     let heap: TentativeHeap = TentativeHeap()
 
@@ -336,12 +343,21 @@ private final class Search {
         self.fromVariable = []
         self.fromState = []
         self.potential = []
+        // What a sink costs is its distance and its potential, so that nothing
+        // further than the cheapest so far less the lowest potential is cheaper.
+        var lowest = F64.infinity
         for state in 0..<states {
             distance[state] = .infinity
             fromVariable[state] = -1
             fromState[state] = -1
+            if isMended && state != source && potential[state] < lowest && Search.isSink(graph, residual, state, source) {
+                lowest = potential[state]
+            }
         }
 
+        let moves = graph.moves
+        // How far the search has got: every state nearer has its distance.
+        var settledAt: F64 = 0
         distance[source] = 0
         heap.removeAll()
         heap.push(0, source)
@@ -358,6 +374,11 @@ private final class Search {
             let here = distance[state]
             if cost > here {
                 continue
+            }
+
+            settledAt = here
+            if isMended && sink >= 0 && here + lowest >= distance[sink] + potential[sink] {
+                break
             }
 
             if state != source && Search.isSink(graph, residual, state, source) {
@@ -377,17 +398,16 @@ private final class Search {
             let sign = state % 2 == 0 ? 1 : -1
             let raised = potential[state]
             for index in graph.rowStart(node)..<graph.rowEnd(node) {
-                let entry = graph.entry(index)
-                let variable = entry.variable
-                let step = -sign * entry.sign
+                let edge = moves[index]
+                let variable = edge.variable as Int
+                let step = -sign * (edge.sign as Int)
                 let count = counts[variable]
                 if count + step < lower[variable] {
                     continue
                 }
 
                 let edgeCost = Search.marginal(count, targets[variable], step)
-                let other = graph.other(variable, node)
-                let next = other.node * 2 + (-sign * other.sign * entry.sign > 0 ? 0 : 1)
+                let next = (edge.node as Int) * 2 + (step * (edge.nodeSign as Int) > 0 ? 0 : 1)
                 let reduced = (edgeCost + raised - potential[next]).maximum(0)
                 if here + reduced >= distance[next] {
                     continue
@@ -415,6 +435,34 @@ private final class Search {
             let reach = distance[sink]
             for state in 0..<states {
                 potential[state] += distance[state].minimum(reach)
+            }
+
+            settled = []
+        }
+
+        // Raised by as much, no move costs less than they rise by, and those along
+        // the path cost just that, so that moving them leaves nothing to make
+        // right; but for the sinks passed, whose own moves were not gone along.
+        if sink >= 0 && isMended {
+            for state in 0..<states {
+                if distance[state] < settledAt {
+                    potential[state] += distance[state]
+                    if state != source && !seen[state] && Search.isSink(graph, residual, state, source) {
+                        seen[state] = true
+                        queue.append(state)
+                    }
+                } else {
+                    potential[state] += settledAt
+                }
+            }
+
+            // The ground is one node to pass through, whichever way it is reached.
+            let ground = graph.ground * 2
+            potential[ground] = potential[ground].minimum(potential[ground + 1])
+            potential[ground + 1] = potential[ground]
+            for state in [ground, ground + 1] where !seen[state] {
+                seen[state] = true
+                queue.append(state)
             }
         }
 
@@ -493,13 +541,31 @@ private final class Search {
         self.fromVariable = []
         self.fromState = []
         self.seen = []
-        queue.removeAll()
         for state in 0..<states {
             fromVariable[state] = -1
             fromState[state] = -1
-            seen[state] = true
-            queue.append(state)
         }
+
+        // Every state the first time, and then those beside a variable that has
+        // moved, or is let in again, since the potentials were right.
+        if settled.count != counts.count {
+            queue.removeAll()
+            for state in 0..<states {
+                seen[state] = true
+                queue.append(state)
+            }
+        } else {
+            for variable in 0..<counts.count where counts[variable] != settled[variable] || (wasOut[variable] && !isOut[variable]) {
+                for state in graph.states(beside: variable) where !seen[state] {
+                    seen[state] = true
+                    queue.append(state)
+                }
+            }
+        }
+
+        settled = Int[](counts)
+        wasOut = isOut
+        let moves = graph.moves
 
         // Lowers one, if by more than rounding.
         fn reach(_ next: Int, _ state: Int, _ variable: Int, _ cost: F64) -> Bool {
@@ -539,15 +605,15 @@ private final class Search {
             } else {
                 let sign = state % 2 == 0 ? 1 : -1
                 for index in graph.rowStart(node)..<graph.rowEnd(node) {
-                    let entry = graph.entry(index)
-                    let variable = entry.variable
-                    let step = -sign * entry.sign
+                    let edge = moves[index]
+                    let variable = edge.variable as Int
+                    let step = -sign * (edge.sign as Int)
                     if counts[variable] + step < lower[variable] || isOut[variable] {
                         continue
                     }
 
-                    let other = graph.other(variable, node)
-                    let next = other.node == graph.ground ? other.node * 2 : other.node * 2 + (other.sign * step > 0 ? 0 : 1)
+                    let other = edge.node as Int
+                    let next = other == graph.ground ? other * 2 : other * 2 + ((edge.nodeSign as Int) * step > 0 ? 0 : 1)
                     if reach(next, state, variable, Search.marginal(counts[variable], targets[variable], step)) {
                         lowered += 1
                     }
@@ -635,6 +701,8 @@ private final class Search {
     // The path out of the source with the fewest moves to a sink, breadth
     // first ('Quantizer.cs:822'); the sink, or -1.
     fn shortest(_ graph: QuantizerGraph, _ counts: Int[:], _ lower: Int[:], _ residual: Int[:], _ source: Int) -> Int {
+        // The marks and the queue are `settle`'s too.
+        settled = []
         for state in 0..<states {
             fromVariable[state] = -1
             fromState[state] = -1
