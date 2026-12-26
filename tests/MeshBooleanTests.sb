@@ -347,30 +347,62 @@ fn cuttingASolidInTwoAndWeighingBothHalvesGivesTheWhole() {
 // The 16-sided polygon of radius r: what a default pipe's ring encloses.
 fn ring(_ radius: F32) -> F32 => 8 * radius * radius * F32.sin(F32.pi / 8)
 
+// A pipe of radius 1 bored to 0.5, cut across its axis halfway up: the rim is two
+// loops, and the cap is the ring between them. Vixen capped each, the bore too,
+// and a rod in the bore, touching nothing, was half in solid (#178).
 @test
-fn anAnnulusIsCappedWithTwoDiscs() {
-    // A pipe of radius 1 bored to 0.5, cut across its axis halfway up: the
-    // rim is two loops, and each is capped as a face of its own, the bore's
-    // wound the other way (as in Vixen; MeshBoolean.planeCut's comment).
+fn anAnnulusIsCappedWithARing() {
     let pipe = MeshShapes.create(ShapeParameters(kind: .Pipe, size: Vector3(2, 2, 2), sides: 16, steps: 1, inner: 0.5))
-    let made = require(MeshBoolean.planeCut(pipe, plane: Plane(Vector3.unitY, -1)))
-    var caps: Int[] = []
-    for face in 0..<made.faceCount {
-        if made.faces[face].group == MeshBoolean.capGroup {
-            caps.append(face)
+    let rod = MeshShapes.create(ShapeParameters(kind: .Box, size: Vector3(0.5, 4, 0.5)))
+    let volume = ring(1) - ring(0.5)
+    for keepFront in [false, true] {
+        let made = require(MeshBoolean.planeCut(pipe, plane: Plane(Vector3.unitY, -1), keepFront: keepFront))
+        var area: F32 = 0
+        for face in 0..<made.faceCount where made.faces[face].group == MeshBoolean.capGroup {
+            area += made.area(face)
+            expect(made.normal(face).y * (keepFront ? -1 : 1) > 0.999)
         }
+
+        expect((area - volume).abs() < 1e-4, "cap area \(area)")
+        Invariants.expectSolid(made, "half", allowingOrphans: true)
+        expect((Invariants.volume(made) - volume).abs() < 1e-4)
+
+        let down = Matrix4x4(translation: Vector3(0, -1, 0))
+        for (operation, expected) in [(.Difference, volume), (.Union, volume + 1)] as (BooleanOperation, F32)[] {
+            let combined = require(MeshBoolean.apply(made, rod, operation, transform: down))
+            Invariants.expectSolid(combined, "\(operation)", allowingOrphans: true)
+            expect((Invariants.volume(combined) - expected).abs() < 1e-4, "\(operation) \(Invariants.volume(combined))")
+        }
+
+        expect(MeshBoolean.apply(made, rod, .Intersection, transform: down) == none)
+    }
+}
+
+// Two bores, and a pipe within a pipe, whose cut is a ring within a ring.
+@test
+fn anOpeningWithManyHolesIsCappedRoundThem() {
+    let slab = MeshShapes.create(ShapeParameters(kind: .Box, size: Vector3(8, 2, 4)))
+    let bore = MeshShapes.create(ShapeParameters(kind: .Cylinder, size: Vector3(2, 6, 2), sides: 16))
+    var plate = slab
+    for x in [F32(-2), 0.1, 2.3] {
+        plate = require(MeshBoolean.apply(plate, bore, .Difference, transform: Matrix4x4(translation: Vector3(x, -2, 0.2))))
     }
 
-    expect(caps.count == 2)
+    let half = require(MeshBoolean.planeCut(plate, plane: Plane(Vector3.unitY, -1)))
+    Invariants.expectSolid(half, "plate", allowingOrphans: true)
+    expect((Invariants.volume(half) - (32 - 3 * ring(1))).abs() < 1e-3)
+
+    let nested = MeshShapes.create(ShapeParameters(kind: .Pipe, size: Vector3(4, 2, 4), sides: 16, steps: 1, inner: 1.5))
+    MeshOperations.append(nested, MeshShapes.create(ShapeParameters(kind: .Pipe, size: Vector3(2, 2, 2), sides: 16, steps: 1, inner: 0.5)))
+    let volume = Invariants.volume(nested)
+    let lower = require(MeshBoolean.planeCut(nested, plane: Plane(Vector3.unitY, -1)))
+    Invariants.expectSolid(lower, "nested", allowingOrphans: true)
     var area: F32 = 0
-    for face in caps {
-        area += made.area(face)
+    for face in 0..<lower.faceCount where lower.faces[face].group == MeshBoolean.capGroup {
+        area += lower.area(face)
     }
 
-    // The two discs' area, not the annulus' ring(1) − ring(0.5).
-    expect((area - (ring(1) + ring(0.5))).abs() < 1e-4, "cap area \(area)")
-    expect(made.validate().isClosed && made.validate().isConsistent)
-    expect((Invariants.volume(made) - (ring(1) - ring(0.5))).abs() < 1e-4)
+    expect((area - volume / 2).abs() < 1e-3 && (Invariants.volume(lower) - volume / 2).abs() < 1e-3, "\(area) of \(volume)")
 }
 
 @test
@@ -612,6 +644,10 @@ let unlikeVixen: String[] = [
     "torus-z-back", "torus-z-front",
 ]
 
+// And these it capped with a disc over the bore: here the caps are rings (#178),
+// and the rest is Vixen's.
+let boredInVixen: String[] = ["pipe-y-back", "pipe-y-front", "pipe-tilted-back", "pipe-tilted-front"]
+
 @test
 fn everyPlaneCutOfEveryShapeIsVixens() throws {
     let data = try OracleData.read("tests/data/boolean/cuts.txt")
@@ -632,12 +668,23 @@ fn everyPlaneCutOfEveryShapeIsVixens() throws {
             }
         }
 
-        if !unlikeVixen.contains(item.name) {
+        if !unlikeVixen.contains(item.name) && !boredInVixen.contains(item.name) {
             same.append(item)
             continue
         }
 
         let made = item.run()
+        if boredInVixen.contains(item.name) {
+            let mine = require(made)
+            let theirs = require(data.mesh(named: item.name))
+            let faces = theirs.faces.count - 2
+            require(mine.faceCount > faces && theirs.faces[faces].group == MeshBoolean.capGroup)
+            expect(mine.faces[..<faces].toArray() == theirs.faces[..<faces].toArray(), item.name)
+            let corners = theirs.faces[faces].start
+            expect(mine.corners[..<corners].toArray() == theirs.corners[..<corners].toArray(), item.name)
+            expect(Comparisons.firstDifference(mine.positions, theirs.positions, within: 3e-5) == none, item.name)
+        }
+
         Invariants.expectSolid(made, item.name, allowingOrphans: true)
         let whole = item.name.hasSuffix("-back") ? String(item.name.dropLast(5)) : String(item.name.dropLast(6))
         var weight: F32 = 0

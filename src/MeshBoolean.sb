@@ -160,7 +160,7 @@ public enum MeshBoolean {
 
     /// Cuts a solid by a plane (`n·p + d = 0`, in the mesh's space) and
     /// keeps the half behind it, or in front of it with `keepFront`, closing
-    /// the opening with a face per loop of its rim in `capGroup`, smoothing
+    /// the opening with a face per loop of its rim, or several where one has holes in it, in `capGroup`, smoothing
     /// 0, unless `cap` is false. A face lying in the plane is kept by the
     /// half it bounds: facing the plane's way, by the half behind.
     ///
@@ -183,11 +183,10 @@ public enum MeshBoolean {
     /// taken out (`unfold`). Where Vixen's cut was closed, this one is the
     /// same mesh.
     ///
-    /// **An annulus is capped wrongly** — a pipe or torus cut across its
-    /// axis — as in Vixen: each rim loop becomes a face of its own, so the
-    /// inner loop is a disc wound the other way over the hole rather than the
-    /// hole of one face. The topology closes and the signed volume is right;
-    /// the faces overlap (`MeshBooleanTests.anAnnulusIsCappedWithTwoDiscs`).
+    /// An opening with holes in it, as of a pipe or a torus cut across its axis,
+    /// is closed with convex faces round them (`HoledPolygon`). Vixen made a face
+    /// of each loop, a disc over the bore among them, and a boolean of the result
+    /// took the bore for solid (#178).
     ///
     /// ```sable
     /// let box = MeshShapes.create(ShapeParameters(kind: ShapeKind.Box, size: Vector3(4, 4, 4)))
@@ -253,7 +252,7 @@ public enum MeshBoolean {
 
         let welded = WeldedCorners(kept)
         if cap {
-            MeshBoolean.capRim(keepFront ? table.opposite(cutter) : cutter, MeshBoolean.rim(table, cutter, kept, welded), welded, into: &kept)
+            MeshBoolean.capRim(table, keepFront ? table.opposite(cutter) : cutter, MeshBoolean.rim(table, cutter, kept, welded), welded, into: &kept)
         }
 
         return MeshBoolean.assemble(kept, welded, mesh.groupSource)
@@ -678,8 +677,9 @@ public enum MeshBoolean {
     // Closes an opening by walking the rim's edges into loops, each joined
     // to the next by its end's welded position, and making each loop of
     // three corners or more a face: walked rather than fanned, so an L-shaped
-    // opening is an L-shaped face.
-    private static fn capRim(_ plane: Int, _ rim: (BooleanVertex, BooleanVertex)[:], _ welded: WeldedCorners, into faces: inout BooleanFace[]) {
+    // opening is an L-shaped face. An opening with holes in it, as a pipe's, is
+    // several faces (`HoledPolygon`).
+    private static fn capRim(_ table: PlaneTable, _ plane: Int, _ rim: (BooleanVertex, BooleanVertex)[:], _ welded: WeldedCorners, into faces: inout BooleanFace[]) {
         if rim.count < 3 {
             return
         }
@@ -689,6 +689,7 @@ public enum MeshBoolean {
             starts[welded.place(rim[edge].0.position), default: []].append(edge)
         }
 
+        var loops: BooleanVertex[][] = []
         var used = Bool[](repeating: false, count: rim.count)
         for edge in 0..<rim.count {
             if used[edge] {
@@ -721,9 +722,74 @@ public enum MeshBoolean {
             }
 
             if loop.count >= 3 {
-                faces.append(BooleanFace(corners: loop, plane: plane, group: MeshBoolean.capGroup, smoothing: 0))
+                loops.append(loop)
             }
         }
+
+        for loop in MeshBoolean.openings(loops, normal: table.normal(of: plane)) {
+            faces.append(BooleanFace(corners: loop, plane: plane, group: MeshBoolean.capGroup, smoothing: 0))
+        }
+    }
+
+    // The loops of a rim, but each that has holes in it, which are loops the other
+    // way round, as convex pieces round them. A hole is of the smallest loop it is
+    // in; one in none, and a loop that cannot be cut up, stay loops of their own.
+    private static fn openings(_ loops: BooleanVertex[][], normal: Vector3) -> BooleanVertex[][] {
+        if loops.count < 2 {
+            return loops
+        }
+
+        // The coordinates left without the normal's longest, counterclockwise.
+        let size = Vector3(normal.x.abs(), normal.y.abs(), normal.z.abs())
+        let axis = size.x >= size.y && size.x >= size.z ? 0 : size.y >= size.z ? 1 : 2
+        let isTurned = normal[axis] < 0
+        var corners: BooleanVertex[] = []
+        var at: (F64, F64)[] = []
+        var places: Int[][] = []
+        for loop in loops {
+            places.append((corners.count..<corners.count + loop.count).toArray())
+            for corner in loop {
+                let p = corner.exact
+                let flat = axis == 0 ? (p.y, p.z) : axis == 1 ? (p.z, p.x) : (p.x, p.y)
+                corners.append(corner)
+                at.append(isTurned ? (flat.1, flat.0) : flat)
+            }
+        }
+
+        let areas = places.map { HoledPolygon.area(at, $0) }.toArray()
+        var holes = Int[][](repeating: [], count: loops.count)
+        var isHole = Bool[](repeating: false, count: loops.count)
+        for loop in 0..<loops.count where areas[loop] < 0 {
+            var around = -1
+            for other in 0..<loops.count where areas[other] > 0 && (around < 0 || areas[other] < areas[around]) {
+                if HoledPolygon.contains(at, places[other], at[places[loop][0]]) {
+                    around = other
+                }
+            }
+
+            if around >= 0 {
+                holes[around].append(loop)
+                isHole[loop] = true
+            }
+        }
+
+        var made: BooleanVertex[][] = []
+        for loop in 0..<loops.count where !isHole[loop] {
+            if holes[loop].isEmpty {
+                made.append(loops[loop])
+            } else if let pieces = HoledPolygon.pieces(at, outer: places[loop], holes: holes[loop].map { places[$0] }.toArray()) {
+                for piece in pieces {
+                    made.append(piece.map { corners[$0] }.toArray())
+                }
+            } else {
+                made.append(loops[loop])
+                for hole in holes[loop] {
+                    made.append(loops[hole])
+                }
+            }
+        }
+
+        return made
     }
 
     // The surviving faces as a mesh: their corners welded, consecutive
