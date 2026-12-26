@@ -167,6 +167,9 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the patch layout
 
+- **A surface with a handle and an opening is laid out whole** (#161): a patch
+  with a handle on it is cut open through it. Vixen took it for a square, and
+  made three quads of a torus with a hole in it, without a warning.
 - **A patch border goes on from the corner of a hole** (#405), and from every
   corner of features three right angles wide on one side. Vixen's started at the
   field's singularities only, and the patch beside such a corner folded.

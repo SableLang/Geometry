@@ -175,6 +175,11 @@ package final class PatchLayout {
         // dropped the component whole (#294).
         work.seed(&cut, &warnings, left: "were left with no cut")
         work.prune(&cut)
+        let opened = work.open(&cut)
+        if opened > 0 {
+            warnings.append("\(opened) patches had a handle on them and were cut open through it.")
+        }
+
         var forced = Bool[](repeating: false, count: mesh.vertexCount)
         for round in 0...PatchLayout.repairRounds {
             // Every round, because the repairs make loose ends of their own.
@@ -779,7 +784,13 @@ private final class Work {
             return
         }
 
-        let (_, patchOf) = self.flood(cut)
+        let (patches, patchOf) = self.flood(cut)
+        let handles = self.handles()
+        let before = handles > 0 ? (0..<patches.count).map { self.handles(cut, patches[$0]) }.toArray() : Int[]()
+        let bounds = patches.map { $0.contains { triangle in
+            (triangle * 3..<triangle * 3 + 3).contains { features.isFeatureEdge($0) || mesh.twin($0) < 0 }
+        } }.toArray()
+
         var dropped = 0
         var halves: Int[] = []
         for curve in curves {
@@ -806,11 +817,162 @@ private final class Work {
                 cut[half] = false
             }
 
+            // One that opened a handle divides nothing either, but without
+            // it the patch is no disc (#161). On a component with nothing
+            // else to bound it the seeds do better.
+            let patch = patchOf[halves[0] / 3]
+            if handles > 0 && bounds[patch] && self.handles(cut, patches[patch]) > before[patch] {
+                for half in halves {
+                    cut[half] = true
+                }
+
+                continue
+            }
+
             dropped += 1
         }
 
         if dropped > 0 {
             warnings.append("\(dropped) traced separatrices divided nothing and were dropped.")
+        }
+    }
+
+    // How many handles the whole surface has, over all its components, its rims
+    // taken for closed.
+    fn handles() -> Int {
+        let rims = (0..<mesh.triangles.count).map { mesh.twin($0) < 0 }.toArray()
+        let patches = self.flood(rims).0
+        return (0..<patches.count).map { self.handles(rims, patches[$0]) }.reduce(0) { $0 + $1 }
+    }
+
+    // How many handles a patch has: what its Euler characteristic lacks of a
+    // sphere's with a hole for each of its loops, 0 for a disc or a ring. In
+    // halves rounded up, as a patch with no consistent winding may have one.
+    fn handles(_ cut: Bool[:], _ triangles: Int[:]) -> Int {
+        // A vertex on a cut is one point of the patch's boundary for each
+        // boundary half-edge that starts there; the others are one each.
+        var inside = Set<Int>()
+        var rim: Int[] = []
+        for triangle in triangles {
+            for half in triangle * 3..<triangle * 3 + 3 {
+                if cut[half] {
+                    rim.append(half)
+                }
+
+                let vertex = mesh.triangles[half]
+                if !inside.contains(vertex) && !self.meetsCut(cut, vertex) {
+                    inside.insert(vertex)
+                }
+            }
+        }
+
+        var loops = 0
+        var seen = Set<Int>()
+        for start in rim where !seen.contains(start) {
+            loops += 1
+            var half = start
+            while half >= 0 && seen.insert(half) {
+                half = self.nextOnLoop(cut, half)
+            }
+        }
+
+        let characteristic = inside.count + rim.count - (triangles.count * 3 + rim.count) / 2 + triangles.count
+        return ((3 - loops - characteristic) / 2).max(0)
+    }
+
+    // Cuts every patch with a handle on it to a disc, and gives how many there
+    // were. The cuts go from its boundary out along the shortest paths, over an
+    // edge that joins two of them, and back; an edge is one of these where the
+    // triangles hang together without crossing it, the shortest ways round
+    // first. A patch with no boundary is left to 'seed'.
+    fn open(_ cut: inout Bool[]) -> Int {
+        if self.handles() == 0 {
+            return 0
+        }
+
+        let (patches, patchOf) = self.flood(cut)
+        var opened = 0
+        for index in 0..<patches.count {
+            let isBounded = patches[index].contains { triangle in
+                (triangle * 3..<triangle * 3 + 3).contains { cut[$0] }
+            }
+
+            if isBounded && self.handles(cut, patches[index]) > 0 {
+                self.open(&cut, patches[index], patchOf, index)
+                opened += 1
+            }
+        }
+
+        return opened
+    }
+
+    fn open(_ cut: inout Bool[], _ triangles: Int[:], _ patchOf: Int[:], _ index: Int) {
+        // The shortest way in from the boundary to every vertex.
+        var cost = F32[](repeating: .infinity, count: mesh.vertexCount)
+        var into = Int[](repeating: -1, count: mesh.vertexCount)
+        let queue = PriorityQueue<DistanceEntry>()
+        for triangle in triangles {
+            for vertex in mesh.triangles[triangle * 3..<triangle * 3 + 3] where cost[vertex] != 0 && self.meetsCut(cut, vertex) {
+                cost[vertex] = 0
+                queue.push(DistanceEntry(distance: 0, vertex: vertex))
+            }
+        }
+
+        while let entry = queue.pop() {
+            if entry.distance > cost[entry.vertex] {
+                continue
+            }
+
+            for half in mesh.outgoing(entry.vertex) where patchOf[half / 3] == index {
+                // Both sides of the triangle at this vertex, so that one of
+                // which only the way in is listed is found too.
+                for edge in [half, ManifoldMesh.previous(half)] where !cut[edge] {
+                    let from = mesh.triangles[edge]
+                    let end = from == entry.vertex ? mesh.triangles[ManifoldMesh.next(edge)] : from
+                    let reached = entry.distance + self.length(edge)
+                    if reached < cost[end] {
+                        cost[end] = reached
+                        into[end] = edge
+                        queue.push(DistanceEntry(distance: reached, vertex: end))
+                    }
+                }
+            }
+        }
+
+        // The triangles joined over the other edges, the longest ways round
+        // first: what is left over goes round a handle.
+        var edges: (way: F32, half: Int)[] = []
+        for triangle in triangles {
+            for half in triangle * 3..<triangle * 3 + 3 where !cut[half] && half < mesh.twin(half) {
+                let a = mesh.triangles[half]
+                let b = mesh.triangles[ManifoldMesh.next(half)]
+                if into[a] != half && into[a] != mesh.twin(half) && into[b] != half && into[b] != mesh.twin(half) {
+                    edges.append((way: cost[a] + self.length(half) + cost[b], half: half))
+                }
+            }
+        }
+
+        edges.sort(by: { $0.way > $1.way || ($0.way == $1.way && $0.half < $1.half) })
+        var sets = DisjointSet(count: mesh.triangleCount)
+        for (_, half) in edges {
+            let other = mesh.twin(half)
+            if sets.root(of: half / 3) != sets.root(of: other / 3) {
+                sets.join(half / 3, other / 3)
+                continue
+            }
+
+            cut[half] = true
+            cut[other] = true
+            for end in [mesh.triangles[half], mesh.triangles[ManifoldMesh.next(half)]] {
+                var vertex = end
+                while into[vertex] >= 0 {
+                    let edge = into[vertex]
+                    cut[edge] = true
+                    cut[mesh.twin(edge)] = true
+                    let from = mesh.triangles[edge]
+                    vertex = from == vertex ? mesh.triangles[ManifoldMesh.next(edge)] : from
+                }
+            }
         }
     }
 
