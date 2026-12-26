@@ -1,0 +1,174 @@
+module Geometry.Navigation
+
+import Sable.Collections
+
+/// Cuts a region's holes into its outline, so that what reaches the polygons
+/// is a single ring.
+///
+/// A watershed region can grow all the way round a pillar and meet itself.
+/// Its trace is then two outlines: the outside and, wound the other way, the
+/// pillar, which triangulated by itself would be a floor inside it.
+///
+/// The hole is joined to the outline by a **bridge**, a diagonal walked both
+/// ways: the ring has a slit without width in it, and the polygons either side
+/// of the slit end up adjacent, so no path is blocked by it. The bridge must
+/// leave the hole and reach the outline through the region's inside and cross
+/// neither the outline nor a hole still to be merged. From the hole's
+/// leftmost corner, the outline's corners are tried nearest first; if all are
+/// blocked, the hole's next corner is.
+///
+/// Recast's `mergeRegionHoles`, re-derived, wound counter-clockwise. The
+/// outline is the ring with the most area; Recast's is each one wound
+/// outwards, with the holes given to the one that contains them. Corners
+/// equally near are tried in the order of the outline: Vixen's `List.Sort`
+/// kept it for up to 16 and not beyond (#4).
+///
+/// Ported from Vixen's `ContourHoles` (`ContourHoles.cs`).
+package enum ContourHoles {
+    /// Merges every region's holes into its outline, and takes them out of
+    /// `contours`.
+    ///
+    /// A ring wound as the outline is another piece of the region, on another
+    /// storey, and is left. A hole that no bridge reaches is left out, and the
+    /// floor covers it.
+    ///
+    /// Ported from `ContourHoles.Merge` (`ContourHoles.cs:43`).
+    package static fn merge(_ contours: inout Contour[]) {
+        var groups: Int[][] = []
+        var groupOf: Dictionary<U16, Int> = [:]
+        for index in 0..<contours.count {
+            if let group = groupOf[contours[index].regionId] {
+                groups[group].append(index)
+            } else {
+                groupOf[contours[index].regionId] = groups.count
+                groups.append([index])
+            }
+        }
+
+        var isHole = Bool[](repeating: false, count: contours.count)
+        for group in groups {
+            let areas = group.map { Contour.signedArea(contours[$0].points) }.toArray()
+            var outer = 0
+            for at in 1..<group.count {
+                if areas[at].abs() > areas[outer].abs() {
+                    outer = at
+                }
+            }
+
+            var holes: ContourPoint[][] = []
+            for at in 0..<group.count {
+                if areas[at].signum() != areas[outer].signum() {
+                    holes.append(wound(contours[group[at]].points, counterClockwise: false))
+                    isHole[group[at]] = true
+                }
+            }
+
+            if !holes.isEmpty {
+                contours[group[outer]].points = merged(wound(contours[group[outer]].points, counterClockwise: true), holes)
+            }
+        }
+
+        var left = 0
+        for index in 0..<contours.count {
+            if !isHole[index] {
+                contours[left] = contours[index]
+                left += 1
+            }
+        }
+
+        contours.removeLast(contours.count - left)
+    }
+
+    // Left to right, as a hole is bridged to what is on its left: a later
+    // bridge steps over none that is not yet part of the outline
+    // (ContourHoles.cs:107).
+    private static fn merged(_ outer: ContourPoint[], _ unsorted: ContourPoint[][]) -> ContourPoint[] {
+        var outline = outer
+        var holes = unsorted
+        holes.sort { first, second in
+            let a = first[leftmost(first)]
+            let b = second[leftmost(second)]
+            return a.x < b.x || (a.x == b.x && a.z < b.z)
+        }
+
+        for index in 0..<holes.count {
+            let hole = holes[index]
+            let start = leftmost(hole)
+            for attempt in 0..<hole.count {
+                let corner = (start + attempt) % hole.count
+                if let bridge = findBridge(outline, holes, firstUnmerged: index, from: hole[corner]) {
+                    outline = spliced(outline, at: bridge, hole, from: corner)
+                    break
+                }
+            }
+        }
+
+        return outline
+    }
+
+    // The outline's corner a hole's corner is bridged to, if it reaches one
+    // (ContourHoles.cs:141). The hole itself is among those not to be crossed:
+    // a bridge could come straight back in through its far side.
+    private static fn findBridge(_ outline: ContourPoint[], _ holes: ContourPoint[][], firstUnmerged: Int, from corner: ContourPoint) -> Int? {
+        var candidates: (corner: Int, distance: Int)[] = []
+        for index in 0..<outline.count {
+            if Contour.isInCone(outline, at: index, target: corner, strict: true) {
+                let dx = outline[index].x - corner.x
+                let dz = outline[index].z - corner.z
+                candidates.append((corner: index, distance: dx * dx + dz * dz))
+            }
+        }
+
+        candidates.sort { $0.distance < $1.distance }
+        for candidate in candidates {
+            let target = outline[candidate.corner]
+            var isClear = Contour.isClear(outline, from: target, to: corner, strict: true)
+            for hole in holes[firstUnmerged..<holes.count] {
+                isClear = isClear && Contour.isClear(hole, from: target, to: corner, strict: true)
+            }
+
+            if isClear {
+                return candidate.corner
+            }
+        }
+
+        return none
+    }
+
+    // Both rings closed, the corner each begins at repeated at its end: the
+    // two pairs are the ends of the slit (ContourHoles.cs:193).
+    private static fn spliced(_ outline: ContourPoint[], at bridge: Int, _ hole: ContourPoint[], from corner: Int) -> ContourPoint[] {
+        var ring: ContourPoint[] = []
+        ring.reserveCapacity(outline.count + hole.count + 2)
+        for step in 0...outline.count {
+            ring.append(outline[(bridge + step) % outline.count])
+        }
+
+        for step in 0...hole.count {
+            ring.append(hole[(corner + step) % hole.count])
+        }
+
+        return ring
+    }
+
+    // `across` does not survive a reversal, which changes the edge that
+    // arrives at a corner. Only simplifying reads it, and that is done.
+    private static fn wound(_ ring: ContourPoint[], counterClockwise: Bool) -> ContourPoint[] {
+        if (Contour.signedArea(ring) > 0) == counterClockwise {
+            return ring
+        }
+
+        return ring.reversed().toArray()
+    }
+
+    private static fn leftmost(_ ring: ContourPoint[]) -> Int {
+        var best = 0
+        for index in 1..<ring.count {
+            if ring[index].x < ring[best].x || (ring[index].x == ring[best].x && ring[index].z < ring[best].z) {
+                best = index
+            }
+        }
+
+        return best
+    }
+}

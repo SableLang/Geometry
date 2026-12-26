@@ -1,0 +1,296 @@
+module Geometry.Navigation
+
+import Sable.Math.Geometry
+
+/// Every region's outline, simplified from the voxel staircase into something
+/// worth making polygons of.
+///
+/// Tracing is exact and gives a vertex a voxel corner. A wall may then be
+/// moved by up to the error tolerance, because nothing depends on which voxel
+/// it ran through. A border with another region may not: both regions traced
+/// it, and if they simplified it differently the polygons either side would
+/// no longer meet, a crack an agent's path can fall through. So every corner
+/// where the neighbor changes is kept, and the wall corner that strays
+/// furthest is put back until none strays by more than the tolerance.
+///
+/// Recast's `rcBuildContours`, re-derived as Vixen's was. Where Vixen
+/// departs, this follows Vixen:
+///
+/// | Vixen, and here | Recast |
+/// |---|---|
+/// | no border vertices, as a tile's border is null and not a region | `RC_BORDER_VERTEX` |
+/// | long edges are split on walls, always | `RC_CONTOUR_TESS_WALL_EDGES` and `AREA_EDGES` choose |
+/// | repeated corners are dropped by `PolyMesh` | `removeDegenerateSegments` here |
+/// | heights are in sixteenths of a voxel | in voxels |
+///
+/// Ported from Vixen's `ContourSet` (`ContourSet.cs`).
+package struct ContourSet: Sendable {
+    /// The outlines, in the order of their first span, holes merged in.
+    package var contours: Contour[] = []
+
+    /// The volume the corners are relative to.
+    package let bounds: BoundingBox
+
+    /// The width and depth of a column.
+    package let cellSize: F32
+
+    /// The height of a voxel.
+    package let cellHeight: F32
+
+    private init(_ field: CompactHeightfield) {
+        self.bounds = field.bounds
+        self.cellSize = field.cellSize
+        self.cellHeight = field.cellHeight
+    }
+
+    /// Traces and simplifies the outline of every region of a partitioned
+    /// field.
+    ///
+    /// `maxError` is how far a wall may be moved and `maxEdgeLength` the
+    /// longest wall edge left whole, both in columns; 0 splits none.
+    ///
+    /// Ported from `ContourSet.Build` (`ContourSet.cs:79`).
+    package static fn build(_ field: CompactHeightfield, maxError: F32, maxEdgeLength: F32) -> ContourSet {
+        var set = ContourSet(field)
+        var flags = outlineEdges(field)
+        for z in 0..<field.depth {
+            for x in 0..<field.width {
+                let cell = field.cells[x + z * field.width]
+                for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
+                    // Nothing to trace, or a voxel by itself, which cannot
+                    // make a polygon.
+                    if flags[index] == 0 || flags[index] == 0xf {
+                        flags[index] = 0
+                        continue
+                    }
+
+                    let raw = walk(field, &flags, x: x, z: z, index: index)
+                    let points = simplify(raw, maxError: maxError, maxEdgeLength: maxEdgeLength)
+                    if points.count >= 3 {
+                        set.contours.append(Contour(points: points, regionId: field.spans[index].regionId, area: field.areas[index]))
+                    }
+                }
+            }
+        }
+
+        ContourHoles.merge(&set.contours)
+        return set
+    }
+
+    // A bit a direction for each span: whether what is across is another
+    // region, or nothing (ContourSet.cs:85).
+    private static fn outlineEdges(_ field: CompactHeightfield) -> U8[] {
+        var flags = U8[](repeating: 0, count: field.spans.count)
+        for z in 0..<field.depth {
+            for x in 0..<field.width {
+                let cell = field.cells[x + z * field.width]
+                for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
+                    let own = field.spans[index].regionId
+                    if own == 0 || field.areas[index] == NavArea.null {
+                        continue
+                    }
+
+                    for direction in 0..<4 {
+                        let neighbor = field.neighbor(index: index, x: x, z: z, direction: direction)
+                        if neighbor < 0 || field.spans[neighbor].regionId != own {
+                            flags[index] |= (1 as U8) << (direction as U32)
+                        }
+                    }
+                }
+            }
+        }
+
+        return flags
+    }
+
+    // The outline from a span's first outline edge, each edge's flag cleared
+    // as it is walked. The region is kept on one side: an outline edge gives a
+    // corner and a turn one way, any other a step across and a turn the other,
+    // until the walk is back where it began and facing as it did.
+    //
+    // Two columns' connections need not agree where surfaces are stacked, and
+    // Vixen's walk could go round for ever beside such a pair. A walk that
+    // meets no outline edge in as many steps as there are spans to stand on
+    // and ways to face is going round, and has no outline (ContourSet.cs:167).
+    private static fn walk(_ field: CompactHeightfield, _ flags: inout U8[], x startX: Int, z startZ: Int, index start: Int) -> ContourPoint[] {
+        var x = startX
+        var z = startZ
+        var index = start
+        var direction = flags[start].trailingZeroCount
+        let startDirection = direction
+        let area = field.areas[start]
+        var points: ContourPoint[] = []
+        var idle = 0
+        repeat {
+            let bit = (1 as U8) << (direction as U32)
+            let neighbor = field.neighbor(index: index, x: x, z: z, direction: direction)
+            if (flags[index] & bit) != 0 {
+                var across = 0
+                if neighbor >= 0 {
+                    across = field.spans[neighbor].regionId as Int
+                    if field.areas[neighbor] != area {
+                        across |= ContourPoint.areaBorder
+                    }
+                }
+
+                points.append(ContourPoint(x: direction == 1 || direction == 2 ? x + 1 : x, y: cornerHeight(field, x: x, z: z, index: index, direction: direction), z: direction <= 1 ? z + 1 : z, across: across))
+                flags[index] &= ~bit
+                direction = (direction + 1) & 3
+                idle = 0
+            } else {
+                idle += 1
+                if neighbor < 0 || idle > 4 * field.spans.count {
+                    return neighbor < 0 ? points : []
+                }
+
+                x += CompactHeightfield.offsetX[direction]
+                z += CompactHeightfield.offsetZ[direction]
+                index = neighbor
+                direction = (direction + 3) & 3
+            }
+        } while index != start || direction != startDirection
+
+        return points
+    }
+
+    // The highest of the up to four spans that share a corner: the lowest
+    // would sink the polygon's corner below the floor it belongs to
+    // (ContourSet.cs:257).
+    private static fn cornerHeight(_ field: CompactHeightfield, x: Int, z: Int, index: Int, direction: Int) -> Int {
+        var height = field.spans[index].surface
+        let next = (direction + 1) & 3
+        for (first, second) in [(direction, next), (next, direction)] {
+            let beside = field.neighbor(index: index, x: x, z: z, direction: first)
+            if beside < 0 {
+                continue
+            }
+
+            height = height.max(field.spans[beside].surface)
+            let diagonal = field.neighbor(index: beside, x: x + CompactHeightfield.offsetX[first], z: z + CompactHeightfield.offsetZ[first], direction: second)
+            if diagonal >= 0 {
+                height = height.max(field.spans[diagonal].surface)
+            }
+        }
+
+        return height
+    }
+
+    // The corners that matter (ContourSet.cs:305). Kept as places in `raw`
+    // until the end.
+    package static fn simplify(_ raw: ContourPoint[], maxError: F32, maxEdgeLength: F32) -> ContourPoint[] {
+        if raw.count < 3 {
+            return []
+        }
+
+        // Every place the neighbor changes: the region across has traced the
+        // same corner and keeps it too. The two parts of `across` are all of
+        // it.
+        var kept: Int[] = []
+        if raw.contains(where: { ($0.across & ContourPoint.regionMask) != 0 }) {
+            for index in 0..<raw.count {
+                if raw[index].across != raw[(index + 1) % raw.count].across {
+                    kept.append(index)
+                }
+            }
+        }
+
+        // An island, or one neighbor all round: the two extremes, which cannot
+        // be simplified away.
+        if kept.isEmpty {
+            var least = 0
+            var most = 0
+            for index in 1..<raw.count {
+                let point = raw[index]
+                if point.x < raw[least].x || (point.x == raw[least].x && point.z < raw[least].z) {
+                    least = index
+                }
+
+                if point.x > raw[most].x || (point.x == raw[most].x && point.z > raw[most].z) {
+                    most = index
+                }
+            }
+
+            kept = [least, most]
+        }
+
+        addDeviations(raw, &kept, maxError: maxError)
+        splitLongEdges(raw, &kept, maxEdgeLength: maxEdgeLength)
+        return kept.map { raw[$0] }.toArray()
+    }
+
+    // Whether an edge goes up the X axis, or up Z along it. Every edge is
+    // looked at this way round, so that the two regions either side of a
+    // border come to the same corners.
+    private static fn isForward(_ start: ContourPoint, _ end: ContourPoint) -> Bool => end.x > start.x || (end.x == start.x && end.z > start.z)
+
+    private static fn addDeviations(_ raw: ContourPoint[], _ kept: inout Int[], maxError: F32) {
+        var index = 0
+        while index < kept.count {
+            var start = kept[index]
+            var end = kept[(index + 1) % kept.count]
+            var step = 1
+            if !isForward(raw[start], raw[end]) {
+                (start, end) = (end, start)
+                step = raw.count - 1
+            }
+
+            var furthest = -1
+            var furthestDistance: F32 = 0
+            var current = (start + step) % raw.count
+            // Only a wall or the edge of an area may be moved, and so be put
+            // back.
+            if (raw[current].across & ContourPoint.regionMask) == 0 || (raw[current].across & ContourPoint.areaBorder) != 0 {
+                while current != end {
+                    let distance = distanceSquared(raw[current], start: raw[start], end: raw[end])
+                    if distance > furthestDistance {
+                        furthestDistance = distance
+                        furthest = current
+                    }
+
+                    current = (current + step) % raw.count
+                }
+            }
+
+            if furthest >= 0 && furthestDistance > maxError * maxError {
+                kept.insert(furthest, at: index + 1)
+            } else {
+                index += 1
+            }
+        }
+    }
+
+    // Walls only: a split border would be a disagreement about where the two
+    // regions meet (ContourSet.cs:435).
+    private static fn splitLongEdges(_ raw: ContourPoint[], _ kept: inout Int[], maxEdgeLength: F32) {
+        if !(maxEdgeLength > 0) {
+            return
+        }
+
+        var index = 0
+        while index < kept.count {
+            let start = kept[index]
+            let end = kept[(index + 1) % kept.count]
+            let dx = raw[end].x - raw[start].x
+            let dz = raw[end].z - raw[start].z
+            let between = end < start ? end + raw.count - start : end - start
+            let isWall = (raw[(start + 1) % raw.count].across & ContourPoint.regionMask) == 0
+            if isWall && F32(dx * dx + dz * dz) > maxEdgeLength * maxEdgeLength && between > 1 {
+                kept.insert((start + (isForward(raw[start], raw[end]) ? between : between + 1) / 2) % raw.count, at: index + 1)
+            } else {
+                index += 1
+            }
+        }
+    }
+
+    private static fn distanceSquared(_ point: ContourPoint, start: ContourPoint, end: ContourPoint) -> F32 {
+        let dx = F32(end.x - start.x)
+        let dz = F32(end.z - start.z)
+        let px = F32(point.x - start.x)
+        let pz = F32(point.z - start.z)
+        let lengthSquared = dx * dx + dz * dz
+        let t = lengthSquared > 0 ? ((px * dx + pz * dz) / lengthSquared).clamped(to: 0...1) : 0
+        let offsetX = px - dx * t
+        let offsetZ = pz - dz * t
+        return offsetX * offsetX + offsetZ * offsetZ
+    }
+}

@@ -1,0 +1,283 @@
+module Geometry.Navigation
+
+import Sable.Collections
+
+/// Convex polygons over the voxel grid, with what is across each edge: the
+/// last stage before heights and a tile.
+///
+/// Contours become triangles, and triangles polygons of up to six vertices by
+/// merging neighbors whose union is still convex. A straight line between two
+/// points of a convex polygon stays inside it, which is what makes a path's
+/// funnel right and a raycast one clip a polygon. Merging pays because the
+/// number of polygons is what a path costs.
+///
+/// Recast's `rcBuildPolyMesh`, re-derived as Vixen's was. Where Vixen departs,
+/// this follows Vixen:
+///
+/// | Vixen, and here | Recast |
+/// |---|---|
+/// | an outline that cannot be clipped to the end is dropped | keeps the triangles it got |
+/// | every diagonal is tested again after each ear | the two beside the ear |
+/// | vertices weld within 32 sixteenths of a voxel | within 2 voxels, which is as much |
+/// | no vertex on a tile's border is removed, and its edges are not marked | `removeEdgeVertices`, `0x8000 \| side` |
+///
+/// Ported from Vixen's `PolyMesh` (`PolyMesh.cs`).
+package struct PolyMesh: Sendable {
+    // Two voxels: the most two regions' heights for one corner may differ.
+    private static let weldHeight: Int = 2 * HeightfieldSpan.dropScale
+
+    /// The vertices: corners of the grid, their heights in sixteenths of a
+    /// voxel.
+    package var vertices: (x: Int, y: Int, z: Int)[] = []
+
+    /// `maxVerticesPerPoly` places for each polygon: its vertices, wound
+    /// counter-clockwise in XZ, then -1.
+    package var polys: Int[] = []
+
+    /// Beside `polys`: the polygon across the edge that leaves each vertex,
+    /// or -1.
+    package var neighbors: Int[] = []
+
+    /// Each polygon's region.
+    package var regions: U16[] = []
+
+    /// Each polygon's area.
+    package var areas: U8[] = []
+
+    /// How many vertices a polygon may have.
+    package let maxVerticesPerPoly: Int
+
+    /// How many polygons there are.
+    package var polyCount: Int => regions.count
+
+    private init(maxVerticesPerPoly: Int) {
+        self.maxVerticesPerPoly = maxVerticesPerPoly
+    }
+
+    /// Turns outlines into convex polygons of at most `maxVerticesPerPoly`
+    /// vertices, which is at least 3.
+    ///
+    /// Ported from `PolyMesh.Build` (`PolyMesh.cs:49`).
+    package static fn build(_ contours: Contour[], maxVerticesPerPoly: Int) -> PolyMesh {
+        precondition(maxVerticesPerPoly >= 3, "a polygon has three vertices at the least")
+        var mesh = PolyMesh(maxVerticesPerPoly: maxVerticesPerPoly)
+        var buckets: Dictionary<Int, Int[]> = [:]
+        for contour in contours {
+            var ring = withoutRepeats(contour.points)
+            if ring.count < 3 {
+                continue
+            }
+
+            // Counter-clockwise from here on: the funnel, the clip of a
+            // segment and the merge's test all read the winding, and this is
+            // the one place it is decided.
+            if Contour.signedArea(ring) < 0 {
+                ring.reverse()
+            }
+
+            guard let triangles = triangulate(ring) else {
+                continue
+            }
+
+            for poly in merge(ring, triangles, maxVerticesPerPoly: maxVerticesPerPoly) {
+                for slot in 0..<maxVerticesPerPoly {
+                    mesh.polys.append(slot < poly.count ? mesh.add(ring[poly[slot]], &buckets) : -1)
+                    mesh.neighbors.append(-1)
+                }
+
+                mesh.regions.append(contour.regionId)
+                mesh.areas.append(contour.area)
+            }
+        }
+
+        mesh.connect()
+        return mesh
+    }
+
+    /// How many vertices polygon `poly` has.
+    package fn vertexCount(of poly: Int) -> Int {
+        var count = 0
+        while count < maxVerticesPerPoly && polys[poly * maxVerticesPerPoly + count] >= 0 {
+            count += 1
+        }
+
+        return count
+    }
+
+    // Simplifying can put two corners over the same column, and an edge
+    // without length has no ear.
+    private static fn withoutRepeats(_ points: ContourPoint[]) -> ContourPoint[] {
+        var ring: ContourPoint[] = []
+        for point in points {
+            if ring.isEmpty || !point.isOver(ring[ring.count - 1]) {
+                ring.append(point)
+            }
+        }
+
+        if ring.count > 2 && ring[0].isOver(ring[ring.count - 1]) {
+            ring.removeLast()
+        }
+
+        return ring
+    }
+
+    // The vertex over this column within two voxels, or a new one. Two regions
+    // can compute a corner's height from different spans, and vertices that
+    // did not match would leave a crack a path can fall through
+    // (PolyMesh.cs:145).
+    private mutating fn add(_ point: ContourPoint, _ buckets: inout Dictionary<Int, Int[]>) -> Int {
+        let key = (point.x << 32) | point.z
+        var bucket = buckets[key] ?? []
+        for candidate in bucket {
+            if (vertices[candidate].y - point.y).abs() <= PolyMesh.weldHeight {
+                return candidate
+            }
+        }
+
+        vertices.append((x: point.x, y: point.y, z: point.z))
+        bucket.append(vertices.count - 1)
+        buckets[key] = bucket
+        return vertices.count - 1
+    }
+
+    // Two polygons with an edge between the same two vertices are neighbors
+    // across it (PolyMesh.cs:186).
+    private mutating fn connect() {
+        var open: Dictionary<Int, (poly: Int, slot: Int)> = [:]
+        for poly in 0..<polyCount {
+            let count = vertexCount(of: poly)
+            for edge in 0..<count {
+                let slot = poly * maxVerticesPerPoly + edge
+                let from = polys[slot]
+                let to = polys[poly * maxVerticesPerPoly + (edge + 1) % count]
+                let key = (from.min(to) << 32) | from.max(to)
+                if let other = open[key] {
+                    neighbors[other.slot] = poly
+                    neighbors[slot] = other.poly
+                    open.remove(key)
+                } else {
+                    open[key] = (poly: poly, slot: slot)
+                }
+            }
+        }
+    }
+
+    // Ear clipping, the shortest diagonal each time: slivers would give the
+    // merge nothing to work with. None if it cannot be done to the end, on an
+    // outline that simplifying folded over itself.
+    //
+    // A ring with a hole merged in touches itself along the bridge, and the
+    // strict test calls every ear beside it blocked. So where there is none,
+    // one that only touches is taken (PolyMesh.cs:252).
+    private static fn triangulate(_ outline: ContourPoint[]) -> Int[][]? {
+        var ring = outline
+        var places = (0..<outline.count).toArray()
+        var triangles: Int[][] = []
+        while ring.count > 3 {
+            guard let ear = findEar(ring, strict: true) ?? findEar(ring, strict: false) else {
+                return none
+            }
+
+            triangles.append([places[(ear + ring.count - 1) % ring.count], places[ear], places[(ear + 1) % ring.count]])
+            ring.remove(at: ear)
+            places.remove(at: ear)
+        }
+
+        triangles.append(places)
+        return triangles
+    }
+
+    private static fn findEar(_ ring: ContourPoint[], strict: Bool) -> Int? {
+        var best: Int? = none
+        var shortest = Int.max
+        for index in 0..<ring.count {
+            let previous = (index + ring.count - 1) % ring.count
+            let from = ring[previous]
+            let to = ring[(index + 1) % ring.count]
+            let dx = to.x - from.x
+            let dz = to.z - from.z
+            let length = dx * dx + dz * dz
+            if length < shortest && Contour.isInCone(ring, at: previous, target: to, strict: strict) && Contour.isClear(ring, from: from, to: to, strict: strict) {
+                shortest = length
+                best = index
+            }
+        }
+
+        return best
+    }
+
+    // Joins neighbors, across the longest shared edge first, while the union
+    // is convex and small enough (PolyMesh.cs:412).
+    private static fn merge(_ ring: ContourPoint[], _ triangles: Int[][], maxVerticesPerPoly: Int) -> Int[][] {
+        var polys = triangles
+        while maxVerticesPerPoly > 3 {
+            var value = 0
+            var pair = (first: 0, second: 0, firstEdge: 0, secondEdge: 0)
+            for first in 0..<polys.count {
+                for second in (first + 1)..<polys.count {
+                    if polys[first].count + polys[second].count - 2 > maxVerticesPerPoly {
+                        continue
+                    }
+
+                    if let shared = sharedEdge(ring, polys[first], polys[second]) {
+                        if shared.value > value {
+                            value = shared.value
+                            pair = (first: first, second: second, firstEdge: shared.first, secondEdge: shared.second)
+                        }
+                    }
+                }
+            }
+
+            if value == 0 {
+                break
+            }
+
+            let first = polys[pair.first]
+            let second = polys[pair.second]
+            var joined: Int[] = []
+            for step in 1..<first.count {
+                joined.append(first[(pair.firstEdge + step) % first.count])
+            }
+
+            for step in 1..<second.count {
+                joined.append(second[(pair.secondEdge + step) % second.count])
+            }
+
+            polys[pair.first] = joined
+            polys.remove(at: pair.second)
+        }
+
+        return polys
+    }
+
+    // The first edge two polygons share, and its squared length, 1 at the
+    // least; none if they share none or the union has a corner that is not
+    // convex. Only the two ends of the edge can be (PolyMesh.cs:478).
+    private static fn sharedEdge(_ ring: ContourPoint[], _ first: Int[], _ second: Int[]) -> (value: Int, first: Int, second: Int)? {
+        for a in 0..<first.count {
+            let start = first[a]
+            let end = first[(a + 1) % first.count]
+            for b in 0..<second.count {
+                let from = second[b]
+                let to = second[(b + 1) % second.count]
+                if !((start == from && end == to) || (start == to && end == from)) {
+                    continue
+                }
+
+                if Contour.turn(ring[second[(b + second.count - 1) % second.count]], ring[end], ring[first[(a + 2) % first.count]]) <= 0 {
+                    return none
+                }
+
+                if Contour.turn(ring[first[(a + first.count - 1) % first.count]], ring[to], ring[second[(b + 2) % second.count]]) <= 0 {
+                    return none
+                }
+
+                let dx = ring[start].x - ring[end].x
+                let dz = ring[start].z - ring[end].z
+                return (value: (dx * dx + dz * dz).max(1), first: a, second: b)
+            }
+        }
+
+        return none
+    }
+}

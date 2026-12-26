@@ -48,6 +48,13 @@ namespace Geometry.Oracle;
 ///         <c>mergeRegionArea</c> and <c>RegionCount</c> after it), then <c>ids</c>, the spans' regions,
 ///         and <c>areas</c>, their areas after it, both as runs, <c>value length ...</c>.
 ///     </para>
+///     <para>
+///         A third, <c>navigation-polys/{name}.txt</c>, holds the outlines and polygons of that field (#48)
+///         partitioned at the settings' own region areas: per case <c>case PARTITIONING ERROR EDGE CORNERS</c>
+///         (<c>maxError</c> and <c>maxEdgeLength</c> in columns, <c>maxVerticesPerPoly</c>), a
+///         <c>contour REGION AREA x y z across ...</c> each, holes merged, then the <c>PolyMesh</c>:
+///         <c>vertices</c>, <c>polys</c>, <c>neighbors</c>, <c>ids</c> and <c>areas</c>.
+///     </para>
 /// </remarks>
 static class Navigation {
     const byte Water = 9;
@@ -242,6 +249,44 @@ static class Navigation {
         Line(text, "maximum-distance", Int((ushort)Get(compact, "MaximumDistance")));
         into[$"navigation/{name}.txt"] = text.ToString();
         into[$"navigation-regions/{name}.txt"] = Regions(commit, compact);
+        into[$"navigation-polys/{name}.txt"] = Polys(commit, compact, settings);
+    }
+
+    /// <summary>The field's outlines and polygons, its areas put back between two partitions.</summary>
+    static string Polys(string commit, object compact, NavMeshBuildSettings settings) {
+        var text = new StringBuilder();
+        var areas = (byte[])Get(compact, "Areas");
+        var painted = (byte[])areas.Clone();
+        var outline = Assembly.GetType("Vixen.Navigation.Baking.ContourSet", true)!.GetMethod("Build")!;
+        var polygons = Assembly.GetType("Vixen.Navigation.Baking.PolyMesh", true)!.GetMethod("Build")!;
+
+        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+
+        foreach (var partitioning in (string[])["Watershed", "Monotone"]) {
+            foreach (var (edge, corners) in ((float, int)[])[(settings.MaxEdgeLength / settings.CellSize, 6), (0f, 3)]) {
+                painted.CopyTo(areas, 0);
+                Call(compact, "BuildRegions" + partitioning, settings.MinRegionArea, settings.MergeRegionArea);
+
+                var contours = outline.Invoke(null, [compact, settings.MaxSimplificationError, edge])!;
+                var mesh = polygons.Invoke(null, [contours, corners])!;
+
+                Line(text, "case", partitioning, Float(settings.MaxSimplificationError), Float(edge), Int(corners));
+
+                foreach (var contour in (System.Collections.IEnumerable)Get(contours, "Contours")) {
+                    Line(text, "contour", [Int((ushort)Get(contour, "Region")), Int((byte)Get(contour, "Area")), ..((int[])Get(contour, "Vertices")).Select(static value => Int(value))]);
+                }
+
+                Line(text, "vertices", [..((List<int>)Get(mesh, "Vertices")).Select(static value => Int(value))]);
+                Line(text, "polys", [..((List<int>)Get(mesh, "Polys")).Select(static value => Int(value))]);
+                Line(text, "neighbors", [..((List<int>)Get(mesh, "Neighbours")).Select(static value => Int(value))]);
+                Line(text, "ids", [..((List<ushort>)Get(mesh, "Regions")).Select(static value => Int(value))]);
+                Line(text, "areas", [..((List<byte>)Get(mesh, "Areas")).Select(static value => Int(value))]);
+            }
+        }
+
+        painted.CopyTo(areas, 0);
+
+        return text.ToString();
     }
 
     /// <summary>The field's partition at every setting, its areas put back between two.</summary>
@@ -263,6 +308,8 @@ static class Navigation {
                 }
             }
         }
+
+        painted.CopyTo(areas, 0);
 
         return text.ToString();
     }

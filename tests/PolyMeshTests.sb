@@ -1,0 +1,147 @@
+module PolyMeshTests
+
+// PolyMesh (#48): the C#'s polygons, exactly, and the rules of the clip, the
+// merge, the weld and the adjacency. Vixen's tests of it are whole bakes, and
+// #50's.
+
+import Geometry.Navigation
+import Geometry.Testing
+import Sable.Testing
+
+@test(arguments: ["floor-3", "steep-wall", "floor-10", "floor-20", "floor-box", "floor-box-fine", "doughnut", "step-0.4", "step-2.5", "volume-small", "pillars-tile-1-1", "pillars-tile-0-0"])
+fn thePolygonsAreVixens(_ name: String) throws {
+    try compareWithVixen("tests/data/navigation-polys/\(name).txt")
+}
+
+@test(tags: ["nightly"], arguments: ["divided-room", "terrain-hill", "island", "zipline", "volume-water", "volume-water-short", "volume-above", "volume-triangle", "volume-obstacles", "pillars", "ring-48", "asset-level", "corridor", "level-40-0.3", "level-40-0.2", "level-80-0.3", "level-80-0.2"])
+fn theLargePolygonsAreVixens(_ name: String) throws {
+    let path = "tools/oracle/data/navigation-polys/\(name).txt"
+    try OracleFiles.need(path)
+    try compareWithVixen(path)
+}
+
+// From Vixen's own outlines, which ContourSetTests holds the port's to.
+fn compareWithVixen(_ path: String) throws {
+    for theirs in try NavPolyOracle.read(path).cases {
+        var contours: Contour[] = []
+        for outline in theirs.contours {
+            var points: ContourPoint[] = []
+            for at in 0..<outline.corners.count / 4 {
+                points.append(ContourPoint(x: outline.corners[4 * at], y: outline.corners[4 * at + 1], z: outline.corners[4 * at + 2], across: outline.corners[4 * at + 3]))
+            }
+
+            contours.append(Contour(points: points, regionId: outline.regionId as U16, area: outline.area as U8))
+        }
+
+        let mesh = PolyMesh.build(contours, maxVerticesPerPoly: theirs.maxVerticesPerPoly)
+        let what = "\(path), \(theirs.partitioning), \(theirs.maxVerticesPerPoly) corners"
+        var vertices: Int[] = []
+        for vertex in mesh.vertices {
+            vertices.append(contentsOf: [vertex.x, vertex.y, vertex.z])
+        }
+
+        expect(vertices == theirs.vertices, "\(what): the vertices")
+        expect(mesh.polys == theirs.polys, "\(what): the polygons")
+        expect(mesh.neighbors == theirs.neighbors, "\(what): the neighbors")
+        expect(mesh.regions.map { $0 as Int }.toArray() == theirs.ids && mesh.areas.map { $0 as Int }.toArray() == theirs.areas, "\(what): the regions and areas")
+    }
+}
+
+fn outline(_ corners: (Int, Int)[], y: Int = 0, regionId: U16 = 1) -> Contour => Contour(points: corners.map { ContourPoint(x: $0.0, y: y, z: $0.1) }.toArray(), regionId: regionId, area: NavArea.walkable)
+
+// Every polygon convex and counter-clockwise, neighbors agreeing with each
+// other, and twice the area of all.
+fn twiceArea(_ mesh: PolyMesh) -> Int {
+    var total = 0
+    for poly in 0..<mesh.polyCount {
+        let count = mesh.vertexCount(of: poly)
+        var ring: ContourPoint[] = []
+        for slot in 0..<count {
+            let vertex = mesh.vertices[mesh.polys[poly * mesh.maxVerticesPerPoly + slot]]
+            ring.append(ContourPoint(x: vertex.x, y: vertex.y, z: vertex.z))
+            let neighbor = mesh.neighbors[poly * mesh.maxVerticesPerPoly + slot]
+            if neighbor >= 0 {
+                let back = mesh.neighbors[(neighbor * mesh.maxVerticesPerPoly)..<((neighbor + 1) * mesh.maxVerticesPerPoly)]
+                expect(back.contains(poly), "\(neighbor) is beside \(poly) and not the other way")
+            }
+        }
+
+        for at in 0..<count {
+            expect(Contour.turn(ring[at], ring[(at + 1) % count], ring[(at + 2) % count]) >= 0, "polygon \(poly) is not convex")
+        }
+
+        total += Contour.signedArea(ring)
+    }
+
+    return total
+}
+
+@test
+fn aSquareIsOnePolygonWhicheverWayItIsWound() {
+    let corners = [(0, 0), (10, 0), (10, 10), (0, 10)]
+    for ring in [corners, corners.reversed().toArray()] {
+        let mesh = PolyMesh.build([outline(ring)], maxVerticesPerPoly: 6)
+        expect(mesh.polyCount == 1 && mesh.vertices.count == 4 && twiceArea(mesh) == 200)
+        expect(mesh.polys[4] == -1 && mesh.polys[5] == -1 && mesh.neighbors == [-1, -1, -1, -1, -1, -1])
+    }
+}
+
+@test
+fn trianglesStayTrianglesWhereThreeIsTheMost() {
+    let mesh = PolyMesh.build([outline([(0, 0), (10, 0), (10, 10), (0, 10)])], maxVerticesPerPoly: 3)
+    expect(mesh.polyCount == 2 && twiceArea(mesh) == 200)
+    var joined = 0
+    for neighbor in mesh.neighbors {
+        joined += neighbor >= 0 ? 1 : 0
+    }
+
+    expect(joined == 2)
+}
+
+@test
+fn anOctagonIsMoreThanOnePolygonOfSix() {
+    let mesh = PolyMesh.build([outline([(3, 0), (7, 0), (10, 3), (10, 7), (7, 10), (3, 10), (0, 7), (0, 3)])], maxVerticesPerPoly: 6)
+    expect(mesh.polyCount > 1 && twiceArea(mesh) == 2 * (100 - 18))
+}
+
+// The loose test is what clips it: every ear beside the slit touches it.
+@test
+fn aRingWithAHoleIsClippedRoundIt() {
+    var contours = [outline([(0, 0), (10, 0), (10, 10), (0, 10)]), outline([(4, 4), (4, 6), (6, 6), (6, 4)])]
+    ContourHoles.merge(&contours)
+    let mesh = PolyMesh.build(contours, maxVerticesPerPoly: 6)
+    expect(mesh.vertices.count == 8 && twiceArea(mesh) == 2 * 96)
+    // The two sides of the slit are neighbors: nothing outside but the two
+    // outlines.
+    var open = 0
+    for poly in 0..<mesh.polyCount {
+        for slot in 0..<mesh.vertexCount(of: poly) {
+            open += mesh.neighbors[poly * 6 + slot] < 0 ? 1 : 0
+        }
+    }
+
+    expect(open == 8, "\(open) open edges")
+}
+
+@test
+fn anOutlineThatCannotBeClippedIsDropped() {
+    // Folded over itself along a line: no ear has an area on the inside.
+    let folded = outline([(0, 0), (4, 0), (2, 0), (6, 0), (1, 0)])
+    let mesh = PolyMesh.build([folded, outline([(0, 5), (3, 5), (3, 8)], regionId: 2)], maxVerticesPerPoly: 6)
+    expect(mesh.regions.contains(2), "the others are kept")
+    expect(PolyMesh.build([outline([(0, 0), (4, 4), (4, 0), (0, 4), (2, 9)])], maxVerticesPerPoly: 6).polyCount <= 3)
+}
+
+@test
+fn repeatedCornersAreDropped() {
+    let mesh = PolyMesh.build([outline([(0, 0), (0, 0), (10, 0), (10, 10), (10, 10), (0, 10), (0, 0)])], maxVerticesPerPoly: 6)
+    expect(mesh.vertices.count == 4 && twiceArea(mesh) == 200)
+    expect(PolyMesh.build([outline([(0, 0), (0, 0), (5, 0)]), outline([(0, 0), (5, 5)])], maxVerticesPerPoly: 6).polyCount == 0)
+}
+
+@test(arguments: [(32, 6), (33, 8)])
+fn cornersWeldWithinTwoVoxels(_ apart: Int, _ vertices: Int) {
+    let mesh = PolyMesh.build([outline([(0, 0), (5, 0), (5, 5), (0, 5)]), outline([(5, 0), (9, 0), (9, 5), (5, 5)], y: apart, regionId: 2)], maxVerticesPerPoly: 6)
+    expect(mesh.polyCount == 2 && mesh.vertices.count == vertices)
+    expect(mesh.neighbors.contains(1) == (apart == 32), "neighbors where the vertices are the same")
+}
