@@ -29,4 +29,10 @@ public class RemesherBench {
     [Arguments("difference")]
     [Arguments("stairs")]
     public int Remesh(string name) => Remesher.Remesh(sources[name], new() { GenerateUvs = false }, out _).FaceCount;
+
+    /// <summary>With the output's own atlas, as by default; Vixen packs it on every core.</summary>
+    [Benchmark]
+    [Arguments("sphere")]
+    [Arguments("stairs")]
+    public int Unfold(string name) => Remesher.Remesh(sources[name], new(), out _).TexCoords.Length;
 }
