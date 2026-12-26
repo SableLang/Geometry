@@ -120,6 +120,12 @@ user of Vixen's output would notice.
   points of the surface are as near, it may be the other one, and what the
   remesher makes from there on differs in its details.
 
+### `Geometry.Remeshing`: the features
+
+- **A crease, a seam and a guide are one line of edges at any quad count**
+  (#163): the path over the mesh nearest to them. Vixen's take every edge within
+  a hundredth of the size, and lose all of them at the default budget.
+
 ### `Geometry.Remeshing`: the fields
 
 - **A long thin shape has a direction everywhere** (#318). Vixen lost most of

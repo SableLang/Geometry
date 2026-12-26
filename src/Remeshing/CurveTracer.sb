@@ -1,0 +1,405 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// The edges of a mesh a curve runs along: a path over it, as near the curve as
+/// its vertices allow.
+///
+/// The curve is walked in steps of half a mean edge, each looking for the
+/// nearest vertex. Of those the ones at the curve's ends and at its sharp bends
+/// are gone through, and in between one every few edges, the nearest there is.
+/// Each is joined to the next by the shortest path over edges near the curve, an
+/// edge the longer the farther it is from it. Where no path does, or no vertex
+/// is near, the curve is left out. So a curve gives one line of edges however
+/// fine the mesh is, where Vixen takes every edge within a hundredth of the
+/// diagonal: a band of them on a fine mesh, and none on a coarse one the curve
+/// does not follow.
+///
+/// Near is within the larger of `FeatureDetector.curveTolerance` of the diagonal
+/// and the mean length of an edge.
+///
+/// ```sable
+/// // Across a flat grid of four by four, between two of its lines.
+/// let plane = ShapeParameters(kind: ShapeKind.Plane, size: Vector3(4, 0, 4), sides: 4, steps: 4)
+/// let (view, _) = MeshConditioner.condition(MeshShapes.create(plane), ConditioningSettings(preRemeshIterations: 0))
+/// var tracer = CurveTracer(view)
+/// let path = tracer.path(along: [Vector3(-2, 0, 0.2), Vector3(2, 0, 0.2)])
+/// assert(path.count == 1 && path[0].count == 5)
+/// assert(path[0].allSatisfy { view.positions[$0].z == 0 })
+/// ```
+package struct CurveTracer {
+    // The cosine of the turn from which a curve's point is gone through.
+    private static let bend: F32 = 0.85
+
+    // How many mean edges apart the points between are.
+    private static let apart: F32 = 6
+
+    // How much longer an edge a mean edge off the curve counts.
+    private static let pull: F32 = 4
+
+    // The most steps a segment is walked in.
+    private static let mostSteps = 65536
+
+    private let mesh: ManifoldMesh
+    private let edge: F32
+    private let reach: F32
+    private let tree: BoundingVolumeHierarchy<Int>
+    private var cost: F64[]
+    private var from: Int[]
+    private var off: F32[]
+    private var seen: Int[]
+    private var known: Int[]
+    private var mark = 0
+    private var curve = 0
+
+    /// Ready to trace curves on a mesh with a finite diagonal.
+    package init(_ mesh: ManifoldMesh) {
+        self.mesh = mesh
+        var total: F64 = 0
+        for half in 0..<mesh.triangles.count {
+            total += F64((mesh.positions[mesh.triangles[ManifoldMesh.next(half)]] - mesh.positions[mesh.triangles[half]]).length)
+        }
+
+        self.edge = F32(total / F64(mesh.triangles.count.max(1)))
+        self.reach = edge.maximum(FeatureDetector.curveTolerance * mesh.diagonal)
+        self.tree = BoundingVolumeHierarchy((0..<mesh.vertexCount).toArray(), bounds: mesh.positions.map { BoundingBox($0, $0) }.toArray())
+        self.cost = F64[](repeating: 0, count: mesh.vertexCount)
+        self.from = Int[](repeating: -1, count: mesh.vertexCount)
+        self.off = F32[](repeating: 0, count: mesh.vertexCount)
+        self.seen = Int[](repeating: 0, count: mesh.vertexCount)
+        self.known = Int[](repeating: 0, count: mesh.vertexCount)
+    }
+
+    /// The curves given, those of one source and strength that meet end to end
+    /// joined into one where exactly two do: a crease comes as one curve per
+    /// edge. Those of fewer than two points, or with one that is not finite, are
+    /// left out.
+    package static fn joined(_ curves: FeatureCurve[:]) -> FeatureCurve[] {
+        let sound = curves.filter { $0.points.count > 1 && $0.points.allSatisfy({ $0.isFinite }) }.toArray()
+        var ends: [CurveEnd: Int[]] = [:]
+        for at in 0..<sound.count {
+            for point in [sound[at].points[0], sound[at].points[sound[at].points.count - 1]] {
+                ends.modify(CurveEnd(sound[at], point), default: []) { $0.append(at) }
+            }
+        }
+
+        // The other curve at a point where exactly two end.
+        fn after(_ at: Int, _ point: Vector3) -> Int? {
+            let meeting = ends[CurveEnd(sound[at], point)] ?? []
+            return meeting.count == 2 && meeting[0] != meeting[1] ? (meeting[0] == at ? meeting[1] : meeting[0]) : none
+        }
+
+        var used = Bool[](repeating: false, count: sound.count)
+        var joined: FeatureCurve[] = []
+        for isLoop in [false, true] {
+            for start in 0..<sound.count where !used[start] {
+                let points = sound[start].points
+                let isFirst = after(start, points[0]) == none
+                if !isLoop && !isFirst && after(start, points[points.count - 1]) != none {
+                    continue
+                }
+
+                var whole = sound[start]
+                if !isFirst && !isLoop {
+                    whole.points = points.reversed().toArray()
+                }
+
+                used[start] = true
+                var at = start
+                while let next = after(at, whole.points[whole.points.count - 1]), !used[next] {
+                    let more = sound[next].points
+                    let isAhead = more[0] == whole.points[whole.points.count - 1]
+                    whole.points.append(contentsOf: isAhead ? more[1..<more.count].toArray() : more[0..<more.count - 1].reversed().toArray())
+                    used[next] = true
+                    at = next
+                }
+
+                joined.append(whole)
+            }
+        }
+
+        return joined
+    }
+
+    /// The vertices of the paths along a curve of finite points, each a run of
+    /// neighbors of two or more: one path, unless the curve leaves the mesh.
+    package mutating fn path(along points: Vector3[:]) -> Int[][] {
+        var paths: Int[][] = []
+        for piece in clipped(points) {
+            paths.append(contentsOf: trace(piece))
+        }
+
+        return paths
+    }
+
+    // The runs of the curve inside the mesh's box and a little round it.
+    private fn clipped(_ points: Vector3[:]) -> Vector3[][] {
+        let box = mesh.bounds
+        let low = box.minimum - Vector3(repeating: reach)
+        let high = box.maximum + Vector3(repeating: reach)
+        var pieces: Vector3[][] = []
+        var goesOn = false
+        for at in 0..<points.count - 1 {
+            var enter: F64 = 0
+            var leave: F64 = 1
+            for axis in 0..<3 {
+                let start = F64(points[at][axis])
+                let span = F64(points[at + 1][axis]) - start
+                let bottom = F64(low[axis]) - start
+                let top = F64(high[axis]) - start
+                if span == 0 {
+                    if bottom > 0 || top < 0 {
+                        leave = -1
+                    }
+
+                    continue
+                }
+
+                enter = enter.maximum((bottom / span).minimum(top / span))
+                leave = leave.minimum((bottom / span).maximum(top / span))
+            }
+
+            if enter > leave {
+                goesOn = false
+                continue
+            }
+
+            // Where the box cuts it; held to the box, as a very long segment's
+            // points are rounded far past it.
+            fn point(_ share: F64) -> Vector3 {
+                if share == 0 || share == 1 {
+                    return points[share == 0 ? at : at + 1]
+                }
+
+                var result = Vector3.zero
+                for axis in 0..<3 {
+                    let start = F64(points[at][axis])
+                    result[axis] = F32(start + (F64(points[at + 1][axis]) - start) * share).clamped(to: low[axis]...high[axis])
+                }
+
+                return result
+            }
+
+            if goesOn && enter == 0 {
+                pieces[pieces.count - 1].append(point(leave))
+            } else {
+                pieces.append([point(enter), point(leave)])
+            }
+
+            goesOn = leave == 1
+        }
+
+        return pieces
+    }
+
+    private mutating fn trace(_ points: Vector3[]) -> Int[][] {
+        curve += 1
+        let track = CurveDistance(points)
+        let isClosed = points[0] == points[points.count - 1]
+        var paths: Int[][] = []
+        var walk: Int[] = []
+        for anchor in anchors(points, isClosed) {
+            if walk.isEmpty {
+                walk = [anchor]
+                continue
+            }
+
+            guard let path = shortest(walk[walk.count - 1], anchor, track) else {
+                paths.append(walk)
+                walk = [anchor]
+                continue
+            }
+
+            for vertex in path {
+                // A step aside and back, or round a triangle or two, is no part
+                // of the way; the end of a closed curve is.
+                let recent = (walk.count - 4).max(0)
+                if let back = (recent..<walk.count).first(where: { walk[$0] == vertex }), !(isClosed && back == 0 && walk.count > 2) {
+                    walk.truncate(to: back + 1)
+                } else {
+                    walk.append(vertex)
+                }
+            }
+        }
+
+        paths.append(walk)
+        return paths.filter { $0.count > 1 }.toArray()
+    }
+
+    // The vertices the path goes through, in order.
+    private fn anchors(_ points: Vector3[], _ isClosed: Bool) -> Int[] {
+        var length: F32 = 0
+        for at in 0..<points.count - 1 {
+            length += (points[at + 1] - points[at]).length
+        }
+
+        // Close enough on a loop that no way back is shorter than the way on.
+        let window = (edge * CurveTracer.apart).minimum(isClosed ? length / 8 : .infinity)
+        var anchors: Int[] = []
+        var best: (vertex: Int, distance: F32)? = none
+        var last: Int? = none
+        var walked: F32 = 0
+
+        fn go(_ point: Vector3, _ isFixed: Bool) {
+            let near = tree.nearest(to: point, within: reach * reach) { (vertex, _) in mesh.positions[vertex].distanceSquared(to: point) }
+            if let near {
+                last = near.payload
+                if anchors.isEmpty || isFixed {
+                    anchors.append(near.payload)
+                    best = none
+                    walked = 0
+                } else if walked >= window * 0.5, best == none || near.distanceSquared < best!.distance {
+                    best = (vertex: near.payload, distance: near.distanceSquared)
+                }
+            }
+
+            if walked >= window * 1.5, let found = best {
+                anchors.append(found.vertex)
+                best = none
+                walked = 0
+            }
+        }
+
+        for at in 0..<points.count - 1 {
+            let span = points[at + 1] - points[at]
+            let steps = Int.clamping((span.length / (edge * 0.5)).rounded(.Up)).clamped(to: 1...CurveTracer.mostSteps)
+            if at == 0 {
+                go(points[0], true)
+            }
+
+            for step in 1...steps {
+                walked += span.length / F32(steps)
+                let isLast = step == steps
+                let isFixed = isLast && (at == points.count - 2 || span.normalized().dot((points[at + 2] - points[at + 1]).normalized()) < CurveTracer.bend)
+                go(isLast ? points[at + 1] : points[at] + span * (F32(step) / F32(steps)), isFixed)
+            }
+        }
+
+        // A curve that ends away from the mesh ends at the last vertex near it.
+        if let last, anchors[anchors.count - 1] != last {
+            anchors.append(last)
+        }
+
+        return anchors
+    }
+
+    // The cheapest way from one vertex to another over the edges near the
+    // curve, without the first.
+    private mutating fn shortest(_ start: Int, _ end: Int, _ track: CurveDistance) -> Int[]? {
+        if start == end {
+            return []
+        }
+
+        mark += 1
+        let queue = PriorityQueue<Reached>()
+        seen[start] = mark
+        cost[start] = 0
+        from[start] = -1
+        queue.push(Reached(cost: 0, vertex: start))
+        while let entry = queue.pop() {
+            if entry.cost > cost[entry.vertex] {
+                continue
+            }
+
+            if entry.vertex == end {
+                break
+            }
+
+            let here = distance(entry.vertex, track)
+            for next in mesh.ring(entry.vertex) {
+                let there = distance(next, track)
+                let a = mesh.positions[entry.vertex]
+                let b = mesh.positions[next]
+                let middle = track.distance(to: (a + b) * 0.5)
+                if !(there <= reach) || !(middle <= reach) {
+                    continue
+                }
+
+                let away = (here + there + middle) / (3 * edge)
+                let reached = entry.cost + F64((b - a).length * (1 + away * CurveTracer.pull))
+                if seen[next] != mark || reached < cost[next] {
+                    seen[next] = mark
+                    cost[next] = reached
+                    from[next] = entry.vertex
+                    queue.push(Reached(cost: reached, vertex: next))
+                }
+            }
+        }
+
+        if seen[end] != mark {
+            return none
+        }
+
+        var path: Int[] = []
+        var at = end
+        while at != start {
+            path.append(at)
+            at = from[at]
+        }
+
+        return path.reversed().toArray()
+    }
+
+    // A vertex's distance from the curve, measured once.
+    private mutating fn distance(_ vertex: Int, _ track: CurveDistance) -> F32 {
+        if known[vertex] != curve {
+            known[vertex] = curve
+            off[vertex] = track.distance(to: mesh.positions[vertex])
+        }
+
+        return off[vertex]
+    }
+}
+
+// How far points are from a curve: each of its segments in turn where they are
+// few, else through a tree.
+private struct CurveDistance {
+    private static let few = 16
+
+    private let points: Vector3[]
+    private let tree: BoundingVolumeHierarchy<Int>?
+
+    init(_ points: Vector3[]) {
+        self.points = points
+        let segments = points.count - 1
+        tree = segments <= CurveDistance.few ? none : BoundingVolumeHierarchy((0..<segments).toArray(), bounds: (0..<segments).map { BoundingBox(points[$0].min(points[$0 + 1]), points[$0].max(points[$0 + 1])) }.toArray())
+    }
+
+    fn distance(to point: Vector3) -> F32 {
+        guard let tree else {
+            return FeatureDetector.distance(points, point)
+        }
+
+        let near = tree.nearest(to: point) { (at, _) in
+            let distance = FeatureDetector.distance(points[at], points[at + 1], point)
+            return distance * distance
+        }
+
+        return near?.distanceSquared.squareRoot() ?? .infinity
+    }
+}
+
+// An end of a curve, with what has to agree for two to be joined there.
+@derive(Equatable, Hashable)
+private struct CurveEnd {
+    let point: Vector3
+    let source: FeatureSource
+    let strength: F32
+
+    init(_ curve: FeatureCurve, _ point: Vector3) {
+        self.point = point
+        self.source = curve.source
+        self.strength = curve.strength
+    }
+}
+
+// An entry of the search: the cheapest first, then the lowest vertex.
+@derive(Equatable)
+private struct Reached: Comparable {
+    let cost: F64
+    let vertex: Int
+
+    operator < (lhs: Reached, rhs: Reached) -> Bool => lhs.cost < rhs.cost || (lhs.cost == rhs.cost && lhs.vertex < rhs.vertex)
+}

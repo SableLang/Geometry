@@ -34,11 +34,11 @@ import Sable.Math.Geometry
 ///    two triangles' groups differ; and `Dihedral` when both triangles have
 ///    a normal (a sliver never makes a feature) and their dot is under the
 ///    cosine of `featureAngle`, clamped to `[0, 180]`.
-/// 2. *Extrinsic*, per curve: every vertex within `curveTolerance` of the
-///    diagonal of the curve is found through a grid of that cell size; an
-///    edge between two such vertices whose midpoint is near the curve too
-///    (a chord across a bend is not) takes the curve's source on both
-///    halves, and a guide's strength where that is softer.
+/// 2. *Extrinsic*, per curve: the path of edges along it (`CurveTracer`)
+///    takes the curve's source on both halves, and a guide's strength where
+///    that is softer. A curve no path follows is counted. Vixen's takes
+///    every edge within `curveTolerance` of the diagonal, a band of short
+///    chains on a fine mesh, which the prune then removes.
 /// 3. *Chain and prune*, as above.
 /// 4. *Simplify*: Douglas–Peucker at `simplifyFraction` of the diagonal;
 ///    a closed chain is first split at its furthest vertex from its start.
@@ -60,9 +60,8 @@ import Sable.Math.Geometry
 /// every curve over a view with a NaN diagonal, as near every vertex, and
 /// walked a segment of infinite length in two billion steps; it also gave
 /// a NaN guide strength to every edge the guide claimed, which
-/// `FeatureCurves.clamp` reads as zero here. A segment is only sampled
-/// where it passes near the view's grid: the same samples Vixen's took
-/// there, and none of the ones that could find nothing.
+/// `FeatureCurves.clamp` reads as zero here. A segment is only walked where
+/// it passes near the view.
 ///
 /// Single-threaded and deterministic: neighbors sorted at every vertex,
 /// corners walked in ascending order, a stable order of chains, and the
@@ -105,16 +104,14 @@ package enum FeatureDetector {
     /// The feature graph of a view: its own dihedral angles, group
     /// boundaries and rim as the settings ask, and the curves given
     /// (`FeatureCurves.all` of the source it was conditioned from). With
-    /// `prunesByLengthAlone` every short chain goes, as in Vixen, to compare with
-    /// it.
-    package static fn detect(_ mesh: ManifoldMesh, _ settings: RemeshSettings, curves: FeatureCurve[:] = [], prunesByLengthAlone: Bool = false) -> FeatureGraph {
+    /// `asVixen` a curve claims every edge near it and every short chain goes, as
+    /// in Vixen, to compare with it.
+    package static fn detect(_ mesh: ManifoldMesh, _ settings: RemeshSettings, curves: FeatureCurve[:] = [], asVixen: Bool = false) -> FeatureGraph {
         let halves = mesh.triangles.count
         var sources = FeatureSource[](repeating: .None, count: halves)
         var strength = F32[](repeating: 1, count: halves)
         FeatureDetector.intrinsic(mesh, settings, &sources)
-        if !curves.isEmpty {
-            FeatureDetector.extrinsic(mesh, curves, &sources, &strength)
-        }
+        let unclaimed = curves.isEmpty ? 0 : asVixen ? FeatureDetector.bands(mesh, curves, &sources, &strength) : FeatureDetector.extrinsic(mesh, curves, &sources, &strength)
 
         let diagonal = mesh.diagonal
         let minimum = FeatureDetector.minFeatureFraction * diagonal
@@ -128,7 +125,7 @@ package enum FeatureDetector {
             }
 
             var cut = 0
-            let kept = prunesByLengthAlone ? chains.map { FeatureDetector.length(mesh, $0) >= minimum }.toArray() : FeatureDetector.kept(mesh, chains, minimum)
+            let kept = asVixen ? chains.map { FeatureDetector.length(mesh, $0) >= minimum }.toArray() : FeatureDetector.kept(mesh, chains, minimum)
             for at in 0..<chains.count {
                 let chain = chains[at]
                 if kept[at] {
@@ -159,7 +156,7 @@ package enum FeatureDetector {
         let ordered = order.map { chains[$0] }
         let (vertexSources, degree, corner, corners) = FeatureDetector.vertices(mesh, sources)
         let tangents = FeatureDetector.tangents(mesh, sources, vertexSources, ordered)
-        return FeatureGraph(halfSources: sources, vertexSources: vertexSources, halfStrength: strength, tangents: tangents, corner: corner, degree: degree, polylines: ordered, corners: corners, prunedChains: pruned, prunedEdges: prunedEdges)
+        return FeatureGraph(halfSources: sources, vertexSources: vertexSources, halfStrength: strength, tangents: tangents, corner: corner, degree: degree, polylines: ordered, corners: corners, prunedChains: pruned, prunedEdges: prunedEdges, unclaimedCurves: unclaimed)
     }
 
     // Which chains the prune leaves. Only what the angles alone found can be
@@ -235,12 +232,44 @@ package enum FeatureDetector {
         }
     }
 
-    // The curves' sources, resolved onto the surface
-    // ('FeatureDetector.cs:212').
-    private static fn extrinsic(_ mesh: ManifoldMesh, _ curves: FeatureCurve[:], _ sources: inout FeatureSource[], _ strength: inout F32[]) {
+    // The curves' sources, each on the path of edges along it; how many have
+    // none.
+    private static fn extrinsic(_ mesh: ManifoldMesh, _ curves: FeatureCurve[:], _ sources: inout FeatureSource[], _ strength: inout F32[]) -> Int {
+        if !(mesh.diagonal > 0) || !mesh.diagonal.isFinite {
+            return curves.count
+        }
+
+        var tracer = CurveTracer(mesh)
+        let joined = CurveTracer.joined(curves)
+        var unclaimed = curves.count(where: { $0.points.count < 2 || !$0.points.allSatisfy({ $0.isFinite }) })
+        for curve in joined {
+            let soft = curve.source == .Guide ? FeatureCurves.clamp(curve.strength) : 1
+            let paths = tracer.path(along: curve.points)
+            if paths.isEmpty {
+                unclaimed += 1
+            }
+
+            for path in paths {
+                for at in 0..<path.count - 1 {
+                    for (from, to) in [(path[at], path[at + 1]), (path[at + 1], path[at])] {
+                        for half in mesh.outgoing(from) where mesh.triangles[ManifoldMesh.next(half)] == to {
+                            sources[half] = sources[half] | curve.source
+                            strength[half] = strength[half].minimum(soft)
+                        }
+                    }
+                }
+            }
+        }
+
+        return unclaimed
+    }
+
+    // The curves' sources as Vixen resolves them ('FeatureDetector.cs:212'):
+    // every edge within the tolerance.
+    private static fn bands(_ mesh: ManifoldMesh, _ curves: FeatureCurve[:], _ sources: inout FeatureSource[], _ strength: inout F32[]) -> Int {
         let tolerance = FeatureDetector.curveTolerance * mesh.diagonal
         if !(tolerance > 0) || !tolerance.isFinite {
-            return
+            return 0
         }
 
         let grid = VertexGrid(mesh.positions, cell: tolerance)
@@ -281,6 +310,8 @@ package enum FeatureDetector {
                 }
             }
         }
+
+        return 0
     }
 
     // Every chain of the marked edges ('FeatureDetector.cs:279'): open runs

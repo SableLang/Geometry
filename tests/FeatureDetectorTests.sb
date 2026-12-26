@@ -423,7 +423,7 @@ fn nearBends(_ view: ManifoldMesh, _ features: FeatureGraph) -> Set<Int> {
 
 fn expectSameGraph(_ name: String, _ oracle: OracleFeatures) {
     let view = oracle.view()
-    let features = FeatureDetector.detect(view, oracle.settings, curves: oracle.curves, prunesByLengthAlone: true)
+    let features = FeatureDetector.detect(view, oracle.settings, curves: oracle.curves, asVixen: true)
     require(oracle.halfSources.count == view.triangles.count && oracle.tangents.count == view.vertexCount, "\(name): the record does not fit its view")
     var halves = 0
     for half in 0..<view.triangles.count {
@@ -597,10 +597,10 @@ fn aLongCurveClaimsWhatAShortOneDoes() {
     expect(halfSources(mesh, long) == halfSources(mesh, short))
     expect(long.polylines == short.polylines)
 
-    // Its samples, saturated at two billion steps, are 1e21 apart: they
-    // miss the plane, as Vixen's would have after walking all of them.
+    // Where one of 1e30 passes the plane is lost to rounding: it claims
+    // nothing, and is counted.
     let huge = FeatureDetector.detect(mesh, settings, curves: [guideAcross(mesh, from: -1e30, to: 1e30)])
-    expect(huge.polylines.isEmpty)
+    expect(huge.polylines.isEmpty && huge.unclaimedCurves == 1)
 
     // A curve standing still in one axis outside the grid finds nothing.
     let away = FeatureCurve(points: [Vector3(-1, 5, 0), Vector3(1, 5, 0)], source: .Crease, strength: 1)
@@ -791,4 +791,108 @@ fn aCurveCutFinerMarksTheSame() {
     let found = FeatureDetector.detect(mesh, settings, curves: [FeatureCurve(points: fine, source: .Crease, strength: 1)])
     require(!coarse.polylines.isEmpty)
     expect(found.polylines.map { $0.vertices.toArray() }.toArray() == coarse.polylines.map { $0.vertices.toArray() }.toArray())
+}
+
+// --- a curve is a path of edges, not a band (#163) ---
+
+// A mesh conditioned as the remesher does for a budget, with its creases.
+fn budgeted(_ source: EditMesh, _ quads: Int) -> (mesh: ManifoldMesh, features: FeatureGraph) {
+    var area: F32 = 0
+    for face in 0..<source.faceCount {
+        area += source.area(face)
+    }
+
+    let (mesh, _) = MeshConditioner.condition(source, ConditioningSettings(preRemeshIterations: 5), targetEdgeLength: (area / F32(quads)).squareRoot())
+    let settings = RemeshSettings(freezeBorder: false)
+    return (mesh, FeatureDetector.detect(mesh, settings, curves: FeatureCurves.all(source, settings)))
+}
+
+// Expects one chain along the crease, as long as it and near it.
+fn expectOneChain(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ length: F32, closed: Bool, _ away: (Vector3) -> F32) {
+    let creases = features.polylines.filter { $0.sources.contains(.Crease) }
+    require(creases.count == 1 && features.unclaimedCurves == 0, "\(creases.count) chains of \(creases.map { $0.edgeCount }) edges, \(features.unclaimedCurves) curves unclaimed")
+    expect(creases[0].isClosed == closed)
+    var walked: F32 = 0
+    var worst: F32 = 0
+    for at in 0..<creases[0].edgeCount {
+        walked += (mesh.positions[creases[0].vertices[at + 1]] - mesh.positions[creases[0].vertices[at]]).length
+        worst = worst.maximum(away(mesh.positions[creases[0].vertices[at]]))
+    }
+
+    let edge = walked / F32(creases[0].edgeCount)
+    expect(walked > length * 0.97 && walked < length * 1.2, "\(walked) long, not \(length)")
+    expect(worst < edge, "\(worst) away with edges of \(edge)")
+}
+
+// Vixen's rule keeps nothing of this at 2000, 4000, 5000 and 10000.
+@test(arguments: [1000, 2000, 3000, 4000, 5000, 10000])
+fn aCreaseAcrossASquareIsOneChainAtEveryBudget(_ quads: Int) {
+    let source = MeshShapes.create(ShapeParameters(kind: .Plane, size: Vector3(1, 0, 1), sides: 16, steps: 16))
+    for face in 0..<source.faceCount {
+        source.setSmoothing(face, center(source, face).x < 0 ? 0 : 1)
+    }
+
+    let (mesh, features) = budgeted(source, quads)
+    expectOneChain(mesh, features, 1, closed: false) { $0.x.abs() }
+}
+
+// A crease round a meridian circle: Vixen's rule keeps pieces of it, and nothing
+// from 5000 on.
+@test(arguments: [1000, 2000, 3000, 4000, 5000, 10000])
+fn aCreaseRoundASphereIsOneChainAtEveryBudget(_ quads: Int) {
+    var parameters = ShapeParameters.default(.Sphere)
+    parameters.sides = 64
+    parameters.steps = 32
+    let source = MeshShapes.create(parameters)
+    for face in 0..<source.faceCount {
+        source.setSmoothing(face, center(source, face).x < 0 ? 0 : 1)
+    }
+
+    let size = source.bounds.maximum - source.bounds.minimum
+    let (mesh, features) = budgeted(source, quads)
+    expectOneChain(mesh, features, size.y * .pi, closed: true) { $0.x.abs() }
+}
+
+@test(tags: ["nightly"])
+fn aCreaseIsOneChainAtFortyThousandQuads() {
+    aCreaseAcrossASquareIsOneChainAtEveryBudget(20000)
+    aCreaseAcrossASquareIsOneChainAtEveryBudget(40000)
+    aCreaseRoundASphereIsOneChainAtEveryBudget(20000)
+    aCreaseRoundASphereIsOneChainAtEveryBudget(40000)
+}
+
+fn center(_ mesh: EditMesh, _ face: Int) -> Vector3 {
+    var sum = Vector3.zero
+    for corner in mesh.corners(of: face) {
+        sum += mesh.positions[corner]
+    }
+
+    return sum * (1 / F32(mesh.corners(of: face).count))
+}
+
+// Along a grid line, which Vixen's rule loses from 80 quads a side on, and
+// between two of them.
+@test(arguments: [(64, F32(0)), (80, 0), (128, 0), (128, 0.3), (8, 0.4)])
+fn aGuideOnAFineGridIsOneChain(_ sides: Int, _ off: F32) {
+    let mesh = condition(MeshShapes.create(ShapeParameters(kind: .Plane, size: Vector3(4, 0, 4), sides: sides, steps: sides)))
+    let z = off * 4 / F32(sides)
+    let guide = FeatureCurve(points: [Vector3(-2, 0, z), Vector3(2, 0, z)], source: .Guide, strength: 1)
+    let features = FeatureDetector.detect(mesh, RemeshSettings(freezeBorder: false), curves: [guide])
+    require(features.polylines.count == 1 && features.polylines[0].edgeCount == sides, "\(features.polylines.map { $0.edgeCount })")
+    expect(features.polylines[0].vertices.allSatisfy { mesh.positions[$0].z.abs() < 1e-5 })
+}
+
+// What no edge is near is told of, and a crease's edges are one curve.
+@test
+fn aCurveWithoutAnEdgeIsCounted() {
+    let mesh = condition(plane(8))
+    let settings = RemeshSettings(freezeBorder: false)
+    let away = FeatureCurve(points: [Vector3(-1, 5, 0), Vector3(1, 5, 0)], source: .Crease, strength: 1)
+    let broken = FeatureCurve(points: [Vector3(.nan, 0, 0), Vector3(1, 0, 0)], source: .Crease, strength: 1)
+    let short = FeatureCurve(points: [Vector3(0, 0, 0), Vector3(0.01, 0, 0)], source: .Guide, strength: 1)
+    let good = guideAcross(mesh, from: -2, to: 2)
+    expect(FeatureDetector.detect(mesh, settings, curves: [away, good, broken, short]).unclaimedCurves == 3)
+    let pieces = (0..<400).map { FeatureCurve(points: [Vector3(F32($0) / 100 - 2, 0, 0), Vector3(F32($0 + 1) / 100 - 2, 0, 0)], source: .Crease, strength: 1) }
+    let features = FeatureDetector.detect(mesh, settings, curves: pieces.toArray())
+    expect(features.unclaimedCurves == 0 && features.polylines.count == 1 && features.polylines[0].edgeCount == 8)
 }
