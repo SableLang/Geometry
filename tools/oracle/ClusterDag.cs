@@ -19,7 +19,7 @@ namespace Geometry.Oracle;
 ///         A file of its own format, one record per line: <c>settings maxTriangles maxVertices groupSize
 ///         simplifyRatio fallbackTriangles maxLevels lockClusterBoundaries unlockGroupBoundaries</c> (the
 ///         last two 0 or 1); the input as <c>position x y z</c> and <c>texcoord u v</c> per vertex,
-///         <c>indices ...</c>, and for a skinned mesh <c>bones ...</c> and <c>weights ...</c> (four a
+///         <c>indices ...</c>, <c>material N</c> when it is not zero, and for a skinned mesh <c>bones ...</c> and <c>weights ...</c> (four a
 ///         vertex); then the DAG: <c>meshlet</c> per cluster (vertex offset and count, triangle offset and
 ///         count, bounds minimum and maximum, cone axis and cosine, error, parent error, level, group,
 ///         source, material, first bone, bone count), <c>group level error children... | parents...</c>
@@ -35,7 +35,10 @@ namespace Geometry.Oracle;
 ///         Sable fixture the self-test holds to the default file's. The variants are the settings of
 ///         Vixen's tests: <c>small</c> (64 triangles, 48 vertices), <c>fallback-800</c>,
 ///         <c>fallback-1</c>, and the two sabotages, <c>lock-clusters</c> and <c>unlock-groups</c>, whose
-///         flags are internal to Vixen and set by reflection. <c>sphere-4</c>'s variants go to the sweep.
+///         flags are internal to Vixen and set by reflection; and <c>levels-2</c> and <c>ratio-0.7</c>. One that
+///         leaves a mesh's DAG as the default one is not written (#286), and <c>variants.txt</c> says which are:
+///         <c>variants MESH NAME ...</c>. <c>sphere-4</c>'s variants go to the sweep. <c>material.txt</c> is the
+///         8-cell grid with a material index.
 ///     </para>
 ///     <para>
 ///         <c>validate.txt</c>: <c>case NAME</c>, then <c>problem SENTENCE</c> for each problem, for the
@@ -47,6 +50,8 @@ static class ClusterDag {
         ("small", static settings => settings with { MaxTriangles = 64, MaxVertices = 48 }),
         ("fallback-800", static settings => settings with { FallbackTriangles = 800 }),
         ("fallback-1", static settings => settings with { FallbackTriangles = 1 }),
+        ("levels-2", static settings => settings with { MaxLevels = 2 }),
+        ("ratio-0.7", static settings => settings with { SimplifyRatio = 0.7f }),
         ("lock-clusters", static settings => Sabotage(settings, "LockClusterBoundaries")),
         ("unlock-groups", static settings => Sabotage(settings, "UnlockGroupBoundaries")),
     ];
@@ -54,16 +59,40 @@ static class ClusterDag {
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
         var sequential = new MeshletBuildSettings { Parallel = false };
 
+        var written = Text.Begin(commit);
+        var used = new HashSet<string>();
+
         foreach (var (name, mesh) in Meshes()) {
             var defaults = name == "strip" ? "strip-default" : name;
+            var plain = Case(commit, mesh, sequential, input: false);
+            var variants = new List<string>();
 
             files[$"cluster-dag/{defaults}.txt"] = Case(commit, mesh, sequential, input: true);
 
             foreach (var (variant, change) in Variants) {
-                (name == "sphere-4" ? sweep : files)[$"cluster-dag/{name}-{variant}.txt"] = Case(commit, mesh, change(sequential), input: false);
+                var made = Case(commit, mesh, change(sequential), input: false);
+
+                // A setting that leaves the mesh's DAG as it is compares nothing (#286).
+                if (Built(made) == Built(plain)) {
+                    continue;
+                }
+
+                (name == "sphere-4" ? sweep : files)[$"cluster-dag/{name}-{variant}.txt"] = made;
+                variants.Add(variant);
+                used.Add(variant);
+            }
+
+            if (variants.Count > 0) {
+                Line(written, "variants", variants.Prepend(name));
             }
         }
 
+        if (Variants.FirstOrDefault(entry => !used.Contains(entry.Name)).Name is { } idle) {
+            throw new InvalidOperationException($"the cluster-dag variant {idle} changes no mesh");
+        }
+
+        files["cluster-dag/variants.txt"] = written.ToString();
+        files["cluster-dag/material.txt"] = Case(commit, Shapes.Grid(8) with { MaterialIndex = 3 }, sequential, input: true);
         files["cluster-dag/strip.txt"] = Case(commit, Fixtures.Strip(), new() { MaxTriangles = 4, GroupSize = 2, Parallel = false }, input: true);
         files["cluster-dag/cylinder.txt"] = Case(commit, Fixtures.Cylinder(16, 8), new() { MaxTriangles = 16, GroupSize = 4, FallbackTriangles = 100, Parallel = false }, input: true);
         files["cluster-dag/validate.txt"] = Validate(commit);
@@ -140,6 +169,9 @@ static class ClusterDag {
         }
     }
 
+    /// <summary>A case without its settings.</summary>
+    static string Built(string text) => text[text.IndexOf("\nmeshlet ", StringComparison.Ordinal)..];
+
     static string Case(string commit, MeshletBuildInput mesh, MeshletBuildSettings settings, bool input) {
         var built = MeshletBuilder.Build(mesh, settings);
         var text = Text.Begin(commit);
@@ -160,6 +192,10 @@ static class ClusterDag {
             }
 
             Line(text, "indices", mesh.Indices);
+
+            if (mesh.MaterialIndex != 0) {
+                Line(text, "material", [mesh.MaterialIndex]);
+            }
 
             if (mesh.BoneWeights.Length > 0) {
                 Line(text, "bones", mesh.BoneIndices);
