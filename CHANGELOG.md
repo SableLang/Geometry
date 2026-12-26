@@ -170,6 +170,13 @@ user of Vixen's output would notice.
 - **A principal direction is not taken from rounding** (#326): on a fine tube
   Vixen's were up to 41° off, and one corner of a box had noise for one.
 
+### `Geometry.Remeshing`: the remesher
+
+- **`Remesher` refuses a layout that covers less than nine tenths of the
+  surface** (#295), where Vixen filled what patches there were.
+- Colors or weights of another number than the mesh's are refused before the
+  remesh and not after it, and without attributes `Remesher.remesh` never throws.
+
 ### `Geometry.Remeshing`: the quad counts
 
 - **A part of the surface that cannot be laid out no longer takes seconds** (#396):

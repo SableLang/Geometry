@@ -76,6 +76,7 @@ static class Program {
         UvAll.Export(commit, files);
         Quantizations.Export(commit, files, sweep);
         Extractions.Export(commit, files, sweep);
+        Remeshes.Export(commit, files);
         Ids.Export(commit, files);
 
         Write(output, files);

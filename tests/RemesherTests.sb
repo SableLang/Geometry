@@ -1,0 +1,305 @@
+module RemesherTests
+
+// Remesher (#42): Vixen's RemesherTests, less those of a stage alone (#39, #40,
+// #41) and the mirrored one (#43), its BudgetWarningTests, the tests of its settings
+// and TheCylindersHoleIsGone, and the two of FacetedSurfaceTests that remesh.
+// RemeshReportTests holds what the report says.
+
+import Geometry
+import Geometry.Baking
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.Collections
+import Sable.IO
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn bits(_ mesh: EditMesh) -> U32[] {
+    var all: U32[] = []
+    for at in mesh.positions {
+        all.append(contentsOf: [at.x.bits, at.y.bits, at.z.bits])
+    }
+
+    for normal in mesh.normals {
+        all.append(contentsOf: [normal.x.bits, normal.y.bits, normal.z.bits])
+    }
+
+    for corner in mesh.corners {
+        all.append(U32(corner))
+    }
+
+    return all
+}
+
+fn why(_ report: RemeshReport) -> String => report.warnings.joined(separator: " · ")
+
+// ---- The output ----
+
+@test(arguments: ["box", "sphere", "cylinder", "stairs", "plate", "union", "difference"])
+fn everyFaceThatComesOutHasFourSides(_ name: String) {
+    let (quads, report) = Remesher.remesh(RemesherFixtures.fixture(name), RemeshSettings(targetQuads: 400))
+    require(report.quadCount > 0, "\(name) produced nothing: \(why(report))")
+    expect(report.nonQuadCount == 0 && report.isAllQuad && report.quadCount == quads.faceCount)
+    expect(quads.faces.allSatisfy { $0.count == 4 })
+    // Its NoPatchIsSkippedByTheExtractor.
+    expect(!report.warnings.contains(where: { $0.contains("patches were skipped") }), why(report))
+}
+
+@test(arguments: [("box", F32(5e-4)), ("plate", F32(1e-3)), ("cylinder", F32(1e-4)), ("union", F32(5e-4)), ("difference", F32(1e-3))])
+fn aHardEdgeIsAChainOfOutputEdges(_ name: String, _ tolerance: F32) {
+    let (_, report) = Remesher.remesh(RemesherFixtures.fixture(name), RemeshSettings(targetQuads: 400))
+    require(report.quadCount > 0, why(report))
+    expect(report.featureReproductionError <= tolerance, "\(name): the feature reproduction error is \(report.featureReproductionError) of the diagonal.")
+}
+
+@test(arguments: ["sphere", "box", "plate", "stairs", "union", "difference"])
+fn aClosedSurfaceComesBackSolid(_ name: String) {
+    let (quads, report) = Remesher.remesh(RemesherFixtures.fixture(name), RemeshSettings(targetQuads: 400))
+    expect(report.isAllQuad && report.mesh.isSolid, "\(name): \(report.mesh.describe() ?? "")")
+    expect(report.maxDeviation < 0.2, "The deviation is \(report.maxDeviation) of the diagonal.")
+    expect(quads.positionCount > 0)
+}
+
+@test(arguments: [200, 400, 800, 2000])
+fn theCylindersHoleIsGone(_ budget: Int) {
+    let (quads, report) = Remesher.remesh(RemesherFixtures.fixture("cylinder"), RemeshSettings(targetQuads: budget))
+    require(quads.faceCount > 0, why(report))
+    let found = quads.validate()
+    expect(found.isSolid && found.boundary.isEmpty && found.nonManifold.isEmpty, found.describe() ?? "")
+}
+
+@test
+fn aRemeshIsTheSameBitsAtAnyWorkerCount() {
+    let settings = RemeshSettings(targetQuads: 400)
+    let (first, report) = Remesher.remesh(RemesherFixtures.fixture("sphere"), settings)
+    require(report.quadCount > 0)
+    for degree in [1, 4, 16] {
+        let (again, told) = Remesher.remesh(RemesherFixtures.fixture("sphere"), settings, degree: degree)
+        expect(bits(first) == bits(again), "\(degree) workers")
+        // The times are not part of it.
+        expect(report == told, "\(degree) workers")
+    }
+}
+
+@test(arguments: [F32(9e-4), 9.9e-4, 1e-3, 1.1e-3, 1e3])
+fn theSameShapeAtAnotherSizeGivesTheSameAnswer(_ factor: F32) {
+    let settings = RemeshSettings(targetQuads: 400)
+    let (_, unit) = Remesher.remesh(RemesherFixtures.fixture("sphere"), settings)
+    let (_, scaled) = Remesher.remesh(BrokenMeshes.scaled(RemesherFixtures.fixture("sphere"), factor), settings)
+    require(scaled.quadCount > 0, "×\(factor): \(why(scaled))")
+    expect(scaled.nonQuadCount == 0 && unit.singularitiesOnFeatures == scaled.singularitiesOnFeatures)
+    expect(unit.mesh.isSolid == scaled.mesh.isSolid && unit.mesh.boundary.count == scaled.mesh.boundary.count)
+    expect(scaled.quadCount >= unit.quadCount / 2 && scaled.quadCount <= unit.quadCount * 2)
+    // Vixen's tolerance was 1e-2. A size that is no power of two rounds otherwise,
+    // so the sphere is laid out otherwise: over 24 sizes 0.005 to 0.010, and at
+    // 1.1e-3 0.016.
+    expect((unit.maxDeviation - scaled.maxDeviation).abs() < 1.5e-2, "×\(factor): the deviation moved from \(unit.maxDeviation) to \(scaled.maxDeviation).")
+}
+
+@test
+fn aBrokenMeshProducesAResultOrAReasonAndNeverAnException() {
+    for (name, source) in BrokenMeshes.corpus() {
+        let (quads, report) = Remesher.remesh(source, RemeshSettings(targetQuads: 200))
+        expect(report.nonQuadCount == 0 && report.quadCount == quads.faceCount, name)
+        expect(report.quadCount > 0 || !report.warnings.isEmpty, name)
+        expect(!report.stages.isEmpty, name)
+    }
+}
+
+// A radius that is rough enough for every triangle to be a flat of its own.
+@test
+fn aFacetedSurfaceComesBackAsQuads() {
+    let (around, up) = (24, 16)
+    var positions: Vector3[] = []
+    var indices: Int[] = []
+    for ring in 0...up {
+        let phi = F32.pi * 0.5 * F32(ring) / F32(up)
+        for step in 0..<around {
+            let theta = 2 * F32.pi * F32(step) / F32(around)
+            let noise = ((ring * 73_856_093) ^ (step * 19_349_663) ^ ((ring + step) * 83_492_791)) & 0xFFFF
+            let radius = 1 + 0.02 * F32(noise) / F32(0xFFFF)
+            positions.append(Vector3(F32.cos(theta) * F32.cos(phi), .sin(phi), F32.sin(theta) * F32.cos(phi)) * radius)
+        }
+    }
+
+    for ring in 0..<up {
+        for step in 0..<around {
+            let next = (step + 1) % around
+            let (low, high) = (ring * around, (ring + 1) * around)
+            indices.append(contentsOf: [low + step, high + step, high + next, low + step, high + next, low + next])
+        }
+    }
+
+    let (quads, report) = Remesher.remesh(.fromTriangles(positions, indices), RemeshSettings(targetQuads: 400))
+    expect(!quads.isEmpty && report.quadCount > 0 && report.nonQuadCount == 0, why(report))
+}
+
+// ---- Beside Vixen's ----
+
+// What Vixen's Remesher.Remesh reported (tests/data/remesh, tools/oracle/
+// Remeshes.cs) on the seven fixtures. The stages differ by decision
+// (CHANGELOG.md), so what is compared is what must hold of both. How many quads
+// there are is not: this port's patches are longer, and more of them over the
+// budget.
+fn expectNoWorseThanVixens(_ asked: Int) throws {
+    var (name, budget) = ("", 0)
+    var values: Dictionary<String, F32[]> = [:]
+    var compared = 0
+    for line in try File.readLines("tests/data/remesh/reports.txt") {
+        let words = line.split(" ").map { "\($0)" }.toArray()
+        if words[0] == "input" {
+            (name, budget) = (words[1], try Int.parse(words[2]))
+        } else if words[0] == "stages" && budget == asked {
+            compared += 1
+            let (_, report) = Remesher.remesh(RemesherFixtures.fixture(name), RemeshSettings(targetQuads: budget))
+            let what = "\(name) at \(budget)"
+            expect(report.isAllQuad && report.quadCount > 0, what)
+            // Closed and in one piece, whether Vixen's was or not. A quad without
+            // area is #381's.
+            expect(report.mesh.boundary.isEmpty && report.mesh.isManifold && report.mesh.reversed.isEmpty, "\(what): \(report.mesh.describe() ?? "")")
+            var sum = 0
+            for singular in report.singularities {
+                sum += singular.index
+            }
+
+            // The plate has a hole through it, and Vixen's at 200 a hole more.
+            expect(sum == (name == "plate" ? 0 : 8), "\(what): \(sum)")
+            let (theirs, onFeatures) = (values["singularities"]![0], values["singularities"]![2])
+            // Vixen's plate at 200 is not closed, and has the fewer for it.
+            expect(F32(report.singularities.count) <= theirs || values["solid"]![0] == 0, "\(what): \(report.singularities.count) of \(theirs)")
+            expect(F32(report.singularitiesOnFeatures) <= onFeatures, "\(what): \(report.singularitiesOnFeatures) of \(onFeatures)")
+            expect(report.maxDeviation <= 1.1 * values["deviation"]![0], "\(what): \(report.maxDeviation)")
+            expect(report.meanDeviation <= 1.1 * values["deviation"]![1], "\(what): \(report.meanDeviation)")
+            expect(report.featureReproductionError <= 1e-3, "\(what): \(report.featureReproductionError)")
+        } else if words[0] == "solid" || words[0] == "singularities" || words[0] == "deviation" {
+            values[words[0]] = try words[1...].map { try F32.parse($0) }.toArray()
+        }
+    }
+
+    expect(compared == 7)
+}
+
+@test(arguments: [200, 400])
+fn aReportIsNoWorseThanVixens(_ budget: Int) throws {
+    try expectNoWorseThanVixens(budget)
+}
+
+@test(tags: ["nightly"])
+fn aReportIsNoWorseThanVixensAtTwoThousand() throws {
+    try expectNoWorseThanVixens(2000)
+}
+
+// ---- The budget ----
+
+fn quoted(_ report: RemeshReport) -> Int? {
+    let start = "The budget was not met: "
+    guard let warning = report.warnings.first(where: { $0.hasPrefix(start) }) else {
+        return none
+    }
+
+    return try! Int.parse("\(warning.trimmingPrefix(start).split(" ")[0])")
+}
+
+@test(arguments: [("box", 96), ("cylinder", 96), ("stairs", 96), ("union", 96), ("sphere", 400), ("plate", 400)])
+fn theWarningAgreesWithTheMeshItShipped(_ name: String, _ budget: Int) {
+    let (quads, report) = Remesher.remesh(RemesherFixtures.fixture(name), RemeshSettings(targetQuads: budget))
+    let isOver = F32(quads.faceCount) > F32(budget) * Remesher.budgetTolerance
+    expect(quoted(report) == (isOver ? quads.faceCount : none), "\(name): \(quads.faceCount) faces of \(budget): \(why(report))")
+}
+
+// An edge length that was asked for is no budget, so nothing is over it.
+@test
+fn anEdgeLengthIsNotABudget() {
+    let (quads, report) = Remesher.remesh(MeshShapes.create(.Box), RemeshSettings(targetQuads: 6, targetEdgeLength: 0.25))
+    expect(quads.faceCount > 100 && quoted(report) == none, "\(quads.faceCount): \(why(report))")
+}
+
+// ---- Every setting reaches the output ----
+
+fn across() -> Vector3[] => (0..<9).map { Vector3(F32($0), 1, 4) }.toArray()
+
+fn unsmoothed(_ guides: RemeshGuide[:] = [], keepUvSeams: Bool = false) -> RemeshSettings {
+    return RemeshSettings(targetQuads: 200, keepUvSeams: keepUvSeams, guides: guides, conditioning: ConditioningSettings(preRemeshIterations: 0))
+}
+
+@test
+fn aGuideChangesTheOutput() {
+    let plate = FieldFixtures.plate(wide: 8, deep: 8, holes: [])
+    let (without, _) = Remesher.remesh(plate, unsmoothed())
+    let (with, report) = Remesher.remesh(plate, unsmoothed([RemeshGuide(points: across(), strength: 1)]))
+    expect(with.faceCount > 0, why(report))
+    expect(bits(without) != bits(with))
+}
+
+@test
+fn aGuideNowhereNearTheSurfaceIsDroppedRatherThanRefused() {
+    let plate = FieldFixtures.plate(wide: 8, deep: 8, holes: [])
+    let (without, _) = Remesher.remesh(plate, unsmoothed())
+    let (with, report) = Remesher.remesh(plate, unsmoothed([RemeshGuide(points: [Vector3(0, 40, 0), Vector3(8, 40, 8)], strength: 1)]))
+    expect(with.faceCount > 0, why(report))
+    expect(bits(without) == bits(with))
+}
+
+@test
+fn aDensityMaskChangesTheOutput() {
+    let sphere = RemesherFixtures.fixture("sphere")
+    let (without, _) = Remesher.remesh(sphere, RemeshSettings(targetQuads: 200))
+    let mask = sphere.positions.map { $0.y > 0 ? F32(2.5) : F32(0.4) }.toArray()
+    let (with, report) = Remesher.remesh(sphere, RemeshSettings(targetQuads: 200, densityMask: mask))
+    expect(with.faceCount > 0, why(report))
+    // More of them where more were asked for.
+    let above = with.positions.count(where: { $0.y > 0.01 })
+    let below = with.positions.count(where: { $0.y < -0.01 })
+    expect(bits(without) != bits(with) && above > below, "\(above) above, \(below) below")
+}
+
+@test
+fn keepingUvSeamsChangesTheOutput() {
+    let seamed = RemesherFixtures.fixture("cylinder")
+    var coordinates: Vector2[] = []
+    for face in 0..<seamed.faceCount {
+        let side: F32 = seamed.normal(face).z >= 0 ? 0 : 1
+        for corner in seamed.corners(of: face) {
+            coordinates.append(Vector2(seamed.positions[corner].x + side, seamed.positions[corner].y))
+        }
+    }
+
+    try! seamed.setTexCoords(coordinates)
+    expect(!FeatureCurves.fromUvSeams(seamed).isEmpty)
+    let (without, _) = Remesher.remesh(seamed, unsmoothed())
+    let (with, report) = Remesher.remesh(seamed, unsmoothed(keepUvSeams: true))
+    expect(with.faceCount > 0, why(report))
+    expect(bits(without) != bits(with))
+}
+
+@test
+fn aDensityMaskOfTheWrongLengthIsIgnored() {
+    let box = MeshShapes.create(.Box)
+    let (without, _) = Remesher.remesh(box, RemeshSettings(targetQuads: 200))
+    let (with, _) = Remesher.remesh(box, RemeshSettings(targetQuads: 200, densityMask: [0.2, 3]))
+    expect(bits(without) == bits(with))
+}
+
+// ---- The attributes ----
+
+@test
+fn colorsAndWeightsComeAlongAndTheWrongNumberIsRefused() throws {
+    let box = MeshShapes.create(.Box)
+    let blue = Vector4(0, 0, 1, 1)
+    let binding = SkinBinding(influences: SkinInfluence[](repeating: SkinInfluence(bone: 2, weight: 1), count: box.positionCount), stride: 1)
+    let attributes = SourceAttributes(colors: Vector4[](repeating: blue, count: box.cornerCount), weights: binding)
+    let made = try Remesher.remesh(box, attributes: attributes, RemeshSettings(targetQuads: 100))
+    expect(made.transferred.colors.count == made.mesh.cornerCount && made.transferred.colors.allSatisfy { ($0 - blue).length < 1e-5 })
+    expect(made.transferred.weights.vertexCount == made.mesh.positionCount && made.transferred.unboundVertices == 0)
+    expectThrows(TransferError.LengthMismatch(name: "colors", expected: box.cornerCount, actual: 1)) {
+        _ = try Remesher.remesh(box, attributes: SourceAttributes(colors: [blue]))
+    }
+}
+
+@test
+fn nothingIsTransferredWhereItIsNotAskedFor() {
+    let (quads, report) = Remesher.remesh(MeshShapes.create(.Box), RemeshSettings(targetQuads: 100, transfersAttributes: false))
+    expect(quads.faceCount > 0 && quads.normals.isEmpty)
+    expect(report.stages.last == RemeshStageTiming(.Transfer, elapsed: .zero, elements: 0))
+}

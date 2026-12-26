@@ -1,0 +1,124 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Math.Geometry
+
+/// What the first five stages of a remesh made, as lines, points and labels to
+/// draw: for finding out why a remesh came out as it did.
+///
+/// Captured by running the stages again, and not quite as `Remesher.remesh` does:
+/// a density mask counts only where it is of the conditioned surface's vertices,
+/// and a plan many times over the budget is not scaled down. As in Vixen.
+///
+/// Ported from Vixen's `RemeshDump` (`RemeshDump.cs`).
+///
+/// ```sable
+/// import Geometry
+///
+/// let dump = RemeshDump.capture(MeshShapes.create(.Box), RemeshSettings(targetQuads: 100))
+/// assert(dump.singularities.isEmpty && dump.quantization.count == 12)
+/// assert(dump.layout.count == dump.conditioned.faceCount)
+/// ```
+public final class RemeshDump {
+    /// Half the length of a field cross's arms, as a share of the diagonal.
+    public static let crossArm: F32 = 0.004
+
+    /// The conditioned surface, which everything else is on.
+    public let conditioned: EditMesh
+
+    /// Each edge of each feature.
+    public let features: RemeshSegment[]
+
+    /// The cross field: two lines a vertex, one across the other.
+    public let field: RemeshSegment[]
+
+    /// The middle of every triangle with a singularity.
+    public let singularities: Vector3[]
+
+    /// Every conditioned triangle's patch, in order.
+    public let layout: RemeshRegion[]
+
+    /// Every arc of the layout, in order, with its quads.
+    public let quantization: RemeshArcLabel[]
+
+    /// What the stages warned of.
+    public let warnings: String[]
+
+    private init(conditioned: EditMesh, features: RemeshSegment[], field: RemeshSegment[], singularities: Vector3[], layout: RemeshRegion[], quantization: RemeshArcLabel[], warnings: String[]) {
+        self.conditioned = conditioned
+        self.features = features
+        self.field = field
+        self.singularities = singularities
+        self.layout = layout
+        self.quantization = quantization
+        self.warnings = warnings
+    }
+
+    /// Runs the stages and keeps what each made. Where one refuses, what comes
+    /// after it is empty and the last warning says which.
+    public static fn capture(_ source: EditMesh, _ settings: RemeshSettings = RemeshSettings(), degree: Int? = none) -> RemeshDump {
+        let (mesh, _) = MeshConditioner.condition(source, settings.conditioning, targetEdgeLength: Remesher.baseLength(.from(source), settings))
+        if mesh.triangleCount == 0 {
+            return RemeshDump(conditioned: EditMesh(), features: [], field: [], singularities: [], layout: [], quantization: [], warnings: ["Conditioning left no triangles at all."])
+        }
+
+        let features = FeatureDetector.detect(mesh, settings, curves: FeatureCurves.all(source, settings))
+        let curvature = CurvatureField.build(mesh)
+        let solved = CrossFieldSolver.solve(mesh, settings, features, curvature, degree: degree)
+        let (field, _) = SingularityPass.place(mesh, settings, features, curvature, solved)
+        let extracted = SingularityPass.extract(mesh, field, features: features)
+        let density = DensityField.build(mesh, settings, features, curvature)
+        let layout = PatchLayout.build(mesh, field, features, density, extracted)
+        var warnings = layout.warnings
+        var counts = Int[](repeating: 0, count: layout.arcs.count)
+        if layout.isUsable {
+            let quantization = Quantizer.solve(layout)
+            counts = quantization.counts
+            warnings.append(contentsOf: quantization.warnings)
+        } else {
+            warnings.append("The layout stage refused: no usable patch decomposition, so there is nothing to quantize.")
+        }
+
+        var lines: RemeshSegment[] = []
+        for polyline in features.polylines {
+            for step in 1..<polyline.vertices.count.max(1) {
+                lines.append(RemeshSegment(from: mesh.positions[polyline.vertices[step - 1]], to: mesh.positions[polyline.vertices[step]]))
+            }
+        }
+
+        var regions = (0..<mesh.triangleCount).map { RemeshRegion(triangle: $0, patch: -1) }.toArray()
+        for patch in 0..<layout.patches.count {
+            for triangle in layout.patches[patch].triangles {
+                regions[triangle].patch = patch
+            }
+        }
+
+        var labels: RemeshArcLabel[] = []
+        for arc in 0..<layout.arcs.count {
+            let chain = layout.arcs[arc]
+            labels.append(RemeshArcLabel(arc: arc, from: mesh.positions[chain.vertices[0]], to: mesh.positions[chain.vertices[chain.vertices.count - 1]], quads: counts[arc], target: chain.target, isFeature: chain.isFeature))
+        }
+
+        let middles = extracted.map { singular in
+            let corners = mesh.corners(of: singular.triangle)
+            return (mesh.positions[corners[0]] + mesh.positions[corners[1]] + mesh.positions[corners[2]]) / 3
+        }.toArray()
+
+        return RemeshDump(conditioned: mesh.toEditMesh(), features: lines, field: RemeshDump.crosses(mesh, field), singularities: middles, layout: regions, quantization: labels, warnings: warnings)
+    }
+
+    // The field's cross at each vertex that has a direction.
+    private static fn crosses(_ mesh: ManifoldMesh, _ field: CrossField) -> RemeshSegment[] {
+        let arm = RemeshDump.crossArm * mesh.diagonal
+        var segments: RemeshSegment[] = []
+        segments.reserveCapacity(2 * field.count)
+        for vertex in 0..<field.count {
+            let direction = field.direction(vertex)
+            for way in [direction, mesh.vertexNormal(vertex).cross(direction)] where way.lengthSquared > 0 {
+                segments.append(RemeshSegment(from: mesh.positions[vertex] - way * arm, to: mesh.positions[vertex] + way * arm))
+            }
+        }
+
+        return segments
+    }
+}

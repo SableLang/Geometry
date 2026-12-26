@@ -1,0 +1,254 @@
+module Geometry.Remeshing
+
+import Geometry
+import Geometry.Baking
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Time
+
+/// Turns any mesh into one of quads that follow its shape.
+///
+/// Seven stages (`RemeshStage`), each on what the one before it made: the source
+/// is conditioned, its features are found, a cross field is laid along them, the
+/// surface is cut into four-sided patches, every side is given a whole number of
+/// quads, the patches are filled, and the source's attributes are brought over.
+///
+/// **A stage that has no usable answer refuses, and never throws**: the result is
+/// a mesh with nothing in it, and the report's last warning says which stage and
+/// why. That goes for any source: open, folded, torn, not finite, or empty.
+///
+/// The same source and settings give the same bits, on any number of threads. The
+/// report's `elapsed` times are the one exception.
+///
+/// Ported from Vixen's `Remesher` (`Remesher.cs`). Mirrored remeshing and the
+/// output's own atlas are #43's. A layout that covers less than nine tenths of
+/// the surface is refused, where Vixen went on with any patch at all (#295).
+///
+/// ```sable
+/// import Geometry
+///
+/// let (mesh, report) = Remesher.remesh(MeshShapes.create(.Cylinder), RemeshSettings(targetQuads: 300))
+/// assert(report.isAllQuad && mesh.faceCount == report.quadCount)
+///
+/// let (nothing, refused) = Remesher.remesh(EditMesh())
+/// assert(nothing.isEmpty && refused.warnings == ["Conditioning left no triangles at all."])
+/// ```
+public enum Remesher {
+    /// How many times over `RemeshSettings.targetQuads` the output may be before a
+    /// warning says so.
+    public static let budgetTolerance: F32 = 1.35
+
+    /// How many times over the budget a plan may be before its sides are scaled
+    /// down: the net under a layout gone wrong, not a way to meet the budget.
+    public static let runawayMultiple: F32 = 64
+
+    /// How many times it is scaled down before it is taken as it is.
+    public static let brakeAttempts = 4
+
+    /// Remeshes a mesh that has no colors or weights to bring along, on at most
+    /// `degree` threads (`none`: as many as there are workers).
+    public static fn remesh(_ source: EditMesh, _ settings: RemeshSettings = RemeshSettings(), degree: Int? = none) -> (mesh: EditMesh, report: RemeshReport) {
+        // Only colors or weights of another length than the mesh are refused.
+        let made = try! Remesher.remesh(source, attributes: .empty, settings, degree: degree)
+        return (mesh: made.mesh, report: made.report)
+    }
+
+    /// Remeshes a mesh and brings its colors and weights along; they are in
+    /// `transferred`, one a corner and one a position of the output. Throws where
+    /// they do not match the source, before anything is done.
+    ///
+    /// ```sable
+    /// import Geometry
+    /// import Geometry.Baking
+    /// import Sable.Math.Geometry
+    ///
+    /// let box = MeshShapes.create(.Box)
+    /// let red = SourceAttributes(colors: Vector4[](repeating: Vector4(1, 0, 0, 1), count: box.cornerCount))
+    /// let made = try! Remesher.remesh(box, attributes: red, RemeshSettings(targetQuads: 100))
+    /// assert(made.transferred.colors.count == made.mesh.cornerCount)
+    /// assert(made.transferred.colors[0] == Vector4(1, 0, 0, 1))
+    /// ```
+    public static fn remesh(_ source: EditMesh, attributes: SourceAttributes, _ settings: RemeshSettings = RemeshSettings(), degree: Int? = none) throws(TransferError) -> (mesh: EditMesh, report: RemeshReport, transferred: TransferResult) {
+        if settings.transfersAttributes {
+            // Onto nothing: for what it refuses, which should not wait for the end.
+            _ = try AttributeTransfer.transfer(source, attributes, onto: EditMesh(), settings.transfer)
+        }
+
+        var stages: RemeshStageTiming[] = []
+        var warnings: String[] = []
+        var clock = Stopwatch()
+        let soup = TriangleSoup.from(source)
+        let (mesh, conditioning) = MeshConditioner.condition(source, settings.conditioning, targetEdgeLength: Remesher.baseLength(soup, settings))
+        stages.append(RemeshStageTiming(.Condition, elapsed: clock.restart(), elements: mesh.triangleCount))
+        fn refused(_ why: String) -> (mesh: EditMesh, report: RemeshReport, transferred: TransferResult) {
+            warnings.append(why)
+            return (mesh: EditMesh(), report: RemeshReport(conditioning: conditioning, mesh: EditMesh().validate(), stages: stages, warnings: warnings), transferred: TransferResult())
+        }
+
+        if mesh.triangleCount == 0 {
+            return refused("Conditioning left no triangles at all.")
+        }
+
+        let features = FeatureDetector.detect(mesh, settings, curves: FeatureCurves.all(source, settings))
+        stages.append(RemeshStageTiming(.Features, elapsed: clock.restart(), elements: features.polylines.count))
+
+        let curvature = CurvatureField.build(mesh)
+        let solved = CrossFieldSolver.solve(mesh, settings, features, curvature, degree: degree)
+        let (field, _) = SingularityPass.place(mesh, settings, features, curvature, solved)
+        let singularities = SingularityPass.extract(mesh, field, features: features)
+        var paint: F32[:]? = none
+        if !settings.densityMask.isEmpty && settings.densityMask.count == source.positionCount {
+            let moved = DensityField.resample(positions: source.positions, triangles: soup.triangles, mask: settings.densityMask, mesh)
+            paint = moved[0..<moved.count]
+        }
+
+        let density = DensityField.build(mesh, settings, features, curvature, paint: paint)
+        stages.append(RemeshStageTiming(.Field, elapsed: clock.restart(), elements: singularities.count))
+
+        let layout = PatchLayout.build(mesh, field, features, density, singularities)
+        stages.append(RemeshStageTiming(.Layout, elapsed: clock.restart(), elements: layout.patches.count))
+        warnings.append(contentsOf: layout.warnings)
+        if !layout.isUsable {
+            return refused("The layout stage refused: no usable patch decomposition.")
+        }
+
+        let quantization = Remesher.braked(layout, settings, &warnings)
+        stages.append(RemeshStageTiming(.Quantize, elapsed: clock.restart(), elements: layout.arcs.count))
+        warnings.append(contentsOf: quantization.warnings)
+        if !quantization.isFeasible {
+            return refused("The quantize stage refused: the consistency system has no usable answer.")
+        }
+
+        let projector = SurfaceProjector.build(positions: mesh.positions, triangles: mesh.triangles)
+        let extraction = PatchExtractor.extract(mesh, features, layout, quantization, projector)
+        let output = extraction.mesh
+        stages.append(RemeshStageTiming(.Extract, elapsed: clock.restart(), elements: output.faceCount))
+        warnings.append(contentsOf: extraction.warnings)
+        if output.faceCount == 0 {
+            stages.append(RemeshStageTiming(.Transfer, elapsed: .zero, elements: 0))
+            return refused("The extract stage produced no faces.")
+        }
+
+        var transferred = TransferResult()
+        if settings.transfersAttributes {
+            transferred = try AttributeTransfer.transfer(source, attributes, onto: output, settings.transfer)
+            warnings.append(contentsOf: transferred.warnings)
+        }
+
+        stages.append(RemeshStageTiming(.Transfer, elapsed: clock.restart(), elements: settings.transfersAttributes ? output.cornerCount : 0))
+
+        let (quads, others) = RemeshMetrics.faces(output)
+        let (found, onFeatures) = RemeshMetrics.singularities(output, extraction, layout, features)
+        let (most, mean) = RemeshMetrics.deviation(output, projector, diagonal: mesh.diagonal)
+        let validated = output.validate()
+        Remesher.overspent(quads + others, settings, &warnings)
+        Remesher.attribute(conditioning.mesh, validated, &warnings)
+        let report = RemeshReport(
+            quadCount: quads,
+            nonQuadCount: others,
+            singularities: found,
+            singularitiesOnFeatures: onFeatures,
+            maxDeviation: most,
+            meanDeviation: mean,
+            minScaledJacobian: RemeshMetrics.scaledJacobian(output),
+            featureReproductionError: RemeshMetrics.featureError(mesh, output, layout, extraction, diagonal: mesh.diagonal),
+            conditioning: conditioning,
+            mesh: validated,
+            stages: stages,
+            warnings: warnings,
+        )
+        return (mesh: output, report: report, transferred: transferred)
+    }
+
+    /// The edge length conditioning works to: the one asked for, or that of as many
+    /// squares as asked for over the source's own area. The density field, which
+    /// has the last word, does not exist yet.
+    package static fn baseLength(_ soup: TriangleSoup, _ settings: RemeshSettings) -> F32 {
+        if settings.targetEdgeLength > 0 {
+            return settings.targetEdgeLength
+        }
+
+        var area: F32 = 0
+        for triangle in 0..<soup.triangleCount {
+            area += soup.area(triangle)
+        }
+
+        return area > 0 ? (area / F32(settings.targetQuads.max(1))).squareRoot() : 0
+    }
+
+    /// Warns where a budget was given and the output is well over it.
+    package static fn overspent(_ faces: Int, _ settings: RemeshSettings, _ warnings: inout String[]) {
+        if settings.targetQuads <= 0 || settings.targetEdgeLength > 0 {
+            return
+        }
+
+        if F32(faces) > F32(settings.targetQuads) * Remesher.budgetTolerance {
+            warnings.append("The budget was not met: \(faces) quads against \(settings.targetQuads) asked for, because the partition's patches are longer round than they are wide.")
+        }
+    }
+
+    // The quantization, its sides scaled down where it plans many times the budget.
+    // An edge length that was asked for is the density itself, and is let be.
+    private static fn braked(_ layout: PatchLayout, _ settings: RemeshSettings, _ warnings: inout String[]) -> Quantization {
+        var solved = Quantizer.solve(layout)
+        if settings.targetQuads <= 0 || settings.targetEdgeLength > 0 || !solved.isFeasible {
+            return solved
+        }
+
+        // As a number no budget overflows.
+        let allowed = F64(settings.targetQuads) * F64(Remesher.runawayMultiple)
+        var scale: F32 = 1
+        for attempt in 0..<Remesher.brakeAttempts {
+            let planned = Quantizer.quadCount(layout, solved)
+            if F64(planned) <= allowed {
+                if attempt > 0 {
+                    warnings.append("The quantization planned more than \(Remesher.runawayMultiple:.0f)× the budget, so every arc target was scaled by \(Remesher.decimals(scale)) and it now plans \(planned).")
+                }
+
+                return solved
+            }
+
+            // Quads go as the square of the sides, and half again off, as a side
+            // that is rounded has never too few.
+            scale *= (F32(allowed) / F32(planned)).squareRoot() * 0.5
+            let smaller = Quantizer.solve(layout, mode: .Exact, scale: scale)
+            if !smaller.isFeasible {
+                break
+            }
+
+            solved = smaller
+        }
+
+        warnings.append("The quantization planned \(Quantizer.quadCount(layout, solved)) quads against \(settings.targetQuads) asked for and would not come down in \(Remesher.brakeAttempts) attempts. The partition is unusable rather than merely coarse.")
+        return solved
+    }
+
+    // Which of the output's defects the conditioned surface had, and which it had
+    // not.
+    private static fn attribute(_ conditioned: MeshReport, _ output: MeshReport, _ warnings: inout String[]) {
+        if !conditioned.isSolid {
+            warnings.append("The conditioned surface was not a closed solid to begin with — \(conditioned.describe() ?? "") — so the result inherits that much. Set ConditioningSettings.fillHoles to close a rim.")
+        }
+
+        var made: String[] = []
+        for (what, before, after) in [
+            ("non-manifold edge", conditioned.nonManifold.count, output.nonManifold.count),
+            ("boundary edge", conditioned.boundary.count, output.boundary.count),
+            ("inconsistently wound edge", conditioned.reversed.count, output.reversed.count),
+            ("face with no area", conditioned.degenerate.count, output.degenerate.count),
+            ("orphaned position", conditioned.orphans, output.orphans),
+        ] where after > before {
+            made.append("\(after - before) more \(what)(s)")
+        }
+
+        if !made.isEmpty {
+            warnings.append("The result has \(made.joined(separator: ", ")) that the conditioned surface did not, so this much of it was lost here rather than arriving that way.")
+        }
+    }
+
+    // A number to four places, without the zeros at its end.
+    private static fn decimals(_ value: F32) -> String {
+        let text = "\(F64(value):.4f)".trimmedEnd(where: { $0 == '0' })
+        return text.trimmedEnd(where: { $0 == '.' })
+    }
+}

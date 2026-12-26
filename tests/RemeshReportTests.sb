@@ -1,0 +1,134 @@
+module RemeshReportTests
+
+// RemeshReport and what fills it (#42): Vixen's RemeshReportTests, each named
+// after its C# original, and TheReportNamesEveryStage of its RemesherTests.
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import Sable.Time
+
+fn remeshed(_ name: String) -> (mesh: EditMesh, report: RemeshReport) => Remesher.remesh(RemesherFixtures.fixture(name), RemeshSettings(targetQuads: 400))
+
+fn elements(_ report: RemeshReport, _ stage: RemeshStage) -> Int => report.stages.first(where: { $0.stage == stage })?.elements ?? -1
+
+@test(arguments: ["box", "sphere", "cylinder", "plate"])
+fn theSingularityListIsTheOutputMeshOwnIrregularVertices(_ name: String) {
+    let (quads, report) = remeshed(name)
+    require(report.quadCount > 0, name)
+    var expected: Singularity[] = []
+    for position in 0..<quads.positionCount {
+        let edges = quads.edges(at: position)
+        if !edges.isEmpty && edges.count != 4 && edges.allSatisfy({ quads.faces(of: $0).count == 2 }) {
+            expected.append(Singularity(position: position, valence: edges.count))
+        }
+    }
+
+    expect(report.singularities == expected)
+    expect(report.singularitiesOnFeatures >= 0 && report.singularitiesOnFeatures <= expected.count)
+}
+
+// Its TheEulerCheckIsNotVacuous too: each of them is closed.
+@test(arguments: ["box", "sphere", "cylinder", "plate", "stairs"])
+fn aClosedResultSumsItsIndicesToFourTimesTheEulerCharacteristic(_ name: String) {
+    let (quads, report) = remeshed(name)
+    require(report.quadCount > 0 && report.mesh.boundary.isEmpty && report.mesh.isManifold, name)
+    var incidences = 0
+    for position in 0..<quads.positionCount {
+        incidences += quads.edges(at: position).count
+    }
+
+    let euler = quads.positionCount - incidences / 2 + quads.faceCount
+    var sum = 0
+    for singular in report.singularities {
+        sum += singular.index
+    }
+
+    expect(incidences % 2 == 0 && sum == 4 * euler, "\(name): \(sum), and an Euler characteristic of \(euler)")
+}
+
+@test
+fn theMeanDeviationIsTheMeanOfTheSamples() {
+    let settings = RemeshSettings(targetQuads: 400)
+    let (quads, report) = remeshed("sphere")
+    require(report.quadCount > 0)
+    let conditioned = RemesherFixtures.condition(RemesherFixtures.fixture("sphere"), settings)
+    var queries = quads.positions.toArray()
+    for face in 0..<quads.faceCount {
+        var middle = Vector3.zero
+        for corner in quads.corners(of: face) {
+            middle = middle + quads.positions[corner]
+        }
+
+        queries.append(middle / F32(quads.corners(of: face).count))
+    }
+
+    var total: F64 = 0
+    var worst: F32 = 0
+    for query in queries {
+        var nearest = F32.infinity
+        for triangle in 0..<conditioned.triangleCount {
+            let corners = conditioned.corners(of: triangle)
+            let at = query.closestPoint(onTriangle: conditioned.positions[corners[0]], conditioned.positions[corners[1]], conditioned.positions[corners[2]]).point
+            nearest = nearest.minimum(query.distance(to: at))
+        }
+
+        let away = nearest / conditioned.diagonal
+        worst = worst.maximum(away)
+        total += F64(away)
+    }
+
+    expect((F32(total / F64(queries.count)) - report.meanDeviation).abs() < 5e-6)
+    expect((worst - report.maxDeviation).abs() < 5e-6)
+    expect(report.meanDeviation > 0 && report.meanDeviation <= report.maxDeviation)
+}
+
+@test(arguments: ["sphere", "box", "plate"])
+fn everyStageReportsWhatItHandled(_ name: String) {
+    let (quads, report) = remeshed(name)
+    require(report.quadCount > 0, name)
+    expect(report.stages.map { $0.stage }.toArray() == [.Condition, .Features, .Field, .Layout, .Quantize, .Extract, .Transfer])
+    expect(elements(report, .Condition) == report.conditioning.triangles)
+    expect(elements(report, .Extract) == quads.faceCount && elements(report, .Transfer) == quads.cornerCount)
+    expect(elements(report, .Layout) > 0 && elements(report, .Quantize) > 0)
+    // Flat faces between creases turn no field: Vixen's had singularities on all
+    // three, on corners its conditioning had cut (#129).
+    expect((elements(report, .Field) > 0) == (name == "sphere"))
+}
+
+@test
+fn everyRowOfPartFourIsFilledIn() {
+    let (quads, report) = remeshed("sphere")
+    expect(report.quadCount > 0 && report.quadCount == quads.faceCount && report.isAllQuad)
+    expect(!report.singularities.isEmpty && report.singularitiesOnFeatures == 0)
+    expect(report.maxDeviation > 0 && report.meanDeviation > 0 && report.minScaledJacobian != 0)
+    expect(report.featureReproductionError >= 0 && report.featureReproductionError <= 1)
+    expect(report.conditioning.triangles > 0)
+}
+
+@test
+fn aRefusalZeroesEveryRowAndNamesItself() {
+    let (quads, report) = Remesher.remesh(EditMesh(), RemeshSettings(targetQuads: 400))
+    expect(quads.isEmpty)
+    expect(report == RemeshReport(stages: [RemeshStageTiming(.Condition, elapsed: .zero, elements: 0)], warnings: ["Conditioning left no triangles at all."]))
+}
+
+// What was wrong before, and what the remesh itself lost, are told apart.
+@test
+fn anOpenSourceSaysSo() {
+    let (_, report) = Remesher.remesh(BrokenMeshes.openSurface(), RemeshSettings(targetQuads: 200))
+    require(report.quadCount > 0, report.warnings.joined(separator: " · "))
+    expect(report.warnings.contains(where: { $0.hasPrefix("The conditioned surface was not a closed solid to begin with — ") }))
+}
+
+@test
+fn onlyTheFacesOfFourCornersAreQuads() {
+    var report = RemeshReport(quadCount: 5)
+    expect(report.isAllQuad)
+    report.nonQuadCount = 1
+    expect(!report.isAllQuad)
+}
