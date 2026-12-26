@@ -93,12 +93,35 @@ static class Program {
     }
 
     static void Write(string directory, SortedDictionary<string, string> files) {
+        foreach (var stale in Stale(directory, files)) {
+            Console.WriteLine($"oracle: removed {stale}, which is no longer written");
+            File.Delete(Path.Combine(directory, stale));
+        }
+
         foreach (var (path, text) in files) {
             var full = Path.Combine(directory, path);
 
             Directory.CreateDirectory(Path.GetDirectoryName(full)!);
             File.WriteAllText(full, path == "mikk/known-values.txt" ? text : Ended(text));
         }
+    }
+
+    // The files under a directory that an export wrote, by their first line, and this one does not: one of a case
+    // that was renamed or dropped, or that is now in the other directory. A file without that line, as
+    // `clusters/golden.txt`, is someone else's.
+    static string[] Stale(string directory, SortedDictionary<string, string> files) {
+        if (!Directory.Exists(directory)) {
+            return [];
+        }
+
+        return [
+            ..Directory.EnumerateFiles(directory, "*.txt", SearchOption.AllDirectories)
+                .Select(full => Path.GetRelativePath(directory, full).Replace(Path.DirectorySeparatorChar, '/'))
+                .Where(path => !files.ContainsKey(path))
+                .Where(path => File.ReadLines(Path.Combine(directory, path)).FirstOrDefault() is { } first
+                    && first.StartsWith("# Vixen ", StringComparison.Ordinal) && first.Contains(": written by tools/oracle;", StringComparison.Ordinal))
+                .Order(StringComparer.Ordinal)
+        ];
     }
 
     // The text with `end N` after it, N the number of its records (every line but the blank ones and the

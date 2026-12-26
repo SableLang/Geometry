@@ -9,7 +9,7 @@ the build files at its root). Regenerate rather than edit, from the repository r
 tools/oracle/export.sh --vixen ~/Projects/Vixen
 ```
 
-Two runs write the same bytes. Every file is text, one record per line, with
+Two runs write the same bytes, and a file that is no longer written is removed. Every file is text, one record per line, with
 floats as C#'s `float.ToString("R")`, and ends with `end N`, N the number of
 records before it: a reader refuses a file without it. (`known-values.txt`,
 Vixen's own, and `golden.txt`, written by hand, have none.) There is no one format: soups and
