@@ -29,13 +29,8 @@ namespace Geometry.Oracle;
 /// </remarks>
 static class Quantizations {
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
-        foreach (var (name, mesh, settings, curves) in Features.Cases()) {
-            var features = FeatureDetector.Detect(mesh, settings, curves);
-            var curvature = CurvatureField.Build(mesh);
-            var solved = CrossFieldSolver.Solve(mesh, settings, features, curvature);
-            var field = SingularityPass.Place(mesh, settings, features, curvature, solved, out _);
-            var density = DensityField.Build(mesh, settings, features, curvature);
-            var layout = PatchLayout.Build(mesh, field, features, density, SingularityPass.Extract(mesh, field));
+        foreach (var stages in Stages.All) {
+            var (name, layout) = (stages.Name, stages.Layout);
             var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
 
             text.Append("layout ").Append(name).Append('\n');
@@ -64,7 +59,7 @@ static class Quantizations {
                 }
             }
 
-            (mesh.TriangleCount > 3000 ? sweep : files)[$"quantize/{name}.txt"] = text.ToString();
+            stages.Of(files, sweep)[$"quantize/{name}.txt"] = text.ToString();
         }
     }
 

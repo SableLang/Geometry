@@ -32,12 +32,8 @@ namespace Geometry.Oracle;
 /// </remarks>
 static class Fields {
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
-        var inputs = Features.Cases().ToDictionary(static entry => entry.Name);
+        var inputs = Stages.All.ToDictionary(static stages => stages.Name);
         var cases = new List<(string Name, string Input, RemeshSettings Settings)>();
-
-        foreach (var (name, _, settings, _) in inputs.Values) {
-            cases.Add((name, name, settings));
-        }
 
         var sphere = inputs["sphere"];
         var cylinder = inputs["cylinder"];
@@ -60,13 +56,12 @@ static class Fields {
 
         cases.Add(("sphere-mask", "sphere", sphere.Settings with { DensityMask = mask }));
 
-        foreach (var (name, input, settings) in cases) {
-            var (_, mesh, _, curves) = inputs[input];
-            var features = FeatureDetector.Detect(mesh, settings, curves);
-            var curvature = CurvatureField.Build(mesh);
-            var field = CrossFieldSolver.Solve(mesh, settings, features, curvature);
-            var placed = SingularityPass.Place(mesh, settings, features, curvature, field, out var cancelled);
-            var density = DensityField.Build(mesh, settings, features, curvature);
+        // Every case as it is, and then the varied ones.
+        var runs = Stages.All.Select(static stages => (Input: stages.Name, Stages: stages))
+            .Concat(cases.Select(entry => (entry.Input, new Stages(entry.Name, inputs[entry.Input].Mesh, entry.Settings, inputs[entry.Input].Curves))));
+
+        foreach (var (input, stages) in runs) {
+            var (name, mesh, settings, curvature, density) = (stages.Name, stages.Mesh, stages.Settings, stages.Curvature, stages.Density);
             var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
 
             text.Append("input ").Append(input).Append('\n');
@@ -91,8 +86,8 @@ static class Fields {
                     .Append(' ').Append(Float(curvature.AngleDefect(vertex))).Append('\n');
             }
 
-            Field(text, "field", "energy", "singularities", mesh, field);
-            Field(text, "placed", "placed-energy", "placed-singularities", mesh, placed, cancelled);
+            Field(text, "field", "energy", "singularities", mesh, stages.Solved);
+            Field(text, "placed", "placed-energy", "placed-singularities", mesh, stages.Field, stages.Canceled);
             text.Append("base ").Append(Float(density.Base)).Append('\n');
             text.Append("targets");
 
@@ -101,7 +96,7 @@ static class Fields {
             }
 
             text.Append('\n');
-            (mesh.TriangleCount > 3000 ? sweep : files)[$"fields/{name}.txt"] = text.ToString();
+            stages.Of(files, sweep)[$"fields/{name}.txt"] = text.ToString();
         }
     }
 

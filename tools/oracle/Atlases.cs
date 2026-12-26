@@ -22,17 +22,13 @@ namespace Geometry.Oracle;
 /// </remarks>
 static class Atlases {
     public static void Export(string commit, SortedDictionary<string, string> files) {
-        foreach (var (name, mesh, settings, curves) in Features.Cases()) {
+        foreach (var stages in Stages.All) {
+            var (name, mesh, features, layout) = (stages.Name, stages.Mesh, stages.Features, stages.Layout);
+
             if (!name.StartsWith("remesher-", StringComparison.Ordinal)) {
                 continue;
             }
 
-            var features = FeatureDetector.Detect(mesh, settings, curves);
-            var curvature = CurvatureField.Build(mesh);
-            var solved = CrossFieldSolver.Solve(mesh, settings, features, curvature);
-            var field = SingularityPass.Place(mesh, settings, features, curvature, solved, out _);
-            var density = DensityField.Build(mesh, settings, features, curvature);
-            var layout = PatchLayout.Build(mesh, field, features, density, SingularityPass.Extract(mesh, field));
             var projector = SurfaceProjector.Build([..mesh.Positions], [..mesh.Triangles]);
             var extraction = PatchExtractor.Extract(mesh, features, layout, Quantizer.Solve(layout), projector);
             var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");

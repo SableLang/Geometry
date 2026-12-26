@@ -34,11 +34,11 @@ namespace Geometry.Oracle;
 /// </remarks>
 static class Features {
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
-        foreach (var (name, mesh, settings, curves) in Cases()) {
+        foreach (var stages in Stages.All) {
             var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
 
-            Write(text, mesh, settings, curves, FeatureDetector.Detect(mesh, settings, curves));
-            (mesh.TriangleCount > 3000 ? sweep : files)[$"features/{name}.txt"] = text.ToString();
+            Write(text, stages.Mesh, stages.Settings, stages.Curves, stages.Features);
+            stages.Of(files, sweep)[$"features/{stages.Name}.txt"] = text.ToString();
         }
     }
 

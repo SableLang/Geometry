@@ -34,13 +34,8 @@ namespace Geometry.Oracle;
 /// </remarks>
 static class Layouts {
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
-        foreach (var (name, mesh, settings, curves) in Features.Cases()) {
-            var features = FeatureDetector.Detect(mesh, settings, curves);
-            var curvature = CurvatureField.Build(mesh);
-            var solved = CrossFieldSolver.Solve(mesh, settings, features, curvature);
-            var field = SingularityPass.Place(mesh, settings, features, curvature, solved, out _);
-            var density = DensityField.Build(mesh, settings, features, curvature);
-            var singularities = SingularityPass.Extract(mesh, field);
+        foreach (var stages in Stages.All) {
+            var (name, mesh, features, field) = (stages.Name, stages.Mesh, stages.Features, stages.Field);
             var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
 
             text.Append("input ").Append(name).Append('\n');
@@ -52,7 +47,7 @@ static class Layouts {
                 cut[half] = features.IsFeatureEdge(half) || mesh.Twin(half) < 0;
             }
 
-            var seeds = SeparatrixTracer.SeedsOf(mesh, singularities);
+            var seeds = SeparatrixTracer.SeedsOf(mesh, stages.Singularities);
             var traced = SeparatrixTracer.Trace(mesh, field, features, seeds, cut, out var exhausted);
 
             Ints(text, "seeds", seeds);
@@ -63,7 +58,7 @@ static class Layouts {
 
             text.Append("traced-exhausted ").Append(Int(exhausted)).Append('\n');
 
-            var layout = PatchLayout.Build(mesh, field, features, density, singularities);
+            var layout = stages.Layout;
 
             Bits(text, "cut", layout.Cut);
             Bits(text, "split", layout.Split);
@@ -98,7 +93,7 @@ static class Layouts {
 
             text.Append("exhausted ").Append(Int(layout.Exhausted)).Append('\n');
             text.Append("usable ").Append(layout.IsUsable ? '1' : '0').Append('\n');
-            (mesh.TriangleCount > 3000 ? sweep : files)[$"layout/{name}.txt"] = text.ToString();
+            stages.Of(files, sweep)[$"layout/{name}.txt"] = text.ToString();
         }
     }
 
