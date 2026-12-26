@@ -26,6 +26,19 @@ package struct IslandMask: Sendable {
     /// The lowest row of each column with a texel, or -1.
     package let bottom: Int[]
 
+    /// `bottom` as the placement scan reads it, in whole vectors of
+    /// `scanLanes`: `noLift` where a column has no texel, and past the width.
+    package let lifts: I32[]
+
+    /// The sum of `bottom` where every column has a texel, and otherwise -1.
+    package let bottomSum: Int
+
+    /// How many columns the placement scan looks at together.
+    package static let scanLanes: Int = 16
+
+    /// More than any skyline is high.
+    package static let noLift: I32 = 1 << 29
+
     /// One past the highest row of each grown column with a texel, or 0.
     package let grownTop: Int[]
 
@@ -51,34 +64,18 @@ package struct IslandMask: Sendable {
     package init(_ coverage: TexelCoverage, margin: Int) {
         var texels = coverage.texels
         let (width, height) = (coverage.width, coverage.height)
-        var area = 0
-        for texel in texels {
-            area += Int(texel)
-        }
-
-        if area == 0 {
+        if coverage.count == 0 {
             texels[0] = 1
-            area = 1
         }
 
         let raw = IslandMask.packed(texels, width, height)
+        let area = raw.reduce(0) { $0 + $1.popCount }
         let grown = IslandMask.grow(raw, width, height, margin)
-        var bottom = Int[](repeating: -1, count: width)
-        for y in 0..<height {
-            for x in 0..<width where bottom[x] < 0 && texels[y * width + x] != 0 {
-                bottom[x] = y
-            }
-        }
+        let bottom = IslandMask.firsts(raw, width, height, isUp: true)
 
         // The top of the grown shape in a column is the highest texel of those
         // within the margin of it, and the margin.
-        var top = Int[](repeating: 0, count: width)
-        for y in 0..<height {
-            for x in 0..<width where texels[y * width + x] != 0 {
-                top[x] = y + 1
-            }
-        }
-
+        let top = IslandMask.firsts(raw, width, height, isUp: false).map { $0 + 1 }.toArray()
         var signature = IslandMask.mix(IslandMask.mix(IslandMask.hashSeed, U64(width)), U64(height))
         for word in raw {
             signature = IslandMask.mix(signature, word)
@@ -90,6 +87,13 @@ package struct IslandMask: Sendable {
         self.raw = raw
         self.grown = grown
         self.bottom = bottom
+        var lifts = I32[](repeating: IslandMask.noLift, count: (width + IslandMask.scanLanes - 1) / IslandMask.scanLanes * IslandMask.scanLanes)
+        for x in 0..<width where bottom[x] >= 0 {
+            lifts[x] = bottom[x] as I32
+        }
+
+        self.lifts = lifts
+        self.bottomSum = bottom.contains(-1) ? -1 : bottom.reduce(0) { $0 + $1 }
         self.grownTop = IslandMask.widest(top, margin)
         self.area = area
         self.signature = signature
@@ -201,15 +205,53 @@ package struct IslandMask: Sendable {
         }
     }
 
-    private static fn packed(_ texels: U8[], _ width: Int, _ height: Int) -> U64[] {
+    private static fn packed(_ texels: U8[:], _ width: Int, _ height: Int) -> U64[] {
         let stride = stride(of: width)
         var bits = U64[](repeating: 0, count: stride * height)
         for y in 0..<height {
-            for x in 0..<width where texels[y * width + x] != 0 {
-                bits[y * stride + x / 64] |= 1 << U64(x % 64)
+            let row = y * width
+            var x = 0
+            while x + 16 <= width {
+                bits[y * stride + x / 64] |= SIMD<U8, 16>.load(from: texels, at: row + x).lanesNotEqual(SIMD()).bits << U64(x % 64)
+                x += 16
+            }
+
+            while x < width {
+                if texels[row + x] != 0 {
+                    bits[y * stride + x / 64] |= 1 << U64(x % 64)
+                }
+
+                x += 1
             }
         }
 
         return bits
+    }
+
+    // The first row with a texel in each column, from the lowest up or from the
+    // highest down; -1 where there is none.
+    private static fn firsts(_ raw: U64[:], _ width: Int, _ height: Int, isUp: Bool) -> Int[] {
+        let stride = stride(of: width)
+        var found = Int[](repeating: -1, count: width)
+        var seen = U64[](repeating: 0, count: stride)
+        var left = width
+        for step in 0..<height {
+            if left == 0 {
+                break
+            }
+
+            let y = isUp ? step : height - 1 - step
+            for word in 0..<stride {
+                var new = raw[y * stride + word] & ~seen[word]
+                seen[word] |= new
+                while new != 0 {
+                    found[word * 64 + new.trailingZeroCount] = y
+                    new &= new - 1
+                    left -= 1
+                }
+            }
+        }
+
+        return found
     }
 }
