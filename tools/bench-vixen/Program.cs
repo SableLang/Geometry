@@ -2,7 +2,9 @@
 
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Text;
+using BenchmarkDotNet.Attributes;
 using BenchmarkDotNet.Configs;
 using BenchmarkDotNet.Diagnosers;
 using BenchmarkDotNet.Jobs;
@@ -14,9 +16,11 @@ namespace Geometry.BenchVixen;
 
 /// <summary>
 ///     Runs the benchmarks with BenchmarkDotNet and writes what Compare.sb reads: one row a benchmark,
-///     <c>benchmark,median_ns,allocated_bytes,machine,vixen_commit</c>, the benchmark named as on the Sable
+///     <c>benchmark,median_ns,allocated_bytes,check,machine,vixen_commit</c>, the benchmark named as on the Sable
 ///     side without its module (<c>fromTriangles/soup-130k</c> for
-///     <c>EditMeshBench.fromTriangles("soup-130k")</c>), the bytes those an operation allocates.
+///     <c>EditMeshBench.fromTriangles("soup-130k")</c>), the bytes those an operation allocates,
+///     and the check what the benchmark returned, called once more and untimed: the count the Sable side checks (#312).
+///     With <c>--checks</c> nothing is timed, and the rows are <c>benchmark,check</c>.
 /// </summary>
 static class Program {
     static int Main(string[] args) {
@@ -24,6 +28,7 @@ static class Program {
         string? csv = null;
         string? expected = null;
         var machine = "local";
+        var isTimed = true;
         var rest = new List<string>();
 
         for (var at = 0; at < args.Length; at++) {
@@ -31,18 +36,19 @@ static class Program {
                 case "--vixen" when at + 1 < args.Length: vixen = args[++at]; break;
                 case "--csv" when at + 1 < args.Length: csv = args[++at]; break;
                 case "--expected" when at + 1 < args.Length: expected = args[++at]; break;
+                case "--checks": isTimed = false; break;
                 case "--machine" when at + 1 < args.Length: machine = args[++at]; break;
                 default: rest.Add(args[at]); break;
             }
         }
 
         if (vixen is null || csv is null) {
-            Console.Error.WriteLine("usage: BenchVixen --vixen PATH --csv FILE [--machine NAME] [--expected COMMIT] [BenchmarkDotNet arguments]");
+            Console.Error.WriteLine("usage: BenchVixen --vixen PATH --csv FILE [--checks] [--machine NAME] [--expected COMMIT] [BenchmarkDotNet arguments]");
             return 2;
         }
 
         if (Git(vixen, "rev-parse", "HEAD")?.Trim() is not { } commit
-            || Git(vixen, "--no-optional-locks", "status", "--porcelain", "--", "Core") is not { } changed) {
+            || Git(vixen, "--no-optional-locks", "status", "--porcelain", "--", "Core", "Editor") is not { } changed) {
             Console.Error.WriteLine($"bench-vixen: git cannot say which commit {vixen} is, so nothing was run");
             return 1;
         }
@@ -52,8 +58,21 @@ static class Program {
         }
 
         if (changed.Length > 0) {
-            Console.Error.WriteLine($"bench-vixen: {vixen} has changes under Core/; the baseline is of an unmodified checkout:\n{changed}");
+            Console.Error.WriteLine($"bench-vixen: {vixen} has changes under Core/ or Editor/; the times are to be of an unmodified checkout:\n{changed}");
             return 1;
+        }
+
+        if (!isTimed) {
+            var checks = new SortedDictionary<string, string>(StringComparer.Ordinal);
+
+            foreach (var benchmark in typeof(Program).Assembly.GetTypes().Where(static type => type.IsPublic && type.GetMethods().Any(static method => method.IsDefined(typeof(BenchmarkAttribute))))
+                         .SelectMany(static type => BenchmarkConverter.TypeToBenchmarks(type).BenchmarksCases)) {
+                checks[Name(benchmark)] = Check(benchmark);
+            }
+
+            Save(csv, "benchmark,check", checks.Select(static check => $"{check.Key},{check.Value}"));
+            Console.WriteLine($"bench-vixen: wrote {checks.Count} checks to {csv}");
+            return 0;
         }
 
         var summaries = BenchmarkSwitcher.FromAssembly(typeof(Program).Assembly).Run([..rest], DefaultConfig.Instance);
@@ -65,10 +84,10 @@ static class Program {
                 return 1;
             }
 
-            var name = Name(report);
+            var name = Name(report.BenchmarkCase);
             var bytes = report.GcStats.GetBytesAllocatedPerOperation(report.BenchmarkCase) ?? 0;
 
-            rows[name] = string.Create(CultureInfo.InvariantCulture, $"{name},{statistics.Median:F1},{bytes},{machine},{commit}");
+            rows[name] = string.Create(CultureInfo.InvariantCulture, $"{name},{statistics.Median:F1},{bytes},{Check(report.BenchmarkCase)},{machine},{commit}");
         }
 
         if (rows.Count == 0) {
@@ -76,22 +95,49 @@ static class Program {
             return 1;
         }
 
-        var text = new StringBuilder("benchmark,median_ns,allocated_bytes,machine,vixen_commit\n");
+        Save(csv, "benchmark,median_ns,allocated_bytes,check,machine,vixen_commit", rows.Values);
+        Console.WriteLine($"bench-vixen: wrote {rows.Count} benchmarks to {csv}");
+        return 0;
+    }
 
-        foreach (var row in rows.Values) {
+    static void Save(string csv, string header, IEnumerable<string> rows) {
+        var text = new StringBuilder(header).Append('\n');
+
+        foreach (var row in rows) {
             text.Append(row).Append('\n');
         }
 
         Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(csv))!);
         File.WriteAllText(csv, text.ToString());
-        Console.WriteLine($"bench-vixen: wrote {rows.Count} benchmarks to {csv}");
-        return 0;
+    }
+
+    /// <summary>What a benchmark returns, on an instance of its own: BenchmarkDotNet keeps it to itself.</summary>
+    static string Check(BenchmarkCase benchmark) {
+        var type = benchmark.Descriptor.Type;
+        var instance = Activator.CreateInstance(type);
+        var method = benchmark.Descriptor.WorkloadMethod;
+
+        foreach (var item in benchmark.Parameters.Items.Where(static item => !item.IsArgument)) {
+            if (type.GetProperty(item.Name) is { } property) {
+                property.SetValue(instance, item.Value);
+            } else {
+                type.GetField(item.Name)!.SetValue(instance, item.Value);
+            }
+        }
+
+        benchmark.Descriptor.GlobalSetupMethod?.Invoke(instance, null);
+        benchmark.Descriptor.IterationSetupMethod?.Invoke(instance, null);
+
+        return method.Invoke(instance, [..benchmark.Parameters.Items.Where(static item => item.IsArgument).Select(static item => item.Value)]) switch {
+            bool flag => flag ? "true" : "false",
+            var made => Convert.ToString(made, CultureInfo.InvariantCulture) ?? ""
+        };
     }
 
     /// <summary>The method, its first letter lowered, then its arguments and parameters, as the Sable name has them.</summary>
-    static string Name(BenchmarkReport report) {
-        var method = report.BenchmarkCase.Descriptor.WorkloadMethod.Name;
-        var values = report.BenchmarkCase.Parameters.Items.Select(static item => item.Value switch {
+    static string Name(BenchmarkCase benchmark) {
+        var method = benchmark.Descriptor.WorkloadMethod.Name;
+        var values = benchmark.Parameters.Items.Select(static item => item.Value switch {
             bool flag => flag ? "true" : "false",
             var other => Convert.ToString(other, CultureInfo.InvariantCulture) ?? "",
         }).ToList();

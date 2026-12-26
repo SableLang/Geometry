@@ -2,15 +2,22 @@
 // (#51): each benchmark's median time and the bytes an operation allocates
 // within 1.2× of the C#'s, or a known gap with an issue.
 //
-//     sable run tools/bench-vixen/Compare.sb -- SABLE.csv VIXEN.csv tools/bench-vixen/gaps.csv [OPEN]
+//     sable run tools/bench-vixen/Compare.sb -- SABLE.json VIXEN.csv tools/bench-vixen/gaps.csv [OPEN]
 //
-// SABLE.csv is 'sable bench --csv''s; VIXEN.csv is tools/bench-vixen/run.sh's
-// (benchmark, median_ns, allocated_bytes, machine, vixen_commit). A Sable
+// SABLE.json is 'sable bench --json''s, or '--csv''s, which leaves out what a
+// benchmark checked; VIXEN.csv is tools/bench-vixen/run.sh's
+// (benchmark, median_ns, allocated_bytes, check, machine, vixen_commit). A Sable
 // benchmark is named as the C# one is: without its module, its arguments
 // after a slash and unquoted, so 'EditMeshBench.fromTriangles("soup-130k")'
 // is 'fromTriangles/soup-130k'. Its bytes are what it allocated and what it
 // allocated raw; .NET counts only the managed heap, and Vixen allocates no
 // other. Below a kibibyte an operation, a memory ratio is not judged.
+//
+// Two sides that did not do the same work are not compared by their times: what
+// the C# benchmark returned has to be the last word of what the Sable one checked
+// (its faces, patches, covered texels), or the pair fails (#312). Where the port's
+// answer is another by decision, a row whose measure is 'check', and whose ratio is
+// empty, names the issue that decided it, which need not be open.
 //
 // gaps.csv (benchmark, measure, ratio, issue, reason) lists the misses that
 // are known: 'time' or 'memory', how many times Vixen's it was, and the open
@@ -36,6 +43,7 @@ import Sable.IO
 import Sable.Process
 import Sable.Serialize
 import Sable.Serialize.Csv
+import Sable.Serialize.Json
 
 let target = 1.2
 let floorBytes = 1024.0
@@ -43,6 +51,22 @@ let floorBytes = 1024.0
 struct Row {
     var median: F64
     var bytes: F64
+    var check: String
+}
+
+// What 'sable bench --json' writes of a benchmark, as far as it is read here.
+@derive(Serializable)
+struct Measured {
+    var name: String
+    var check: String
+    var median: F64
+    var allocatedBytes: F64
+    var nativeBytes: F64
+}
+
+@derive(Serializable)
+struct Report {
+    var benchmarks: Measured[]
 }
 
 // A known miss: how large it may be, and the issue that says why.
@@ -65,8 +89,8 @@ fn gaps(_ path: String) -> [String: Gap] {
     var gaps: [String: Gap] = [:]
     for row in rows[1...] {
         let key = "\(row[name]) \(row[measure])"
-        if !["time", "memory", "alone"].contains(row[measure]) {
-            print("compare: \(path): the row of \(row[name]) has the measure '\(row[measure])', not time, memory or alone")
+        if !["time", "memory", "alone", "check"].contains(row[measure]) {
+            print("compare: \(path): the row of \(row[name]) has the measure '\(row[measure])', not time, memory, alone or check")
             Process.exit(2)
         }
 
@@ -80,7 +104,7 @@ fn gaps(_ path: String) -> [String: Gap] {
             Process.exit(2)
         }
 
-        gaps[key] = Gap(ratio: row[measure] == "alone" ? 0 : number(row, ratio, in: path), issue: row[issue], isUsed: false)
+        gaps[key] = Gap(ratio: ["alone", "check"].contains(row[measure]) ? 0 : number(row, ratio, in: path), issue: row[issue], isUsed: false)
     }
 
     return gaps
@@ -189,22 +213,49 @@ fn lone(_ what: String, _ name: String, _ gaps: inout [String: Gap], _ count: in
     return "**\(what)**"
 }
 
+// The benchmarks of sable bench --json.
+fn report(_ path: String) -> Measured[] {
+    guard let text = try? File.read(path) else {
+        print("compare: cannot read \(path)")
+        Process.exit(2)
+    }
+
+    guard let made = try? Json.decode(Report.self, from: text, options: strict()) else {
+        print("compare: \(path) is not what sable bench --json writes")
+        Process.exit(2)
+    }
+
+    return made.benchmarks
+}
+
+// The benchmarks of sable bench --csv, which has no checks.
+fn readCsv(_ path: String, to rows: inout [String: Row]) {
+    let table = records(path)
+    let sableName = column(table[0], "benchmark", in: path)
+    let sableMedian = column(table[0], "median_ns", in: path)
+    let sableBytes = column(table[0], "allocated_bytes", in: path)
+    let sableNative = column(table[0], "native_bytes", in: path)
+    for row in table[1...] {
+        let bytes = number(row, sableBytes, in: path) + number(row, sableNative, in: path)
+        add(Row(median: number(row, sableMedian, in: path), bytes: bytes, check: ""), plain(row[sableName]), to: &rows, in: path)
+    }
+}
+
 fn main() {
     let arguments = Environment.arguments()
     if arguments.count != 3 && arguments.count != 4 {
-        print("usage: sable run tools/bench-vixen/Compare.sb -- SABLE.csv VIXEN.csv GAPS.csv [OPEN]")
+        print("usage: sable run tools/bench-vixen/Compare.sb -- SABLE.json VIXEN.csv GAPS.csv [OPEN]")
         Process.exit(2)
     }
 
     var sable: [String: Row] = [:]
-    let sableRows = records(arguments[0])
-    let sableName = column(sableRows[0], "benchmark", in: arguments[0])
-    let sableMedian = column(sableRows[0], "median_ns", in: arguments[0])
-    let sableBytes = column(sableRows[0], "allocated_bytes", in: arguments[0])
-    let sableNative = column(sableRows[0], "native_bytes", in: arguments[0])
-    for row in sableRows[1...] {
-        let bytes = number(row, sableBytes, in: arguments[0]) + number(row, sableNative, in: arguments[0])
-        add(Row(median: number(row, sableMedian, in: arguments[0]), bytes: bytes), plain(row[sableName]), to: &sable, in: arguments[0])
+    let isChecked = arguments[0].hasSuffix(".json")
+    if isChecked {
+        for made in report(arguments[0]) {
+            add(Row(median: made.median, bytes: made.allocatedBytes + made.nativeBytes, check: made.check), plain(made.name), to: &sable, in: arguments[0])
+        }
+    } else {
+        readCsv(arguments[0], to: &sable)
     }
 
     var vixen: [String: Row] = [:]
@@ -212,8 +263,9 @@ fn main() {
     let vixenName = column(vixenRows[0], "benchmark", in: arguments[1])
     let vixenMedian = column(vixenRows[0], "median_ns", in: arguments[1])
     let vixenBytes = column(vixenRows[0], "allocated_bytes", in: arguments[1])
+    let vixenCheck = column(vixenRows[0], "check", in: arguments[1])
     for row in vixenRows[1...] {
-        add(Row(median: number(row, vixenMedian, in: arguments[1]), bytes: number(row, vixenBytes, in: arguments[1])), row[vixenName], to: &vixen, in: arguments[1])
+        add(Row(median: number(row, vixenMedian, in: arguments[1]), bytes: number(row, vixenBytes, in: arguments[1]), check: row[vixenCheck]), row[vixenName], to: &vixen, in: arguments[1])
     }
 
     var known = gaps(arguments[2])
@@ -252,6 +304,17 @@ fn main() {
         let judged = ours.bytes >= floorBytes || theirs.bytes >= floorBytes
         let memoryRatio = ours.bytes / theirs.bytes.max(floorBytes)
         var verdicts: String[] = []
+        if isChecked && ours.check.split(separator: ' ').last != theirs.check {
+            if var gap = known["\(name) check"] {
+                gap.isUsed = true
+                known["\(name) check"] = gap
+                verdicts.append("other work, \(gap.issue)")
+            } else {
+                verdicts.append("**other work: '\(ours.check)', the C# '\(theirs.check)'**")
+                failed += 1
+            }
+        }
+
         for (measure, ratio) in [("time", timeRatio), ("memory", judged ? memoryRatio : 0)] {
             if !(ratio > target) {
                 continue
@@ -286,7 +349,7 @@ fn main() {
     keys.sort()
     var open: String[] = []
     if arguments.count == 4 {
-        open = ((try? File.read(arguments[3])) ?? "").split("\n", maxSplits: Int.max, omittingEmpty: true).map { "#\($0.trimmed())" }.toArray()
+        open = ((try? File.read(arguments[3])) ?? "").split("\n", maxSplits: .max, omittingEmpty: true).map { "#\($0.trimmed())" }.toArray()
         if open.isEmpty {
             print("compare: \(arguments[3]) names no open issue")
             Process.exit(2)
@@ -300,11 +363,11 @@ fn main() {
         if sable[name] == none && vixen[name] == none {
             print("- **\(key)**, \(gap.issue): a row of no benchmark")
             gone += 1
-        } else if !gap.isUsed {
+        } else if !gap.isUsed && (isChecked || !key.hasSuffix(" check")) {
             print("- \(key), \(gap.issue): a row that excused nothing")
         }
 
-        if !open.isEmpty && !open.contains(gap.issue) {
+        if !open.isEmpty && !key.hasSuffix(" check") && !open.contains(gap.issue) {
             print("- \(key): \(gap.issue) is not open")
         }
     }
@@ -314,7 +377,7 @@ fn main() {
     }
 
     if failed > 0 {
-        print("\(failed) over \(target)× of Vixen without a row in tools/bench-vixen/gaps.csv, or clearly over it")
+        print("\(failed) over \(target)× of Vixen, or of other work, without a row in tools/bench-vixen/gaps.csv, or clearly over it")
     }
 
     if alone > 0 {

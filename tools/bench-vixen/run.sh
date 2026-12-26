@@ -5,8 +5,9 @@
 #     tools/bench-vixen/run.sh --vixen ~/Projects/Vixen [--csv FILE] [--machine NAME] [BenchmarkDotNet arguments]
 #
 # It writes the CSV Compare.sb reads (by default target/bench-vixen/vixen.csv:
-# benchmark, median_ns, allocated_bytes, machine, vixen_commit) and refuses a
-# Vixen checkout with changes under Core/. Without a --filter it runs every
+# benchmark, median_ns, allocated_bytes, check, machine, vixen_commit) and refuses
+# a Vixen checkout with changes under Core/ or Editor/. With --checks nothing is
+# timed: the CSV has what each benchmark returned, benchmark and check. Without a --filter it runs every
 # benchmark, and one that measures nothing fails and leaves the CSV alone. It
 # warns where the checkout is not at vixen.commit. Run from the repository root. Vixen is read, never written:
 # every project, Vixen's included, builds into tools/bench-vixen/artifacts.

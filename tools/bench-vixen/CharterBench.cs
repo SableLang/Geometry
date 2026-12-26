@@ -27,5 +27,5 @@ public class CharterBench {
     [Arguments("dumbbell")]
     [Arguments("sphere-cut-open")]
     [Arguments("torus-closed")]
-    public int Charts(string input) => UvUnwrap.Charts(inputs[input], new()).Count;
+    public int Charts(string input) => UvUnwrap.Charts(inputs[input], new()).Max() + 1;
 }

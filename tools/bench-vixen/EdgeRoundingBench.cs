@@ -18,6 +18,8 @@ public class EdgeRoundingBench {
     EditMesh mesh = null!;
     float width;
 
+    PropertyInfo count = null!;
+
     [Params("sphere-5")]
     public string Mesh { get; set; } = "";
 
@@ -27,6 +29,7 @@ public class EdgeRoundingBench {
 
         build = rounding.GetMethod("Build", BindingFlags.Public | BindingFlags.Static)!
             .CreateDelegate<Func<EditMesh, BakeRounding, float, object?>>();
+        count = rounding.GetProperty("Count")!;
         mesh = Oracle.Baking.Icosphere(5, 1f);
 
         var bounds = mesh.Bounds;
@@ -35,7 +38,7 @@ public class EdgeRoundingBench {
     }
 
     [Benchmark]
-    public object? BuildEdgeRounding() => build(mesh, new BakeRounding(0.01f, RoundedEdges.Angle, 0f), width);
+    public int BuildEdgeRounding() => (int)count.GetValue(build(mesh, new BakeRounding(0.01f, RoundedEdges.Angle, 0f), width))!;
 }
 
 /// <summary>

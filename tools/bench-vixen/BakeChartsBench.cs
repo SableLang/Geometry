@@ -23,31 +23,44 @@ public class BakeChartsBench {
     [Params(1, 0)]
     public int Threads { get; set; }
 
+    MethodInfo rowIsEmpty = null!;
+
     [GlobalSetup]
     public void Setup() {
         var charts = typeof(MapBaker).Assembly.GetType("Vixen.Geometry.Remeshing.BakeCharts", throwOnError: true)!;
 
         build = charts.GetMethod("Build", BindingFlags.Public | BindingFlags.Static)!
             .CreateDelegate<Func<EditMesh, BakeSettings, ParallelOptions, CancellationToken, object>>();
+        rowIsEmpty = charts.GetMethod("RowIsEmpty")!;
         sphere = Oracle.Baking.Unwrapped(Oracle.Baking.Icosphere(3, 1f));
         box = Oracle.Baking.HardBox();
         band = Oracle.Baking.Band(256, 128);
     }
 
     [Benchmark]
-    public object SphereAt1024() => Build(sphere, 1024);
+    public int SphereAt1024() => Build(sphere, 1024);
 
     [Benchmark]
-    public object HardBoxAt1024() => Build(box, 1024);
+    public int HardBoxAt1024() => Build(box, 1024);
 
     [Benchmark]
-    public object BandAt2048() => Build(band, 2048);
+    public int BandAt2048() => Build(band, 2048);
 
-    object Build(EditMesh target, int resolution) =>
-        build(
+    // The rows a chart covers, as on the Sable side.
+    int Build(EditMesh target, int resolution) {
+        var charts = build(
             target,
             new() { Resolution = resolution, Threads = Threads },
             new() { MaxDegreeOfParallelism = Threads == 0 ? -1 : Threads },
             CancellationToken.None
         );
+        var isEmpty = rowIsEmpty.CreateDelegate<Func<int, bool>>(charts);
+        var rows = 0;
+
+        for (var row = 0; row < resolution; row++) {
+            rows += isEmpty(row) ? 0 : 1;
+        }
+
+        return rows;
+    }
 }
