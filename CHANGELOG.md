@@ -127,6 +127,8 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the extraction
 
+- **No quad has a corner twice** (#376): a patch round a slit that would give one is
+  left out, with the warning Vixen has for the others.
 - **An open mesh keeps its border with `freezeBorder` off** (#375): the rim's quads
   slide along it. In Vixen the mesh shrank from it, a square to 27% of its area.
 
