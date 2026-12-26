@@ -1,0 +1,225 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// What closes a hole: the triangles over one boundary loop.
+///
+/// The first of these that gives only triangles with area, all facing as the
+/// loop does:
+///
+/// - for three corners, one triangle;
+/// - a vertex at the corners' mean and a fan round it, as Vixen does whatever
+///   the hole;
+/// - ear clipping in the loop's own plane, which covers a concave hole that
+///   no point sees all of;
+/// - for a loop that is all but a line, as a T-junction leaves, no triangle:
+///   the face on its longest edge is split at the vertices beside it.
+///
+/// Where none does, a loop bent so far that no flat fill exists, the fan is
+/// taken as it is. Vixen's fan gives triangles without area at a T-junction
+/// and overlapping ones over a concave hole.
+///
+/// ```sable
+/// let soup = TriangleSoup(positions: [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(0, 0, 1)], triangles: [0, 1, 3, 1, 2, 3, 2, 0, 3], groups: [0, 0, 0])
+/// var patch = HolePatch(soup)
+/// patch.close([0, 2, 1])
+/// assert(soup.triangleCount == 4 && soup.positions.count == 4)
+/// ```
+package struct HolePatch {
+    // How far from its longest edge a loop's vertices may be, as a share of
+    // the soup's diagonal, for it to be a line.
+    private static let width: F32 = 1e-4
+
+    private let soup: TriangleSoup
+    private let edges: SoupEdges
+    private let faces: Int
+    private let diagonal: F32
+    private var added = Set<I64>()
+
+    /// Ready to close the holes of a soup, one after another. Expects every
+    /// index to name a position.
+    package init(_ soup: TriangleSoup) {
+        self.soup = soup
+        self.edges = SoupEdges(soup)
+        self.faces = soup.triangleCount
+        self.diagonal = soup.diagonal
+    }
+
+    /// Closes the hole with this loop of three vertices or more, against the
+    /// winding of the faces round it. New triangles are in group 0.
+    package mutating fn close(_ loop: Int[]) {
+        let facing = HolePatch.normal(soup.positions, loop)
+        if loop.count == 3 && isSound(loop, facing) {
+            add(loop)
+            return
+        }
+
+        var center = Vector3.zero
+        for vertex in loop {
+            center += soup.positions[vertex]
+        }
+
+        // Vixen's Vector3 / float multiplies by the reciprocal.
+        let hub = soup.positions.count
+        let middle = center * (1 / F32(loop.count))
+        var fan: Int[] = []
+        for index in 0..<loop.count {
+            fan.append(contentsOf: [hub, loop[index], loop[(index + 1) % loop.count]])
+        }
+
+        soup.positions.append(middle)
+        if loop.count > 3 && isSound(fan, facing) {
+            add(fan)
+            return
+        }
+
+        soup.positions.popLast()
+        if let ears = clipped(loop), isSound(ears, facing) {
+            add(ears)
+            return
+        }
+
+        if !split(loop) {
+            soup.positions.append(middle)
+            add(fan)
+        }
+    }
+
+    // Twice a loop's area, as a vector.
+    private static fn normal(_ positions: Vector3[:], _ loop: Int[]) -> Vector3 {
+        var sum = Vector3.zero
+        let first = positions[loop[0]]
+        for index in 1..<loop.count - 1 {
+            sum += (positions[loop[index]] - first).cross(positions[loop[index + 1]] - first)
+        }
+
+        return sum
+    }
+
+    // Whether each triangle has an area that 'EditMesh.validate' takes for
+    // one, a rounding more, and faces the way given.
+    private fn isSound(_ triangles: Int[], _ facing: Vector3) -> Bool {
+        let least = diagonal * diagonal * 2.1e-9
+        for triangle in 0..<triangles.count / 3 {
+            let first = soup.positions[triangles[triangle * 3]]
+            let cross = (soup.positions[triangles[triangle * 3 + 1]] - first).cross(soup.positions[triangles[triangle * 3 + 2]] - first)
+            if !(cross.length > least) || !(cross.dot(facing) > 0) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    private mutating fn add(_ triangles: Int[]) {
+        for triangle in 0..<triangles.count / 3 {
+            let corners = triangles[triangle * 3..<triangle * 3 + 3]
+            soup.add(corners[0], corners[1], corners[2], group: 0)
+            for side in 0..<3 {
+                added.insert(SoupEdges.key(corners[side], corners[(side + 1) % 3]))
+            }
+        }
+    }
+
+    // Whether no face has the edge between two vertices.
+    private fn isFree(_ a: Int, _ b: Int) -> Bool => edges.faces(a, b).isEmpty && !added.contains(SoupEdges.key(a, b))
+
+    // The loop's triangles by ear clipping, or none where one would lie along
+    // an edge the soup already has.
+    private fn clipped(_ loop: Int[]) -> Int[]? {
+        let polygon = EditMesh()
+        for vertex in loop {
+            _ = polygon.addPosition(soup.positions[vertex])
+        }
+
+        if (try? polygon.addFace((0..<loop.count).toArray())) == none {
+            return none
+        }
+
+        let triangles = polygon.triangulate()
+        for half in 0..<triangles.count {
+            let from = triangles[half]
+            let to = triangles[ManifoldMesh.next(half)]
+            let apart = (from - to).abs()
+            if apart != 1 && apart != loop.count - 1 && !isFree(loop[from], loop[to]) {
+                return none
+            }
+        }
+
+        return triangles.map { loop[$0] }
+    }
+
+    // Closes a loop that is all but a line by splitting the face on its
+    // longest edge at the loop's other vertices, and gives whether it did.
+    private mutating fn split(_ loop: Int[]) -> Bool {
+        var longest = 0
+        var length: F32 = -1
+        for index in 0..<loop.count {
+            let reach = (soup.positions[loop[(index + 1) % loop.count]] - soup.positions[loop[index]]).length
+            if reach > length {
+                longest = index
+                length = reach
+            }
+        }
+
+        // The face walks the edge from its end to its start; the rest of the
+        // loop goes the same way.
+        let start = loop[longest]
+        let chain = (1...loop.count).map { loop[(longest + $0) % loop.count] }
+        let end = chain[0]
+        if !(length > 0) {
+            return false
+        }
+
+        let along = (soup.positions[end] - soup.positions[start]) * (1 / length)
+        for vertex in chain {
+            let offset = soup.positions[vertex] - soup.positions[start]
+            if !((offset - along * offset.dot(along)).length <= diagonal * HolePatch.width) {
+                return false
+            }
+        }
+
+        guard let (face, apex) = face(from: end, to: start) else {
+            return false
+        }
+
+        var pieces: Int[] = []
+        for index in 0..<chain.count - 1 {
+            pieces.append(contentsOf: [chain[index], chain[index + 1], apex])
+        }
+
+        if chain.contains(apex) || !isSound(pieces, soup.cross(face)) || !chain[1..<chain.count - 1].allSatisfy({ isFree($0, apex) }) {
+            return false
+        }
+
+        let group = soup.groups[face]
+        for at in 0..<3 {
+            soup.triangles[face * 3 + at] = pieces[at]
+        }
+
+        for piece in 1..<pieces.count / 3 {
+            soup.add(pieces[piece * 3], pieces[piece * 3 + 1], apex, group: group)
+            added.insert(SoupEdges.key(pieces[piece * 3], apex))
+        }
+
+        return true
+    }
+
+    // The face that walks an edge this way and its third corner: the one the
+    // soup had, or a piece of one split since.
+    private fn face(from: Int, to: Int) -> (Int, Int)? {
+        var candidates = edges.faces(from, to).toArray()
+        candidates.append(contentsOf: faces..<soup.triangleCount)
+        for face in candidates {
+            for side in 0..<3 {
+                if soup.triangles[face * 3 + side] == from && soup.triangles[face * 3 + (side + 1) % 3] == to {
+                    return (face, soup.triangles[face * 3 + (side + 2) % 3])
+                }
+            }
+        }
+
+        return none
+    }
+}
