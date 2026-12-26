@@ -1,0 +1,160 @@
+module Geometry.Uv
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Islands that are copies or mirror images of each other, put on one place in
+/// the atlas so that both halves of a thing have its texels.
+///
+/// The packer never does this by itself, since two islands on one place cannot
+/// be painted apart. A caller asks for the offers (`detect`), folds those it
+/// takes (`fold`), packs what is left and gives each partner its
+/// representative's placement (`unfold`).
+///
+/// A mirrored partner is placed as it is and not flipped: a placement goes from
+/// the island's own lower corner, so it lands on the same rectangle with its
+/// own coordinates.
+///
+/// Ported from Vixen's `UvStacking` (`Core/Vixen.Geometry.Uv/UvStacking.cs`).
+///
+/// ```sable
+/// let left = UvIsland(coordinates: [Vector2(0, 0), Vector2(2, 0), Vector2(0, 1)], corners: [0, 1, 2], maximum: Vector2(2, 1), scale: 1)
+/// let right = UvIsland(coordinates: [Vector2(2, 0), Vector2(0, 0), Vector2(2, 1)], corners: [3, 4, 5], maximum: Vector2(2, 1), scale: 1)
+/// let offers = try! UvStacking.detect([left, right])
+/// assert(offers == [UvStackOffer(representative: 0, partner: 1, isMirrored: true, residual: 0)])
+/// let (islands, source) = try! UvStacking.fold([left, right], accepted: offers)
+/// assert(islands.count == 1 && source == [0, 0])
+/// let packed = try! UvUnwrap.pack(islands, settings: PackSettings(resolution: 64))
+/// let placements = try! UvStacking.unfold(packed, source: source)
+/// assert(placements.count == 2 && placements[0].offset == placements[1].offset)
+/// ```
+public enum UvStacking {
+    /// How far apart the corners of two islands may be, over the first's
+    /// larger side.
+    public static let defaultTolerance: F32 = 1e-3
+
+    // How far the boxes of two may differ, over the larger side of either.
+    private static let boxTolerance: F32 = 0.05
+
+    /// The pairs that could be stacked: each island with the first after it
+    /// that is the same corner by corner, or its mirror image in u, and that no
+    /// other has. The corners are compared in the order the islands have them,
+    /// so the same shape cut into other triangles is not found.
+    ///
+    /// Throws `UvError.InvalidSetting` for a tolerance that is negative or not
+    /// finite. An island with a coordinate that is no number is in no pair.
+    public static fn detect(_ islands: UvIsland[:], tolerance: F32 = UvStacking.defaultTolerance) throws(UvError) -> UvStackOffer[] {
+        if !(tolerance >= 0) || !tolerance.isFinite {
+            throw .InvalidSetting(name: "tolerance", reason: "must be finite and not negative, and is \(tolerance)")
+        }
+
+        var isTaken = Bool[](repeating: false, count: islands.count)
+        var offers = UvStackOffer[]()
+        for first in 0..<islands.count where !isTaken[first] {
+            for second in first + 1..<islands.count.max(first + 1) where !isTaken[second] && isComparable(islands[first], islands[second]) {
+                let straight = residual(islands[first], islands[second], isMirrored: false)
+                let mirrored = residual(islands[first], islands[second], isMirrored: true)
+                if straight.min(mirrored) <= tolerance {
+                    isTaken[second] = true
+                    offers.append(UvStackOffer(representative: first, partner: second, isMirrored: mirrored < straight, residual: straight.min(mirrored)))
+                    break
+                }
+            }
+        }
+
+        return offers
+    }
+
+    /// The islands without the partners, in order, and for every island which
+    /// of them has its place.
+    ///
+    /// Throws `UvError.InvalidStack` for an offer of an island there is not,
+    /// and for an island that is a partner twice, its own, or a representative
+    /// as well.
+    public static fn fold(_ islands: UvIsland[:], accepted: UvStackOffer[:]) throws(UvError) -> (islands: UvIsland[], source: Int[]) {
+        var representative = (0..<islands.count).toArray()
+        for offer in accepted {
+            for island in [offer.representative, offer.partner] where island < 0 || island >= islands.count {
+                throw .InvalidStack(island: island, reason: "is not one of the \(islands.count)")
+            }
+
+            if offer.representative == offer.partner || representative[offer.partner] != offer.partner {
+                throw .InvalidStack(island: offer.partner, reason: "is stacked on itself or on two others")
+            }
+
+            representative[offer.partner] = offer.representative
+        }
+
+        for offer in accepted where representative[offer.representative] != offer.representative {
+            throw .InvalidStack(island: offer.representative, reason: "is both a representative and a partner")
+        }
+
+        var folded = UvIsland[]()
+        var slots = Int[](repeating: 0, count: islands.count)
+        for island in 0..<islands.count where representative[island] == island {
+            slots[island] = folded.count
+            folded.append(islands[island])
+        }
+
+        return (islands: folded, source: representative.map { slots[$0] }.toArray())
+    }
+
+    /// A placement for every island there was before `fold`, given those of the
+    /// folded ones and its `source`.
+    ///
+    /// Throws `UvError.InvalidStack` for an island whose source was not placed.
+    public static fn unfold(_ packed: UvPlacement[:], source: Int[:]) throws(UvError) -> UvPlacement[] {
+        var places: [Int: UvPlacement] = [:]
+        for placement in packed {
+            places[placement.island] = placement
+        }
+
+        var placements = UvPlacement[]()
+        for (island, folded) in source.enumerated() {
+            guard var placement = places[folded] else {
+                throw .InvalidStack(island: island, reason: "has the place of \(folded), which was not packed")
+            }
+
+            placement.island = island
+            placements.append(placement)
+        }
+
+        return placements
+    }
+
+    // Whether two have as many corners and nearly the same box.
+    private static fn isComparable(_ first: UvIsland, _ second: UvIsland) -> Bool {
+        if first.coordinates.count != second.coordinates.count || first.coordinates.isEmpty {
+            return false
+        }
+
+        let (one, two) = (first.size, second.size)
+        let extent = one.x.max(one.y).max(two.x.max(two.y))
+        return extent > 0 && extent.isFinite && (one.x - two.x).abs() <= boxTolerance * extent && (one.y - two.y).abs() <= boxTolerance * extent
+    }
+
+    private static fn residual(_ first: UvIsland, _ second: UvIsland, isMirrored: Bool) -> F32 {
+        let extent = first.size.x.max(first.size.y)
+        if !(extent > 0) || !extent.isFinite {
+            return .infinity
+        }
+
+        var worst: F32 = 0
+        for corner in 0..<first.coordinates.count {
+            let here = first.coordinates[corner] - first.minimum
+            var there = second.coordinates[corner] - second.minimum
+            if isMirrored {
+                there = Vector2(second.size.x - there.x, there.y)
+            }
+
+            let apart = (here - there).length / extent
+            if !apart.isFinite {
+                return .infinity
+            }
+
+            worst = worst.max(apart)
+        }
+
+        return worst
+    }
+}

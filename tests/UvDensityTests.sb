@@ -1,0 +1,151 @@
+module UvDensityTests
+
+// UvDensity (#27): Vixen's UvDensityTests, and what it refuses.
+
+import Geometry
+import Geometry.Testing
+import Geometry.Uv
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn unwrapped(_ shape: String) -> (mesh: EditMesh, islands: UvIsland[]) {
+    let mesh = FlattenFixtures.build(shape)
+    return (mesh: mesh, islands: try! UvUnwrap.flatten(mesh, charts: try! UvUnwrap.charts(mesh)))
+}
+
+fn cross(_ a: Vector3, _ b: Vector3, _ c: Vector3) -> F32 => (b - a).cross(c - a).length
+
+// The densities off the mesh itself.
+fn independent(_ mesh: EditMesh, _ islands: UvIsland[], _ placements: UvPlacement[], _ resolution: Int) -> F32[] {
+    return placements.map { placement in
+        let island = islands[placement.island]
+        var (surface, atlas): (F64, F64) = (0, 0)
+        for triangle in 0..<island.triangleCount {
+            let places = (0..<3).map { mesh.positions[mesh.corners[island.corners[triangle * 3 + $0]]] }.toArray()
+            let flat = (0..<3).map { placement.apply(island, island.coordinates[triangle * 3 + $0]) * F32(resolution) }.toArray()
+            surface += F64(cross(places[0], places[1], places[2]))
+            let (b, c) = (flat[1] - flat[0], flat[2] - flat[0])
+            atlas += (F64(b.x) * F64(c.y) - F64(b.y) * F64(c.x)).abs()
+        }
+
+        return surface > 0 ? F32((atlas / surface).squareRoot()) : 0
+    }.toArray()
+}
+
+@test(arguments: ["sphere-cut-open", "hemisphere", "saddle", "torus-slit"])
+fn uniformModeHoldsEveryChartWithinTwoPercent(_ shape: String) {
+    let (mesh, islands) = unwrapped(shape)
+    let (placements, report) = try! UvUnwrap.packReporting(islands, settings: PackSettings(resolution: 1024, texelDensity: 128))
+    expect(islands.count >= 2)
+    let measured = try! UvDensity.measure(islands, placements: placements, resolution: 1024)
+    expect(UvDensity.spread(measured) <= 0.02)
+    let others = independent(mesh, islands, placements, 1024)
+    for (index, one) in measured.enumerated() {
+        let other = others[index]
+        expect((one - other).abs() < 5e-3, "\(one) and \(other)")
+    }
+
+    expect((report.texelDensity.minimum - measured.min()!).abs() < 1e-3 && (report.texelDensity.maximum - measured.max()!).abs() < 1e-3 && report.texelDensity.variance.abs() < 1e-3)
+}
+
+@test
+fn theDefaultDensityIsNotUniform() {
+    let worst = ["sphere-cut-open", "hemisphere", "saddle", "torus-slit"].map { shape in
+        let islands = unwrapped(shape).islands
+        let placements = try! UvUnwrap.pack(islands, settings: PackSettings(resolution: 1024))
+        return UvDensity.spread(try! UvDensity.measure(islands, placements: placements, resolution: 1024))
+    }.max()
+
+    expect(worst! > 0.02)
+}
+
+@test(arguments: ["sphere-cut-open", "hemisphere", "saddle"])
+fn theReferenceDensityPacksUniformly(_ shape: String) {
+    let islands = unwrapped(shape).islands
+    let reference = UvDensity.reference(islands)
+    expect(reference > 0)
+    let placements = try! UvUnwrap.pack(islands, settings: PackSettings(resolution: 1024, texelDensity: reference))
+    expect(UvDensity.spread(try! UvDensity.measure(islands, placements: placements, resolution: 1024)) < 1e-4)
+}
+
+@test
+fn aPerChartMultiplierIsARatioThatSurvivesARescale() {
+    let islands = unwrapped("sphere-cut-open").islands
+    let weighted = try! UvDensity.weighted(islands, multipliers: (0..<islands.count).map { $0 == 0 ? F32(2) : 1 }.toArray())
+    for (index, before) in islands.enumerated() {
+        let after = weighted[index]
+        expect(before.coordinates == after.coordinates && before.corners == after.corners && before.minimum == after.minimum && before.maximum == after.maximum)
+    }
+
+    let (placements, report) = try! UvUnwrap.packReporting(weighted, settings: PackSettings(resolution: 1024, texelDensity: 128))
+    // Against the scales they had: against the new ones all are at one density.
+    let measured = try! UvDensity.measure(islands, placements: placements, resolution: 1024)
+    expect(measured.dropFirst(1).allSatisfy { (measured[0] / $0 - 2).abs() < 1e-3 })
+    expect(report.texelDensity.variance.abs() < 1e-4)
+}
+
+@test
+fn aPerMaterialDensityIsAMultiplier() {
+    let islands = unwrapped("hemisphere").islands
+    let materials = (0..<islands.count).map { $0 == 0 ? 1 : 0 }.toArray()
+    let given = try! UvDensity.weighted(islands, materials: materials, densities: [0, 512], reference: 128)
+    expect(given == try! UvDensity.weighted(islands, multipliers: materials.map { $0 == 1 ? F32(4) : 1 }.toArray()))
+    let placements = try! UvUnwrap.pack(given, settings: PackSettings(resolution: 1024, texelDensity: 128))
+    let measured = try! UvDensity.measure(islands, placements: placements, resolution: 1024)
+    expect(measured.dropFirst(1).allSatisfy { (measured[0] / $0 - 4).abs() < 2e-3 })
+}
+
+@test
+fn anIslandWithNoScaleIsLeftOut() {
+    let (usable, unusable) = (IslandCorpus.square(0.25, scale: 4), IslandCorpus.square(0.25, scale: 0))
+    expect((UvDensity.reference([usable, unusable]) - 4).abs() < 1e-5)
+    expect(UvDensity.reference([unusable]) == 0 && UvDensity.reference([]) == 0)
+    expect(UvDensity.spread([]) == 0 && UvDensity.spread([0, 0]) == 0)
+    expect((UvDensity.spread([1, 0, .nan, 2]) - 2.0 / 3).abs() < 1e-5)
+    let stray = UvPlacement(island: 7, offset: .zero, scale: 1)
+    expect(try! UvDensity.measure([unusable], placements: [stray], resolution: 64) == [0])
+}
+
+@test(arguments: [0, 4, 12])
+fn theMarginMovesTheEfficiencyAndNotTheDensity(_ margin: Int) {
+    let islands = unwrapped("saddle").islands
+    let (placements, report) = try! UvUnwrap.packReporting(islands, settings: PackSettings(resolution: 1024, margin: margin, texelDensity: 96))
+    let measured = try! UvDensity.measure(islands, placements: placements, resolution: 1024)
+    expect(measured.allSatisfy { ($0 - 96).abs() < 1e-2 } && UvDensity.spread(measured) < 1e-4)
+    if margin > 0 {
+        expect(report.effectiveEfficiency > report.packingEfficiency)
+    } else {
+        expect((report.effectiveEfficiency - report.packingEfficiency).abs() < 1e-4)
+    }
+}
+
+@test
+fn packAloneLeavesTheOtherTwoStagesFieldsAlone() {
+    let islands = IslandCorpus.trellis(64)
+    let report = try! UvUnwrap.packReporting(islands, settings: PackSettings(resolution: 512, texelDensity: 64)).report
+    expect(report.chartCount == 64 && report.compactness == 0 && report.convexity == 0 && report.seamLength == 0 && report.seamLengthNormalized == 0 && report.boundaryJaggedness == 0)
+    expect(report.distortion == UvDistortion() && report.isInjective)
+    expect(report.packingEfficiency > 0 && report.effectiveEfficiency > report.packingEfficiency && (report.texelDensity.mean - 64).abs() < 1e-2)
+    expect(report.stages.count == 1 && report.stages[0].stage == .Pack && report.stages[0].elements == 64)
+}
+
+@test
+fn allFillsWhatPackAloneCannot() {
+    let mesh = ShapeCorpus.dumbbell(1, sides: 16, steps: 20)
+    let report = try! UvUnwrap.all(mesh, packing: PackSettings(resolution: 512, texelDensity: 64)).report
+    expect(report.chartCount > 2 && report.compactness > 0 && report.convexity > 0 && report.seamLength > 0 && report.distortion.stretchL2 >= 1 && report.packingEfficiency > 0 && report.texelDensity.mean > 0)
+    let area = (0..<mesh.faces.count).reduce(F64(0)) { $0 + F64(mesh.area($1)) }
+    expect((report.seamLength / F32(area).squareRoot() - report.seamLengthNormalized).abs() < 1e-3)
+}
+
+@test
+fn whatIsNoDensityIsRefused() {
+    let islands = [IslandCorpus.square(0.25)]
+    expectThrows(UvError.LengthMismatch(name: "multipliers", expected: 1, actual: 2)) { _ = try UvDensity.weighted(islands, multipliers: [1, 1]) }
+    expectThrows(UvError.InvalidSetting(name: "multipliers[0]", reason: "must be finite and above 0, and is 0.0")) { _ = try UvDensity.weighted(islands, multipliers: [0]) }
+    expectThrows(UvError.InvalidSetting(name: "reference", reason: "must be finite and above 0, and is 0.0")) { _ = try UvDensity.weighted(islands, materials: [0], densities: [1], reference: 0) }
+    expectThrows(UvError.LengthMismatch(name: "materials", expected: 1, actual: 0)) { _ = try UvDensity.weighted(islands, materials: [], densities: [1], reference: 1) }
+    expectThrows(UvError.InvalidSetting(name: "materials[0]", reason: "must be one of 1, and is 1")) { _ = try UvDensity.weighted(islands, materials: [1], densities: [1], reference: 1) }
+    expectThrows(UvError.InvalidSetting(name: "resolution", reason: "must be above 0, and is 0")) { _ = try UvDensity.measure(islands, placements: [], resolution: 0) }
+}

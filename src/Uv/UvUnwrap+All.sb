@@ -1,0 +1,80 @@
+module Geometry.Uv
+
+import Geometry
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// The whole unwrap: charts, islands and an atlas in one call.
+///
+/// It is `charts`, `flatten` and `pack` one after the other, and what each of
+/// those says about its input holds: a chart without an island is in the
+/// report's `refused`, and its corners stay at the origin.
+///
+/// Ported from Vixen's `UvUnwrap.All` (`Core/Vixen.Geometry.Uv/
+/// UvUnwrap.All.cs`).
+///
+/// ```sable
+/// let mesh = MeshShapes.create(.Box)
+/// let (uvs, report) = try! UvUnwrap.all(mesh, packing: PackSettings(resolution: 256))
+/// assert(uvs.count == mesh.corners.count && report.isInjective)
+/// assert(report.stages.map { $0.stage }.toArray() == [.Chart, .Flatten, .Pack])
+/// try! mesh.setTexCoords(uvs)
+/// ```
+extension UvUnwrap {
+    /// A coordinate for each of the mesh's corners, and everything the three
+    /// stages measured, with the islands' shapes.
+    ///
+    /// Throws what the stages throw, the settings of all three looked at
+    /// first. `progress` is told what share of the work is done, a guess, one
+    /// call at a time, rising and ending at one. Once `cancel` is canceled
+    /// this throws `UvError.Canceled`.
+    public static fn all(_ mesh: EditMesh, settings: UvSettings = UvSettings(), packing: PackSettings, progress: @escaping @Sendable (F32) -> Void = { (_: F32) -> Void in }, cancel: CancellationToken = .never) throws(UvError) -> (uvs: Vector2[], report: UvReport) {
+        return try UvUnwrap.unwrapped(mesh, settings: settings, packing: packing, progress: progress, cancel: cancel)
+    }
+
+    // The same with the parallel loops' grain, which changes the runtime and
+    // never the result, and the charter's `mergeBack`.
+    package static fn unwrapped(_ mesh: EditMesh, settings: UvSettings = UvSettings(), packing: PackSettings, grain: Int = 1, mergeBack: MergeBack = .Every, progress: @escaping @Sendable (F32) -> Void = { (_: F32) -> Void in }, cancel: CancellationToken = .never) throws(UvError) -> (uvs: Vector2[], report: UvReport) {
+        try packing.validate()
+        let charted = try UvUnwrap.chartDetail(mesh, settings: settings, grain: grain, mergeBack: mergeBack, progress: { progress($0 * 0.6) }, cancel: cancel)
+        let flattened = try UvUnwrap.detail(mesh, charts: charted.chartOfFace, settings: settings, grain: grain, progress: { progress(0.6 + $0 * 0.2) }, cancel: cancel)
+        let islands = flattened.islands
+        var uvs = Vector2[](repeating: .zero, count: mesh.corners.count)
+        var report = flattened.report
+        report.chartCount = islands.count
+        report.seamLength = charted.report.seamLength
+        report.seamLengthNormalized = charted.report.seamLengthNormalized
+        report.stages = charted.report.stages
+        report.stages.append(contentsOf: flattened.report.stages)
+        report.warnings = charted.report.warnings
+        report.warnings.append(contentsOf: flattened.report.warnings)
+        if !islands.isEmpty {
+            let (placements, packed) = try UvUnwrap.packed(islands, settings: packing, grain: grain, cancel: cancel)
+            var (compactness, convexity, jaggedness): (F64, F64, F64) = (0, 0, 0)
+            for (index, island) in islands.enumerated() {
+                let placement = placements[index]
+                for slot in 0..<island.corners.count {
+                    uvs[island.corners[slot]] = placement.apply(island, island.coordinates[slot])
+                }
+
+                let shape = IslandShape(mesh, island)
+                compactness += shape.compactness
+                convexity += shape.convexity
+                jaggedness += shape.jaggedness
+            }
+
+            let count = F64(islands.count)
+            report.compactness = F32(compactness / count)
+            report.convexity = F32(convexity / count)
+            report.boundaryJaggedness = F32(jaggedness / count)
+            report.packingEfficiency = packed.packingEfficiency
+            report.effectiveEfficiency = packed.effectiveEfficiency
+            report.texelDensity = packed.texelDensity
+            report.stages.append(contentsOf: packed.stages)
+            report.warnings.append(contentsOf: packed.warnings)
+        }
+
+        progress(1)
+        return (uvs: uvs, report: report)
+    }
+}

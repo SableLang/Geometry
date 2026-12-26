@@ -1,0 +1,138 @@
+module Geometry.Uv
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Texel densities: what a set of islands has, how to ask for more or less of
+/// it for some of them, and what a packing gave.
+///
+/// The packer gives an island `PackSettings.texelDensity / UvIsland.scale`
+/// texels a coordinate. An island is therefore given more by saying it is
+/// larger in the world than it is, which is a smaller `scale`: `weight` and
+/// `weighted(_:materials:densities:reference:)` return islands that say so, and
+/// change nothing else.
+///
+/// Ported from Vixen's `UvDensity` (`Core/Vixen.Geometry.Uv/UvDensity.cs`); its
+/// `Override`, a keyword here, is the second `weighted`.
+///
+/// ```sable
+/// let square = UvIsland(coordinates: [Vector2(0, 0), Vector2(1, 0), Vector2(1, 1), Vector2(0, 0), Vector2(1, 1), Vector2(0, 1)], corners: [0, 1, 2, 3, 4, 5], maximum: Vector2(1, 1), scale: 1)
+/// // The second gets twice the texels a world unit.
+/// let islands = try! UvDensity.weighted([square, square], multipliers: [1, 2])
+/// let placements = try! UvUnwrap.pack(islands, settings: PackSettings(resolution: 128, texelDensity: 16))
+/// let measured = try! UvDensity.measure([square, square], placements: placements, resolution: 128)
+/// assert(measured == [16, 32] && UvDensity.reference([square, square]) == 1)
+/// assert((UvDensity.spread(measured) - 16 / 24).abs() < 1e-6)
+/// ```
+public enum UvDensity {
+    /// Coordinates a world unit over all the islands: the square root of their
+    /// area in coordinates over their area in the world. Islands without an
+    /// area or a scale are left out, and it is 0 where none is left.
+    public static fn reference(_ islands: UvIsland[:]) -> F32 {
+        var (coordinates, world): (F64, F64) = (0, 0)
+        for island in islands {
+            let area = area(island)
+            if area > 0 && isUsable(island.scale) {
+                coordinates += area
+                world += area / (F64(island.scale) * F64(island.scale))
+            }
+        }
+
+        return world > 0 ? F32((coordinates / world).squareRoot()) : 0
+    }
+
+    /// The islands, each asking for so many times the density.
+    ///
+    /// Throws `UvError.LengthMismatch` for other than one multiplier an island,
+    /// and `UvError.InvalidSetting` for one that is not finite and above 0.
+    public static fn weighted(_ islands: UvIsland[:], multipliers: F32[:]) throws(UvError) -> UvIsland[] {
+        if multipliers.count != islands.count {
+            throw .LengthMismatch(name: "multipliers", expected: islands.count, actual: multipliers.count)
+        }
+
+        var weighted = islands.toArray()
+        for island in 0..<islands.count {
+            if !isUsable(multipliers[island]) {
+                throw .InvalidSetting(name: "multipliers[\(island)]", reason: "must be finite and above 0, and is \(multipliers[island])")
+            }
+
+            weighted[island].scale /= multipliers[island]
+        }
+
+        return weighted
+    }
+
+    /// The islands, each asking for the density of its material against
+    /// `reference`, the density the others get. A material whose density is 0,
+    /// or no finite number, has none of its own.
+    ///
+    /// Throws `UvError.LengthMismatch` for other than one material an island,
+    /// and `UvError.InvalidSetting` for a material there is not or a reference
+    /// that is not finite and above 0.
+    public static fn weighted(_ islands: UvIsland[:], materials: Int[:], densities: F32[:], reference: F32) throws(UvError) -> UvIsland[] {
+        if !isUsable(reference) {
+            throw .InvalidSetting(name: "reference", reason: "must be finite and above 0, and is \(reference)")
+        }
+
+        if materials.count != islands.count {
+            throw .LengthMismatch(name: "materials", expected: islands.count, actual: materials.count)
+        }
+
+        var multipliers = F32[]()
+        for (island, material) in materials.enumerated() {
+            if material < 0 || material >= densities.count {
+                throw .InvalidSetting(name: "materials[\(island)]", reason: "must be one of \(densities.count), and is \(material)")
+            }
+
+            multipliers.append(isUsable(densities[material]) ? densities[material] / reference : 1)
+        }
+
+        return try weighted(islands, multipliers: multipliers)
+    }
+
+    /// Texels a world unit for each island in an atlas, and 0 for one that was
+    /// not placed or has no area or scale.
+    ///
+    /// Throws `UvError.InvalidSetting` for a resolution below 1.
+    public static fn measure(_ islands: UvIsland[:], placements: UvPlacement[:], resolution: Int) throws(UvError) -> F32[] {
+        if resolution < 1 {
+            throw .InvalidSetting(name: "resolution", reason: "must be above 0, and is \(resolution)")
+        }
+
+        var measured = F32[](repeating: 0, count: islands.count)
+        for placement in placements where placement.island >= 0 && placement.island < islands.count {
+            let island = islands[placement.island]
+            let area = area(island)
+            if area > 0 && isUsable(island.scale) {
+                let world = area / (F64(island.scale) * F64(island.scale))
+                let edge = F64(placement.scale) * F64(resolution)
+                measured[placement.island] = F32((area * (edge * edge) / world).squareRoot())
+            }
+        }
+
+        return measured
+    }
+
+    /// How far from uniform densities are: the largest less the smallest, over
+    /// their mean. Those that are 0 or not finite are left out, and it is 0
+    /// where none is left.
+    public static fn spread(_ densities: F32[:]) -> F32 {
+        let usable = densities.filter { isUsable($0) }.toArray()
+        guard let least = usable.min(), let most = usable.max() else {
+            return 0
+        }
+
+        let mean = usable.reduce(F64(0)) { $0 + F64($1) } / F64(usable.count)
+        return F32(F64(most - least) / mean)
+    }
+
+    private static fn isUsable(_ value: F32) -> Bool => value > 0 && value.isFinite
+
+    private static fn area(_ island: UvIsland) -> F64 {
+        if island.coordinates.count != island.corners.count {
+            return 0
+        }
+
+        return (0..<island.triangleCount).reduce(F64(0)) { $0 + IslandShape.area(island, $1) }
+    }
+}

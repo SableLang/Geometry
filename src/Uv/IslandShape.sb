@@ -1,0 +1,219 @@
+module Geometry.Uv
+
+import Geometry
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+/// How good an island's outline is: whether it is round, whether it is convex,
+/// and how much it turns back and forth.
+///
+/// Its boundary is the sides one triangle has, and its outer loop the longest.
+/// All are zero for an island without a triangle, an area or a loop.
+///
+/// Ported from Vixen's `IslandShape` (`Core/Vixen.Geometry.Uv/Charting/
+/// IslandShape.cs`).
+@derive(Equatable, Debug)
+package struct IslandShape: Sendable {
+    /// The area of its triangles, in coordinates.
+    package private(set) var area: F64 = 0
+
+    /// 4πA/P² of the outer loop: 1 for a disc.
+    package private(set) var compactness: F64 = 0
+
+    /// Its area over its hull's, 1 at most.
+    package private(set) var convexity: F64 = 0
+
+    /// How many turns more than one the outer loop makes, both ways counted,
+    /// over 64 places along it.
+    package private(set) var jaggedness: F64 = 0
+
+    private static let samples: Int = 64
+
+    /// The shape of an island of a mesh. A position two corners of the island
+    /// share is where the first of them is.
+    package init(_ mesh: EditMesh, _ island: UvIsland) {
+        var places: [Int: Vector2] = [:]
+        var sides = (a: Int, b: Int)[]()
+        let vertices = island.corners.map { mesh.corners[$0] }.toArray()
+        for slot in 0..<vertices.count where places[vertices[slot]] == none {
+            places[vertices[slot]] = island.coordinates[slot]
+        }
+
+        for triangle in 0..<island.triangleCount {
+            let first = triangle * 3
+            area += IslandShape.area(island, triangle)
+            for (a, b) in [(first, first + 1), (first + 1, first + 2), (first + 2, first)] {
+                sides.append((a: vertices[a].min(vertices[b]), b: vertices[a].max(vertices[b])))
+            }
+        }
+
+        let loops = IslandShape.loops(sides).map { loop in
+            loop.map { places[$0]! }.toArray()
+        }.toArray()
+
+        if loops.isEmpty || !(area > 0) {
+            return
+        }
+
+        var (outer, longest) = (loops[0], IslandShape.perimeter(loops[0]))
+        for loop in loops {
+            let perimeter = IslandShape.perimeter(loop)
+            if perimeter > longest {
+                (outer, longest) = (loop, perimeter)
+            }
+        }
+
+        let hull = IslandShape.hull(loops.flatMap { $0 }.toArray())
+        compactness = longest > 0 ? 4 * F64.pi * area / (longest * longest) : 0
+        convexity = hull > 0 ? (area / hull).min(1) : 0
+        jaggedness = IslandShape.jaggedness(outer, longest)
+    }
+
+    /// The area of a triangle of an island, in coordinates.
+    package static fn area(_ island: UvIsland, _ triangle: Int) -> F64 {
+        let (a, b, c) = (island.coordinates[triangle * 3], island.coordinates[triangle * 3 + 1], island.coordinates[triangle * 3 + 2])
+        return 0.5 * ((F64(b.x) - F64(a.x)) * (F64(c.y) - F64(a.y)) - (F64(b.y) - F64(a.y)) * (F64(c.x) - F64(a.x))).abs()
+    }
+
+    // The loops of the sides that are there once, each from its lowest vertex
+    // toward the lower of its neighbors, those of three vertices or more.
+    private static fn loops(_ sides: (a: Int, b: Int)[]) -> Int[][] {
+        let sorted = sides.sorted(by: { one, other in one.a != other.a ? one.a < other.a : one.b < other.b })
+        var ends = (from: Int, to: Int)[]()
+        for at in 0..<sorted.count {
+            let isBefore = at > 0 && sorted[at - 1] == sorted[at]
+            let isAfter = at + 1 < sorted.count && sorted[at + 1] == sorted[at]
+            if !isBefore && !isAfter {
+                ends.append((from: sorted[at].a, to: sorted[at].b))
+                if sorted[at].a != sorted[at].b {
+                    ends.append((from: sorted[at].b, to: sorted[at].a))
+                }
+            }
+        }
+
+        ends.sort(by: { one, other in one.from != other.from ? one.from < other.from : one.to < other.to })
+        var starts: [Int: Int] = [:]
+        for at in 0..<ends.count where at == 0 || ends[at - 1].from != ends[at].from {
+            starts[ends[at].from] = at
+        }
+
+        var walked = Set<Int>()
+        var loops = Int[][]()
+        for (start, _) in ends where walked.insert(start) {
+            var loop = [start]
+            var (previous, current) = (-1, start)
+            while true {
+                var next = -1
+                var at = starts[current]!
+                while at < ends.count && ends[at].from == current && next < 0 {
+                    let neighbor = ends[at].to
+                    if neighbor != previous && (neighbor == start || !walked.contains(neighbor)) {
+                        next = neighbor
+                    }
+
+                    at += 1
+                }
+
+                if next < 0 || next == start {
+                    break
+                }
+
+                walked.insert(next)
+                loop.append(next)
+                (previous, current) = (current, next)
+            }
+
+            if loop.count >= 3 {
+                loops.append(loop)
+            }
+        }
+
+        return loops
+    }
+
+    private static fn wide(_ point: Vector2) -> (F64, F64) => (F64(point.x), F64(point.y))
+
+    private static fn length(_ a: Vector2, _ b: Vector2) -> F64 {
+        let (x, y) = (F64(b.x) - F64(a.x), F64(b.y) - F64(a.y))
+        return (x * x + y * y).squareRoot()
+    }
+
+    private static fn perimeter(_ loop: Vector2[]) -> F64 {
+        var total: F64 = 0
+        for at in 0..<loop.count {
+            total += length(loop[at], loop[(at + 1) % loop.count])
+        }
+
+        return total
+    }
+
+    // The area of the points' convex hull, by Andrew's monotone chain.
+    private static fn hull(_ points: Vector2[]) -> F64 {
+        let sorted = points.sorted(by: { a, b in a.x != b.x ? a.x < b.x : a.y < b.y })
+        var chain = Vector2[]()
+        for point in sorted {
+            IslandShape.extend(&chain, point, from: 0)
+        }
+
+        let upper = chain.count - 1
+        for back in 1..<sorted.count {
+            IslandShape.extend(&chain, sorted[sorted.count - 1 - back], from: upper)
+        }
+
+        var area: F64 = 0
+        for at in 0..<chain.count - 1 {
+            let (a, b) = (chain[at], chain[(at + 1) % (chain.count - 1)])
+            area += F64(a.x) * F64(b.y) - F64(b.x) * F64(a.y)
+        }
+
+        return area.abs() * 0.5
+    }
+
+    // Puts a point on the end of a chain, without those before it back to
+    // `from` that it leaves on the inside.
+    private static fn extend(_ chain: inout Vector2[], _ point: Vector2, from: Int) {
+        while chain.count >= from + 2 && orient2D(wide(chain[chain.count - 2]), wide(chain[chain.count - 1]), wide(point)) <= 0 {
+            chain.popLast()
+        }
+
+        chain.append(point)
+    }
+
+    private static fn jaggedness(_ loop: Vector2[], _ perimeter: F64) -> F64 {
+        if !(perimeter > 0) {
+            return 0
+        }
+
+        let step = perimeter / F64(samples)
+        var points = Vector2[]()
+        var walked: F64 = 0
+        var vertex = 0
+        for sample in 0..<samples {
+            let target = F64(sample) * step
+            var length = length(loop[vertex], loop[(vertex + 1) % loop.count])
+            while walked + length < target && vertex < loop.count - 1 {
+                walked += length
+                vertex += 1
+                length = IslandShape.length(loop[vertex], loop[(vertex + 1) % loop.count])
+            }
+
+            let along = length > 0 ? ((target - walked) / length).max(0).min(1) : 0
+            let (from, to) = (loop[vertex], loop[(vertex + 1) % loop.count])
+            points.append(Vector2(F32(F64(from.x) + (F64(to.x) - F64(from.x)) * along), F32(F64(from.y) + (F64(to.y) - F64(from.y)) * along)))
+        }
+
+        var turning: F64 = 0
+        for at in 0..<samples {
+            let (previous, here, next) = (points[(at + samples - 1) % samples], points[at], points[(at + 1) % samples])
+            let (ax, ay) = (F64(here.x) - F64(previous.x), F64(here.y) - F64(previous.y))
+            let (bx, by) = (F64(next.x) - F64(here.x), F64(next.y) - F64(here.y))
+            let (cross, dot) = (ax * by - ay * bx, ax * bx + ay * by)
+            if cross != 0 || dot != 0 {
+                turning += F64.atan2(cross, dot).abs()
+            }
+        }
+
+        return ((turning - F64.tau) / F64.tau).max(0)
+    }
+}

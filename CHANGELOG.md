@@ -191,6 +191,9 @@ user of Vixen's output would notice.
 
 ### `Geometry.Uv`
 
+- **`UvDensity.weighted`, given materials, is Vixen's `Override`** (#27), a
+  keyword here; and `UvStacking` offers no pair with a coordinate that is no
+  number, where Vixen took the two for the same.
 - **The eleventh UDIM tile starts the next row** (#6), and there may be a
   hundred: Vixen went on along u to 64, where a tile past the tenth has no
   number. `UvPlacement.apply` and `UvTiles.of` agree on which way rows go.

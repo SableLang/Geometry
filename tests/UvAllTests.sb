@@ -1,0 +1,287 @@
+module UvAllTests
+
+// UvUnwrap.all (#27): Vixen's UvAllTests, UvUnwrapDeterminismTests,
+// UvUnwrapPipelinePropertyTests and what UvChartDeterminismTests asks of the
+// whole unwrap.
+
+import Geometry
+import Geometry.Testing
+import Geometry.Uv
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+let packing512: PackSettings = PackSettings(resolution: 512, texelDensity: 64)
+
+let shapes: String[] = ["dumbbell", "sphere-cut-open", "torus-closed"]
+
+// Without the times, which no two runs share.
+fn timeless(_ report: UvReport) -> UvReport {
+    var made = report
+    made.stages = report.stages.map { UvStageTiming(stage: $0.stage, elapsed: .zero, elements: $0.elements) }.toArray()
+    return made
+}
+
+fn expectUnwrapped(_ what: String, _ mesh: EditMesh, _ uvs: Vector2[], _ report: UvReport) {
+    expect(uvs.count == mesh.corners.count)
+    expect(report.isInjective && report.distortion.flipped == 0, "\(what): \(report.warnings)")
+    expect(uvs.allSatisfy { $0.x >= 0 && $0.x <= 1 && $0.y >= 0 && $0.y <= 1 }, "\(what): a corner is outside the atlas")
+    expect(report.packingEfficiency >= 0 && report.packingEfficiency <= 1 && report.effectiveEfficiency >= 0 && report.effectiveEfficiency <= 1)
+    let stages = report.stages.map { $0.stage }.toArray()
+    expect(stages == [.Chart, .Flatten, .Pack] || report.chartCount == 0 && stages == [.Chart, .Flatten], "\(what): \(stages)")
+}
+
+// The three stages one after the other.
+fn stepwise(_ mesh: EditMesh, _ packing: PackSettings) throws -> (uvs: Vector2[], islands: UvIsland[], placements: UvPlacement[]) {
+    let islands = try UvUnwrap.flatten(mesh, charts: try UvUnwrap.charts(mesh))
+    let placements = try UvUnwrap.pack(islands, settings: packing)
+    var uvs = Vector2[](repeating: .zero, count: mesh.corners.count)
+    for placement in placements {
+        let island = islands[placement.island]
+        for slot in 0..<island.corners.count {
+            uvs[island.corners[slot]] = placement.apply(island, island.coordinates[slot])
+        }
+    }
+
+    return (uvs: uvs, islands: islands, placements: placements)
+}
+
+// UvAllTests
+
+@test(arguments: ["sphere-cut-open", "cylinder-slit", "cylinder-closed", "torus-slit", "torus-closed", "hemisphere", "saddle", "strip", "dumbbell", "grouped-plate", "two-islands", "one-triangle"])
+fn everyCoordinateLandsInTheAtlas(_ shape: String) {
+    let mesh = ChartFixtures.build(shape)
+    let (uvs, report) = try! UvUnwrap.all(mesh, packing: PackSettings(resolution: 1024))
+    expectUnwrapped(shape, mesh, uvs, report)
+}
+
+@test
+fn everyReportFieldIsFilledIn() {
+    let report = try! UvUnwrap.all(ShapeCorpus.dumbbell(), packing: PackSettings(resolution: 1024)).report
+    expect(report.chartCount > 0 && report.seamLength > 0 && report.seamLengthNormalized > 0)
+    expect(report.compactness > 0 && report.compactness <= 1.001 && report.convexity > 0 && report.convexity <= 1.001 && report.boundaryJaggedness >= 0)
+    expect(report.distortion.stretchL2 >= 1 && report.distortion.angular >= 1 && report.distortion.area >= 1)
+    expect(report.packingEfficiency > 0 && report.effectiveEfficiency > 0 && report.texelDensity.mean > 0)
+    expect(report.stages.map { $0.stage }.toArray() == [.Chart, .Flatten, .Pack])
+}
+
+@test
+fn aFlatRectangleMeasuresLikeARectangle() {
+    let report = try! UvUnwrap.all(ShapeCorpus.strip(), packing: PackSettings(resolution: 1024)).report
+    expect(report.chartCount == 1)
+    expect((report.convexity - 1).abs() <= 0.02 && report.boundaryJaggedness.abs() <= 0.02)
+    // 4πA/P² of the strip, 1 by 0.025.
+    let expected = 4 * F32.pi * 0.025 / (2.05 * 2.05)
+    expect((report.compactness - expected).abs() <= 0.02)
+}
+
+@test
+fn theNormalizedSeamLengthIsScaleFreeAndTheRawOneIsNot() {
+    let down: F32 = 1.0 / 1024
+    let packing = PackSettings(resolution: 512, margin: 2)
+    let unit = try! UvUnwrap.all(ShapeCorpus.dumbbell(), packing: packing).report
+    let small = try! UvUnwrap.all(ShapeCorpus.dumbbell(down), packing: packing).report
+    expect((unit.seamLength * down - small.seamLength).abs() < 1e-6)
+    expect((unit.seamLengthNormalized - small.seamLengthNormalized).abs() < 1e-4)
+    expect(unit.seamLength != small.seamLength)
+}
+
+@test
+fn anEmptyMeshUnwrapsToNothing() {
+    let (uvs, report) = try! UvUnwrap.all(EditMesh(), packing: PackSettings(resolution: 64))
+    expect(uvs.isEmpty && report.chartCount == 0 && report.isInjective)
+}
+
+@test
+fn theThreeStagesComposeIntoTheFusedVerb() {
+    let mesh = ShapeCorpus.dumbbell()
+    let packing = PackSettings(resolution: 1024)
+    expect(try! UvUnwrap.all(mesh, packing: packing).uvs == stepwise(mesh, packing).uvs)
+}
+
+@test
+fn everySettingIsLookedAtFirst() {
+    expectThrows(UvError.InvalidSetting(name: "resolution", reason: "must be from 1 to 32768, and is 0")) { _ = try UvUnwrap.all(ShapeCorpus.strip(), packing: PackSettings(resolution: 0)) }
+}
+
+@test
+fn progressRisesToOneAndACanceledUnwrapThrows() {
+    let said = Mutex<F32[]>([])
+    _ = try! UvUnwrap.all(ShapeCorpus.torusClosed(), packing: packing512, progress: { fraction in
+        said.withLock { (all: inout F32[]) in all.append(fraction) }
+    })
+
+    let all = said.withLock { (all: inout F32[]) in all }
+    expect(all.last == .Some(1) && (1..<all.count).allSatisfy { all[$0 - 1] <= all[$0] })
+    let source = CancellationTokenSource()
+    source.cancel()
+    expectThrows(UvError.Canceled) { _ = try UvUnwrap.all(ShapeCorpus.torusClosed(), packing: packing512, cancel: source.token) }
+}
+
+// UvUnwrapDeterminismTests, whose workers are the grain here
+
+fn expectOneRun(_ mesh: EditMesh, _ packing: PackSettings, grains: Int[]) {
+    let (first, report) = try! UvUnwrap.all(mesh, packing: packing)
+    expect(report.chartCount >= 2 && report.isInjective && first.count > 1000 && report.packingEfficiency > 0 && report.texelDensity.mean > 0)
+    for grain in grains {
+        let (again, other) = try! UvUnwrap.unwrapped(mesh, packing: packing, grain: grain)
+        expect(again == first, "a grain of \(grain) gives other coordinates")
+        expect(timeless(other) == timeless(report), "a grain of \(grain) gives another report")
+    }
+}
+
+@test(arguments: shapes)
+fn everyGrainGivesTheSameAtlas(_ shape: String) {
+    expectOneRun(ChartFixtures.build(shape), packing512, grains: [1, 7, 512])
+}
+
+@test
+fn theWholeUnwrapIsTheSameBits() {
+    expectOneRun(ShapeCorpus.dumbbell(), PackSettings(resolution: 512, margin: 2), grains: [2, 512])
+}
+
+@test(tags: ["nightly"], arguments: shapes)
+fn tenRunsAreOneRun(_ shape: String) {
+    expectOneRun(ChartFixtures.build(shape), packing512, grains: Int[](repeating: 1, count: 9))
+}
+
+@test(arguments: [("dumbbell", 0x51F3), ("sphere-cut-open", 0x51F3), ("torus-closed", 0x51F3), ("sphere-cut-open", 0x9E37)] as (String, U32)[])
+fn aRenumberedInputUnwrapsToTheSameAtlas(_ shape: String, _ seed: U32) {
+    let mesh = ChartFixtures.build(shape)
+    let moved = ShapeCorpus.renumber(mesh, seed)
+    expect(mesh.positions.toArray() != moved.positions.toArray())
+    let (first, before) = try! UvUnwrap.all(mesh, packing: packing512)
+    let (second, after) = try! UvUnwrap.all(moved, packing: packing512)
+    expect(before.chartCount == after.chartCount && before.distortion.flipped == after.distortion.flipped)
+    expect((before.seamLength - after.seamLength).abs() <= 1e-3 * before.seamLength.max(1))
+    expect(first.count == second.count && (0..<first.count).allSatisfy { (first[$0] - second[$0]).length < 1e-3 })
+}
+
+// UvUnwrapPipelinePropertyTests
+
+let packing128: PackSettings = PackSettings(resolution: 128, margin: 2, coreLimit: 64)
+
+// One surface through the stages and through all of them at once: the same
+// coordinates, no fold, no texel with two islands, and the margin between any
+// two that are a texel or more both ways. False where it does not fit.
+fn expectPipeline(_ recipe: SurfaceRecipe, _ packing: PackSettings = packing128) -> Bool {
+    let mesh = recipe.build()
+    do {
+        let (uvs, report) = try UvUnwrap.all(mesh, packing: packing)
+        expectUnwrapped("\(recipe)", mesh, uvs, report)
+        let steps = try stepwise(mesh, packing)
+        expect(steps.uvs == uvs && steps.islands.count == report.chartCount, "\(recipe)")
+        expect(PackedAtlas(steps.islands, steps.placements, resolution: packing.resolution).overlaps == 0, "\(recipe)")
+        let thick = steps.placements.filter { placement in
+            let size = steps.islands[placement.island].size * placement.scale * F32(packing.resolution)
+            return size.x >= 1 && size.y >= 1
+        }.toArray()
+
+        if thick.count >= 2 {
+            let atlas = PackedAtlas(steps.islands, thick, resolution: packing.resolution)
+            expect(atlas.border >= packing.margin && atlas.gap(probe: packing.margin + 6) >= packing.margin, "\(recipe): \(atlas.border) from the edge, \(atlas.gap(probe: packing.margin + 6)) apart")
+        }
+
+        return true
+    } catch let error {
+        expect(isShortfall(error), "\(recipe): \(error)")
+        return false
+    }
+}
+
+fn isShortfall(_ error: any Error) -> Bool {
+    guard let refused = error as? UvError else {
+        return false
+    }
+
+    return match refused {
+        case .DoesNotFit(_, _, _, _, _) => true
+        case _                          => false
+    }
+}
+
+@test(tags: ["property"])
+fn everySurfaceUnwrapsIntoAnAtlasThatDoesNotFoldOverlapOrBleed() {
+    forAll(SurfaceSpace.recipe, cases: 240) { recipe in
+        _ = expectPipeline(recipe)
+    }
+}
+
+@test(tags: ["property"])
+fn everySurfaceAtEveryScaleUnwrapsOrRefuses() {
+    forAll(SurfaceSpace.sized, cases: 320) { recipe in
+        _ = expectPipeline(recipe)
+    }
+}
+
+// Vixen's smallest case of the margin short by one on the diagonal, which its
+// tests let pass and is whole here (#5).
+@test
+fn theMarginOfAPinchedConeIsWhole() {
+    let cone = SurfaceRecipe(shape: .Cone, sides: 5, steps: 2, defects: [.Pinched])
+    expect(expectPipeline(cone, PackSettings(resolution: 128, margin: 6, coreLimit: 64)))
+}
+
+@test(arguments: SurfaceDefect.all)
+fn everyDefectUnwraps(_ defect: SurfaceDefect) {
+    expect(expectPipeline(SurfaceRecipe(shape: .Cylinder, sides: 6, steps: 2, defects: [defect])))
+}
+
+// The oracle (tests/data/uv-all, tools/oracle/UvAll.cs). Vixen's own islands
+// are packed to its coordinates, to the bit, and are shaped as it says. From the
+// mesh, the charts and the seams are its own; the coordinates are not, since the
+// flattener factors the systems Vixen iterates on (#272), but the islands are
+// shaped alike and fill as much.
+@test(arguments: OracleFiles.names(in: "uv-all").filter { !$0.hasSuffix("-all") }.toArray())
+fn unwrapsAsVixenDid(_ name: String) throws {
+    let mesh = require(try OracleData.read("tests/data/uv-all/\(name).txt").mesh(named: "input")).editMesh()
+    let packing = PackSettings(resolution: 256, margin: 2)
+    var islands = UvIsland[]()
+    var uvs = Vector2[]()
+    var wanted = F32[]()
+    var charts = 0
+    for record in try OracleRecord.read("tests/data/uv-all/\(name)-all.txt") {
+        match record.keyword {
+            case "island" => {
+                let slots = 0..<(record.count - 1) / 3
+                let coordinates = try slots.map { Vector2(try record.floatBits(at: 3 + 3 * $0), try record.floatBits(at: 4 + 3 * $0)) }.toArray()
+                var island = UvIsland(coordinates: coordinates, corners: try slots.map { try record.int(at: 2 + 3 * $0) }.toArray(), scale: try record.floatBits(at: 1))
+                island.minimum = coordinates.dropFirst(1).reduce(coordinates[0]) { $0.min($1) }
+                island.maximum = coordinates.dropFirst(1).reduce(coordinates[0]) { $0.max($1) }
+                islands.append(island)
+            }
+            case "uvs" => uvs = try (0..<record.count / 2).map { Vector2(try record.floatBits(at: 1 + 2 * $0), try record.floatBits(at: 2 + 2 * $0)) }.toArray()
+            case "report" => {
+                charts = try record.int(at: 1)
+                wanted = try (2..<9).map { try record.floatBits(at: $0) }.toArray()
+            }
+            case _ => throw record.unknown()
+        }
+    }
+
+    var placed = Vector2[](repeating: .zero, count: mesh.corners.count)
+    let (placements, packed) = try UvUnwrap.packReporting(islands, settings: packing)
+    for placement in placements {
+        let island = islands[placement.island]
+        for slot in 0..<island.corners.count {
+            placed[island.corners[slot]] = placement.apply(island, island.coordinates[slot])
+        }
+    }
+
+    expect(placed == uvs, "\(name): the coordinates are not Vixen's")
+    expect(packed.packingEfficiency == wanted[5] && packed.effectiveEfficiency == wanted[6])
+    let shapes = islands.map { IslandShape(mesh, $0) }.toArray()
+    let count = F64(shapes.count)
+    let means = [shapes.reduce(F64(0)) { $0 + $1.compactness } / count, shapes.reduce(F64(0)) { $0 + $1.convexity } / count, shapes.reduce(F64(0)) { $0 + $1.jaggedness } / count]
+    for (at, mine) in means.enumerated() {
+        let theirs = F64([wanted[0], wanted[1], wanted[4]][at])
+        expect((mine - theirs).abs() <= 1e-6 * mine.abs().max(1), "\(name): \(mine), Vixen \(theirs)")
+    }
+
+    let (_, report) = try UvUnwrap.unwrapped(mesh, packing: packing, mergeBack: .Vixen)
+    expect(report.chartCount == charts && report.seamLength == wanted[2] && report.seamLengthNormalized == wanted[3], "\(name): \(report.chartCount) charts, Vixen \(charts)")
+    for (mine, theirs) in [(report.compactness, wanted[0]), (report.convexity, wanted[1]), (report.boundaryJaggedness, wanted[4]), (report.packingEfficiency, wanted[5])] {
+        expect((mine - theirs).abs() <= 0.02, "\(name): \(mine), Vixen \(theirs)")
+    }
+}
