@@ -2,8 +2,8 @@
 
 Written by `tools/oracle` from Vixen commit
 `7d70c4fcb6131c41df8d08b95bbdaebebbe527c0` (an unmodified checkout: the
-exporter refuses one with changes under `Core/`). Regenerate rather than
-edit, from the repository root:
+exporter refuses one with changes under `Core`, `Editor` or `Benchmarks` or in
+the build files at its root). Regenerate rather than edit, from the repository root:
 
 ```bash
 tools/oracle/export.sh --vixen ~/Projects/Vixen

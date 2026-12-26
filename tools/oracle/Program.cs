@@ -15,6 +15,12 @@ namespace Geometry.Oracle;
 ///     commit write the same bytes.
 /// </summary>
 static class Program {
+    // What of the checkout the project compiles or references, and what those are built with.
+    static readonly string[] Read = [
+        "Core", "Editor", "Benchmarks", "Directory.Build.props", "Directory.Build.targets", "Directory.Packages.props", "global.json",
+        "nuget.config"
+    ];
+
     static int Main(string[] args) {
         string? vixen = null;
         string? output = null;
@@ -34,10 +40,10 @@ static class Program {
         }
 
         var commit = Git(vixen, "rev-parse", "HEAD").Trim();
-        var changed = Git(vixen, "--no-optional-locks", "status", "--porcelain", "--", "Core");
+        var changed = Git(vixen, ["--no-optional-locks", "status", "--porcelain", "--", ..Read]);
 
         if (changed.Length > 0) {
-            Console.Error.WriteLine($"oracle: {vixen} has changes under Core/; the oracle is an unmodified checkout:\n{changed}");
+            Console.Error.WriteLine($"oracle: {vixen} has changes in what is read of it ({string.Join(", ", Read)}); the oracle is an unmodified checkout:\n{changed}");
             return 1;
         }
 
