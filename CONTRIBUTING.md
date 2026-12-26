@@ -14,7 +14,6 @@
 | `tests/data/` | what the C# Vixen made of the test inputs, written by `tools/oracle` (its `README.md` says from which commit) |
 | `tools/oracle/` | the C# exporter that writes `tests/data` (`export.sh --vixen PATH`), and, git-ignored, the data too large to commit |
 | `benches/` | `@bench` programs and their targets, where `sable bench` finds them |
-| `benches/baseline/` | Vixen's times and allocations on the benchmarks' inputs, a CSV a machine, with the Vixen commit they are of |
 | `tools/bench-vixen/` | the C# BenchmarkDotNet project that times Vixen on the same inputs (`run.sh --vixen PATH`), and `Compare.sb`, which holds a Sable run to it |
 
 A module's directory name is the part of its name after `Geometry.`, dots and
