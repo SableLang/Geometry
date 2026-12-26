@@ -38,7 +38,7 @@ namespace Geometry.Oracle;
 /// </remarks>
 static class Occlusion {
     public static readonly string[] Cases = [
-        "roofed", "roofed-smooth", "roofed-linear", "ridge-rays", "dome-normal-map", "dome-normal-map-object"
+        "roofed", "roofed-smooth", "roofed-linear", "roofed-linear-single", "closed", "ridge-rays", "dome-normal-map", "dome-normal-map-object"
     ];
 
     static readonly Type Sampler =
@@ -124,7 +124,7 @@ static class Occlusion {
             Gutter = 2,
             Space = BakeSpace.Object,
             SearchRadius = 0.001f,
-            Maps = MeshMaps.AmbientOcclusion | MeshMaps.BentNormal | MeshMaps.Thickness
+            Maps = MeshMaps.AmbientOcclusion | MeshMaps.BentNormal
         };
         BakeSettings curvature = new() {
             Resolution = size,
@@ -148,16 +148,32 @@ static class Occlusion {
                     GroundOffset = 0.01f
                 }
             ),
-            "roofed-linear" => (
-                Roofed(0f, 20f, 2f),
+            // Two ceilings, one that faces the floor and one that faces away, of which ignoring backfaces drops the
+            // second, near enough for a floor's texel to reach the one and not the other, or both.
+            "roofed-linear" or "roofed-linear-single" => (
+                Ceiling(Ceiling(Grid(4, 4f), 0f, 20f, 0.5f, down: true), -20f, 0f, 0.5f),
                 Lifted(Baking.Unwrapped(Grid(4, 4f)), 0.01f),
                 roofed with {
                     Space = BakeSpace.Tangent,
                     OcclusionFalloff = OcclusionFalloff.Linear,
+                    OcclusionRadius = 0.02f,
                     OcclusionMinimum = 0.01f,
                     OcclusionIgnoresBackfaces = true,
                     OcclusionSamples = 16,
-                    Supersampling = 2
+                    Supersampling = name == "roofed-linear" ? 2 : 1
+                }
+            ),
+            // A closed source, so that there is a thickness: a ball that comes through the box's faces, and two
+            // smaller ones out of its sides to shade it.
+            "closed" => (
+                Baking.Added(Baking.Added(Baking.Icosphere(4, 1.2f), Baking.Icosphere(3, 0.5f), new(1.1f, 0f, 0f), 1280), Baking.Icosphere(3, 0.5f), new(0f, 1.1f, 0f), 1280),
+                Baking.HardBox(),
+                roofed with {
+                    SearchRadius = 0.5f,
+                    OcclusionFalloff = OcclusionFalloff.Linear,
+                    OcclusionDistribution = OcclusionDistribution.Uniform,
+                    OcclusionSamples = 16,
+                    Maps = roofed.Maps | MeshMaps.Thickness
                 }
             ),
             "ridge-rays" => (
@@ -193,8 +209,10 @@ static class Occlusion {
     // ---- Vixen's test fixtures, copied ----
 
     /// <summary><c>MeshMapTests.Roofed</c>.</summary>
-    static EditMesh Roofed(float low, float high, float height) {
-        var mesh = Grid(4, 4f);
+    static EditMesh Roofed(float low, float high, float height) => Ceiling(Grid(4, 4f), low, high, height);
+
+    /// <summary>Its ceiling, over a mesh there is: facing up as there, or down.</summary>
+    static EditMesh Ceiling(EditMesh mesh, float low, float high, float height, bool down = false) {
         var corners = new int[5, 5];
 
         for (var i = 0; i < 5; i++) {
@@ -205,7 +223,11 @@ static class Occlusion {
 
         for (var i = 0; i < 4; i++) {
             for (var j = 0; j < 4; j++) {
-                Span<int> loop = [corners[i, j], corners[i + 1, j], corners[i + 1, j + 1], corners[i, j + 1]];
+                int[] loop = [corners[i, j], corners[i + 1, j], corners[i + 1, j + 1], corners[i, j + 1]];
+
+                if (down) {
+                    Array.Reverse(loop);
+                }
 
                 mesh.AddFace(loop, 1);
             }
@@ -260,22 +282,33 @@ static class Occlusion {
         Rows(text, "i32 coverage", width, maps.Coverage.Count, at => maps.Coverage[at] ? "1" : "0");
 
         if (maps.AmbientOcclusion is { } occlusion) {
+            Varied("occlusion", maps, occlusion);
             Rows(text, "f32 occlusion", width, occlusion.Count, at => Float(occlusion[at]));
         }
 
         if (maps.BentNormal is { } bent) {
+            Varied("bent", maps, bent);
             Rows(text, "f32 bent", width, bent.Count, at => Vector(bent[at]));
         }
 
         if (maps.Thickness is { } thickness) {
+            Varied("thickness", maps, thickness);
             Rows(text, "f32 thickness", width, thickness.Count, at => Float(thickness[at]));
         }
 
         if (maps.Curvature is { } curvature) {
+            Varied("curvature", maps, curvature);
             Rows(text, "f32 curvature", width, curvature.Count, at => Float(curvature[at]));
         }
 
         return text.ToString();
+    }
+
+    // A map that is one value over all that is covered compares nothing (#274).
+    static void Varied<T>(string name, BakedMaps maps, IReadOnlyList<T> values) {
+        if (Enumerable.Range(0, values.Count).Where(at => maps.Coverage[at]).Select(at => values[at]).Distinct().Take(2).Count() < 2) {
+            throw new InvalidOperationException($"the {name} of an occlusion case is one value everywhere");
+        }
     }
 
     static void Rows(StringBuilder text, string name, int width, int count, Func<int, string> value) {

@@ -518,54 +518,101 @@ fn theOcclusionIsVixensOnItsEncodedBakesAtFullSize(_ name: String, _ width: Int,
 // The roofed floor's bakes of tools/oracle/Occlusion.cs: plain; with a
 // smooth falloff, the uniform density in a 60° cone and a ground plane;
 // and with a linear falloff, a minimum distance, backfaces ignored and
-// 2 × 2 supersamples of 16 rays in tangent space.
+// 2 × 2 supersamples of 16 rays in tangent space, under one ceiling that
+// faces the floor and one that faces away; and the hard box in three balls,
+// which are closed, so that there is a thickness (#274).
 fn roofedCase(_ name: String, _ size: Int) -> BakeSettings {
     var given = BakeSettings(resolution: size)
     given.holdsAsVixen = true
     given.gutter = 2
     given.space = .Object
     given.searchRadius = 0.001
-    given.maps = MeshMaps.AmbientOcclusion | .BentNormal | .Thickness
+    given.maps = MeshMaps.AmbientOcclusion | .BentNormal
     if name == "roofed-smooth" {
         given.occlusionFalloff = .Smooth
         given.occlusionDistribution = .Uniform
         given.occlusionSpread = 60
         given.groundPlane = true
         given.groundOffset = 0.01
-    } else if name == "roofed-linear" {
+    } else if name == "roofed-linear" || name == "roofed-linear-single" {
         given.space = .Tangent
         given.occlusionFalloff = .Linear
+        given.occlusionRadius = 0.02
         given.occlusionMinimum = 0.01
         given.occlusionIgnoresBackfaces = true
         given.occlusionSamples = 16
-        given.supersampling = 2
+        given.supersampling = name == "roofed-linear" ? 2 : 1
+    } else if name == "closed" {
+        given.searchRadius = 0.5
+        given.occlusionFalloff = .Linear
+        given.occlusionDistribution = .Uniform
+        given.occlusionSamples = 16
+        given.maps = given.maps | .Thickness
     }
 
     return given
 }
 
+fn roofedMeshes(_ name: String) -> (source: EditMesh, target: EditMesh) {
+    if name == "closed" {
+        let ball = BakeFixtures.icosphere(subdivisions: 3, radius: 0.5)
+        let one = BakeFixtures.added(BakeFixtures.icosphere(subdivisions: 4, radius: 1.2), ball, by: Vector3(1.1, 0, 0), faces: ball.faceCount)
+        return (source: BakeFixtures.added(one, ball, by: Vector3(0, 1.1, 0), faces: ball.faceCount), target: BakeFixtures.fanned(BakeFixtures.hardBox()))
+    }
+
+    let target = BakeFixtures.fanned(BakeFixtures.unwrapped(flatGrid(4, 4), lift: 0.01))
+    if name == "roofed-linear" || name == "roofed-linear-single" {
+        let near = BakeFixtures.ceiling(over: flatGrid(4, 4), low: 0, high: 20, height: 0.5, down: true)
+        return (source: BakeFixtures.ceiling(over: near, low: -20, high: 0, height: 0.5), target: target)
+    }
+
+    return (source: BakeFixtures.roofed(low: 0, high: 20, height: 2), target: target)
+}
+
 fn heldToVixensRoofedBake(_ folder: String, _ name: String, _ size: Int) throws {
     let path = "\(folder)/occlusion/\(name)-\(size)x\(size).txt"
     let given = roofedCase(name, size)
-    let maps = try MapBaker.bake(BakeFixtures.roofed(low: 0, high: 20, height: 2), onto: BakeFixtures.fanned(BakeFixtures.unwrapped(flatGrid(4, 4), lift: 0.01)), given)
+    let (source, target) = roofedMeshes(name)
+    let maps = try MapBaker.bake(source, onto: target, given)
     let bake = try OracleBake.read(path)
     let header = require(bake.header)
     expect(maps.covered == (try header.int(at: 3)) && maps.missed == (try header.int(at: 4)), "\(path): covered \(maps.covered), missed \(maps.missed) against \(header.text)")
     expect(maps.coverage.map { $0 ? F32(1) : 0 } == bake.channel("coverage"), "\(path): the coverage differs")
     let tolerance = 2 / F32(given.occlusionSamples)
-    heldTo("\(path) occlusion", require(maps.ambientOcclusion), bake.channel("occlusion"), tolerance)
-    heldTo("\(path) thickness", require(maps.thickness), bake.channel("thickness"), tolerance, same: 0.000001)
+    // A linear falloff adds distances up where the others count, or weigh,
+    // rays: its last bits are the ray's.
+    heldTo("\(path) occlusion", require(maps.ambientOcclusion), bake.channel("occlusion"), tolerance, same: given.occlusionFalloff == .Linear ? 0.000001 : 0)
+    if let thickness = maps.thickness {
+        thicknessHeldTo("\(path) thickness", thickness, bake.channel("thickness"), rays: F32(given.occlusionSamples))
+    }
+
     // Vixen made each sample's few directions unit before it added them, so
-    // a supersampled bent normal leaned too little (#109).
-    bentHeldTo(path, require(maps.bentNormal), bake.channel("bent"), tolerance: given.supersampling == 1 ? 0.001 : 0.005)
+    // a supersampled bent normal is another (#109): by a thirteenth here,
+    // where the same scene with one sample a texel has none of it.
+    bentHeldTo(path, require(maps.bentNormal), bake.channel("bent"), tolerance: given.supersampling == 1 ? 0.001 : 0.08)
 }
 
-@test(arguments: ["roofed", "roofed-smooth", "roofed-linear"])
+@test(arguments: ["roofed", "roofed-smooth", "roofed-linear", "roofed-linear-single", "closed"])
 fn theOcclusionIsVixensUnderACeiling(_ name: String) throws {
     try heldToVixensRoofedBake("tests/data", name, 32)
 }
 
-@test(tags: ["nightly"], arguments: ["roofed", "roofed-smooth", "roofed-linear"])
+// Of the two ceilings, ignoring backfaces drops the one that faces away: some
+// texels see more, and some what they saw.
+@test
+fn ignoringBackfacesChangesSomeTexelsUnderTheTwoCeilings() throws {
+    var given = roofedCase("roofed-linear", 32)
+    let (source, target) = roofedMeshes("roofed-linear")
+    let without = try MapBaker.bake(source, onto: target, given)
+    given.occlusionIgnoresBackfaces = false
+    let all = try MapBaker.bake(source, onto: target, given)
+    let open = require(without.ambientOcclusion)
+    let closed = require(all.ambientOcclusion)
+    let changed = (0..<open.count).filter { all.coverage[$0] && open[$0] != closed[$0] }.count
+    expect(changed > 0 && changed < all.covered, "\(changed) of \(all.covered) texels change")
+}
+
+@test(tags: ["nightly"], arguments: ["roofed", "roofed-smooth", "roofed-linear", "roofed-linear-single", "closed"])
 fn theOcclusionIsVixensUnderACeilingAtFullSize(_ name: String) throws {
     try OracleFiles.need("tools/oracle/data/occlusion/\(name)-128x128.txt")
     try heldToVixensRoofedBake("tools/oracle/data", name, 128)
