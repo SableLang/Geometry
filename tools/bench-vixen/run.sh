@@ -7,7 +7,8 @@
 # It writes the CSV Compare.sb reads (by default target/bench-vixen/vixen.csv:
 # benchmark, median_ns, allocated_bytes, machine, vixen_commit) and refuses a
 # Vixen checkout with changes under Core/. Without a --filter it runs every
-# benchmark. Run from the repository root. Vixen is read, never written:
+# benchmark, and one that measures nothing fails and leaves the CSV alone. It
+# warns where the checkout is not at vixen.commit. Run from the repository root. Vixen is read, never written:
 # every project, Vixen's included, builds into tools/bench-vixen/artifacts.
 set -eu
 
@@ -38,4 +39,4 @@ esac
 # shellcheck disable=SC2086 # the default filter is two words, and its star is BenchmarkDotNet's.
 set -f
 dotnet run --project "$here/BenchVixen.csproj" --artifacts-path "$here/artifacts" -c Release -p:Vixen="$vixen" -- \
-    --vixen "$vixen" --csv "$csv" --machine "$machine" --artifacts "$here/artifacts/results" $filter "$@"
+    --vixen "$vixen" --csv "$csv" --machine "$machine" --expected "$(cat "$here/vixen.commit")" --artifacts "$here/artifacts/results" $filter "$@"

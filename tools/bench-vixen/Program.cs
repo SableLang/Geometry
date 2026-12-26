@@ -22,6 +22,7 @@ static class Program {
     static int Main(string[] args) {
         string? vixen = null;
         string? csv = null;
+        string? expected = null;
         var machine = "local";
         var rest = new List<string>();
 
@@ -29,18 +30,26 @@ static class Program {
             switch (args[at]) {
                 case "--vixen" when at + 1 < args.Length: vixen = args[++at]; break;
                 case "--csv" when at + 1 < args.Length: csv = args[++at]; break;
+                case "--expected" when at + 1 < args.Length: expected = args[++at]; break;
                 case "--machine" when at + 1 < args.Length: machine = args[++at]; break;
                 default: rest.Add(args[at]); break;
             }
         }
 
         if (vixen is null || csv is null) {
-            Console.Error.WriteLine("usage: BenchVixen --vixen PATH --csv FILE [--machine NAME] [BenchmarkDotNet arguments]");
+            Console.Error.WriteLine("usage: BenchVixen --vixen PATH --csv FILE [--machine NAME] [--expected COMMIT] [BenchmarkDotNet arguments]");
             return 2;
         }
 
-        var commit = Git(vixen, "rev-parse", "HEAD").Trim();
-        var changed = Git(vixen, "--no-optional-locks", "status", "--porcelain", "--", "Core");
+        if (Git(vixen, "rev-parse", "HEAD")?.Trim() is not { } commit
+            || Git(vixen, "--no-optional-locks", "status", "--porcelain", "--", "Core") is not { } changed) {
+            Console.Error.WriteLine($"bench-vixen: git cannot say which commit {vixen} is, so nothing was run");
+            return 1;
+        }
+
+        if (expected is not null && commit != expected) {
+            Console.Error.WriteLine($"bench-vixen: warning: {vixen} is at {commit}, and tools/bench-vixen/vixen.commit names {expected}");
+        }
 
         if (changed.Length > 0) {
             Console.Error.WriteLine($"bench-vixen: {vixen} has changes under Core/; the baseline is of an unmodified checkout:\n{changed}");
@@ -60,6 +69,11 @@ static class Program {
             var bytes = report.GcStats.GetBytesAllocatedPerOperation(report.BenchmarkCase) ?? 0;
 
             rows[name] = string.Create(CultureInfo.InvariantCulture, $"{name},{statistics.Median:F1},{bytes},{machine},{commit}");
+        }
+
+        if (rows.Count == 0) {
+            Console.Error.WriteLine($"bench-vixen: nothing was measured, so {csv} is left as it is");
+            return 1;
         }
 
         var text = new StringBuilder("benchmark,median_ns,allocated_bytes,machine,vixen_commit\n");
@@ -85,7 +99,8 @@ static class Program {
         return $"{char.ToLowerInvariant(method[0])}{method[1..]}/{string.Join(",", values)}";
     }
 
-    static string Git(string directory, params string[] arguments) {
+    /// <summary>What git prints, or null where it fails; its own message goes to the error stream.</summary>
+    static string? Git(string directory, params string[] arguments) {
         var start = new ProcessStartInfo("git") { RedirectStandardOutput = true, WorkingDirectory = directory };
 
         foreach (var argument in arguments) {
@@ -95,7 +110,7 @@ static class Program {
         using var process = Process.Start(start)!;
         var output = process.StandardOutput.ReadToEnd();
         process.WaitForExit();
-        return output;
+        return process.ExitCode == 0 ? output : null;
     }
 }
 
