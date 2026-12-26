@@ -150,6 +150,9 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the fields
 
+- **A corner where creases meet turns nothing round it** (#412) and is no
+  singularity. Its averaged plane pulled the flat faces of a box up to 11° off
+  their edges, and at some budgets cut it into 20 patches, not 6.
 - **A long thin shape has a direction everywhere** (#318). Vixen lost most of
   the field of a bar 128 long and 1 thick whose edges are smooth.
 - **Where features meet, the one that runs straight through sets the direction**
