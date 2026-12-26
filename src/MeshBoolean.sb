@@ -22,19 +22,21 @@ import Sable.Math.Geometry
 ///   a rounding once the operand is turned.
 ///
 /// What that does not make exact is a split vertex against a plane it was
-/// not made on: its position is arithmetic, and so is that answer.
+/// not made on: its position is arithmetic, in F64, and so is that answer. In a
+/// boolean, one within 1e-7 of the largest coordinate of a plane is on it.
 ///
-/// The result is welded on a grid of 1e-5 (absolute: a boolean of meshes at
-/// a scale of 1e-3 welds badly), its faces of no area removed and its
+/// The result's corners within 1e-5 of one another, or within 1e-6 of the
+/// largest coordinate where that is more, are welded into one (so a boolean of
+/// meshes at a scale of 1e-3 welds badly), its faces of no area removed and its
 /// T-junctions stitched, so it is an editable mesh with no crack; a spike
 /// the stitch leaves in a face (`a, b, a`) is taken out, where Vixen kept
 /// it as a non-manifold edge (`MeshBooleanTests`'
 /// `twoTwoHundredFiftySixSidedCylindersAreVixens`). A face with a corner
 /// that is not finite, or none of whose corners span an area, is dropped as
 /// the operands are read; Vixen let a NaN through to an unspecified weld.
-/// Coordinates of 1e18 hold (`hugeOperandsAreCombinedWithoutOverflow`): a
-/// position past the weld grid's range (some 9e13 out) is welded only to
-/// itself.
+/// Far from the origin F32 is coarse: at a kilometer, shapes of some meters
+/// with small faces can still come out with an open edge.
+/// Coordinates of 1e18 hold (`hugeOperandsAreCombinedWithoutOverflow`).
 ///
 /// Ported from Vixen's `MeshBoolean` (`MeshBoolean.cs:68`).
 ///
@@ -57,6 +59,11 @@ public enum MeshBoolean {
     // largest coordinate: some sixteen times what F32 rounds by, for the few
     // roundings of a transform and what they come to at the far end of a face.
     private static let rounding: F64 = 1e-6
+
+    // How near a plane a corner is on it, as a share of the largest coordinate:
+    // about what F32 rounds by. Less than `rounding`: the more a corner may be
+    // moved, the further that moves where two faces at a shallow angle meet.
+    private static let onPlane: F64 = 1e-7
 
     // What `split` did with a face: in the plane facing its way, in it
     // facing the other way, wholly in front, wholly behind, or across it.
@@ -147,7 +154,8 @@ public enum MeshBoolean {
         }
 
         let assigned = left.groupSource == .Assigned || right.groupSource == .Assigned
-        return MeshBoolean.assemble(one.all(), assigned ? .Assigned : .Coplanarity)
+        let faces = one.all()
+        return MeshBoolean.assemble(faces, WeldedCorners(faces), assigned ? .Assigned : .Coplanarity)
     }
 
     /// Cuts a solid by a plane (`n·p + d = 0`, in the mesh's space) and
@@ -195,6 +203,9 @@ public enum MeshBoolean {
 
         let table = PlaneTable()
         let faces = MeshBoolean.read(mesh, table)
+        // One plane against a mesh's own corners: each side is exact, and the
+        // two faces of an edge cannot disagree.
+        table.reach = 0
         let normal = plane.normal.isFinite ? plane.normal.normalized() : .zero
         if normal.isZero {
             return none
@@ -247,11 +258,12 @@ public enum MeshBoolean {
             return none
         }
 
+        let welded = WeldedCorners(kept)
         if cap {
-            MeshBoolean.capRim(keepFront ? table.opposite(cutter) : cutter, MeshBoolean.rim(table, cutter, kept), into: &kept)
+            MeshBoolean.capRim(keepFront ? table.opposite(cutter) : cutter, MeshBoolean.rim(table, cutter, kept, welded), welded, into: &kept)
         }
 
-        return MeshBoolean.assemble(kept, mesh.groupSource)
+        return MeshBoolean.assemble(kept, welded, mesh.groupSource)
     }
 
     /// Cuts a solid by another one's surface and keeps the part outside it,
@@ -288,7 +300,7 @@ public enum MeshBoolean {
         kept.clipTo(table, against)
         kept.invert(table)
         let faces = kept.all()
-        return faces.isEmpty ? none : MeshBoolean.assemble(faces, mesh.groupSource)
+        return faces.isEmpty ? none : MeshBoolean.assemble(faces, WeldedCorners(faces), mesh.groupSource)
     }
 
     /// The faces of a mesh with their planes, moved by `transform` and in
@@ -376,6 +388,7 @@ public enum MeshBoolean {
         }
 
         let reach = F64(largest) * MeshBoolean.rounding
+        table.reach = F64(largest) * MeshBoolean.onPlane
         var order = (0..<faces.count).toArray()
         order.sort(by: { spans[$0].area > spans[$1].area || (spans[$0].area == spans[$1].area && $0 < $1) })
         for face in order {
@@ -426,7 +439,8 @@ public enum MeshBoolean {
         if all == 0 {
             // A coplanar face goes with the side its own normal agrees with:
             // decided by direction, where a distance is zero for both.
-            return (side: table.agree(plane, face.plane) ? MeshBoolean.coplanarFront : MeshBoolean.coplanarBack, front: none, back: none)
+            let agrees = table.normal(of: plane).dot(table.normal(of: face.plane)) > 0
+            return (side: agrees ? MeshBoolean.coplanarFront : MeshBoolean.coplanarBack, front: none, back: none)
         }
 
         if all == 1 {
@@ -559,10 +573,10 @@ public enum MeshBoolean {
     // mesh's own, or a face lying in the plane, left the cap a gap (#20).
     // And a split of a face that is not convex can fold an edge back over
     // one of the face's own in the plane, which the splitting here unfolds.
-    package static fn rim(_ table: PlaneTable, _ plane: Int, _ kept: BooleanFace[:]) -> (BooleanVertex, BooleanVertex)[] {
+    private static fn rim(_ table: PlaneTable, _ plane: Int, _ kept: BooleanFace[:], _ welded: WeldedCorners) -> (BooleanVertex, BooleanVertex)[] {
         var edges: (BooleanVertex, BooleanVertex)[] = []
         var ends: BooleanVertex[] = []
-        var seen = Set<Quantized>()
+        var seen = Set<Int>()
         for face in kept {
             var on: Bool[] = []
             for corner in face.corners {
@@ -574,7 +588,7 @@ public enum MeshBoolean {
                 if on[corner] && on[next] {
                     edges.append((face.corners[corner], face.corners[next]))
                     for end in [face.corners[corner], face.corners[next]] {
-                        if seen.insert(Quantized(end.position)) {
+                        if seen.insert(welded.place(end.position)) {
                             ends.append(end)
                         }
                     }
@@ -585,17 +599,17 @@ public enum MeshBoolean {
         // Each edge in pieces at the ends that lie on it, in order along it.
         var pieces: (BooleanVertex, BooleanVertex)[] = []
         var found: (at: F32, end: BooleanVertex)[] = []
-        let tolerance = MeshOperations.defaultStitchTolerance
+        let tolerance = welded.reach
         for (from, to) in edges {
             let start = from.position
             let along = to.position - start
             let length = along.lengthSquared
             found.clear()
             if length > 0 {
-                let low = Quantized(start)
-                let high = Quantized(to.position)
+                let low = welded.place(start)
+                let high = welded.place(to.position)
                 for end in ends {
-                    let key = Quantized(end.position)
+                    let key = welded.place(end.position)
                     if key == low || key == high {
                         continue
                     }
@@ -621,8 +635,10 @@ public enum MeshBoolean {
         var gone = Bool[](repeating: false, count: pieces.count)
         var waiting: [RimKey: Int[]] = [:]
         for piece in 0..<pieces.count {
-            let key = RimKey(pieces[piece].0.position, pieces[piece].1.position)
-            let reverse = RimKey(pieces[piece].1.position, pieces[piece].0.position)
+            let from = welded.place(pieces[piece].0.position)
+            let to = welded.place(pieces[piece].1.position)
+            let key = RimKey(from: from, to: to)
+            let reverse = RimKey(from: to, to: from)
             if var partners = waiting[reverse] {
                 if !partners.isEmpty {
                     gone[piece] = true
@@ -637,7 +653,7 @@ public enum MeshBoolean {
 
         var opening: (BooleanVertex, BooleanVertex)[] = []
         for piece in 0..<pieces.count {
-            if !gone[piece] && Quantized(pieces[piece].0.position) != Quantized(pieces[piece].1.position) {
+            if !gone[piece] && welded.place(pieces[piece].0.position) != welded.place(pieces[piece].1.position) {
                 opening.append((pieces[piece].1, pieces[piece].0))
             }
         }
@@ -649,14 +665,14 @@ public enum MeshBoolean {
     // to the next by its end's welded position, and making each loop of
     // three corners or more a face: walked rather than fanned, so an L-shaped
     // opening is an L-shaped face.
-    private static fn capRim(_ plane: Int, _ rim: (BooleanVertex, BooleanVertex)[:], into faces: inout BooleanFace[]) {
+    private static fn capRim(_ plane: Int, _ rim: (BooleanVertex, BooleanVertex)[:], _ welded: WeldedCorners, into faces: inout BooleanFace[]) {
         if rim.count < 3 {
             return
         }
 
-        var starts: [Quantized: Int[]] = [:]
+        var starts: [Int: Int[]] = [:]
         for edge in 0..<rim.count {
-            starts[Quantized(rim[edge].0.position), default: []].append(edge)
+            starts[welded.place(rim[edge].0.position), default: []].append(edge)
         }
 
         var used = Bool[](repeating: false, count: rim.count)
@@ -672,7 +688,7 @@ public enum MeshBoolean {
                 guard_ += 1
                 used[at] = true
                 loop.append(rim[at].0)
-                guard let candidates = starts[Quantized(rim[at].1.position)] else {
+                guard let candidates = starts[welded.place(rim[at].1.position)] else {
                     break
                 }
 
@@ -696,29 +712,25 @@ public enum MeshBoolean {
         }
     }
 
-    // The surviving faces as a mesh: welded on the 1e-5 grid, consecutive
+    // The surviving faces as a mesh: their corners welded, consecutive
     // repeats dropped, faces of no area removed and T-junctions stitched.
     // None when nothing is left.
-    private static fn assemble(_ faces: BooleanFace[:], _ source: MeshGroupSource) -> EditMesh? {
+    private static fn assemble(_ faces: BooleanFace[:], _ welded: WeldedCorners, _ source: MeshGroupSource) -> EditMesh? {
         if faces.isEmpty {
             return none
         }
 
         let mesh = EditMesh()
         mesh.groupSource = source
-        var positions: [Quantized: Int] = [:]
+        for position in welded.kept {
+            _ = mesh.addPosition(position)
+        }
+
         var loop: Int[] = []
         for face in faces {
             loop.clear()
             for corner in face.corners {
-                let key = Quantized(corner.position)
-                var index = 0
-                if let known = positions[key] {
-                    index = known
-                } else {
-                    index = mesh.addPosition(corner.position)
-                    positions[key] = index
-                }
+                let index = welded.place(corner.position)
 
                 // A split that lands on a corner makes it twice in a row: a
                 // zero-length edge, dropped as it arrives.
@@ -750,7 +762,7 @@ public enum MeshBoolean {
         }
 
         MeshOperations.delete(mesh, faces: degenerate)
-        MeshOperations.stitch(mesh)
+        MeshOperations.stitch(mesh, tolerance: welded.reach)
         MeshBoolean.unfold(mesh)
         return mesh.isEmpty ? none : mesh
     }
@@ -806,41 +818,43 @@ public enum MeshBoolean {
 // A rim edge by the welded positions of its ends, in order.
 @derive(Equatable, Hashable)
 private struct RimKey {
-    let from: Quantized
-    let to: Quantized
-
-    init(_ from: Vector3, _ to: Vector3) {
-        self.from = Quantized(from)
-        self.to = Quantized(to)
-    }
+    let from: Int
+    let to: Int
 }
 
-// A position rounded to a grid of 1e-5, half to even as MathF.Round: a key
-// to join positions by, never to decide a side by. A position with a
-// coordinate whose grid step is past I64 (some 9e13 out) is its own key,
-// its coordinates exactly: F32 there is coarser than the grid, and Vixen's
-// saturating cast would have joined every such position into one (#20).
-// There is no NaN, as `read` drops it.
-@derive(Equatable, Hashable)
-private struct Quantized {
-    let x: I64
-    let y: I64
-    let z: I64
-    let far: Vector3
+// The corners of a cut's faces joined where they are one: those within `reach`
+// of one another, the first of them kept (`EditMesh.weld`). Two faces work out
+// one corner by different cuts, a rounding apart, so the reach is 1e-5, or 1e-6
+// of the largest coordinate where that is more: some sixteen times what F32
+// rounds by there. Vixen joined corners that round to one point of a grid of
+// 1e-5, whose borders kept some apart, and beyond a hundred meters most (#105).
+private struct WeldedCorners {
+    let reach: F32
+    let kept: Vector3[]
+    private let places: [Vector3: Int]
 
-    init(_ point: Vector3) {
-        let limit: F32 = 9_223_372_036_854_775_808.0
-        let scaled = point * 1e5
-        if scaled.x.abs() >= limit || scaled.y.abs() >= limit || scaled.z.abs() >= limit {
-            x = 0
-            y = 0
-            z = 0
-            far = point
-        } else {
-            x = I64(scaled.x.rounded(.ToNearestOrEven))
-            y = I64(scaled.y.rounded(.ToNearestOrEven))
-            z = I64(scaled.z.rounded(.ToNearestOrEven))
-            far = .zero
+    init(_ faces: BooleanFace[:]) {
+        var positions: Vector3[] = []
+        var largest: F32 = 0
+        for face in faces {
+            for corner in face.corners {
+                positions.append(corner.position)
+                largest = largest.max(corner.position.x.abs()).max(corner.position.y.abs()).max(corner.position.z.abs())
+            }
         }
+
+        var into: Vector3[] = []
+        reach = MeshOperations.defaultStitchTolerance.max(largest * 1e-6)
+        let remap = EditMesh.weld(positions, reach: reach, into: &into)
+        var table: [Vector3: Int] = [:]
+        for at in 0..<positions.count {
+            table[positions[at]] = remap[at]
+        }
+
+        kept = into
+        places = table
     }
+
+    // Which of `kept` a corner of the faces is.
+    fn place(_ position: Vector3) -> Int => places[position]!
 }
