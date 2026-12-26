@@ -111,6 +111,8 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the fields
 
+- **A long thin shape has a direction everywhere** (#318). Vixen lost most of
+  the field of a bar 128 long and 1 thick whose edges are smooth.
 - **Where features meet, the one that runs straight through sets the direction**
   (#317), and a guide never turns a crease it ends on. Vixen took whichever was
   listed first.
