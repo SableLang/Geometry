@@ -40,6 +40,12 @@ import Sable.Collections
 /// the best imbalance for `Quantizer.stallLimit` augmentations. The counts
 /// with the lowest imbalance seen are the answer, feasible when that is 0.
 ///
+/// **Each part alone.** Equations that share no variable are routed apart
+/// (`QuantizerGraph.parts`), so a step costs the size of its part. A part that is
+/// stuck a third time, after both searches have started from its lower bounds, has
+/// no solution, and is given up while the others are still solved. Vixen went round
+/// it until the steps for the whole layout were gone (#396).
+///
 /// **Deterministic.** Single-threaded; nodes, entries and states are taken
 /// in ascending index, and the heap is ordered by `(cost, state)` with
 /// .NET's total order on the cost (a NaN first), so equal costs pop by
@@ -54,35 +60,83 @@ import Sable.Collections
 /// // One square patch: sides 0 and 2 want 2.5 and 3.5, sides 1 and 3 want 3 and 3.
 /// let sides: ArcUse[][] = [[ArcUse(arc: 0, reversed: false)], [ArcUse(arc: 1, reversed: false)], [ArcUse(arc: 2, reversed: true)], [ArcUse(arc: 3, reversed: true)]]
 /// let graph = QuantizerGraph.build([LayoutPatch(triangles: [0], sides: sides)], variables: 4, arcs: 4, fanOf: [-1])
-/// let (counts, feasible, _) = QuantizerFlow.route(graph, targets: [2.5, 3, 3.5, 3], lower: [0, 0, 0, 0], mode: QuantizeMode.Exact)
-/// assert(feasible && counts[0] == counts[2] && counts[1] == 3 && counts[3] == 3)
+/// let route = QuantizerFlow.route(graph, targets: [2.5, 3, 3.5, 3], lower: [0, 0, 0, 0], mode: QuantizeMode.Exact)
+/// assert(route.isFeasible && route.counts[0] == route.counts[2] && route.counts[1] == 3 && route.counts[3] == 3)
 /// ```
 package enum QuantizerFlow {
     /// The counts that balance the graph's nodes at least deviation from
     /// the targets, each at least its lower bound, and whether every node
     /// came to balance. `targets` and `lower` have one entry a variable.
-    /// `isCut` says that the augmentations ran out before anything showed that
-    /// the nodes cannot balance. `asVixen` searches as Vixen did, to compare with
-    /// it.
-    package static fn route(_ graph: QuantizerGraph, targets: F64[:], lower: Int[:], mode: QuantizeMode, asVixen: Bool = false) -> (counts: Int[], feasible: Bool, isCut: Bool) {
-        let variables = targets.count
-        var counts = Int[](repeating: 0, count: variables)
-        for variable in 0..<variables {
-            counts[variable] = lower[variable].max(QuantizerFlow.rounded(targets[variable]))
+    /// `asVixen` searches as Vixen did, to compare with it.
+    package static fn route(_ graph: QuantizerGraph, targets: F64[:], lower: Int[:], mode: QuantizeMode, asVixen: Bool = false) -> QuantizerRoute {
+        if asVixen {
+            return QuantizerFlow.run(graph, targets, lower, mode == .Exact ? .Clamped : .Shortest, asVixen: true)
         }
 
+        var whole = QuantizerRoute(counts: QuantizerFlow.start(targets, lower), isFeasible: true, isCut: true, steps: 0)
+        for (part, variables) in graph.parts() {
+            let made = QuantizerFlow.routed(part, variables.map { targets[$0] }.toArray(), variables.map { lower[$0] }.toArray(), mode)
+            for at in 0..<variables.count {
+                whole.counts[variables[at]] = made.counts[at]
+            }
+
+            // Cut only where no part has been shown to have no solution.
+            whole.isCut = whole.isCut && (made.isFeasible || made.isCut)
+            whole.isFeasible = whole.isFeasible && made.isFeasible
+            whole.steps += made.steps
+        }
+
+        whole.isCut = whole.isCut && !whole.isFeasible
+        return whole
+    }
+
+    // One part of the graph, by the port's own search.
+    private static fn routed(_ graph: QuantizerGraph, _ targets: F64[:], _ lower: Int[:], _ mode: QuantizeMode) -> QuantizerRoute {
+        if mode == .Approximate {
+            return QuantizerFlow.run(graph, targets, lower, .Shortest, asVixen: false)
+        }
+
+        let search = Search(states: graph.nodes * 2)
+        var own = QuantizerFlow.run(graph, targets, lower, .Least, asVixen: false)
+        if own.isFeasible {
+            search.improve(graph, &own.counts, targets, lower)
+            if !search.hasLeftOut {
+                return own
+            }
+        }
+
+        // Where the walks end with a variable left out is not always the least
+        // cost, so they are taken from what Vixen's search gives too, and the
+        // better of the two ends is given.
+        var theirs = QuantizerFlow.run(graph, targets, lower, .Clamped, asVixen: false)
+        theirs.steps += own.steps
+        own.steps = theirs.steps
+        if !theirs.isFeasible {
+            return own
+        }
+
+        search.improve(graph, &theirs.counts, targets, lower)
+        return own.isFeasible && Quantizer.energy(own.counts, targets) <= Quantizer.energy(theirs.counts, targets) ? own : theirs
+    }
+
+    // Every variable at its target, or its lower bound.
+    private static fn start(_ targets: F64[:], _ lower: Int[:]) -> Int[] => (0..<targets.count).map { lower[$0].max(QuantizerFlow.rounded(targets[$0])) }.toArray()
+
+    // The augmentations, their paths looked for by the search given.
+    private static fn run(_ graph: QuantizerGraph, _ targets: F64[:], _ lower: Int[:], _ by: SearchKind, asVixen: Bool) -> QuantizerRoute {
+        var counts = QuantizerFlow.start(targets, lower)
         let search = Search(states: graph.nodes * 2)
         var residual = graph.residuals(counts)
         var imbalance = QuantizerFlow.imbalance(residual)
         var best = counts
         var lowest = imbalance
         var stalled = 0
-        var isCollapsed = false
+        var collapses = 0
         var round = 0
 
         // One augmentation takes one or two off the imbalance.
         let extra = asVixen ? 0 : imbalance.min(Quantizer.mostExtra)
-        let budget = Quantizer.augmentBudget * (variables + 1) + extra
+        let budget = Quantizer.augmentBudget * (targets.count + 1) + extra
         while round < budget && imbalance > 0 {
             round += 1
             let source = QuantizerFlow.source(residual, graph.ground)
@@ -92,12 +146,19 @@ package enum QuantizerFlow {
 
             // The cheapest path may move a variable twice and then not fit over
             // its lower bound; Vixen's search and the shortest path are asked
-            // where a step does not bring the nodes nearer to balance. Once a
-            // component is at its lower bounds, far from its targets, there is no
-            // least cost to keep: Vixen's search goes on, and the walks at the end
-            // bring it back.
+            // where a step does not bring the nodes nearer to balance. Once the
+            // part is at its lower bounds, far from its targets, there is no least
+            // cost to keep: the two others take a turn each from there, and the
+            // walks at the end bring it back.
+            let searches = if asVixen {
+                [by]
+            } else if collapses > 0 {
+                [collapses == 1 && by != .Shortest ? .Clamped : .Shortest]
+            } else {
+                by == .Least ? [.Least, .Clamped, .Shortest] : [by]
+            }
+
             let before = counts
-            let searches: SearchKind[] = mode == .Approximate ? [.Shortest] : asVixen || isCollapsed ? [.Clamped] : [.Least, .Clamped, .Shortest]
             var sink = -1
             for kind in searches {
                 counts = before
@@ -116,56 +177,46 @@ package enum QuantizerFlow {
                 }
             }
 
-            if sink < 0 {
-                isCollapsed = true
-                QuantizerFlow.collapse(graph, &counts, lower, source / 2)
-            }
-
+            var isStuck = sink < 0
             graph.residuals(counts, into: &residual)
-            imbalance = QuantizerFlow.imbalance(residual)
-            if imbalance < lowest {
-                lowest = imbalance
-                stalled = 0
-                best = counts
-                continue
-            }
-
-            stalled += 1
-            if stalled >= Quantizer.stallLimit {
-                stalled = 0
-                isCollapsed = true
-                QuantizerFlow.collapse(graph, &counts, lower, source / 2)
-                graph.residuals(counts, into: &residual)
+            if !isStuck {
                 imbalance = QuantizerFlow.imbalance(residual)
                 if imbalance < lowest {
                     lowest = imbalance
+                    stalled = 0
                     best = counts
+                    continue
                 }
+            }
+
+            stalled += 1
+            isStuck = isStuck || stalled >= Quantizer.stallLimit
+            if !isStuck {
+                continue
+            }
+
+            // Stuck again on the way up from its lower bounds, once by each search,
+            // the part has no solution; Vixen went round until the budget was gone
+            // (#396).
+            collapses += 1
+            if !asVixen && collapses > 2 {
+                break
+            }
+
+            QuantizerFlow.collapse(graph, &counts, lower, source / 2)
+            graph.residuals(counts, into: &residual)
+            imbalance = QuantizerFlow.imbalance(residual)
+            if stalled >= Quantizer.stallLimit || imbalance < lowest {
+                stalled = 0
+            }
+
+            if imbalance < lowest {
+                lowest = imbalance
+                best = counts
             }
         }
 
-        if mode == .Exact && !asVixen {
-            if lowest == 0 {
-                search.improve(graph, &best, targets, lower)
-                if !search.hasLeftOut {
-                    return (counts: best, feasible: true, isCut: false)
-                }
-            }
-
-            // Where the walks end with a variable left out is not always the least
-            // cost, so they are taken from Vixen's answer too, and the better of
-            // the two ends is given.
-
-            var (theirs, isFeasible, _) = QuantizerFlow.route(graph, targets: targets, lower: lower, mode: mode, asVixen: true)
-            if isFeasible {
-                search.improve(graph, &theirs, targets, lower)
-                if lowest > 0 || Quantizer.energy(theirs, targets) < Quantizer.energy(best, targets) {
-                    return (counts: theirs, feasible: true, isCut: false)
-                }
-            }
-        }
-
-        return (counts: lowest <= imbalance ? best : counts, feasible: lowest == 0, isCut: lowest > 0 && !isCollapsed && round >= budget)
+        return QuantizerRoute(counts: best, isFeasible: lowest == 0, isCut: lowest > 0 && collapses == 0 && round >= budget, steps: round)
     }
 
     /// A target rounded to the nearest integer, a half away from zero, the

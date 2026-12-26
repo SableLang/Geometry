@@ -127,6 +127,8 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the quad counts
 
+- **A part of the surface that cannot be laid out no longer takes seconds** (#396):
+  it is given up once, and the parts that share no side are solved each alone.
 - **A patch with very uneven sides is laid out** (#379), where Vixen refused 10
   quads against 340. One too uneven for the steps allowed says that, not that the
   layout has no solution.
