@@ -1,0 +1,148 @@
+module Geometry.Remeshing
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Regroups the sides of a layout's patches so that every arc can have a quad.
+///
+/// Each patch's arcs are grouped into four sides by what suits that patch, and
+/// opposite sides have as many quads. Together that may leave an arc none: one
+/// patch says that `a` is as long as `a` and `b`, and then `b` is nothing, and
+/// so is a patch with `b` on both sides, a hole in the result however the counts
+/// are chosen. Such arcs are looked for, and a patch at one is given the grouping
+/// that leaves the fewest, the one that suits it best among equals, until there
+/// are none or no patch makes them fewer. A layout in which every patch has quads
+/// is left as it is.
+///
+/// Vixen has no such step.
+///
+/// ```sable
+/// // A square, its corners taken one arc too late: the top and the right are one
+/// // side, and nothing is across from them.
+/// let square = [ArcUse(arc: 0, reversed: false), ArcUse(arc: 1, reversed: false), ArcUse(arc: 2, reversed: false), ArcUse(arc: 3, reversed: false), ArcUse(arc: 0, reversed: true)]
+/// assert(SideBalance.dead(4, [LayoutPatch(triangles: [0], sides: [[square[0]], [square[1]], [square[2], square[4]], [square[3]]])]) == [2])
+/// assert(SideBalance.dead(4, [LayoutPatch(triangles: [0], sides: [[square[0], square[1]], [square[2]], [square[4]], [square[3]]])]) == [1])
+/// ```
+package enum SideBalance {
+    /// The most groupings of one patch that are tried, the best for it first.
+    package static let mostGroupings: Int = 48
+
+    /// The most solutions that are looked for over a whole layout.
+    package static let mostRoutes: Int = 4096
+
+    /// The arcs that have no quad in any solution, ascending. A spoke of a fan
+    /// with none counts as the fan's first arc.
+    package static fn dead(_ arcs: Int, _ patches: LayoutPatch[:]) -> Int[] {
+        var routes = 0
+        return SideBalance.dead(arcs, patches, &routes)
+    }
+
+    /// The patches with their sides regrouped. `mesh` and `arcs` are the
+    /// layout's; a fan is left as it is.
+    package static fn balanced(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ patches: LayoutPatch[]) -> LayoutPatch[] {
+        var routes = 0
+        var made = patches
+        var dead = SideBalance.dead(arcs.count, made, &routes)
+        var empty = SideBalance.empty(made, dead)
+        if empty == 0 {
+            return made
+        }
+
+        while !dead.isEmpty {
+            // The patches at a dead arc, then the others.
+            let at = Set(dead)
+            var best: (patch: Int, sides: ArcUse[][], dead: Int[], empty: Int)? = none
+            for isAt in [true, false] where best == none {
+                for index in 0..<made.count where !made[index].isFan {
+                    let uses = made[index].sides.flatMap { $0 }.toArray()
+                    if uses.count < 5 || uses.contains(where: { at.contains($0.arc) }) != isAt {
+                        continue
+                    }
+
+                    for sides in PatchLayout.groupings(mesh, arcs, uses, most: SideBalance.mostGroupings) where sides != made[index].sides {
+                        if routes > SideBalance.mostRoutes {
+                            break
+                        }
+
+                        var other = made
+                        other[index] = LayoutPatch(triangles: made[index].triangles, sides: sides)
+                        let left = SideBalance.dead(arcs.count, other, &routes)
+                        let gone = SideBalance.empty(other, left)
+                        let than = best == none ? (empty: empty, dead: dead.count) : (empty: best!.empty, dead: best!.dead.count)
+                        if gone < than.empty || (gone == than.empty && left.count < than.dead) {
+                            best = (patch: index, sides: sides, dead: left, empty: gone)
+                        }
+                    }
+                }
+            }
+
+            guard let found = best else {
+                break
+            }
+
+            made[found.patch] = LayoutPatch(triangles: made[found.patch].triangles, sides: found.sides)
+            dead = found.dead
+            empty = found.empty
+        }
+
+        return made
+    }
+
+    // How many patches have only dead arcs across from one another, or are fans
+    // at one: those that are a hole in the result.
+    private static fn empty(_ patches: LayoutPatch[:], _ dead: Int[]) -> Int {
+        if dead.isEmpty {
+            return 0
+        }
+
+        let at = Set(dead)
+        return patches.count(where: { patch in
+            if patch.isFan {
+                return at.contains(patch.sides[0][0].arc)
+            }
+
+            return (0..<2).contains { pair in
+                patch.sides[pair].allSatisfy({ at.contains($0.arc) }) && patch.sides[pair + 2].allSatisfy({ at.contains($0.arc) })
+            }
+        })
+    }
+
+    // Two solutions add up to one, so the arcs that some solution gives a quad
+    // are found one at a time, each with all the others its solution has.
+    private static fn dead(_ arcs: Int, _ patches: LayoutPatch[:], _ routes: inout Int) -> Int[] {
+        var fanOf = Int[](repeating: -1, count: patches.count)
+        var fans = 0
+        for patch in 0..<patches.count where patches[patch].isFan {
+            fanOf[patch] = fans
+            fans += 1
+        }
+
+        let count = arcs + fans * 3
+        let graph = QuantizerGraph.build(patches, variables: count, arcs: arcs, fanOf: fanOf)
+        let targets = F64[](repeating: 0, count: count)
+        routes += 1
+        if QuantizerFlow.route(graph, targets: targets, lower: Int[](repeating: 1, count: count), mode: .Approximate).isFeasible {
+            return []
+        }
+
+        var isAlive = Bool[](repeating: false, count: count)
+        var dead: Int[] = []
+        for variable in 0..<count where !isAlive[variable] {
+            var lower = Int[](repeating: 0, count: count)
+            lower[variable] = 1
+            routes += 1
+            let route = QuantizerFlow.route(graph, targets: targets, lower: lower, mode: .Approximate)
+            if !route.isFeasible {
+                dead.append(variable < arcs ? variable : patches[fanOf.firstIndex(of: (variable - arcs) / 3)!].sides[0][0].arc)
+                continue
+            }
+
+            for other in 0..<count where route.counts[other] > 0 {
+                isAlive[other] = true
+            }
+        }
+
+        dead.sort()
+        return dead
+    }
+}

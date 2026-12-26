@@ -167,6 +167,10 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the patch layout
 
+- **Fewer holes where patches came to no quads** (#400): the sides of the
+  patches are grouped so that every arc can have a quad where there is such a
+  grouping, and arcs that would join two corners of a patch get one. Two boxes
+  joined into one had 38 open edges, and have none.
 - **A surface with a handle and an opening is laid out whole** (#161): a patch
   with a handle on it is cut open through it. Vixen took it for a square, and
   made three quads of a torus with a hole in it, without a warning.
