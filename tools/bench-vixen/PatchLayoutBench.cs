@@ -19,12 +19,26 @@ public class PatchLayoutBench {
 
     [GlobalSetup]
     public void Setup() {
-        inputs["sphere-25k"] = Prepare(Inputs.Sphere(128, 98));
+        inputs["sphere-25k"] = Prepare(View(Inputs.Sphere(128, 98)));
+        inputs["difference-25k"] = Prepare(Difference());
+
+        foreach (var (name, (view, field, features, density, singularities)) in inputs) {
+            if (!PatchLayout.Build(view, field, features, density, singularities).IsUsable) {
+                throw new InvalidOperationException($"{name} is not laid out, so there is nothing to time");
+            }
+        }
     }
 
-    static (ManifoldMesh, CrossField, FeatureGraph, DensityField, List<FieldSingularity>) Prepare(EditMesh shape) {
+    internal static ManifoldMesh View(EditMesh shape) {
         var triangles = shape.Triangulate();
-        var view = ManifoldMesh.Build([..shape.Positions], triangles, new int[triangles.Length / 3]);
+
+        return ManifoldMesh.Build([..shape.Positions], triangles, new int[triangles.Length / 3]);
+    }
+
+    /// <summary><c>RemesherTests.Fixture</c>'s difference, conditioned to 25,000 triangles.</summary>
+    internal static ManifoldMesh Difference() => MeshConditioner.Condition(RemesherBench.Difference(), new(), out _, 0.045f);
+
+    static (ManifoldMesh, CrossField, FeatureGraph, DensityField, List<FieldSingularity>) Prepare(ManifoldMesh view) {
         var settings = new RemeshSettings();
         var features = FeatureDetector.Detect(view, settings);
         var curvature = CurvatureField.Build(view);
@@ -35,6 +49,7 @@ public class PatchLayoutBench {
 
     [Benchmark]
     [Arguments("sphere-25k")]
+    [Arguments("difference-25k")]
     public int Build(string input) {
         var (view, field, features, density, singularities) = inputs[input];
 

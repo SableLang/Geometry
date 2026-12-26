@@ -9,20 +9,22 @@ namespace Geometry.BenchVixen;
 
 /// <summary>
 ///     Vixen's <see cref="Remesher" /> on the inputs of <c>benches/RemesherBench.sb</c> (#42), <c>RemesherTests.Fixture</c>'s
-///     sphere, difference and stairs, at the default budget. Serial, and without the atlas the port does not have yet.
+///     sphere, difference and stairs, at the default budget. Serial and without its atlas in <c>Remesh</c>, and as by default in <c>Unfold</c>.
 /// </summary>
 [Config(typeof(InProcessConfig))]
 public class RemesherBench {
     readonly Dictionary<string, EditMesh> sources = new() {
         ["sphere"] = MeshShapes.Create(ShapeParameters.Default(ShapeKind.Sphere) with { Sides = 24, Steps = 12 }),
-        ["difference"] = MeshBoolean.Apply(
-            MeshShapes.Create(ShapeKind.Box),
-            MeshShapes.Create(ShapeKind.Box),
-            BooleanOperation.Difference,
-            Matrix4x4.FromTranslation(new(0.6f, 0.4f, 0.3f))
-        )!,
+        ["difference"] = Difference(),
         ["stairs"] = MeshShapes.Create(ShapeKind.Stairs)
     };
+
+    internal static EditMesh Difference() => MeshBoolean.Apply(
+        MeshShapes.Create(ShapeKind.Box),
+        MeshShapes.Create(ShapeKind.Box),
+        BooleanOperation.Difference,
+        Matrix4x4.FromTranslation(new(0.6f, 0.4f, 0.3f))
+    )!;
 
     [Benchmark]
     [Arguments("sphere")]

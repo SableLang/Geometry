@@ -18,12 +18,15 @@ public class QuantizerBench {
 
     [GlobalSetup]
     public void Setup() {
-        layouts["sphere-25k"] = Prepare(Inputs.Sphere(128, 98));
+        layouts["sphere-25k"] = Prepare(PatchLayoutBench.View(Inputs.Sphere(128, 98)));
+        layouts["difference-25k"] = Prepare(PatchLayoutBench.Difference());
+
+        if (layouts.Any(static entry => !entry.Value.IsUsable)) {
+            throw new InvalidOperationException("a layout is not usable, so there is nothing to time");
+        }
     }
 
-    static PatchLayout Prepare(EditMesh shape) {
-        var triangles = shape.Triangulate();
-        var view = ManifoldMesh.Build([..shape.Positions], triangles, new int[triangles.Length / 3]);
+    static PatchLayout Prepare(ManifoldMesh view) {
         var settings = new RemeshSettings();
         var features = FeatureDetector.Detect(view, settings);
         var curvature = CurvatureField.Build(view);
@@ -34,5 +37,6 @@ public class QuantizerBench {
 
     [Benchmark]
     [Arguments("sphere-25k")]
+    [Arguments("difference-25k")]
     public int Quantize(string input) => Quantizer.Solve(layouts[input]).Counts.Count;
 }
