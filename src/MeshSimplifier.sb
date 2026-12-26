@@ -37,6 +37,10 @@ import Sable.Math.Geometry
 /// The unit a mesh is in does not matter: from 1e-30 to 1e30 the same shape
 /// gives the same triangles.
 ///
+/// Collapses that cost the same, as they do all over a flat part, go by the
+/// length of the edge, which keeps the triangles even: a hundred-millionth of
+/// its square is in the cost, for the area round it.
+///
 /// Deterministic: the candidates are ordered by (cost, from, to), a total
 /// order, and stale ones are refused by version, so the result does not
 /// depend on set or queue order. Single-threaded, and it shares no mutable
@@ -130,8 +134,11 @@ public enum MeshSimplifier {
     /// reach within it. The error is what each collapse measured, summed
     /// along the vertices it went through: an estimate of the deviation,
     /// which a vertex taken earlier can pass by a little.
-    package static fn simplify(_ positions: Vector3[:], welded: Int[:], seam: Bool[:], vertexError: F32[:], corners: Int[:], lockedEdges: Set<I64>, targetTriangles: Int, maximumError: F32 = .infinity) -> SimplifyResult {
-        let state = SimplifierState(positions, welded, seam, vertexError, corners, lockedEdges)
+    ///
+    /// Of collapses that cost the same, as all do on a flat part, the shorter
+    /// edge goes first. `asVixen` takes the lower vertex, as Vixen does.
+    package static fn simplify(_ positions: Vector3[:], welded: Int[:], seam: Bool[:], vertexError: F32[:], corners: Int[:], lockedEdges: Set<I64>, targetTriangles: Int, maximumError: F32 = .infinity, asVixen: Bool = false) -> SimplifyResult {
+        let state = SimplifierState(positions, welded, seam, vertexError, corners, lockedEdges, asVixen: asVixen)
         state.run(targetTriangles, maximumError)
         return state.result()
     }
@@ -197,44 +204,86 @@ private struct Quadric {
 
 // A collapse waiting on the queue: its priority (cost, from, to), smallest
 // first and compared as .NET compares the tuple (a NaN cost first), and the
-// versions of both ends when it was offered ('MeshSimplifier.cs:721').
-private struct Candidate: Comparable {
-    let cost: F64
-    let from: Int
-    let to: Int
-    let fromVersion: Int
-    let toVersion: Int
+// versions of both ends when it was offered ('MeshSimplifier.cs:721'). Kept
+// small, and its order one of integers: the queue holds a million, and a pop
+// is mostly the wait for them.
+private struct Candidate {
+    // The cost, not negative, as an integer in the same order.
+    private let rank: U64
+    private let ends: U64
+    private let versions: U64
 
     init(cost: F64, from: Int, to: Int, fromVersion: Int, toVersion: Int) {
-        self.cost = cost
-        self.from = from
-        self.to = to
-        self.fromVersion = fromVersion
-        self.toVersion = toVersion
+        // Added to nothing, so that -0 is the same as 0.
+        rank = cost.isNaN ? 0 : (cost + 0).bits + 1
+        ends = Candidate.packed(from, to)
+        versions = Candidate.packed(fromVersion, toVersion)
     }
 
-    operator < (lhs: Candidate, rhs: Candidate) -> Bool {
-        if lhs.cost < rhs.cost {
-            return true
+    var from: Int => (ends >> 32) as Int
+    var to: Int => (ends & 0xffffffff) as Int
+    var fromVersion: Int => (versions >> 32) as Int
+    var toVersion: Int => (versions & 0xffffffff) as Int
+
+    fn goesBefore(_ other: Candidate) -> Bool => rank < other.rank || rank == other.rank && ends < other.ends
+
+    private static fn packed(_ high: Int, _ low: Int) -> U64 => (high as U64) << 32 | (low as U64)
+}
+
+// The collapses waiting, least first: a heap with four below each, which is
+// half as deep as one with two. The order is total, but for the same edge
+// offered twice, of which at most one is still of use.
+private struct CandidateHeap {
+    private var items: Candidate[] = []
+
+    init() { }
+
+    mutating fn push(_ item: Candidate) {
+        items.append(item)
+        var at = items.count - 1
+        while at > 0 {
+            let parent = (at - 1) / 4
+            if !item.goesBefore(items[parent]) {
+                break
+            }
+
+            items[at] = items[parent]
+            at = parent
         }
 
-        if lhs.cost > rhs.cost {
-            return false
-        }
-
-        if lhs.cost.isNaN != rhs.cost.isNaN {
-            return lhs.cost.isNaN
-        }
-
-        if lhs.from != rhs.from {
-            return lhs.from < rhs.from
-        }
-
-        return lhs.to < rhs.to
+        items[at] = item
     }
 
-    operator == (lhs: Candidate, rhs: Candidate) -> Bool {
-        return !(lhs < rhs) && !(rhs < lhs)
+    mutating fn pop() -> Candidate? {
+        guard let item = items.popLast() else {
+            return none
+        }
+
+        let count = items.count
+        if count == 0 {
+            return item
+        }
+
+        let first = items[0]
+        var at = 0
+        while at * 4 + 1 < count {
+            var least = at * 4 + 1
+            for child in least + 1..<(least + 4).min(count) {
+                if items[child].goesBefore(items[least]) {
+                    least = child
+                }
+            }
+
+            if !items[least].goesBefore(item) {
+                break
+            }
+
+            items[at] = items[least]
+            at = least
+        }
+
+        items[at] = item
+        return first
     }
 }
 
@@ -246,8 +295,15 @@ private final class SimplifierState {
     // triangles it no longer touches ('MeshSimplifier.cs:56').
     static let compactionThreshold = 32
 
+    // What an edge's length adds to its cost, for the area round its ends and
+    // the length's square. Where a surface bends its cost is this many times
+    // over; on a flat one every collapse is free, and with nothing else to
+    // choose by one vertex takes all the others, a triangle of its own to each.
+    static let lengthWeight: F64 = 1e-8
+
     let seam: Bool[:]
     let lockedEdges: Set<I64>
+    let asVixen: Bool
 
     // The group's own positions, times a power of two that brings its largest
     // extent to between a half and one: the products below are fourth powers
@@ -286,13 +342,14 @@ private final class SimplifierState {
     // isLegal's: the third corners of the triangles on the edge it asks of.
     var apexes: Int[] = []
 
-    let queue = PriorityQueue<Candidate>()
+    var queue: CandidateHeap = CandidateHeap()
 
     var liveTriangles = 0
     var worst: F32 = 0
 
-    init(_ positions: Vector3[:], _ welded: Int[:], _ seam: Bool[:], _ vertexError: F32[:], _ corners: Int[:], _ lockedEdges: Set<I64>) {
+    init(_ positions: Vector3[:], _ welded: Int[:], _ seam: Bool[:], _ vertexError: F32[:], _ corners: Int[:], _ lockedEdges: Set<I64>, asVixen: Bool) {
         self.seam = seam
+        self.asVixen = asVixen
         self.lockedEdges = lockedEdges
 
         triangles = Int[](repeating: 0, count: corners.count)
@@ -476,7 +533,13 @@ private final class SimplifierState {
 
         var quadric = quadrics[from]
         quadric.add(quadrics[to])
-        let cost = quadric.evaluate(position(to)).maximum(0)
+        var cost = quadric.evaluate(position(to)).maximum(0)
+        if !asVixen {
+            // The normals are unit, so this sums the weights, which are areas.
+            let area = quadric.a00 + quadric.a11 + quadric.a22
+            cost += SimplifierState.lengthWeight * area * F64((position(to) - position(from)).lengthSquared)
+        }
+
         queue.push(Candidate(cost: cost, from: from, to: to, fromVersion: version[from], toVersion: version[to]))
     }
 

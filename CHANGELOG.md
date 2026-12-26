@@ -77,6 +77,11 @@ user of Vixen's output would notice.
 
 ### `Geometry.Clusters`
 
+- **A flat part is simplified evenly** (#69), the shorter edge first where
+  collapses cost the same. Vixen took the lower vertex, so one ate the rest of a
+  sheet: of 48 by 48 cells simplified to a tenth, 177 triangles met at a position
+  where 14 do now. A grid of 100,000 triangles takes 0.17 s, not 2.7. Stored
+  clusters change with it.
 - **Clusters and groups are in one piece** (#100), and their borders a third as
   long, so every level is half the one below. A sphere of 327,680 triangles ends
   at one root in 13 levels, where Vixen kept 49,932 triangles in its fallback and
