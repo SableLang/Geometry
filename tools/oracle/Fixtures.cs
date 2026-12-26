@@ -82,6 +82,21 @@ static class Fixtures {
         return ([..positions], [..indices]);
     }
 
+    /// <summary>How many smoothing groups <see cref="Smoothed" /> deals out.</summary>
+    public const int SmoothingGroups = 3;
+
+    /// <summary>
+    ///     A mesh with its faces in smoothing groups 1, 2, 3, 1, ... in their order, so that a verb which loses a
+    ///     face's group gives another mesh (#284).
+    /// </summary>
+    public static EditMesh Smoothed(EditMesh mesh) {
+        for (var face = 0; face < mesh.FaceCount; face++) {
+            mesh.SetSmoothing(face, face % SmoothingGroups + 1);
+        }
+
+        return mesh;
+    }
+
     /// <summary>
     ///     <see cref="FacetedSoup" /> welded: <c>UvFacetedGroupTests.Faceted</c>, and <c>FacetedSurfaceTests.Dome</c>
     ///     with its roughness.

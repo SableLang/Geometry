@@ -37,14 +37,14 @@ static class Cleanup {
     static readonly HashSet<ShapeKind> Large = [ShapeKind.Sphere, ShapeKind.Capsule, ShapeKind.Torus, ShapeKind.Pipe];
 
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
-        Write(files, "tube-8-3", Run(commit, "test-shapes/tube-8-3.txt", "tube-8-3", static () => TestShapes.Tube()));
-        Write(files, "grid-3-3", Run(commit, "test-shapes/grid-3-3.txt", "grid-3-3", static () => TestShapes.Grid()));
-        Write(files, "box-1", Run(commit, "test-shapes/box-1.txt", "box-1", static () => TestShapes.Box()));
+        Write(files, "tube-8-3", Run(commit, "test-shapes/tube-8-3.txt", "tube-8-3", static () => Fixtures.Smoothed(TestShapes.Tube())));
+        Write(files, "grid-3-3", Run(commit, "test-shapes/grid-3-3.txt", "grid-3-3", static () => Fixtures.Smoothed(TestShapes.Grid())));
+        Write(files, "box-1", Run(commit, "test-shapes/box-1.txt", "box-1", static () => Fixtures.Smoothed(TestShapes.Box())));
 
         foreach (var kind in Enum.GetValues<ShapeKind>()) {
             var name = Name(kind);
 
-            Write(Large.Contains(kind) ? sweep : files, name, Run(commit, $"shapes/{name}.txt", "shape", () => MeshShapes.Create(kind)));
+            Write(Large.Contains(kind) ? sweep : files, name, Run(commit, $"shapes/{name}.txt", "shape", () => Fixtures.Smoothed(MeshShapes.Create(kind))));
         }
     }
 
@@ -58,7 +58,7 @@ static class Cleanup {
         var meshes = new StringBuilder();
         var header = Text.Header(commit);
 
-        manifest.Append(header).Append("source ").Append(source).Append(' ').Append(mesh).Append('\n');
+        manifest.Append(header).Append("source ").Append(source).Append(' ').Append(mesh).Append("\nsmoothing ").Append(Int(Fixtures.SmoothingGroups)).Append('\n');
         meshes.Append(header);
 
         var shape = make();
