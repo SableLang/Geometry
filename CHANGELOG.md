@@ -127,6 +127,10 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the extraction
 
+- **Fewer folded quads** (#377, #405, #315, #316): a patch with a corner merged by
+  a side that came to no quad is laid out like any other, where Vixen fell back to
+  a blend that folds. With the features and the layout below, six test shapes with creases at eight
+  budgets went from 1133 folded quads to 205.
 - **No quad has a corner twice** (#376): a patch round a slit that would give one is
   left out, with the warning Vixen has for the others.
 - **An open mesh keeps its border with `freezeBorder` off** (#375): the rim's quads
