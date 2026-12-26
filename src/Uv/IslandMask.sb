@@ -1,0 +1,215 @@
+module Geometry.Uv
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The texels an island touches, turned one way, and the same grown by the
+/// margin, as bits.
+///
+/// The margin is grown into the mask once and applied nowhere else: the grid
+/// holds the grown shapes and a candidate is tested with its own, so the empty
+/// texels between two islands are the margin, neither half of it nor twice.
+///
+/// Ported from Vixen's `IslandMask` (`Core/Vixen.Geometry.Uv/Packing/
+/// IslandMask.cs`).
+package struct IslandMask: Sendable {
+    package let width: Int
+    package let height: Int
+    package let margin: Int
+
+    /// The island's texels, a bit each, `rawStride` words a row.
+    package let raw: U64[]
+
+    /// The same grown by the margin all round, `grownStride` words a row.
+    package let grown: U64[]
+
+    /// The lowest row of each column with a texel, or -1.
+    package let bottom: Int[]
+
+    /// One past the highest row of each grown column with a texel, or 0.
+    package let grownTop: Int[]
+
+    /// How many texels the island has.
+    package let area: Int
+
+    /// A hash of the shape, which orders two of one area.
+    package let signature: U64
+
+    package static let hashSeed: U64 = 14695981039346656037
+
+    package static fn mix(_ state: U64, _ value: U64) -> U64 => (state ^ value) &* 1099511628211
+
+    /// The words of a row so wide, and one that a shifted test may read.
+    package static fn stride(of width: Int) -> Int => (width + 63) / 64 + 1
+
+    package var rawStride: Int => IslandMask.stride(of: width)
+    package var grownStride: Int => IslandMask.stride(of: width + 2 * margin)
+    package var grownHeight: Int => height + 2 * margin
+
+    /// The mask of a coverage. One without a texel gets its first, for an
+    /// island has to be somewhere.
+    package init(_ coverage: TexelCoverage, margin: Int) {
+        var texels = coverage.texels
+        let (width, height) = (coverage.width, coverage.height)
+        var area = 0
+        for texel in texels {
+            area += Int(texel)
+        }
+
+        if area == 0 {
+            texels[0] = 1
+            area = 1
+        }
+
+        let raw = IslandMask.packed(texels, width, height)
+        let grown = IslandMask.grow(raw, width, height, margin)
+        var bottom = Int[](repeating: -1, count: width)
+        for y in 0..<height {
+            for x in 0..<width where bottom[x] < 0 && texels[y * width + x] != 0 {
+                bottom[x] = y
+            }
+        }
+
+        // The top of the grown shape in a column is the highest texel of those
+        // within the margin of it, and the margin.
+        var top = Int[](repeating: 0, count: width)
+        for y in 0..<height {
+            for x in 0..<width where texels[y * width + x] != 0 {
+                top[x] = y + 1
+            }
+        }
+
+        var signature = IslandMask.mix(IslandMask.mix(IslandMask.hashSeed, U64(width)), U64(height))
+        for word in raw {
+            signature = IslandMask.mix(signature, word)
+        }
+
+        self.width = width
+        self.height = height
+        self.margin = margin
+        self.raw = raw
+        self.grown = grown
+        self.bottom = bottom
+        self.grownTop = IslandMask.widest(top, margin)
+        self.area = area
+        self.signature = signature
+    }
+
+    /// The masks of a coverage for each number of quarter turns below `turns`.
+    /// The bits are turned and not the island: a quarter turn takes texels to
+    /// texels, so that is exact.
+    package static fn orientations(_ coverage: TexelCoverage, margin: Int, turns: Int) -> IslandMask[] {
+        var current = coverage
+        var masks = [IslandMask(current, margin: margin)]
+        for _ in 1..<turns.max(1) {
+            current = current.turned()
+            masks.append(IslandMask(current, margin: margin))
+        }
+
+        return masks
+    }
+
+    /// The mask as a texel a byte.
+    package var coverage: TexelCoverage {
+        get {
+            var made = TexelCoverage(width: width, height: height)
+            for y in 0..<height {
+                for x in 0..<width where (raw[y * rawStride + x / 64] & (1 << U64(x % 64))) != 0 {
+                    made.texels[y * width + x] = 1
+                }
+            }
+
+            return made
+        }
+    }
+
+    // The greatest of the values within the margin of each place, each raised
+    // by twice the margin where there is one.
+    private static fn widest(_ top: Int[], _ margin: Int) -> Int[] {
+        var made = Int[](repeating: 0, count: top.count + 2 * margin)
+        for x in 0..<top.count where top[x] > 0 {
+            for at in x...x + 2 * margin {
+                made[at] = made[at].max(top[x] + 2 * margin)
+            }
+        }
+
+        return made
+    }
+
+    // The shape grown by the margin in both directions, across each row and
+    // then down the columns: what lies within a box, as a filter's reach is,
+    // and not within a disc.
+    private static fn grow(_ raw: U64[], _ width: Int, _ height: Int, _ margin: Int) -> U64[] {
+        let (from, to) = (stride(of: width), stride(of: width + 2 * margin))
+        var rows = U64[](repeating: 0, count: to * height)
+        for y in 0..<height {
+            for word in 0..<from {
+                rows[y * to + word] = raw[y * from + word]
+            }
+
+            spread(&rows, y * to, 2 * margin, to)
+        }
+
+        if margin == 0 {
+            return rows
+        }
+
+        // Each row of the grown shape is the rows of the window under it, by
+        // the same doubling: `rows` is widened to all the rows there will be.
+        rows.append(contentsOf: U64[](repeating: 0, count: to * 2 * margin))
+        smear(&rows, to, height + 2 * margin, 2 * margin)
+        return rows
+    }
+
+    // Ors into a row of bits itself moved up by 1 to `by` places, doubling the
+    // reach each time.
+    private static fn spread(_ words: inout U64[], _ start: Int, _ by: Int, _ count: Int) {
+        var reach = 0
+        while reach < by {
+            let step = (reach + 1).min(by - reach)
+            let (far, near) = (step / 64, U64(step % 64))
+            var word = count - 1
+            while word >= far {
+                var bits = words[start + word - far] << near
+                if near != 0 && word > far {
+                    bits |= words[start + word - far - 1] >> (64 - near)
+                }
+
+                words[start + word] |= bits
+                word -= 1
+            }
+
+            reach += step
+        }
+    }
+
+    // The same down the columns: each row takes the `by` rows before it.
+    private static fn smear(_ words: inout U64[], _ stride: Int, _ height: Int, _ by: Int) {
+        var reach = 0
+        while reach < by {
+            let step = (reach + 1).min(by - reach)
+            var row = height - 1
+            while row >= step {
+                for column in 0..<stride {
+                    words[row * stride + column] |= words[(row - step) * stride + column]
+                }
+
+                row -= 1
+            }
+
+            reach += step
+        }
+    }
+
+    private static fn packed(_ texels: U8[], _ width: Int, _ height: Int) -> U64[] {
+        let stride = stride(of: width)
+        var bits = U64[](repeating: 0, count: stride * height)
+        for y in 0..<height {
+            for x in 0..<width where texels[y * width + x] != 0 {
+                bits[y * stride + x / 64] |= 1 << U64(x % 64)
+            }
+        }
+
+        return bits
+    }
+}

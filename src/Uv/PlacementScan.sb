@@ -1,0 +1,135 @@
+module Geometry.Uv
+
+import Sable.Concurrency
+
+/// Looks for the best place of a unit: every column, every turn.
+///
+/// The places are cut into 32 slices, whatever the threads, each of which keeps
+/// its sixteen best; the best sixteen of those are the best sixteen of all, so
+/// neither the slices nor the threads can change the answer. More than one is
+/// kept because the skyline cannot see under an overhang: the best sixteen, and
+/// the best of each slice, are tried lower down in the bits.
+///
+/// Ported from Vixen's `PlacementScan` (`Core/Vixen.Geometry.Uv/Packing/
+/// PlacementScan.cs`).
+package enum PlacementScan {
+    package static let slices: Int = 32
+
+    // The largest shape that is tried lower, and by how many rows.
+    private static let descentArea: Int = 8192
+    private static let descentRows: Int = 192
+
+    /// The best place for a unit's masks in a grid, or `Spot.nowhere`: at the
+    /// columns given, in ascending order, or at every one. `kept` holds one
+    /// buffer for each of the `slices`, whatever is in them, so that a caller
+    /// with many units makes them once.
+    package static fn best(_ grid: AtlasGrid, _ masks: IslandMask[], columns: Int[]?, threads: Int, grain: Int = 1, kept: inout SpotBuffer[]) -> Spot {
+        // The places of each turn, one turn after the other.
+        var starts = [0]
+        for mask in masks {
+            let last = grid.resolution - grid.margin - mask.width
+            var count = 0
+            if mask.height <= grid.resolution - 2 * grid.margin && last >= grid.margin {
+                if let columns = columns {
+                    while count < columns.count && columns[count] <= last {
+                        count += 1
+                    }
+                } else {
+                    count = last - grid.margin + 1
+                }
+            }
+
+            starts.append(starts[starts.count - 1] + count)
+        }
+
+        let total = starts[masks.count]
+        if total == 0 {
+            return .nowhere
+        }
+
+        let places = starts
+        kept.parallelModifyChunks(of: 1, degree: total < slices * 8 ? 1 : threads, grain: grain.max(1)) { chunk in
+            let slice = chunk.startIndex
+            chunk[0] = PlacementScan.scan(grid, masks, columns, places, total * slice / slices, total * (slice + 1) / slices)
+        }
+
+        var merged = SpotBuffer()
+        for buffer in kept {
+            for place in 0..<SpotBuffer.most where buffer[place].exists {
+                merged.insert(buffer[place])
+            }
+        }
+
+        // The merged ones are near each other. The best of each slice are
+        // spread over the atlas, and find room elsewhere.
+        var winner = Spot.nowhere
+        for place in 0..<SpotBuffer.most {
+            lower(merged[place], grid, masks, &winner)
+        }
+
+        for buffer in kept {
+            lower(buffer[0], grid, masks, &winner)
+        }
+
+        return winner
+    }
+
+    // The best of the places from `low` to before `high`, resting on the
+    // skyline.
+    private static fn scan(_ grid: AtlasGrid, _ masks: IslandMask[], _ columns: Int[]?, _ starts: Int[], _ low: Int, _ high: Int) -> SpotBuffer {
+        var buffer = SpotBuffer()
+        let ceiling = grid.resolution - grid.margin
+        let skyline = grid.skyline
+        for rotation in 0..<masks.count {
+            let mask = masks[rotation]
+            let bottom = mask.bottom
+            for index in low.max(starts[rotation])..<high.min(starts[rotation + 1]).max(low.max(starts[rotation])) {
+                let local = index - starts[rotation]
+                let x = if let columns = columns { columns[local] } else { grid.margin + local }
+
+                // Each column is lifted until its own lowest texel is over the
+                // skyline there, so a hollow underside settles on a bump. Once
+                // it is above the worst that is kept it is no use.
+                let cap = (buffer.worst.exists ? buffer.worst.level : .max).min(ceiling)
+                let highest = cap - mask.height
+                var y = grid.margin
+                for column in 0..<bottom.count {
+                    let lowest = bottom[column]
+                    if lowest >= 0 && skyline[x + column] - lowest > y {
+                        y = skyline[x + column] - lowest
+                        if y > highest {
+                            break
+                        }
+                    }
+                }
+
+                if y <= highest {
+                    buffer.insert(Spot(level: y + mask.height, waste: grid.waste(mask, x, y), x: x, y: y, rotation: rotation))
+                }
+            }
+        }
+
+        return buffer
+    }
+
+    // Takes a spot, or the lowest under it where the shape is small, if it is
+    // the best yet.
+    private static fn lower(_ spot: Spot, _ grid: AtlasGrid, _ masks: IslandMask[], _ winner: inout Spot) {
+        if !spot.exists {
+            return
+        }
+
+        var candidate = spot
+        let mask = masks[spot.rotation]
+        if mask.area <= descentArea {
+            let y = grid.lowestFree(mask, spot.x, spot.y, descent: descentRows)
+            if y != spot.y {
+                candidate = Spot(level: y + mask.height, waste: grid.waste(mask, spot.x, y), x: spot.x, y: y, rotation: spot.rotation)
+            }
+        }
+
+        if candidate.beats(winner) {
+            winner = candidate
+        }
+    }
+}

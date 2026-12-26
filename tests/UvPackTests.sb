@@ -1,0 +1,590 @@
+module UvPackTests
+
+// UvUnwrap.pack (#26): Vixen's UvPackingTests, UvPackDeterminismTests,
+// UvPackEfficiencyTests, UvPackMarginTests, UvPackPropertyTests and
+// UvUdimTests, and its placements bit for bit.
+
+import Geometry
+import Geometry.Testing
+import Geometry.Uv
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+let qualities: PackQuality[] = [.Rectangle, .Irregular, .SuperPatch]
+
+fn has(_ report: UvReport, _ words: String) -> Bool => report.warnings.contains { $0.contains(words) }
+
+fn tiles(_ placements: UvPlacement[]) -> UvTile[] {
+    var found = UvTile[]()
+    for placement in placements where !found.contains(placement.tile) {
+        found.append(placement.tile)
+    }
+
+    return found
+}
+
+// The placements of islands that are a texel or more both ways: a smaller one
+// touches a texel by a few hundredths, and where is a matter of rounding.
+fn thick(_ islands: UvIsland[], _ placements: UvPlacement[], _ resolution: Int) -> UvPlacement[] {
+    return placements.filter { placement in
+        let size = islands[placement.island].size * placement.scale * F32(resolution)
+        return size.x >= 1 && size.y >= 1
+    }.toArray()
+}
+
+fn expectHoldsMargin(_ what: String, _ islands: UvIsland[], _ placements: UvPlacement[], _ settings: PackSettings, isTight: Bool = false) {
+    let margin = settings.margin
+    for tile in tiles(placements) {
+        let atlas = PackedAtlas(islands, placements, resolution: settings.resolution, tile: tile)
+        expect(atlas.overlaps == 0, "\(what): \(atlas.overlaps) texels have two islands")
+        expect(atlas.border >= margin, "\(what): an island is \(atlas.border) texels from the edge")
+        let gap = atlas.gap(probe: margin + 6)
+        expect(isTight ? gap == margin && atlas.border == margin : gap >= margin, "\(what): two islands are \(gap) texels apart, and the nearest \(atlas.border) from the edge")
+    }
+}
+
+fn expectInItsTile(_ islands: UvIsland[], _ placements: UvPlacement[]) {
+    for placement in placements {
+        let island = islands[placement.island]
+        for coordinate in island.coordinates {
+            let home = placement.tile.home(placement.apply(island, coordinate))
+            expect(home.x >= 0 && home.x <= 1 && home.y >= 0 && home.y <= 1, "island \(placement.island) is at \(home) of its tile")
+        }
+    }
+}
+
+// UvPackingTests
+
+@test
+fn anEmptyListPacksToNothing() {
+    let (placements, report) = try! UvUnwrap.packReporting([], settings: PackSettings(resolution: 512))
+    expect(placements.isEmpty && report.chartCount == 0 && report.packingEfficiency == 0 && report.effectiveEfficiency == 0)
+    expect(report.stages.count == 1 && report.stages[0].stage == .Pack)
+}
+
+@test
+fn everyIslandGetsExactlyOnePlacement() {
+    let islands = IslandCorpus.trellis(120)
+    let settings = PackSettings(resolution: 512)
+    let placements = try! UvUnwrap.pack(islands, settings: settings)
+    expect(placements.map { $0.island }.toArray() == (0..<120).toArray())
+    expect(placements.allSatisfy({ $0.rotation >= 0 && $0.rotation < 4 && $0.scale > 0 }))
+    expectHoldsMargin("120 islands", islands, placements, settings)
+}
+
+@test(arguments: [0, 1, 2, 3, 5, 8])
+fn theGapBetweenTwoIslandsIsTheMarginAndNotTwiceIt(_ margin: Int) {
+    // Sixteen texels a side exactly, so what is measured is the packer alone.
+    let islands = [IslandCorpus.square(1), IslandCorpus.square(1)]
+    let settings = PackSettings(resolution: 64, margin: margin, texelDensity: 16)
+    let placements = try! UvUnwrap.pack(islands, settings: settings)
+    expect(PackedAtlas(islands, placements, resolution: 64).covered == 2 * 16 * 16)
+    expectHoldsMargin("two squares", islands, placements, settings, isTight: true)
+}
+
+@test
+fn anIslandWithoutAreaTrianglesOrAnythingIsPlaced() {
+    let point = UvIsland(coordinates: [.zero, .zero, .zero], corners: [0, 1, 2], scale: 1)
+    let bounds = UvIsland(maximum: Vector2(2, 1), scale: 1)
+    let islands = [IslandCorpus.square(1), point, bounds, UvIsland(), IslandCorpus.square(0.5)]
+    let (placements, report) = try! UvUnwrap.packReporting(islands, settings: PackSettings(resolution: 128, margin: 2))
+    expect(placements.count == 5 && report.chartCount == 5)
+    expect(placements.allSatisfy({ $0.offset.x >= 0 && $0.offset.x <= 1 && $0.offset.y >= 0 && $0.offset.y <= 1 && $0.scale > 0 }))
+
+    // A box without triangles keeps its room.
+    let pair = [bounds, IslandCorpus.square(1)]
+    let packed = try! UvUnwrap.pack(pair, settings: PackSettings(resolution: 128, margin: 2, texelDensity: 16))
+    expect(packed[0].scale == 0.125 && packed[0].offset != packed[1].offset)
+}
+
+@test
+fn anIslandLargerThanTheAtlasIsScaledAndSaidSoOrRefused() {
+    let islands = [IslandCorpus.square(10)]
+    var settings = PackSettings(resolution: 256, texelDensity: 512)
+    let (placements, report) = try! UvUnwrap.packReporting(islands, settings: settings)
+    expect(placements.count == 1 && has(report, "texel density") && report.texelDensity.maximum < 512)
+
+    settings.overflow = .Refuse
+    expectThrows(UvError.DoesNotFit(islands: 1, unplaced: 1, resolution: 256, margin: 4, scale: 1)) {
+        _ = try UvUnwrap.pack(islands, settings: settings)
+    }
+
+    // Too large for sixteen scales.
+    settings.overflow = .Scale
+    settings.texelDensity = 1e9
+    expectThrows(UvError.self) {
+        _ = try UvUnwrap.pack(islands, settings: settings)
+    }
+
+    // An atlas a tile of which cannot hold it is not asked a hundred times.
+    settings.overflow = .NextTile
+    settings.texelDensity = 512
+    expect(tiles(try! UvUnwrap.pack(islands, settings: settings)) == [UvTile(0, 0)])
+}
+
+@test
+fn aResolutionSmallerThanTheIslandsStillProducesAnAtlas() {
+    let islands = IslandCorpus.trellis(40)
+    let placements = try! UvUnwrap.pack(islands, settings: PackSettings(resolution: 16, margin: 1))
+    expect(placements.count == 40 && PackedAtlas(islands, placements, resolution: 16).overlaps == 0)
+}
+
+@test
+fn coordinatesThatDoNotMatchCornersAreRefusedByName() {
+    let island = UvIsland(coordinates: [.zero, Vector2(1, 1), Vector2(1, 0)], corners: [0, 1], maximum: Vector2(1, 1), scale: 1)
+    expectThrows(UvError.IslandMismatch(island: 1, coordinates: 3, corners: 2)) {
+        _ = try UvUnwrap.pack([IslandCorpus.square(1), island], settings: PackSettings(resolution: 64))
+    }
+
+    expectThrows(UvError.InvalidSetting(name: "margin", reason: "of 4 texels leaves nothing of an atlas of 8")) {
+        _ = try UvUnwrap.pack([IslandCorpus.square(1)], settings: PackSettings(resolution: 8))
+    }
+}
+
+@test
+fn anIslandOfNoNumbersIsATexelAndTheOthersArePackedAsWithoutIt() {
+    let wild = UvIsland(coordinates: [Vector2(.nan, 0), Vector2(1, .infinity), Vector2(1, 1)], corners: [0, 1, 2], minimum: Vector2(-F32.infinity, 0), maximum: Vector2(.nan, 1), scale: .nan)
+    let far = UvIsland(coordinates: [Vector2(-1e30, 5), Vector2(1e30, 5), Vector2(0, 1e30)], corners: [0, 1, 2], maximum: Vector2(1, 1), scale: 1)
+    let islands = [IslandCorpus.square(1), wild, far, IslandCorpus.square(2)]
+    for quality in qualities {
+        let (placements, report) = try! UvUnwrap.packReporting(islands, settings: PackSettings(resolution: 128, margin: 2, quality: quality))
+        expect(placements.allSatisfy({ $0.offset.x.isFinite && $0.offset.y.isFinite && $0.scale.isFinite }))
+        expect(placements[3].scale * 128 > 20 && report.texelDensity.maximum.isFinite)
+    }
+
+    // One that does not say its scale: no density for any.
+    let (_, report) = try! UvUnwrap.packReporting(islands, settings: PackSettings(resolution: 128, texelDensity: 8))
+    expect(has(report, "Island 1 carries no usable scale"))
+}
+
+@test
+fn repackingLeavesIslandShapesUntouched() {
+    let islands = IslandCorpus.trellis(60)
+    let placements = try! UvUnwrap.pack(islands, settings: PackSettings(resolution: 512))
+    for placement in placements {
+        let island = islands[placement.island]
+        let first = placement.apply(island, island.coordinates[0])
+        for coordinate in island.coordinates {
+            let (before, after) = ((coordinate - island.coordinates[0]).length * placement.scale, (placement.apply(island, coordinate) - first).length)
+            expect((before - after).abs() < 5e-6)
+        }
+    }
+
+    expect(placements.contains(where: { $0.rotation != 0 }))
+}
+
+@test
+fn theEfficiencyPairBracketsWhatTheMarginCost() {
+    let islands = IslandCorpus.trellis(200)
+    let margined = try! UvUnwrap.packReporting(islands, settings: PackSettings(resolution: 1024)).report
+    let flush = try! UvUnwrap.packReporting(islands, settings: PackSettings(resolution: 1024, margin: 0)).report
+    expect(margined.packingEfficiency > 0.01 && margined.effectiveEfficiency > margined.packingEfficiency && margined.effectiveEfficiency <= 1)
+    expect(flush.effectiveEfficiency - flush.packingEfficiency < margined.effectiveEfficiency - margined.packingEfficiency)
+}
+
+@test
+fn theCoreLimitCapsTheCostAndNotTheOutput() {
+    let islands = IslandCorpus.trellis(300)
+    let settings = PackSettings(resolution: 512, margin: 3, coreLimit: 24)
+    let (placements, report) = try! UvUnwrap.packReporting(islands, settings: settings)
+    expect(placements.count == 300 && has(report, "276 islands past the 24 of the core took the tail sweep"))
+    expectHoldsMargin("the tail", islands, placements, settings)
+}
+
+@test(arguments: qualities)
+fn everyRungHoldsTheSameMarginRule(_ quality: PackQuality) {
+    let islands = IslandCorpus.trellis(80)
+    let settings = PackSettings(resolution: 512, quality: quality)
+    expectHoldsMargin("\(quality)", islands, try! UvUnwrap.pack(islands, settings: settings), settings)
+}
+
+@test
+fn uniformDensityHoldsAcrossEveryChart() {
+    let islands = IslandCorpus.trellis(150).enumerated().map { (index, island) in
+        var scaled = island
+        scaled.scale = F32(1 + index % 7)
+        return scaled
+    }.toArray()
+
+    let density = try! UvUnwrap.packReporting(islands, settings: PackSettings(resolution: 1024, texelDensity: 64)).report.texelDensity
+    expect((density.minimum - 64).abs() < 5e-4 && (density.maximum - 64).abs() < 5e-4 && density.variance < 5e-4)
+}
+
+// UvPackDeterminismTests
+
+let tight = PackSettings(resolution: 512, coreLimit: 64)
+
+@test
+fn theSameIslandsInADifferentOrderPackIdentically() {
+    let islands = IslandCorpus.trellis(180)
+    let straight = try! UvUnwrap.pack(islands, settings: tight)
+    let (shuffled, origin) = IslandCorpus.shuffle(islands, seed: 0x1234)
+    let permuted = try! UvUnwrap.pack(shuffled, settings: tight)
+    expect(origin != (0..<180).toArray())
+    for index in 0..<180 {
+        var wanted = straight[origin[index]]
+        wanted.island = index
+        expect(permuted[index] == wanted, "island \(index)")
+    }
+}
+
+@test
+fn everyThreadCountAndGrainGivesTheSamePlacements() {
+    let islands = IslandCorpus.trellis(180)
+    var settings = tight
+    settings.threads = 1
+    let (serial, report) = try! UvUnwrap.packReporting(islands, settings: settings)
+    expect(serial.contains(where: { $0.rotation != 0 }))
+    for (threads, grain) in [(1, 1), (0, 1), (4, 1), (16, 1), (4, 3), (4, 8), (4, 64)] {
+        settings.threads = threads
+        let (placements, other) = try! UvUnwrap.packed(islands, settings: settings, grain: grain)
+        expect(placements == serial && other == report, "\(threads) threads, a grain of \(grain)")
+    }
+}
+
+@test
+fn aCanceledPackThrows() {
+    let source = CancellationTokenSource()
+    source.cancel()
+    expectThrows(UvError.Canceled) {
+        _ = try UvUnwrap.pack([IslandCorpus.square(1)], settings: tight, cancel: source.token)
+    }
+}
+
+// UvPackEfficiencyTests
+
+@test(tags: ["nightly"])
+fn theIrregularRungBeatsARectanglePackerByTenPoints() {
+    let islands = IslandCorpus.trellis(422)
+    let settings = PackSettings(resolution: 2048)
+    let (placements, irregular) = try! UvUnwrap.packReporting(islands, settings: settings)
+    let rectangle = try! UvUnwrap.packReporting(islands, settings: PackSettings(resolution: 2048, quality: .Rectangle)).report
+    expect(irregular.packingEfficiency - rectangle.packingEfficiency >= 0.1, "\(irregular.packingEfficiency) against \(rectangle.packingEfficiency)")
+    expect(rectangle.effectiveEfficiency > irregular.effectiveEfficiency)
+    let (cost, boxed) = (irregular.effectiveEfficiency - irregular.packingEfficiency, rectangle.effectiveEfficiency - rectangle.packingEfficiency)
+    expect(cost >= 0.05 && cost <= 0.3 && boxed >= 0.05 && boxed <= 0.6)
+    expectHoldsMargin("the atlas behind the number", islands, placements, settings, isTight: true)
+}
+
+@test(tags: ["nightly"])
+fn aThousandIslandsPastTheCoreLimitAreAllPlaced() {
+    let islands = IslandCorpus.trellis(3000, seed: 0x5150)
+    let (placements, report) = try! UvUnwrap.packReporting(islands, settings: PackSettings(resolution: 1024, margin: 2, coreLimit: 256))
+    expect(placements.count == 3000 && PackedAtlas(islands, placements, resolution: 1024).overlaps == 0)
+    expect(report.effectiveEfficiency > 0.5, "\(report.effectiveEfficiency)")
+}
+
+// UvPackMarginTests
+
+@test(tags: ["nightly"], arguments: [512, 1024, 2048, 4096])
+fn theTexelGapIsTheSameAtEveryResolution(_ resolution: Int) {
+    let islands = IslandCorpus.trellis(24, seed: 0x3C1F)
+    let settings = PackSettings(resolution: resolution)
+    expectHoldsMargin("\(resolution)", islands, try! UvUnwrap.pack(islands, settings: settings), settings, isTight: true)
+}
+
+@test(arguments: [(512, 2), (512, 6), (1024, 2), (1024, 6), (1024, 12)] as (Int, Int)[])
+fn theGapIsTheMarginTheCallerAskedFor(_ resolution: Int, _ margin: Int) {
+    let islands = IslandCorpus.trellis(24, seed: 0x3C1F)
+    let settings = PackSettings(resolution: resolution, margin: margin)
+    expectHoldsMargin("\(resolution), \(margin)", islands, try! UvUnwrap.pack(islands, settings: settings), settings, isTight: true)
+}
+
+@test
+fn doublingTheResolutionAtAFixedDensityDoesNotMoveTheGap() {
+    let islands = IslandCorpus.trellis(20, seed: 0x77A1)
+    var covered = Int[]()
+    for resolution in [512, 1024] {
+        let settings = PackSettings(resolution: resolution, margin: 5, texelDensity: 96)
+        let placements = try! UvUnwrap.pack(islands, settings: settings)
+        expectHoldsMargin("\(resolution)", islands, placements, settings, isTight: true)
+        covered.append(PackedAtlas(islands, placements, resolution: resolution).covered)
+    }
+
+    expect((F32(covered[1]) / F32(covered[0]) - 1).abs() <= 0.03)
+}
+
+@test
+fn aGrazedTexelDoesNotCloseAGapTheIslandsNeverCrossed() {
+    let islands = grazing.map { $0.build() }.toArray()
+    let settings = PackSettings(resolution: 256, margin: 1, coreLimit: 64)
+    let placements = try! UvUnwrap.pack(islands, settings: settings)
+    expect(PackedAtlas(islands, placements, resolution: 256).overlaps == 0)
+    let thicker = thick(islands, placements, 256)
+    expect(thicker.count >= 2)
+    expectHoldsMargin("the grazing set", islands, thicker, settings, isTight: true)
+}
+
+// #5: Vixen's pipeline test found some sets one texel short on the exact
+// diagonal, this cone at a margin of six the smallest, and expected no more
+// than that. It was the measure: a texel whose corner an edge at 45 degrees
+// goes through was counted by the rounding of it. With 1/256 of a texel let
+// off, as `PackedAtlas` has it, there is none, here or in 48,065 packs of
+// Vixen's own.
+@test
+fn theMarginIsWholeOnTheDiagonal() {
+    let mesh = MeshShapes.create(ShapeParameters(kind: .Cone, size: ShapeParameters.default(.Cone).size, sides: 5, steps: 2))
+    let box = mesh.bounds
+    let span = (box.maximum - box.minimum).length
+    let corner = box.maximum + Vector3(span, 0, 0)
+    let first = mesh.positionCount
+    for point in [corner, corner + Vector3(span, 0, 0), corner + Vector3(span, span, 0), corner - Vector3(span, 0, 0), corner - Vector3(span, span, 0)] {
+        _ = mesh.addPosition(point)
+    }
+
+    _ = try! mesh.addFace([first, first + 1, first + 2])
+    _ = try! mesh.addFace([first, first + 3, first + 4])
+    let islands = try! UvUnwrap.flatten(mesh, charts: try! UvUnwrap.charts(mesh))
+    for margin in 1...6 {
+        let settings = PackSettings(resolution: 128, margin: margin)
+        expectHoldsMargin("margin \(margin)", islands, try! UvUnwrap.pack(islands, settings: settings), settings)
+    }
+}
+
+// UvPackPropertyTests: a tenth of Vixen's nightly counts, which the nightly
+// tier runs in full.
+
+@test(tags: ["property"], arguments: qualities)
+fn aPermutationOfTheIslandsProducesTheSameAtlasAndReport(_ quality: PackQuality) {
+    let recipe = quality == .SuperPatch ? IslandSpace.patch : IslandSpace.recipe
+    forAll(recipe.array(count: 2...48).zip(Gen.number(in: U32(0)...U32.max)), cases: 300) { (recipes, seed) in
+        let islands = recipes.map { $0.build() }.toArray()
+        let (shuffled, origin) = IslandCorpus.shuffle(islands, seed: seed)
+        let settings = PackSettings(resolution: 256, quality: quality, coreLimit: 64)
+        let (straight, report) = try! UvUnwrap.packReporting(islands, settings: settings)
+        let (permuted, other) = try! UvUnwrap.packReporting(shuffled, settings: settings)
+        expect(report.packingEfficiency == other.packingEfficiency && report.effectiveEfficiency == other.effectiveEfficiency && report.chartCount == other.chartCount)
+        for index in 0..<islands.count where recipes.count(where: { $0 == recipes[origin[index]] }) == 1 && recipes[origin[index]].outline != .Degenerate {
+            var wanted = straight[origin[index]]
+            wanted.island = index
+            expect(permuted[index] == wanted, "island \(index)")
+        }
+    }
+}
+
+@test(tags: ["property"], arguments: [(2, 20, 300), (24, 64, 160)] as (Int, Int, Int)[])
+fn noIslandComesNearerThanTheMargin(_ least: Int, _ most: Int, _ cases: Int) {
+    let sizes = Gen.element(of: [128, 256]).zip(Gen.number(in: 1...8))
+    forAll(IslandSpace.recipe.array(count: least...most).zip(sizes), cases: cases) { (recipes, size) in
+        let (resolution, margin) = size
+        let islands = recipes.map { $0.build() }.toArray()
+        let settings = PackSettings(resolution: resolution, margin: margin, coreLimit: 64)
+        let placements = try! UvUnwrap.pack(islands, settings: settings)
+        expect(PackedAtlas(islands, placements, resolution: resolution).overlaps == 0)
+        expectHoldsMargin("\(resolution), \(margin)", islands, thick(islands, placements, resolution), settings)
+    }
+}
+
+@test(tags: ["property"])
+fn everySetProducesPlacementsOrARefusal() {
+    let sizes = Gen.element(of: [1, 4, 64, 256]).zip(Gen.number(in: 0...6))
+    let kinds = Gen.element(of: qualities).zip(Gen.element(of: [PackOverflow.Scale, .NextTile, .Refuse])).zip(Gen.element(of: [F32(0), 100, 5000]))
+    forAll(IslandSpace.recipe.array(count: 0...32).zip(sizes).zip(kinds), cases: 600) { drawn in
+        let ((recipes, (resolution, margin)), ((quality, overflow), density)) = drawn
+        let settings = PackSettings(resolution: resolution, margin: margin, quality: quality, overflow: overflow, texelDensity: density, coreLimit: 8)
+        do {
+            let placements = try UvUnwrap.pack(recipes.map { $0.build() }.toArray(), settings: settings)
+            expect(placements.count == recipes.count && placements.allSatisfy({ $0.rotation >= 0 && $0.rotation < 4 && $0.scale.isFinite }))
+        } catch {
+            let isMargin = 2 * margin + 1 > resolution
+            expect(match error {
+                case .DoesNotFit(_, _, _, _, _)   => !isMargin
+                case .InvalidSetting(let name, _) => isMargin && name == "margin"
+                case _                            => false
+            }, "\(error)")
+        }
+    }
+}
+
+// UvUdimTests
+
+@test(arguments: [(128, 2, 1), (256, 2, 0), (256, 2, 1), (256, 2, 2), (256, 8, 1), (512, 4, 1)] as (Int, Int, Int)[])
+fn noIslandStraddlesATileBoundary(_ resolution: Int, _ margin: Int, _ quality: Int) {
+    let islands = IslandCorpus.trellis(90)
+    let settings = PackSettings(resolution: resolution, margin: margin, quality: qualities[quality], overflow: .NextTile, texelDensity: 2.5 * F32(resolution))
+    let (placements, report) = try! UvUnwrap.packReporting(islands, settings: settings)
+    expect(tiles(placements).count > 1 && has(report, "UDIM"))
+    expectInItsTile(islands, placements)
+    expectHoldsMargin("\(resolution), \(margin)", islands, placements, settings)
+}
+
+@test
+fn theThreeOverflowsAreThreeDifferentAnswers() {
+    let islands = IslandCorpus.trellis(90)
+    var settings = PackSettings(resolution: 256, margin: 2, texelDensity: 900)
+    let (scaled, report) = try! UvUnwrap.packReporting(islands, settings: settings)
+    expect(tiles(scaled).count == 1 && has(report, "scaled to") && report.texelDensity.maximum < 900)
+    settings.overflow = .NextTile
+    expect(tiles(try! UvUnwrap.pack(islands, settings: settings)).count > 1)
+    settings.overflow = .Refuse
+    expectThrows(UvError.self) {
+        _ = try UvUnwrap.pack(islands, settings: settings)
+    }
+}
+
+@test
+fn nextTileWithoutADensityDoesNotSpill() {
+    let (placements, report) = try! UvUnwrap.packReporting(IslandCorpus.trellis(120), settings: PackSettings(resolution: 256, margin: 2, overflow: .NextTile))
+    expect(tiles(placements) == [UvTile(0, 0)] && report.warnings.isEmpty)
+}
+
+// #6: Vixen went on along u, to tiles that have no UDIM number.
+@test
+fn theEleventhTileStartsTheNextRow() {
+    let islands = IslandCorpus.trellis(120)
+    let settings = PackSettings(resolution: 128, margin: 2, overflow: .NextTile, texelDensity: 512)
+    let (placements, report) = try! UvUnwrap.packReporting(islands, settings: settings)
+    let found = tiles(placements)
+    expect(found.count >= 12 && found.contains(UvTile(0, 1)) && UvTile(0, 1).udim == 1011, "\(found.count) tiles")
+    expect(has(report, "into \(found.count) UDIM tiles"))
+    for placement in placements {
+        let island = islands[placement.island]
+        let corners = island.coordinates.map { placement.apply(island, $0) }.toArray()
+        expect(try! UvTiles.only(corners) == placement.tile && placement.tile.udim != none)
+    }
+
+    expectInItsTile(islands, placements)
+}
+
+@test
+fn aHundredTilesAreTheMost() {
+    let squares = UvIsland[](repeating: IslandCorpus.square(1), count: 101)
+    var settings = PackSettings(resolution: 16, margin: 1, overflow: .NextTile, texelDensity: 14)
+    let placements = try! UvUnwrap.pack(squares[0..<100], settings: settings)
+    expect(tiles(placements).count == 100 && placements.map { $0.tile.udim ?? 0 }.max() == 1100)
+
+    // One more, and all are scaled.
+    settings.texelDensity = 14
+    let (_, report) = try! UvUnwrap.packReporting(squares, settings: settings)
+    expect(has(report, "scaled to"))
+}
+
+// The oracle
+
+fn expectVixens(_ path: String) throws {
+    try OracleFiles.need(path)
+    var islands = UvIsland[]()
+    var settings = PackSettings(resolution: 1)
+    var wanted = UvPlacement[]()
+    var packs = 0
+    for record in try OracleRecord.read(path) {
+        match record.keyword {
+            case "island" => {
+                let points = try (0..<(record.count - 1) / 2).map { Vector2(try record.floatBits(at: 2 + 2 * $0), try record.floatBits(at: 3 + 2 * $0)) }.toArray()
+                islands.append(IslandCorpus.fan(points, scale: try record.floatBits(at: 1)))
+            }
+            case "empty" => islands.append(UvIsland(coordinates: [.zero, .zero, .zero], corners: [0, 1, 2], scale: try record.floatBits(at: 1)))
+            case "pack" => {
+                let overflows: PackOverflow[] = [.Scale, .NextTile, .Refuse]
+                settings = PackSettings(
+                    resolution: try record.int(at: 3),
+                    margin: try record.int(at: 4),
+                    quality: qualities[try record.int(at: 1)],
+                    overflow: overflows[try record.int(at: 2)],
+                    rotations: try record.int(at: 5),
+                    texelDensity: try record.floatBits(at: 6),
+                    coreLimit: try record.int(at: 7),
+                )
+                wanted = []
+                packs += 1
+            }
+            case "place" => {
+                let tile = try record.int(at: 5)
+                wanted.append(UvPlacement(island: wanted.count, offset: Vector2(try record.floatBits(at: 1), try record.floatBits(at: 2)), scale: try record.floatBits(at: 3), rotation: try record.int(at: 4), tile: UvTile(tile % 10, tile / 10)))
+            }
+            case "refused" => {
+                expectThrows(UvError.self) {
+                    _ = try UvUnwrap.pack(islands, settings: settings)
+                }
+            }
+            case "report" => {
+                let (placements, report) = try UvUnwrap.packReporting(islands, settings: settings)
+                let differing = (0..<islands.count).filter { placements[$0] != wanted[$0] }.toArray()
+                expect(differing.isEmpty, "\(settings): \(differing.count) of \(islands.count) placed elsewhere, the first \(differing.first ?? 0)")
+                let density = report.texelDensity
+                let figures = [report.packingEfficiency, report.effectiveEfficiency, density.minimum, density.mean, density.maximum, density.variance]
+                expect(try figures == (1...6).map { try record.floatBits(at: $0) }.toArray(), "\(settings): \(figures)")
+            }
+            case _ => throw record.unknown()
+        }
+    }
+
+    expect(packs == 15)
+}
+
+@test(arguments: ["trellis-180", "grazing"])
+fn placesIslandsWhereVixenDid(_ name: String) throws {
+    try expectVixens("tests/data/packs/\(name).txt")
+}
+
+@test(tags: ["nightly"], arguments: ["trellis-422", "trellis-3000"])
+fn placesManyIslandsWhereVixenDid(_ name: String) throws {
+    try expectVixens("\(OracleFiles.large)packs/\(name).txt")
+}
+
+// UvPackMarginTests.GrazingSet, which CsCheck found.
+let grazing: IslandRecipe[] = [
+    IslandRecipe(outline: .Sliver, corners: 4, size: 0.06556703, aspect: 3.967721, scale: 1.7229552),
+    IslandRecipe(outline: .Rectangle, corners: 15, size: 0.020131536, aspect: 0.49642515, scale: 1),
+    IslandRecipe(outline: .Star, corners: 16, size: 0.06434888, aspect: 2, scale: 1.2123733),
+    IslandRecipe(outline: .Rectangle, corners: 11, size: 0.03488314, aspect: 4, scale: 4),
+    IslandRecipe(outline: .Star, corners: 10, size: 0.020585429, aspect: 4, scale: 4),
+    IslandRecipe(outline: .Star, corners: 16, size: 0.02, aspect: 4, scale: 2.765335),
+    IslandRecipe(outline: .Sliver, corners: 11, size: 0.02, aspect: 2.4848485, scale: 2),
+    IslandRecipe(outline: .Star, corners: 12, size: 0.02000145, aspect: 1, scale: 2.6153846),
+    IslandRecipe(outline: .Degenerate, corners: 8, size: 0.36, aspect: 0.7199445, scale: 2.463622),
+    IslandRecipe(outline: .Rectangle, corners: 11, size: 0.02, aspect: 2, scale: 0.43243244),
+    IslandRecipe(outline: .Convex, corners: 9, size: 0.02, aspect: 1.0344827, scale: 0.8611111),
+    IslandRecipe(outline: .Rectangle, corners: 10, size: 0.02, aspect: 0.33333334, scale: 0.31666493),
+    IslandRecipe(outline: .Star, corners: 4, size: 0.02, aspect: 2.7232404, scale: 2),
+    IslandRecipe(outline: .Sliver, corners: 18, size: 0.02, aspect: 2, scale: 2.5114422),
+    IslandRecipe(outline: .Star, corners: 9, size: 0.02003208, aspect: 1.7967691, scale: 2),
+    IslandRecipe(outline: .Convex, corners: 10, size: 0.02, aspect: 4, scale: 2.1734693),
+    IslandRecipe(outline: .Star, corners: 7, size: 0.02, aspect: 4, scale: 2),
+    IslandRecipe(outline: .Convex, corners: 12, size: 0.03759621, aspect: 2.4410696, scale: 2.5869584),
+    IslandRecipe(outline: .Convex, corners: 3, size: 0.02, aspect: 0.8779707, scale: 1.1561484),
+    IslandRecipe(outline: .Star, corners: 18, size: 0.02, aspect: 3.1549296, scale: 2.329678),
+    IslandRecipe(outline: .Star, corners: 8, size: 0.02, aspect: 3.896449, scale: 1),
+    IslandRecipe(outline: .Sliver, corners: 14, size: 0.020290624, aspect: 3, scale: 3),
+    IslandRecipe(outline: .Star, corners: 11, size: 0.36, aspect: 0.31641293, scale: 1.0647144),
+    IslandRecipe(outline: .Star, corners: 20, size: 0.02111426, aspect: 2.8444445, scale: 1.4874296),
+    IslandRecipe(outline: .Star, corners: 7, size: 0.020000203, aspect: 2.0495853, scale: 2),
+    IslandRecipe(outline: .Sliver, corners: 16, size: 0.0871605, aspect: 1, scale: 1.6153846),
+    IslandRecipe(outline: .Convex, corners: 14, size: 0.27800378, aspect: 1.939868, scale: 1.9150038),
+    IslandRecipe(outline: .Star, corners: 19, size: 0.020024309, aspect: 2.773241, scale: 3.868421),
+    IslandRecipe(outline: .Star, corners: 7, size: 0.02, aspect: 0.7691498, scale: 2.8818064),
+    IslandRecipe(outline: .Star, corners: 5, size: 0.06406401, aspect: 4, scale: 3.250784),
+    IslandRecipe(outline: .Star, corners: 13, size: 0.02, aspect: 4, scale: 0.6818182),
+    IslandRecipe(outline: .Convex, corners: 6, size: 0.12375349, aspect: 3.2615652, scale: 4),
+    IslandRecipe(outline: .Star, corners: 7, size: 0.36, aspect: 3.113914, scale: 0.5866232),
+    IslandRecipe(outline: .Star, corners: 16, size: 0.36, aspect: 1.9552239, scale: 3.0072827),
+    IslandRecipe(outline: .Rectangle, corners: 4, size: 0.02, aspect: 3, scale: 4),
+    IslandRecipe(outline: .Convex, corners: 11, size: 0.14188454, aspect: 0.299078, scale: 2),
+    IslandRecipe(outline: .Sliver, corners: 11, size: 0.27414587, aspect: 0.15701342, scale: 3.25),
+    IslandRecipe(outline: .Rectangle, corners: 11, size: 0.020000054, aspect: 4, scale: 0.65196896),
+    IslandRecipe(outline: .Star, corners: 7, size: 0.02, aspect: 4, scale: 1.147541),
+    IslandRecipe(outline: .Sliver, corners: 16, size: 0.36, aspect: 2, scale: 1.75),
+    IslandRecipe(outline: .Star, corners: 14, size: 0.02, aspect: 0.54, scale: 3.841535),
+    IslandRecipe(outline: .Rectangle, corners: 9, size: 0.02, aspect: 4, scale: 0.278481),
+    IslandRecipe(outline: .Star, corners: 19, size: 0.020961424, aspect: 3.8924818, scale: 2.1992288),
+    IslandRecipe(outline: .Star, corners: 20, size: 0.02, aspect: 0.3508772, scale: 2),
+    IslandRecipe(outline: .Rectangle, corners: 3, size: 0.02, aspect: 4, scale: 0.48394537),
+    IslandRecipe(outline: .Sliver, corners: 5, size: 0.030593786, aspect: 2.1532536, scale: 3.3161063),
+    IslandRecipe(outline: .Convex, corners: 8, size: 0.02, aspect: 2.5751057, scale: 2),
+    IslandRecipe(outline: .Rectangle, corners: 4, size: 0.02, aspect: 3.854467, scale: 1),
+    IslandRecipe(outline: .Sliver, corners: 17, size: 0.02, aspect: 1, scale: 2.2914767),
+    IslandRecipe(outline: .Convex, corners: 17, size: 0.36, aspect: 2.5450177, scale: 3.494382),
+    IslandRecipe(outline: .Star, corners: 19, size: 0.027621089, aspect: 2.1995559, scale: 2.5844157),
+    IslandRecipe(outline: .Convex, corners: 8, size: 0.02, aspect: 2, scale: 2.1153846),
+    IslandRecipe(outline: .Star, corners: 8, size: 0.021786395, aspect: 1.826087, scale: 3.53125),
+    IslandRecipe(outline: .Convex, corners: 14, size: 0.02, aspect: 0.90909094, scale: 3.0020266),
+    IslandRecipe(outline: .Convex, corners: 6, size: 0.35731044, aspect: 3, scale: 3.2083333),
+    IslandRecipe(outline: .Star, corners: 10, size: 0.02, aspect: 0.5125551, scale: 1),
+    IslandRecipe(outline: .Star, corners: 20, size: 0.02, aspect: 3.575, scale: 1),
+    IslandRecipe(outline: .Sliver, corners: 18, size: 0.3224284, aspect: 4, scale: 2),
+    IslandRecipe(outline: .Degenerate, corners: 16, size: 0.020146875, aspect: 3, scale: 1.1910112),
+    IslandRecipe(outline: .Convex, corners: 11, size: 0.020544, aspect: 1.6296296, scale: 2.5185523),
+    IslandRecipe(outline: .Star, corners: 8, size: 0.17320006, aspect: 1.4571066, scale: 0.3409091),
+]

@@ -1,0 +1,123 @@
+module IslandMaskTests
+
+// The packer's parts (#26): TexelCoverage, IslandMask, AtlasGrid, Spot,
+// SpotBuffer and PlacementScan, against the plain way of doing each.
+
+import Geometry.Testing
+import Geometry.Uv
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn hasBit(_ words: U64[], _ stride: Int, _ x: Int, _ y: Int) -> Bool => (words[y * stride + x / 64] >> U64(x % 64) & 1) == 1
+
+fn coverage(_ width: Int, _ height: Int, _ seed: U32) -> TexelCoverage {
+    var made = TexelCoverage(width: width, height: height)
+    var state = seed
+    for texel in 0..<width * height {
+        state = state &* 1664525 &+ 1013904223
+        made.texels[texel] = state >> 24 < 12 ? 1 : 0
+    }
+
+    return made
+}
+
+@test(arguments: [(1, 1, 0), (7, 5, 1), (64, 3, 1), (63, 9, 2), (130, 40, 7), (20, 30, 33), (5, 5, 70)] as (Int, Int, Int)[])
+fn theGrownMaskIsWhatIsWithinTheMargin(_ width: Int, _ height: Int, _ margin: Int) {
+    let own = coverage(width, height, U32(width * 31 + margin))
+    let mask = IslandMask(own, margin: margin)
+    expect(mask.area == own.count.max(1) && mask.coverage.texels.reduce(0) { $0 + Int($1) } == mask.area)
+    let texels = mask.coverage.texels
+    var tops = Int[](repeating: 0, count: width + 2 * margin)
+    for y in 0..<mask.grownHeight {
+        for x in 0..<width + 2 * margin {
+            var isNear = false
+            for row in (y - 2 * margin).max(0)..<(y + 1).min(height).max((y - 2 * margin).max(0)) {
+                for column in (x - 2 * margin).max(0)..<(x + 1).min(width).max((x - 2 * margin).max(0)) {
+                    isNear = isNear || texels[row * width + column] != 0
+                }
+            }
+
+            expect(hasBit(mask.grown, mask.grownStride, x, y) == isNear, "\(x), \(y)")
+            tops[x] = isNear ? y + 1 : tops[x]
+        }
+    }
+
+    expect(mask.grownTop == tops)
+    for x in 0..<width {
+        expect(mask.bottom[x] == ((0..<height).first(where: { texels[$0 * width + x] != 0 }) ?? -1))
+    }
+}
+
+@test
+fn fourTurnsAreNoneAndEachIsAsTheCoordinatesTurn() {
+    let own = coverage(9, 5, 3)
+    let turned = own.turned()
+    expect(turned.width == 5 && turned.height == 9)
+    expect(turned.turned().turned().turned().texels == own.texels)
+
+    // Counterclockwise: the lower left texel goes to the lower right.
+    var corner = TexelCoverage(width: 3, height: 2)
+    corner.texels[0] = 1
+    expect(corner.turned().texels == [0, 1, 0, 0, 0, 0])
+}
+
+@test
+fn aTexelTouchedAnywhereIsCovered() {
+    // A thin triangle across a row of texels misses every center.
+    let island = UvIsland(coordinates: [Vector2(0, 0.1), Vector2(4, 0.1), Vector2(4, 0.2)], corners: [0, 1, 2], maximum: Vector2(4, 1), scale: 1)
+    expect(TexelCoverage(island, scale: 1, limit: 16).texels == [1, 1, 1, 1])
+    let cut = TexelCoverage(island, scale: 8, limit: 16)
+    expect(cut.isCut && cut.width == 16 && cut.height == 8)
+    expect(!TexelCoverage(UvIsland(), scale: 1, limit: 16).isCut)
+}
+
+@test
+fn theBufferKeepsTheBestInOrder() {
+    var buffer = SpotBuffer()
+    var all = Spot[]()
+    var state: U32 = 9
+    for x in 0..<200 {
+        state = state &* 1664525 &+ 1013904223
+        let spot = Spot(level: Int(state >> 28), waste: Int(state >> 20 & 3), x: x / 2, y: 0, rotation: x % 2)
+        all.append(spot)
+        buffer.insert(spot)
+    }
+
+    all.sort(by: { a, b in a.beats(b) })
+    for place in 0..<SpotBuffer.most {
+        expect(buffer[place] == all[place])
+    }
+
+    expect(!Spot.nowhere.beats(.nowhere) && all[0].beats(.nowhere) && !Spot.nowhere.beats(all[0]))
+}
+
+@test
+fn aCommittedShapeKeepsTheMarginAndLeavesTheRoomUnderIt() {
+    var grid = AtlasGrid(resolution: 40, margin: 2)
+
+    // A table: a top of 12 by 2 on one leg of 2 by 8.
+    var table = TexelCoverage(width: 12, height: 10)
+    for y in 0..<10 {
+        for x in 0..<12 where y >= 8 || x < 2 {
+            table.texels[y * 12 + x] = 1
+        }
+    }
+
+    grid.commit(IslandMask(table, margin: 2), 2, 2)
+    var full = TexelCoverage(width: 3, height: 3)
+    full.texels = U8[](repeating: 1, count: 9)
+    let small = IslandMask(full, margin: 2)
+
+    // Beside the leg, two clear of it and of the top.
+    expect(grid.fits(small, 6, 2) && grid.fits(small, 6, 5) && !grid.fits(small, 5, 2) && !grid.fits(small, 6, 6))
+    expect(!grid.fits(small, 1, 20) && !grid.fits(small, 20, 36) && grid.fits(small, 35, 35))
+    expect(grid.lowestFree(small, 6, 14, descent: 20) == 2 && grid.lowestFree(small, 6, 14, descent: 3) == 14)
+    expect(grid.breakpoints() == [2, 16])
+    expect(grid.waste(small, 20, 5) == 9)
+
+    // The scan finds the room, which the skyline does not show.
+    var kept = SpotBuffer[](repeating: SpotBuffer(), count: PlacementScan.slices)
+    let spot = PlacementScan.best(grid, [small], columns: none, threads: 1, kept: &kept)
+    expect(spot == Spot(level: 5, waste: spot.waste, x: 6, y: 2, rotation: 0), "\(spot)")
+    expect(!PlacementScan.best(grid, [IslandMask(TexelCoverage(width: 37, height: 1), margin: 2)], columns: none, threads: 1, kept: &kept).exists)
+}

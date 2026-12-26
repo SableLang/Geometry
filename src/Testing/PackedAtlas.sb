@@ -1,0 +1,149 @@
+module Geometry.Testing
+
+import Geometry.Uv
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A packed atlas drawn again from the placements, texel by texel and without
+/// anything of the packer's: which island is over each texel, and from that how
+/// far apart they are.
+///
+/// An island is over a texel where it reaches more than 1/256 of a texel into
+/// it, so that one ending on a texel's edge is not in the next.
+///
+/// Ported from Vixen's `PackedAtlas` (`Core/Vixen.Geometry.Uv.Tests/
+/// PackedAtlas.cs`).
+///
+/// ```sable
+/// let square = IslandCorpus.square(1)
+/// let placements = [UvPlacement(island: 0, offset: Vector2(0.25, 0.25), scale: 0.25), UvPlacement(island: 1, offset: Vector2(0.625, 0.25), scale: 0.25)]
+/// let atlas = PackedAtlas([square, square], placements, resolution: 16)
+/// assert(atlas.covered == 32 && atlas.overlaps == 0)
+/// assert(atlas.gap(probe: 4) == 2 && atlas.border == 2)
+/// ```
+public struct PackedAtlas: Sendable {
+    /// The edge of the atlas in texels.
+    public let resolution: Int
+
+    /// The island over each texel, or -1, row by row.
+    public private(set) var map: Int[]
+
+    /// How often an island came to a texel that had another's.
+    public private(set) var overlaps: Int = 0
+
+    // How far into a texel is over it.
+    private static let grazing: F32 = 0.00390625
+
+    /// The atlas of the placements that are in a tile.
+    public init(_ islands: UvIsland[:], _ placements: UvPlacement[:], resolution: Int, tile: UvTile = UvTile(0, 0)) {
+        self.resolution = resolution
+        map = Int[](repeating: -1, count: resolution * resolution)
+        for placement in placements where placement.tile == tile {
+            let island = islands[placement.island]
+            let home = UvPlacement(island: placement.island, offset: placement.offset, scale: placement.scale, rotation: placement.rotation)
+            let points = island.coordinates.map { home.apply(island, $0) * F32(resolution) }.toArray()
+            for triangle in 0..<points.count / 3 {
+                fill(points[triangle * 3], points[triangle * 3 + 1], points[triangle * 3 + 2], placement.island)
+            }
+        }
+    }
+
+    /// How many texels have an island.
+    public var covered: Int => map.count(where: { $0 >= 0 })
+
+    /// The fewest texels between two islands, or `Int.max` where none are
+    /// within `probe` of each other.
+    public fn gap(probe: Int) -> Int => near(probe).map { $0.dx.abs().max($0.dy.abs()) - 1 }.min() ?? Int.max
+
+    /// The texels of two islands within `probe` of each other: the first and
+    /// how far off the second is.
+    public fn near(_ probe: Int) -> (x: Int, y: Int, dx: Int, dy: Int)[] {
+        var found = (x: Int, y: Int, dx: Int, dy: Int)[]()
+        for y in 0..<resolution {
+            for x in 0..<resolution where isBoundary(x, y) {
+                for row in (y - probe).max(0)...(y + probe).min(resolution - 1) {
+                    for column in (x - probe).max(0)...(x + probe).min(resolution - 1) {
+                        let other = map[row * resolution + column]
+                        if other >= 0 && other != map[y * resolution + x] {
+                            found.append((x: x, y: y, dx: column - x, dy: row - y))
+                        }
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// The fewest texels between an island and the edge, or `Int.max` where
+    /// there is no island.
+    public var border: Int {
+        get {
+            var least = Int.max
+            for y in 0..<resolution {
+                for x in 0..<resolution where map[y * resolution + x] >= 0 {
+                    least = least.min(x).min(y).min(resolution - 1 - x).min(resolution - 1 - y)
+                }
+            }
+
+            return least
+        }
+    }
+
+    // Whether a texel has an island and one beside it has not the same.
+    private fn isBoundary(_ x: Int, _ y: Int) -> Bool {
+        let own = map[y * resolution + x]
+        if own < 0 {
+            return false
+        }
+
+        if x == 0 || y == 0 || x == resolution - 1 || y == resolution - 1 {
+            return true
+        }
+
+        let at = y * resolution + x
+        return map[at - 1] != own || map[at + 1] != own || map[at - resolution] != own || map[at + resolution] != own
+    }
+
+    private mutating fn fill(_ a: Vector2, _ b: Vector2, _ c: Vector2, _ island: Int) {
+        let most = F32(resolution - 1)
+        let (x0, x1) = (Int(a.x.min(b.x).min(c.x).floor().max(0).min(most)), Int(a.x.max(b.x).max(c.x).ceiling().max(0).min(most)))
+        let (y0, y1) = (Int(a.y.min(b.y).min(c.y).floor().max(0).min(most)), Int(a.y.max(b.y).max(c.y).ceiling().max(0).min(most)))
+        for y in y0...y1 {
+            for x in x0...x1 where meets(a, b, c, F32(x), F32(y)) {
+                let slot = y * resolution + x
+                if map[slot] >= 0 && map[slot] != island {
+                    overlaps += 1
+                }
+
+                map[slot] = island
+            }
+        }
+    }
+
+    private fn meets(_ a: Vector2, _ b: Vector2, _ c: Vector2, _ x: F32, _ y: F32) -> Bool {
+        let grazing = PackedAtlas.grazing
+        if a.x.max(b.x).max(c.x) <= x + grazing || a.x.min(b.x).min(c.x) >= x + 1 - grazing || a.y.max(b.y).max(c.y) <= y + grazing || a.y.min(b.y).min(c.y) >= y + 1 - grazing {
+            return false
+        }
+
+        return !separates(a, b, c, x, y) && !separates(b, c, a, x, y) && !separates(c, a, b, x, y)
+    }
+
+    // Whether no corner of a texel is further than `grazing` to the triangle's
+    // side of an edge.
+    private fn separates(_ from: Vector2, _ to: Vector2, _ opposite: Vector2, _ x: F32, _ y: F32) -> Bool {
+        let normal = Vector2(-(to.y - from.y), to.x - from.x)
+        let edge = normal.x * from.x + normal.y * from.y
+        let inward: F32 = normal.x * opposite.x + normal.y * opposite.y >= edge ? 1 : -1
+        let least = PackedAtlas.grazing * PackedAtlas.grazing * (normal.x * normal.x + normal.y * normal.y)
+        for (px, py) in [(x, y), (x + 1, y), (x, y + 1), (x + 1, y + 1)] {
+            let reach = (normal.x * px + normal.y * py - edge) * inward
+            if reach > 0 && reach * reach > least {
+                return false
+            }
+        }
+
+        return true
+    }
+}

@@ -1,0 +1,426 @@
+module Geometry.Uv
+
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Time
+
+/// Packs islands into a square atlas: the largest first, each to the best place
+/// there is for it, at a scale found by halving.
+///
+/// Everything here is in texels. Coordinates become texels in one place and
+/// texels coordinates in another, so the margin is a number of texels at every
+/// resolution.
+///
+/// Ported from Vixen's `Packer` (`Core/Vixen.Geometry.Uv/Packing/Packer.cs`).
+package struct Packer {
+    // How often the islands are packed at most, looking for the scale.
+    private static let mostAttempts: Int = 16
+
+    // What the scale is multiplied by where they did not fit, and where they
+    // did and there may be room.
+    private static let shrink: F32 = 0.7
+    private static let grow: F32 = 1.1
+
+    // How often the scale between one that fits and one that does not is halved.
+    private static let bisections: Int = 5
+
+    // The share of the atlas the first scale would fill.
+    private static let aim: F64 = 0.82
+
+    /// The most UDIM tiles: ten whole rows (#6). Vixen had 64 along one.
+    package static let mostTiles: Int = 100
+
+    // How much of its box an island fills that goes into a row of others, how
+    // tall the others are at least against the first, and how many there are.
+    private static let rectangular: F32 = 0.8
+    private static let nearHeight: F32 = 0.7
+    private static let patchWidth: Int = 8
+
+    private let islands: UvIsland[]
+    private let settings: PackSettings
+    private let turns: Int
+    private let grain: Int
+    private let cancel: CancellationToken
+
+    // Texels a coordinate for each island, before the scale all share.
+    private let factors: F32[]
+    private let contents: U64[]
+    private let tiles: Int
+
+    private struct Packed: Sendable {
+        var placements: UvPlacement[]
+        var tiles: Int
+        var tail: Int
+        var covered: Int
+        var consumed: Int
+    }
+
+    private init(_ islands: UvIsland[], _ settings: PackSettings, _ grain: Int, _ cancel: CancellationToken, _ factors: F32[], _ tiles: Int) {
+        self.islands = islands
+        self.settings = settings
+        self.turns = settings.rotations.max(1).min(4)
+        self.grain = grain
+        self.cancel = cancel
+        self.factors = factors
+        self.tiles = tiles
+        contents = islands.map { Packer.content($0) }.toArray()
+    }
+
+    /// Packs the islands with settings that are valid. `grain` changes the
+    /// runtime and never the result.
+    package static fn run(_ islands: UvIsland[], _ settings: PackSettings, grain: Int, _ cancel: CancellationToken) throws(UvError) -> (placements: UvPlacement[], report: UvReport) {
+        let clock = Stopwatch()
+        if cancel.isCancellationRequested {
+            throw .Canceled
+        }
+
+        if islands.isEmpty {
+            return (placements: [], report: UvReport(stages: [UvStageTiming(stage: .Pack, elapsed: clock.elapsed, elements: 0)]))
+        }
+
+        var warnings = String[]()
+        let given = settings.texelDensity > 0 ? densities(islands, settings.texelDensity, &warnings) : none
+        let factors = given ?? F32[](repeating: 1, count: islands.count)
+        let isUniform = given != none
+        let packer = Packer(islands, settings, grain, cancel, factors, settings.overflow == .NextTile && isUniform ? mostTiles : 1)
+        let (packed, scale) = try packer.search(isUniform)
+
+        if isUniform && scale < 1 {
+            warnings.append("The islands did not fit at the requested texel density, so every one of them was scaled to \(scale) of it.")
+        }
+
+        if packed.tiles > 1 {
+            warnings.append("The islands spilled into \(packed.tiles) UDIM tiles. No island is in two.")
+        }
+
+        if packed.tail > 0 {
+            warnings.append("\(packed.tail) islands past the \(settings.coreLimit) of the core took the tail sweep, which looks where the skyline steps and not at every column.")
+        }
+
+        let atlas = F64(settings.resolution * settings.resolution * packed.tiles)
+        let report = UvReport(
+            chartCount: islands.count,
+            packingEfficiency: F32(F64(packed.covered) / atlas),
+            effectiveEfficiency: F32(F64(packed.consumed) / atlas),
+            texelDensity: packer.density(scale),
+            stages: [UvStageTiming(stage: .Pack, elapsed: clock.elapsed, elements: islands.count)],
+            warnings: warnings,
+        )
+        return (placements: packed.placements, report: report)
+    }
+
+    // Texels a coordinate for each island at one density, or none and a warning
+    // where an island does not say how large it is in the world.
+    private static fn densities(_ islands: UvIsland[], _ density: F32, _ warnings: inout String[]) -> F32[]? {
+        var factors = F32[]()
+        for (index, island) in islands.enumerated() {
+            let factor = density / island.scale
+            if !(island.scale > 0) || !island.scale.isFinite || !factor.isFinite {
+                warnings.append("Island \(index) carries no usable scale, so the requested texel density of \(density) could not be applied to any island. The islands were packed at the scale they arrived in.")
+                return none
+            }
+
+            factors.append(factor)
+        }
+
+        return factors
+    }
+
+    // The largest scale that is found to fit, and what was packed at it. Only
+    // islands without a density may grow: one that was asked for is a limit.
+    private fn search(_ isUniform: Bool) throws(UvError) -> (packed: Packed, scale: F32) {
+        var scale: F32 = isUniform ? 1 : estimate()
+        var attempts = 0
+        var fails = F32.infinity
+        var found: Packed? = none
+        while found == none {
+            attempts += 1
+            let (packed, unplaced) = try attempt(scale)
+            found = packed
+            if packed != none {
+                break
+            }
+
+            if settings.overflow == .Refuse || attempts == Packer.mostAttempts {
+                throw .DoesNotFit(islands: islands.count, unplaced: unplaced, resolution: settings.resolution, margin: settings.margin, scale: scale)
+            }
+
+            fails = scale
+            scale *= Packer.shrink
+        }
+
+        var best = found!
+        while !isUniform && attempts < Packer.mostAttempts && fails == .infinity {
+            attempts += 1
+            let probe = scale * Packer.grow
+            if let larger = try attempt(probe).packed {
+                best = larger
+                scale = probe
+            } else {
+                fails = probe
+            }
+        }
+
+        for _ in 0..<Packer.bisections where attempts < Packer.mostAttempts && fails != .infinity {
+            let probe = 0.5 * (scale + fails)
+            if !(probe > scale) || !(probe < fails) {
+                break
+            }
+
+            attempts += 1
+            if let closer = try attempt(probe).packed {
+                best = closer
+                scale = probe
+            } else {
+                fails = probe
+            }
+        }
+
+        return (packed: best, scale: scale)
+    }
+
+    // The scale at which the islands' boxes and their margins would fill `aim`
+    // of the atlas. An island whose box is no number counts as one without a
+    // size.
+    private fn estimate() -> F32 {
+        let margin = F64(settings.margin)
+        let usable = F64((settings.resolution - 2 * settings.margin).max(1))
+        var (quadratic, linear): (F64, F64) = (0, 0)
+        for index in 0..<islands.count {
+            let size = islands[index].size
+            let (width, height) = (F64(size.x.max(0) * factors[index]), F64(size.y.max(0) * factors[index]))
+            if width.isFinite && height.isFinite {
+                quadratic += width * height
+                linear += margin * (width + height)
+            }
+        }
+
+        let room = Packer.aim * usable * usable - F64(islands.count) * margin * margin
+        if quadratic <= 0 {
+            return linear > 0 ? F32((room / linear).max(1e-6)) : 1
+        }
+
+        let scale = (-linear + (linear * linear + 4 * quadratic * room.max(0)).squareRoot()) / (2 * quadratic)
+        return F32(scale.max(1e-9).min(1e9))
+    }
+
+    // The densities the islands come to, over those that say how large they are.
+    private fn density(_ scale: F32) -> UvTexelDensity {
+        var all = F32[]()
+        for index in 0..<islands.count where islands[index].scale > 0 && islands[index].scale.isFinite {
+            all.append(factors[index] * scale * islands[index].scale)
+        }
+
+        guard let least = all.min(), let most = all.max() else {
+            return UvTexelDensity()
+        }
+
+        let mean = all.reduce(F64(0)) { $0 + F64($1) } / F64(all.count)
+        let variance = all.reduce(F64(0)) { $0 + (F64($1) - mean) * (F64($1) - mean) } / F64(all.count)
+        return UvTexelDensity(minimum: least, mean: F32(mean), maximum: most, variance: F32(variance))
+    }
+
+    // Packs every island at a scale, or says how many had no place.
+    private fn attempt(_ scale: F32) throws(UvError) -> (packed: Packed?, unplaced: Int) {
+        if cancel.isCancellationRequested {
+            throw .Canceled
+        }
+
+        guard let shapes = shapes(scale) else {
+            return (packed: none, unplaced: 1)
+        }
+
+        var units = settings.quality == .SuperPatch ? rows(shapes) : (0..<islands.count).map { single($0, shapes[$0]) }.toArray()
+        units.sort(by: { a, b in a.isBefore(b) })
+        var kept = SpotBuffer[](repeating: SpotBuffer(), count: PlacementScan.slices)
+        var grids = [AtlasGrid(resolution: settings.resolution, margin: settings.margin)]
+        var placements = (0..<islands.count).map { UvPlacement(island: $0) }.toArray()
+        for (index, unit) in units.enumerated() {
+            if cancel.isCancellationRequested {
+                throw .Canceled
+            }
+
+            var isPlaced = false
+            var tile = 0
+            while !isPlaced && tile < tiles {
+                if tile == grids.count {
+                    // A unit that has no place in an empty tile has none.
+                    if grids[tile - 1].skyline.allSatisfy({ $0 == settings.margin }) {
+                        break
+                    }
+
+                    grids.append(AtlasGrid(resolution: settings.resolution, margin: settings.margin))
+                }
+
+                isPlaced = place(unit, &grids[tile], tile, index >= settings.coreLimit, scale, shapes, &placements, &kept)
+                tile += 1
+            }
+
+            if !isPlaced {
+                return (packed: none, unplaced: units.count - index)
+            }
+        }
+
+        let covered = shapes.reduce(0) { $0 + $1.area }
+        let consumed = grids.reduce(0) { $0 + $1.consumed }
+        return (packed: Packed(placements: placements, tiles: grids.count, tail: (units.count - settings.coreLimit).max(0), covered: covered, consumed: consumed), unplaced: 0)
+    }
+
+    // Puts a unit at its best place in a tile, if it has one.
+    private fn place(_ unit: PackUnit, _ grid: inout AtlasGrid, _ tile: Int, _ isTail: Bool, _ scale: F32, _ shapes: (masks: IslandMask[], area: Int)[], _ placements: inout UvPlacement[], _ kept: inout SpotBuffer[]) -> Bool {
+        let spot = PlacementScan.best(grid, unit.orientations, columns: isTail ? grid.breakpoints() : none, threads: settings.threads, grain: grain, kept: &kept)
+        if !spot.exists {
+            return false
+        }
+
+        grid.commit(unit.orientations[spot.rotation], spot.x, spot.y)
+        let edge = F32(settings.resolution)
+        for member in unit.members {
+            let (x, y) = unit.locate(member, spot.rotation)
+            let texels = factors[member.island] * scale
+
+            // The mask is turned about its own edge, which is the island's
+            // rounded up, and the island about its own. The difference goes into
+            // the offset.
+            let size = islands[member.island].size
+            let mask = shapes[member.island].masks[0]
+            let across = Packer.slack(mask.width, size.x * texels)
+            let up = Packer.slack(mask.height, size.y * texels)
+            let shift = match spot.rotation {
+                case 1 => Vector2(up, 0)
+                case 2 => Vector2(across, up)
+                case 3 => Vector2(0, across)
+                case _ => .zero
+            }
+
+            placements[member.island] = UvPlacement(
+                island: member.island,
+                offset: Vector2((F32(spot.x + x) + shift.x) / edge, (F32(spot.y + y) + shift.y) / edge),
+                scale: texels / edge,
+                rotation: spot.rotation,
+                tile: UvTile(tile % 10, tile / 10),
+            )
+        }
+
+        return true
+    }
+
+    private static fn slack(_ edge: Int, _ texels: F32) -> F32 => texels.isFinite ? F32(edge) - texels : 0
+
+    // Each island's masks at a scale, and how many texels it covers itself,
+    // which `Rectangle` is not credited more than. None where an island is
+    // larger than the atlas.
+    private fn shapes(_ scale: F32) -> (masks: IslandMask[], area: Int)[]? {
+        let (islands, factors, settings, turns) = (islands, factors, settings, turns)
+        var made = (masks: IslandMask[], area: Int)[](repeating: (masks: [], area: 0), count: islands.count)
+        made.parallelModifyChunks(of: 1, degree: settings.threads, grain: grain.max(1)) { chunk in
+            let index = chunk.startIndex
+            var coverage = TexelCoverage(islands[index], scale: factors[index] * scale, limit: settings.resolution)
+            if coverage.isCut {
+                return
+            }
+
+            let area = coverage.count.max(1)
+            if settings.quality == .Rectangle {
+                coverage.texels = U8[](repeating: 1, count: coverage.texels.count)
+            }
+
+            chunk[0] = (masks: IslandMask.orientations(coverage, margin: settings.margin, turns: turns), area: area)
+        }
+
+        return made.contains(where: { $0.masks.isEmpty }) ? none : made
+    }
+
+    private fn single(_ island: Int, _ shape: (masks: IslandMask[], area: Int)) -> PackUnit {
+        let mask = shape.masks[0]
+        return PackUnit(orientations: shape.masks, members: [UnitMember(island: island, x: 0, width: mask.width, height: mask.height)], area: mask.area, order: island, content: contents[island])
+    }
+
+    // The islands that nearly fill their boxes in rows of nearly one height,
+    // the tallest first, and the others by themselves. What goes with what is
+    // decided by the shape and the coordinates and, only between islands that
+    // are the same, by the index.
+    private fn rows(_ shapes: (masks: IslandMask[], area: Int)[]) -> PackUnit[] {
+        let masks = shapes.map { $0.masks[0] }.toArray()
+        var candidates = (0..<masks.count).filter { masks[$0].height > 1 && F32(masks[$0].area) >= Packer.rectangular * F32(masks[$0].width) * F32(masks[$0].height) }.toArray()
+        candidates.sort(by: { a, b in
+            if masks[a].height != masks[b].height {
+                return masks[a].height > masks[b].height
+            }
+
+            if masks[a].signature != masks[b].signature {
+                return masks[a].signature < masks[b].signature
+            }
+
+            return contents[a] != contents[b] ? contents[a] < contents[b] : a < b
+        })
+
+        let most = settings.resolution - 2 * settings.margin
+        var isGrouped = Bool[](repeating: false, count: masks.count)
+        var units = PackUnit[]()
+        for (seat, first) in candidates.enumerated() where !isGrouped[first] {
+            let height = masks[first].height
+            var members = [first]
+            var width = masks[first].width
+            for next in candidates[seat + 1..<candidates.count] where members.count < Packer.patchWidth && !isGrouped[next] {
+                let wider = width + settings.margin + masks[next].width
+                if F32(masks[next].height) >= Packer.nearHeight * F32(height) && wider <= most {
+                    width = wider
+                    members.append(next)
+                }
+            }
+
+            if members.count > 1 && height <= most {
+                for member in members {
+                    isGrouped[member] = true
+                }
+
+                units.append(row(members, masks, width, height))
+            }
+        }
+
+        for island in 0..<masks.count where !isGrouped[island] {
+            units.append(single(island, shapes[island]))
+        }
+
+        return units
+    }
+
+    // Islands side by side, the margin between them, as one shape.
+    private fn row(_ islands: Int[], _ masks: IslandMask[], _ width: Int, _ height: Int) -> PackUnit {
+        var coverage = TexelCoverage(width: width, height: height)
+        var members = UnitMember[]()
+        var (area, cursor, content) = (0, 0, IslandMask.hashSeed)
+        for island in islands {
+            let mask = masks[island]
+            let own = mask.coverage
+            for y in 0..<mask.height {
+                for x in 0..<mask.width where own.texels[y * mask.width + x] != 0 {
+                    coverage.texels[y * width + cursor + x] = 1
+                }
+            }
+
+            members.append(UnitMember(island: island, x: cursor, width: mask.width, height: mask.height))
+            area += mask.area
+            content = IslandMask.mix(content, contents[island])
+            cursor += mask.width + settings.margin
+        }
+
+        return PackUnit(orientations: IslandMask.orientations(coverage, margin: settings.margin, turns: turns), members: members, area: area, order: islands.min()!, content: content)
+    }
+
+    // A hash of all that an island is but its corners and its chart.
+    private static fn content(_ island: UvIsland) -> U64 {
+        var hash = IslandMask.hashSeed
+        for value in [island.minimum.x, island.minimum.y, island.maximum.x, island.maximum.y] {
+            hash = IslandMask.mix(hash, U64(value.bits))
+        }
+
+        for coordinate in island.coordinates {
+            hash = IslandMask.mix(IslandMask.mix(hash, U64(coordinate.x.bits)), U64(coordinate.y.bits))
+        }
+
+        return IslandMask.mix(hash, U64(island.scale.bits))
+    }
+}

@@ -191,6 +191,11 @@ user of Vixen's output would notice.
 
 ### `Geometry.Uv`
 
+- **The eleventh UDIM tile starts the next row** (#6), and there may be a
+  hundred: Vixen went on along u to 64, where a tile past the tenth has no
+  number. `UvPlacement.apply` and `UvTiles.of` agree on which way rows go.
+- **An island whose box is no number is packed as one texel** (#26), and the
+  others as they would be without it.
 - **An island names its chart and the report lists the charts without one**
   (#225): `UvIsland.chart`, `UvReport.refused`, with `ChartRefused` and
   `ChartRefusal` public. Before, only the warnings' sentences said it.

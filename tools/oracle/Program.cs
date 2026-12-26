@@ -72,6 +72,7 @@ static class Program {
         Layouts.Export(commit, files, sweep);
         Uv.Export(commit, files, sweep);
         UvCharts.Export(commit, files, sweep);
+        Packs.Export(commit, files, sweep);
         Quantizations.Export(commit, files, sweep);
         Extractions.Export(commit, files, sweep);
         Ids.Export(commit, files);

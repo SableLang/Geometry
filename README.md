@@ -22,9 +22,7 @@ repository of the port plan in
 
 Most of it is ported and held to Vixen's own output. What is not there yet:
 
-- `Geometry.Uv`: the packer and UDIM tiles
-  ([#26](https://github.com/SableLang/Geometry/issues/26)); the one-call
-  unwrap, texel density and stacking
+- `Geometry.Uv`: the one-call unwrap, texel density and stacking
   ([#27](https://github.com/SableLang/Geometry/issues/27)).
 - `Geometry.Remeshing`: the pipeline that runs the stages as one remesher
   ([#42](https://github.com/SableLang/Geometry/issues/42)); symmetry and the
