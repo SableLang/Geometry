@@ -319,6 +319,7 @@ public enum MeshletValidator {
     // triangle taking one ('MeshletValidator.cs:220').
     private static fn checkCoverage(_ mesh: MeshletMesh, _ source: MeshletBuildInput, _ problems: inout String[]) {
         var counts: [CornerTriple: Int] = [:]
+        counts.reserveCapacity(source.triangleCount)
         for triangle in 0..<source.triangleCount {
             let key = CornerTriple(a: source.indices[triangle * 3], b: source.indices[triangle * 3 + 1], c: source.indices[triangle * 3 + 2])
             counts.modify(key, default: 0) { $0 += 1 }
@@ -361,104 +362,184 @@ public enum MeshletValidator {
     }
 
     // No group's outer boundary moved when it was simplified
-    // ('MeshletValidator.cs:276').
+    // ('MeshletValidator.cs:276'): the welded edges exactly one of its
+    // clusters' triangles uses, triangles without three corners aside. And
+    // no edge that clusters outside it share, moved with it or not.
     private static fn checkBoundaries(_ mesh: MeshletMesh, _ source: MeshletBuildInput, _ problems: inout String[]) {
-        let welded = Topology.weld(source.positions)
-        let (users, roots) = MeshletValidator.edgeUsers(mesh, welded)
+        let edges = ClusterEdges(mesh, Topology.weld(source.positions), expected: source.triangleCount + source.triangleCount / 2)
+        let shared = MeshletValidator.sharedOutside(mesh, edges)
+        // For each edge, how many triangles of the group's children and of its
+        // parents use it, zero between groups; and the last group whose parents
+        // have it, and the last child it was looked at for.
+        var before = I32[](repeating: 0, count: edges.count)
+        var after = before
+        var kept = I32[](repeating: -1, count: edges.count)
+        var seen = kept
+        var turn: I32 = 0
         for index in 0..<mesh.groups.count {
             let group = mesh.groups[index]
             if group.parents.isEmpty {
                 continue
             }
 
-            let before = MeshletValidator.boundary(mesh, welded, group.children)
-            let after = MeshletValidator.boundary(mesh, welded, group.parents)
-            if before == after {
-                let kept = MeshletValidator.edges(mesh, welded, group.parents)
-                var moved = 0
-                for child in group.children {
-                    let level = mesh.meshlets[child].level
-                    for edge in MeshletValidator.edges(mesh, welded, [child]) {
-                        let outside = users[LevelEdge(level: level, edge: edge)] == MeshletValidator.several || (roots[edge] ?? level) < level
-                        if outside && !kept.contains(edge) {
-                            moved += 1
-                        }
+            edges.count(group.children, into: &before)
+            edges.count(group.parents, into: &after)
+            // Each edge is asked about once: its counts are cleared with it.
+            var (lost, gained) = (0, 0)
+            for clusters in [group.children, group.parents] {
+                for cluster in clusters {
+                    for number in edges.of(cluster) where number >= 0 {
+                        let edge = number as Int
+                        let (was, stays) = (before[edge] == 1, after[edge] == 1)
+                        lost += was && !stays ? 1 : 0
+                        gained += stays && !was ? 1 : 0
+                        before[edge] = 0
+                        after[edge] = 0
                     }
                 }
+            }
 
-                if moved > 0 {
-                    problems.append("Group \(index) moved \(moved) edges that clusters outside it share.")
-                }
-
+            if lost > 0 || gained > 0 {
+                problems.append("Group \(index)'s boundary moved: \(lost) edges lost and \(gained) gained by the simplification.")
                 continue
             }
 
-            let lost = before.subtracting(after).count
-            let gained = after.subtracting(before).count
-            problems.append("Group \(index)'s boundary moved: \(lost) edges lost and \(gained) gained by the simplification.")
-        }
-    }
+            for parent in group.parents {
+                for number in edges.of(parent) where number >= 0 {
+                    let edge = number as Int
+                    kept[edge] = index as I32
+                }
+            }
 
-    // What stands for more than one group in `edgeUsers`; -1 is no group.
-    private static var several: Int => -2
-
-    // Which group uses each welded edge at each level, or `several`; and the
-    // lowest level of a root that uses it, drawn beside every level above.
-    private static fn edgeUsers(_ mesh: MeshletMesh, _ welded: Int[:]) -> (users: [LevelEdge: Int], roots: [I64: Int]) {
-        var users: [LevelEdge: Int] = [:]
-        var roots: [I64: Int] = [:]
-        for index in 0..<mesh.meshlets.count {
-            let meshlet = mesh.meshlets[index]
-            let group = meshlet.group.max(-1)
-            for edge in MeshletValidator.edges(mesh, welded, [index]) {
-                users.modify(LevelEdge(level: meshlet.level, edge: edge), default: group) {
-                    if $0 != group {
-                        $0 = MeshletValidator.several
+            var moved = 0
+            for child in group.children {
+                let own = edges.starts[child]
+                for corner in own..<edges.starts[child + 1] where shared[corner] {
+                    let edge = edges.numbers[corner] as Int
+                    if kept[edge] != index as I32 && seen[edge] != turn {
+                        seen[edge] = turn
+                        moved += 1
                     }
                 }
 
-                if group < 0 {
-                    roots.modify(edge, default: meshlet.level) { $0 = $0.min(meshlet.level) }
+                turn &+= 1
+            }
+
+            if moved > 0 {
+                problems.append("Group \(index) moved \(moved) edges that clusters outside it share.")
+            }
+        }
+    }
+
+    // For each corner of a cluster, whether the edge from it is used outside
+    // the cluster's group: by a cluster of another group, or of none, at the
+    // same level, or by a root of a lower one, drawn beside every level above.
+    private static fn sharedOutside(_ mesh: MeshletMesh, _ edges: ClusterEdges) -> Bool[] {
+        let several: I32 = -2
+        var lowest = Int[](repeating: .max, count: edges.count)
+        for index in 0..<mesh.meshlets.count where mesh.meshlets[index].group < 0 {
+            for number in edges.of(index) where number >= 0 {
+                let edge = number as Int
+                lowest[edge] = lowest[edge].min(mesh.meshlets[index].level)
+            }
+        }
+
+        // A level at a time, so that an edge has one user to remember.
+        var order = (0..<mesh.meshlets.count).toArray()
+        order.sort(by: { mesh.meshlets[$0].level < mesh.meshlets[$1].level })
+        var user = I32[](repeating: -1, count: edges.count)
+        var usedAt = I32[](repeating: -1, count: edges.count)
+        var shared = Bool[](repeating: false, count: edges.numbers.count)
+        var start = 0
+        while start < order.count {
+            let level = mesh.meshlets[order[start]].level
+            var end = start
+            while end < order.count && mesh.meshlets[order[end]].level == level {
+                let group = mesh.meshlets[order[end]].group.max(-1) as I32
+                for number in edges.of(order[end]) where number >= 0 {
+                    let edge = number as Int
+                    if usedAt[edge] != start as I32 {
+                        usedAt[edge] = start as I32
+                        user[edge] = group
+                    } else if user[edge] != group {
+                        user[edge] = several
+                    }
+                }
+
+                end += 1
+            }
+
+            for at in start..<end {
+                for corner in edges.starts[order[at]]..<edges.starts[order[at] + 1] {
+                    let edge = edges.numbers[corner] as Int
+                    shared[corner] = edge >= 0 && (user[edge] == several || lowest[edge] < level)
                 }
             }
+
+            start = end
         }
 
-        return (users: users, roots: roots)
-    }
-
-    // Every welded edge the triangles of a set of clusters use, once.
-    private static fn edges(_ mesh: MeshletMesh, _ welded: Int[:], _ clusters: Int[:]) -> Set<I64> {
-        let corners = MeshletCut.flatten(mesh, clusters)
-        var edges = Set<I64>()
-        for at in 0..<corners.count {
-            let a = welded[corners[at]]
-            let b = welded[corners[at % 3 == 2 ? at - 2 : at + 1]]
-            if a != b {
-                edges.insert(MeshSimplifier.edgeKey(a, b))
-            }
-        }
-
-        return edges
-    }
-
-    // The outer boundary of a set of clusters: the welded edges exactly one
-    // of their triangles uses ('MeshletValidator.cs:305').
-    private static fn boundary(_ mesh: MeshletMesh, _ welded: Int[:], _ clusters: Int[:]) -> Set<I64> {
-        let corners = MeshletCut.flatten(mesh, clusters)
-        var all = Int[](repeating: 0, count: corners.count / 3)
-        for triangle in 0..<all.count {
-            all[triangle] = triangle
-        }
-
-        return Topology.boundaryEdges(corners, welded: welded, triangles: all)
+        return shared
     }
 }
 
-// A welded edge at one level of the DAG.
-@derive(Equatable, Hashable)
-private struct LevelEdge {
-    let level: Int
-    let edge: I64
+// Every cluster's edges, a number for each welded one: from each corner of its
+// triangles to the next, one cluster after the other, and -1 from a vertex to
+// one at the same place.
+private struct ClusterEdges {
+    let starts: Int[]
+    let numbers: I32[]
+    let count: Int
+
+    init(_ mesh: MeshletMesh, _ welded: Int[:], expected: Int) {
+        var starts = [0]
+        starts.reserveCapacity(mesh.meshlets.count + 1)
+        for meshlet in mesh.meshlets {
+            starts.append(starts[starts.count - 1] + meshlet.triangleCount * 3)
+        }
+
+        var known: [I64: I32] = [:]
+        known.reserveCapacity(expected)
+        var numbers = I32[](repeating: -1, count: starts[starts.count - 1])
+        let (vertices, triangles) = (mesh.vertices, mesh.triangles)
+        for index in 0..<mesh.meshlets.count {
+            let meshlet = mesh.meshlets[index]
+            let (first, offset) = (meshlet.triangleOffset * 3, meshlet.vertexOffset)
+            for corner in 0..<meshlet.triangleCount * 3 {
+                let a = welded[vertices[offset + Int(triangles[first + corner])]]
+                let b = welded[vertices[offset + Int(triangles[first + (corner % 3 == 2 ? corner - 2 : corner + 1)])]]
+                if a == b {
+                    continue
+                }
+
+                let next = known.count as I32
+                known.modify(MeshSimplifier.edgeKey(a, b), default: next) { numbers[starts[index] + corner] = $0 }
+            }
+        }
+
+        self.starts = starts
+        self.numbers = numbers
+        self.count = known.count
+    }
+
+    fn of(_ cluster: Int) -> I32[:] => numbers[starts[cluster]..<starts[cluster + 1]]
+
+    // Counts the triangles of some clusters that use each edge, but for those
+    // with two corners at one place.
+    fn count(_ clusters: Int[:], into: inout I32[]) {
+        for cluster in clusters {
+            var at = starts[cluster]
+            while at < starts[cluster + 1] {
+                if numbers[at] >= 0 && numbers[at + 1] >= 0 && numbers[at + 2] >= 0 {
+                    for edge in numbers[at..<at + 3] {
+                        into[edge as Int] += 1
+                    }
+                }
+
+                at += 3
+            }
+        }
+    }
 }
 
 // A triangle's corners in order, as a key of the coverage's multiset.
