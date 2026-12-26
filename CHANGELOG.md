@@ -111,6 +111,9 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the fields
 
+- **A feature's direction at a sharp corner is one of its two sides** (#315).
+  Vixen's was the diagonal between them, 45° off both, and every flat square got
+  four singularities.
 - **A principal direction is not taken from rounding** (#326): on a fine tube
   Vixen's were up to 41° off, and one corner of a box had noise for one.
 

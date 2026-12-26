@@ -97,8 +97,8 @@ package enum FeatureDetector {
     /// (`FeatureDetector.cs:68`).
     package static let pruneRounds: Int = 8
 
-    /// How many vertices each way a chain's tangent is taken across
-    /// (`FeatureDetector.cs:723`).
+    /// How many vertices each way a chain's tangent is taken across, up to a
+    /// sharp bend (`FeatureDetector.cs:723`).
     package static let tangentWindow: Int = 2
 
     /// The feature graph of a view: its own dihedral angles, group
@@ -554,29 +554,14 @@ package enum FeatureDetector {
     // first, in their final order, so a vertex two share takes the first's.
     private static fn tangents(_ mesh: ManifoldMesh, _ sources: FeatureSource[:], _ flags: FeatureSource[:], _ chains: FeaturePolyline[:]) -> Vector3[] {
         var tangents = Vector3[](repeating: .zero, count: mesh.vertexCount)
-        let window = FeatureDetector.tangentWindow
         for chain in chains {
-            let vertices = chain.vertices
-            for at in 0..<vertices.count {
-                let vertex = vertices[at]
+            for at in 0..<chain.vertices.count {
+                let vertex = chain.vertices[at]
                 if tangents[vertex].lengthSquared > 0 {
                     continue
                 }
 
-                // A loop repeats its first vertex as its last, so a window
-                // running off one end wraps into the other rather than
-                // shortening at the seam.
-                if chain.isClosed && vertices.count > 2 {
-                    let span = vertices.count - 1
-                    let before = vertices[((at - window) % span + span) % span]
-                    let after = vertices[((at + window) % span + span) % span]
-                    tangents[vertex] = FeatureDetector.flatten(mesh, vertex, mesh.positions[after] - mesh.positions[before])
-                    continue
-                }
-
-                let low = at - window > 0 ? at - window : 0
-                let high = at + window < vertices.count - 1 ? at + window : vertices.count - 1
-                tangents[vertex] = FeatureDetector.flatten(mesh, vertex, mesh.positions[vertices[high]] - mesh.positions[vertices[low]])
+                tangents[vertex] = FeatureDetector.flatten(mesh, vertex, FeatureDetector.along(mesh, chain, at))
             }
         }
 
@@ -607,6 +592,88 @@ package enum FeatureDetector {
         }
 
         return tangents
+    }
+
+    // The way a chain runs at one of its vertices: the chord of the window round
+    // it, which ends at a sharp bend. At the bend itself it is the way on from
+    // there: across the bend, where Vixen took it, is on a right angle the worst
+    // a cross can have (#315).
+    private static fn along(_ mesh: ManifoldMesh, _ chain: FeaturePolyline, _ at: Int) -> Vector3 {
+        let window = FeatureDetector.tangentWindow
+        let isBend = FeatureDetector.isBend(mesh, chain, at)
+        var low = at
+        while !isBend && at - low < window, let before = FeatureDetector.step(chain, low, -1) {
+            low = before
+            if FeatureDetector.isBend(mesh, chain, low) {
+                break
+            }
+        }
+
+        var high = at
+        while high - at < window, let after = FeatureDetector.step(chain, high, 1) {
+            high = after
+            if FeatureDetector.isBend(mesh, chain, high) {
+                break
+            }
+        }
+
+        let chord = FeatureDetector.point(mesh, chain, high) - FeatureDetector.point(mesh, chain, low)
+        if chord.lengthSquared > 0 {
+            return chord
+        }
+
+        // Back where it began, on a loop of four edges and less.
+        let next = FeatureDetector.step(chain, at, 1) ?? at
+        return FeatureDetector.point(mesh, chain, next) - FeatureDetector.point(mesh, chain, at)
+    }
+
+    // The place beside one on a chain, or none past the end of an open one. A
+    // loop repeats its first vertex as its last and goes on: its places are not
+    // wrapped, so that they tell how far apart they are.
+    private static fn step(_ chain: FeaturePolyline, _ at: Int, _ by: Int) -> Int? {
+        let next = at + by
+        return (chain.isClosed && chain.vertices.count > 2) || (next >= 0 && next < chain.vertices.count) ? next : none
+    }
+
+    private static fn point(_ mesh: ManifoldMesh, _ chain: FeaturePolyline, _ at: Int) -> Vector3 {
+        let span = chain.vertices.count - 1
+        return mesh.positions[chain.vertices[chain.isClosed && span > 1 ? (at % span + span) % span : at]]
+    }
+
+    // Whether a chain turns sharply at a vertex, there and not by and by: by half
+    // a right angle from the window before to the one after, which a zigzag does
+    // not, and at least twice as much as beside it, unlike a coarse circle; or by
+    // nearly a right angle at once.
+    private static fn isBend(_ mesh: ManifoldMesh, _ chain: FeaturePolyline, _ at: Int) -> Bool {
+        let turn = FeatureDetector.turn(mesh, chain, at, 1)
+        if !(turn > F32.pi / 4 * 0.99) || !(FeatureDetector.turn(mesh, chain, at, FeatureDetector.tangentWindow) > F32.pi / 4 * 0.99) {
+            return false
+        }
+
+        let beside = [-1, 1].map { (by) in
+            FeatureDetector.step(chain, at, by).map { FeatureDetector.turn(mesh, chain, $0, 1) } ?? 0
+        }.max() ?? 0
+
+        return turn > F32.pi * 0.4 || turn >= 2 * beside
+    }
+
+    // The angle between the way a chain comes to a vertex and the way it goes on,
+    // over a number of edges each way or as many as there are; zero at its end.
+    private static fn turn(_ mesh: ManifoldMesh, _ chain: FeaturePolyline, _ at: Int, _ window: Int) -> F32 {
+        var (low, high) = (at, at)
+        for _ in 0..<window {
+            low = FeatureDetector.step(chain, low, -1) ?? low
+            high = FeatureDetector.step(chain, high, 1) ?? high
+        }
+
+        let here = FeatureDetector.point(mesh, chain, at)
+        let into = ScaleSafe.unit(here - FeatureDetector.point(mesh, chain, low))
+        let onward = ScaleSafe.unit(FeatureDetector.point(mesh, chain, high) - here)
+        if into.lengthSquared <= 0 || onward.lengthSquared <= 0 {
+            return 0
+        }
+
+        return .atan2(into.cross(onward).length, into.dot(onward))
     }
 
     private static fn lower(_ first: Int, _ candidate: Int) -> Int => first < 0 || candidate < first ? candidate : first
