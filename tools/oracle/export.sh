@@ -6,6 +6,8 @@
 #
 # Works from any directory: what it writes is beside it. Vixen is read, never written: every project,
 # Vixen's included, builds into tools/oracle/artifacts.
+# An advisory published on a package of Vixen's is a warning here and no error:
+# Vixen is frozen, and its warnings are errors otherwise (#282).
 set -eu
 
 vixen=""
@@ -30,4 +32,4 @@ vixen=$(cd "$vixen" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 root=$(cd "$here/../.." && pwd)
 
-dotnet run --project "$here/Oracle.csproj" --artifacts-path "$here/artifacts" -c Release -p:Vixen="$vixen" -- --vixen "$vixen" --out "$root/tests/data" --large "$here/data"
+dotnet run --project "$here/Oracle.csproj" --artifacts-path "$here/artifacts" -c Release -p:Vixen="$vixen" "-p:WarningsNotAsErrors=\"NU1901;NU1902;NU1903;NU1904\"" -- --vixen "$vixen" --out "$root/tests/data" --large "$here/data"
