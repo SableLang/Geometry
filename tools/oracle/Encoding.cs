@@ -72,6 +72,20 @@ static class Encoding {
                 Gutter = 2
             };
 
+        // Ids to tell apart (#283): the box's source in five groups, and in three shells.
+        var grouped = Baking.Icosphere(4, 1.2f);
+        var shelled = Baking.Icosphere(4, 1.2f);
+        var shell = Baking.Icosphere(3, 0.95f);
+
+        for (var face = 0; face < grouped.FaceCount; face++) {
+            grouped.SetGroup(face, face * 5 / grouped.FaceCount + 2);
+        }
+
+        Baking.Added(shelled, shell, new(0.1f, 0f, 0f), shell.FaceCount);
+        Baking.Added(shelled, shell, new(0f, 0.1f, 0f), shell.FaceCount);
+        files["encoding/grouped-16x16.txt"] = Write(commit, Told(MapBaker.Bake(grouped, box, Box(16, 16))));
+        files["encoding/shelled-16x16.txt"] = Write(commit, Told(MapBaker.Bake(shelled, box, Box(16, 16) with { IdSource = BakeIdSource.Shells })));
+
         foreach (var (width, rows, large) in (ReadOnlySpan<(int, int, bool)>)[(32, 32, false), (256, 256, true)]) {
             (large ? sweep : files)[$"encoding/sphere-{width}x{rows}.txt"] =
                 Write(commit, MapBaker.Bake(sphereSource, sphere, Sphere(width, rows)));
@@ -84,6 +98,10 @@ static class Encoding {
                 Write(commit, MapBaker.Bake(boxSource, box, Box(width, rows)));
         }
     }
+
+    /// <summary>The bake, whose id map has three ids or more.</summary>
+    static BakedMaps Told(BakedMaps maps) =>
+        maps.Ids!.Where(static id => id >= 0).Distinct().Count() >= 3 ? maps : throw new InvalidOperationException("an id map with fewer than three ids");
 
     static string Write(string commit, BakedMaps maps) {
         var text = new StringBuilder();
