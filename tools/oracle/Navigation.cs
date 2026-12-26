@@ -55,6 +55,12 @@ namespace Geometry.Oracle;
 ///         <c>contour REGION AREA x y z across ...</c> each, holes merged, then the <c>PolyMesh</c>:
 ///         <c>vertices</c>, <c>polys</c>, <c>neighbors</c>, <c>ids</c> and <c>areas</c>.
 ///     </para>
+///     <para>
+///         A fourth, <c>navigation-detail/{name}.txt</c>, holds the <c>PolyMeshDetail</c> of the first of each
+///         partitioning's polygon meshes (#49), sampled every 0.9, 1.8 and 3.6 m: <c>detail PARTITIONING
+///         DISTANCE ERROR</c> (in columns, and in sixteenths of a voxel), then <c>vertices</c>,
+///         <c>triangles</c> and <c>polys</c> (first vertex, count, first triangle, count).
+///     </para>
 /// </remarks>
 static class Navigation {
     const byte Water = 9;
@@ -86,6 +92,8 @@ static class Navigation {
         Bake(files, "doughnut", new NavTestGeometry().Floor(0, 0, 10, 10).Floor(3, 3, 7, 7, 1f), defaults);
         Bake(files, "step-0.4", new NavTestGeometry().Floor(0, 0, 10, 5).Floor(0, 5, 10, 10, 0.4f).Wall(new(0, 0, 5), new(10, 0.4f, 5)), defaults);
         Bake(files, "step-2.5", new NavTestGeometry().Floor(0, 0, 10, 5).Floor(0, 5, 10, 10, 2.5f).Wall(new(0, 0, 5), new(10, 2.5f, 5)), defaults);
+        // Ground that is not flat, small enough to commit: a hill and a dip steeper than Vixen's.
+        Bake(files, "terrain-small", new NavTestGeometry().Terrain(0, 0, 9, 9, 18, static (x, z) => 0.9f * MathF.Sin(x / 1.5f) * MathF.Sin(z / 1.5f)), defaults);
         Bake(sweep, "divided-room", new NavTestGeometry().Floor(0, 0, 20, 20).Box(new(0, 0, 9.5f), new(8, 2, 10.5f)).Box(new(12, 0, 9.5f), new(20, 2, 10.5f)), defaults);
         Bake(sweep, "terrain-hill", new NavTestGeometry().Terrain(0, 0, 24, 24, 48, static (x, z) => 1.5f * MathF.Sin(x / 6f) * MathF.Sin(z / 6f)), defaults);
         Bake(sweep, "island", new NavTestGeometry().Floor(0, 0, 20, 20).Floor(40, 0, 41, 41.5f), defaults);
@@ -250,6 +258,7 @@ static class Navigation {
         into[$"navigation/{name}.txt"] = text.ToString();
         into[$"navigation-regions/{name}.txt"] = Regions(commit, compact);
         into[$"navigation-polys/{name}.txt"] = Polys(commit, compact, settings);
+        into[$"navigation-detail/{name}.txt"] = Detail(commit, compact, settings);
     }
 
     /// <summary>The field's outlines and polygons, its areas put back between two partitions.</summary>
@@ -306,6 +315,41 @@ static class Navigation {
                     Line(text, "ids", Runs(((Array)Get(compact, "Spans")).Cast<object>().Select(static span => (int)(ushort)Field(span, "Region"))));
                     Line(text, "areas", Runs(areas.Select(static area => (int)area)));
                 }
+            }
+        }
+
+        painted.CopyTo(areas, 0);
+
+        return text.ToString();
+    }
+
+    /// <summary>The heights inside the polygons of each partition, at three spacings.</summary>
+    static string Detail(string commit, object compact, NavMeshBuildSettings settings) {
+        var text = new StringBuilder();
+        var areas = (byte[])Get(compact, "Areas");
+        var painted = (byte[])areas.Clone();
+        var outline = Assembly.GetType("Vixen.Navigation.Baking.ContourSet", true)!.GetMethod("Build")!;
+        var polygons = Assembly.GetType("Vixen.Navigation.Baking.PolyMesh", true)!.GetMethod("Build")!;
+        var sample = Assembly.GetType("Vixen.Navigation.Baking.PolyMeshDetail", true)!.GetMethod("Build")!;
+
+        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+
+        foreach (var partitioning in (string[])["Watershed", "Monotone"]) {
+            painted.CopyTo(areas, 0);
+            Call(compact, "BuildRegions" + partitioning, settings.MinRegionArea, settings.MergeRegionArea);
+
+            var contours = outline.Invoke(null, [compact, settings.MaxSimplificationError, settings.MaxEdgeLength / settings.CellSize])!;
+            var mesh = polygons.Invoke(null, [contours, settings.MaxVerticesPerPoly])!;
+
+            foreach (var spacing in (float[])[0.9f, 1.8f, 3.6f]) {
+                var distance = spacing / settings.CellSize;
+                var error = settings.DetailSampleMaxError / settings.CellHeight * 16;
+                var detail = sample.Invoke(null, [mesh, compact, distance, error, settings.WalkableHeightInCells])!;
+
+                Line(text, "detail", partitioning, Float(distance), Float(error));
+                Line(text, "vertices", [..((List<Vector3>)Get(detail, "Vertices")).SelectMany(static vertex => (string[])[Float(vertex.X), Float(vertex.Y), Float(vertex.Z)])]);
+                Line(text, "triangles", [..((List<int>)Get(detail, "Triangles")).Select(static value => Int(value))]);
+                Line(text, "polys", [..((System.Collections.IEnumerable)Get(detail, "Polys")).Cast<object>().SelectMany(static poly => (string[])[Int((int)Get(poly, "FirstVertex")), Int((int)Get(poly, "VertexCount")), Int((int)Get(poly, "FirstTriangle")), Int((int)Get(poly, "TriangleCount"))])]);
             }
         }
 

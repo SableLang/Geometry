@@ -1,0 +1,213 @@
+module Geometry.Navigation
+
+import Sable.Math.Geometry
+
+/// The height of the ground inside each polygon, sampled back off the
+/// heightfield.
+///
+/// A polygon is flat, at the height of its corners, which the outlines took
+/// from the highest span there. So it sits up to a voxel above the ground, and
+/// over a hump or a dip it is a lid. Here each polygon gets triangles of its
+/// own, with vertices at heights read back from the compact field. They change
+/// nothing about where a path goes and answer one question: how high is the
+/// ground under this point.
+///
+/// Vixen's algorithm, and not `rcBuildPolyMeshDetail`'s:
+///
+/// | here | Vixen | Recast |
+/// |---|---|---|
+/// | a fan, points put in one at a time, and flips | the same | a Delaunay hull made again after each point |
+/// | every sample of an edge that is off by more than the error is put in | the same | an edge's samples are simplified first |
+/// | 32 more vertices an edge, 96 inside (#4) | 32 for all the edges of a polygon together, so one that spent them early left later edges flat where the polygon across them did not | 32 an edge, 127 a polygon |
+/// | the walkable span nearest the expected height, within an agent's height | the same | a patch flooded from the polygon's own spans |
+/// | samples are never closer than a column | as close as asked for | a cell at the least, moved off the grid a little |
+///
+/// Ported from Vixen's `PolyMeshDetail` (`PolyMeshDetail.cs`).
+package struct PolyMeshDetail: Sendable {
+    // The most vertices an edge may gain, or a polygon's inside. Apart,
+    // because a large polygon's outline would spend them all and leave none
+    // for where an agent walks.
+    private static let maxEdgeVertices = 32
+
+    private static let maxInteriorVertices = 96
+
+    /// The vertices put in, polygon by polygon: columns across X and Z,
+    /// sixteenths of a voxel in Y.
+    package var vertices: Vector3[] = []
+
+    /// Three a triangle: below the polygon's own vertex count one of its
+    /// corners, and from there one of its `vertices`. The corners are not
+    /// repeated, as a second copy could drift from the first.
+    package var triangles: I32[] = []
+
+    /// Where each polygon's vertices and triangles are.
+    package var polys: NavMeshDetailData[] = []
+
+    private init() { }
+
+    /// Samples the ground under every polygon of `mesh`, made from `field`.
+    ///
+    /// `sampleDistance` is in columns, and nothing is sampled where it is 0
+    /// or less. `maxError` is how far the surface may be from the ground, in
+    /// sixteenths of a voxel. `walkableHeight` is the agent's, in voxels.
+    /// `sharedEdgeBudget` counts the vertices of all edges together, as Vixen
+    /// did, for the comparison with it.
+    ///
+    /// Ported from `PolyMeshDetail.Build` (`PolyMeshDetail.cs:87`).
+    package static fn build(_ mesh: PolyMesh, field: CompactHeightfield, sampleDistance: F32, maxError: F32, walkableHeight: Int, sharedEdgeBudget: Bool = false) -> PolyMeshDetail {
+        var detail = PolyMeshDetail()
+        if !(sampleDistance > 0) {
+            return detail
+        }
+
+        let ground = Ground(field: field, window: F32(walkableHeight * HeightfieldSpan.dropScale), spacing: sampleDistance.max(1), maxError: maxError)
+        for poly in 0..<mesh.polyCount {
+            var corners: Vector3[] = []
+            for slot in 0..<mesh.vertexCount(of: poly) {
+                let vertex = mesh.vertices[mesh.polys[poly * mesh.maxVerticesPerPoly + slot]]
+                corners.append(Vector3(F32(vertex.x), F32(vertex.y), F32(vertex.z)))
+            }
+
+            var surface = DetailSurface(corners: corners)
+            refineEdges(&surface, ground, sharedBudget: sharedEdgeBudget)
+            refineInterior(&surface, ground)
+            detail.polys.append(NavMeshDetailData(firstVertex: detail.vertices.count as I32, vertexCount: (surface.vertices.count - corners.count) as I32, firstTriangle: (detail.triangles.count / 3) as I32, triangleCount: (surface.triangles.count / 3) as I32))
+            detail.vertices.append(contentsOf: surface.vertices[corners.count..<surface.vertices.count])
+            for index in surface.triangles {
+                detail.triangles.append(index as I32)
+            }
+        }
+
+        return detail
+    }
+
+    // Each edge is sampled from its smaller end, by X and then Z, so that the
+    // polygon across it tests the same points against the same segment. For
+    // the same reason every sample that is off is put in: that is more
+    // vertices than the worst first, and the same from both sides
+    // (PolyMeshDetail.cs:226).
+    private static fn refineEdges(_ surface: inout DetailSurface, _ ground: Ground, sharedBudget: Bool) {
+        let corners = surface.vertices
+        var added = 0
+        for edge in 0..<corners.count {
+            if !sharedBudget {
+                added = 0
+            }
+
+            var from = corners[edge]
+            var to = corners[(edge + 1) % corners.count]
+            if !(from.x < to.x || (from.x == to.x && from.z < to.z)) {
+                (from, to) = (to, from)
+            }
+
+            let length = ((to.x - from.x) * (to.x - from.x) + (to.z - from.z) * (to.z - from.z)).squareRoot()
+            let steps = (length / ground.spacing).ceiling() as Int
+            var step = 1
+            while step < steps && added < maxEdgeVertices {
+                let fraction = F32(step) / F32(steps)
+                let point = Vector3(from.x + (to.x - from.x) * fraction, from.y + (to.y - from.y) * fraction, from.z + (to.z - from.z) * fraction)
+                step += 1
+                if let height = ground.height(at: point, expected: point.y) {
+                    if (height - point.y).abs() > ground.maxError && surface.insertOnOutline(Vector3(point.x, height, point.z)) {
+                        added += 1
+                    }
+                }
+            }
+        }
+    }
+
+    // The worst sample first, until none is off by more than the error. The
+    // samples are at multiples of the spacing and not from the polygon's
+    // corner, so that polygons over the same ground describe it the same way
+    // (PolyMeshDetail.cs:285).
+    private static fn refineInterior(_ surface: inout DetailSurface, _ ground: Ground) {
+        var minimum = surface.vertices[0]
+        var maximum = minimum
+        for corner in surface.vertices[0..<surface.cornerCount] {
+            minimum = minimum.min(corner)
+            maximum = maximum.max(corner)
+        }
+
+        var samples: Vector3[] = []
+        var z = (minimum.z / ground.spacing).ceiling() * ground.spacing
+        while z <= maximum.z {
+            var x = (minimum.x / ground.spacing).ceiling() * ground.spacing
+            while x <= maximum.x {
+                let point = Vector3(x, 0, z)
+                x += ground.spacing
+                if !surface.contains(point) {
+                    continue
+                }
+
+                if let expected = surface.height(at: point) {
+                    if let height = ground.height(at: point, expected: expected) {
+                        samples.append(Vector3(point.x, height, z))
+                    }
+                }
+            }
+
+            z += ground.spacing
+        }
+
+        for _ in 0..<maxInteriorVertices {
+            var worst = -1
+            var worstError = ground.maxError
+            for index in 0..<samples.count {
+                if let height = surface.height(at: samples[index]) {
+                    let error = (samples[index].y - height).abs()
+                    if error > worstError {
+                        worstError = error
+                        worst = index
+                    }
+                }
+            }
+
+            if worst < 0 {
+                return
+            }
+
+            _ = surface.insertInside(samples.remove(at: worst))
+        }
+    }
+}
+
+// What the samples are taken from, and how.
+private struct Ground {
+    let field: CompactHeightfield
+
+    // An agent's height. The low-ceiling filter leaves no two walkable spans
+    // of a column nearer each other, so there is one at the most in it.
+    let window: F32
+
+    let spacing: F32
+
+    let maxError: F32
+
+    // The surface nearest to `expected` in the point's column, if one is
+    // within the window (PolyMeshDetail.cs:172).
+    fn height(at point: Vector3, expected: F32) -> F32? {
+        let x = point.x.floor() as Int
+        let z = point.z.floor() as Int
+        if x < 0 || z < 0 || x >= field.width || z >= field.depth {
+            return none
+        }
+
+        let cell = field.cells[x + z * field.width]
+        var nearest = window
+        var height: F32? = none
+        for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
+            if field.areas[index] == NavArea.null {
+                continue
+            }
+
+            let surface = F32(field.spans[index].surface)
+            let difference = (surface - expected).abs()
+            if difference < nearest {
+                nearest = difference
+                height = surface
+            }
+        }
+
+        return height
+    }
+}

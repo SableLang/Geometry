@@ -1,0 +1,213 @@
+module Geometry.Navigation
+
+import Sable.Math.Geometry
+
+/// The triangulation of one convex polygon as its height is refined: the
+/// polygon's corners, the points put into it, and the triangles between them.
+///
+/// It starts as a fan. A point is put in by splitting the one triangle that
+/// holds it, and `legalize` then flips edges until the triangles are
+/// Delaunay's. The flips are not for looks: a split leaves all three long
+/// edges in place, so a fan over a large polygon keeps its spokes however many
+/// points are put in, and halfway between two samples the height was still
+/// that between two corners. Vixen measured the middle of a hill 0.9 m below
+/// where it is.
+///
+/// Coordinates are a `PolyMesh`'s: columns across X and Z, sixteenths of a
+/// voxel in Y. Every search takes the first triangle that answers, and which
+/// that is decides between equals. Each is a walk over them all, of which a
+/// polygon has a few hundred at the most.
+///
+/// Ported from the static steps of Vixen's `PolyMeshDetail`
+/// (`PolyMeshDetail.cs:367-591`).
+package struct DetailSurface: Sendable {
+    // Lawson's flip ends by itself. Still flipping after so many sweeps are
+    // two triangles on one circle whose sign disagrees with itself, and what
+    // is left is valid all the same.
+    private static let maxSweeps = 64
+
+    /// The polygon's corners, then what was put in.
+    package private(set) var vertices: Vector3[]
+
+    /// Three places in `vertices` for each triangle, counter-clockwise in XZ.
+    package private(set) var triangles: Int[] = []
+
+    /// How many of the vertices are the polygon's corners.
+    package let cornerCount: Int
+
+    /// A convex polygon, its corners counter-clockwise in XZ.
+    package init(corners: Vector3[]) {
+        self.vertices = corners
+        self.cornerCount = corners.count
+        for corner in 2..<corners.count.max(2) {
+            triangles.append(contentsOf: [0, corner - 1, corner])
+        }
+
+        legalize()
+    }
+
+    /// Twice the area of a triangle in XZ, positive when it turns
+    /// counter-clockwise.
+    package static fn side(_ a: Vector3, _ b: Vector3, _ c: Vector3) -> F32 => (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z)
+
+    /// Whether a point is inside the polygon and not on its outline.
+    package fn contains(_ point: Vector3) -> Bool {
+        for corner in 0..<cornerCount {
+            if !(DetailSurface.side(vertices[corner], vertices[(corner + 1) % cornerCount], point) > 0) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// The height of the surface over a point; none beside it.
+    package fn height(at point: Vector3) -> F32? {
+        for at in stride(from: 0, to: triangles.count, by: 3) {
+            let a = vertices[triangles[at]]
+            let b = vertices[triangles[at + 1]]
+            let c = vertices[triangles[at + 2]]
+            let area = DetailSurface.side(a, b, c)
+            if !holds(at, point) || area.abs() < 1e-6 {
+                continue
+            }
+
+            let alpha = DetailSurface.side(b, c, point) / area
+            let beta = DetailSurface.side(c, a, point) / area
+            return a.y * alpha + b.y * beta + c.y * (1 - alpha - beta)
+        }
+
+        return none
+    }
+
+    /// Puts a point into the triangle it is over, which becomes three. False,
+    /// and nothing changed, where it is over none.
+    package mutating fn insertInside(_ point: Vector3) -> Bool {
+        for at in stride(from: 0, to: triangles.count, by: 3) {
+            if holds(at, point) {
+                let (a, b, c) = (triangles[at], triangles[at + 1], triangles[at + 2])
+                let added = vertices.count
+                vertices.append(point)
+                triangles[at + 2] = added
+                triangles.append(contentsOf: [b, c, added, c, a, added])
+                legalize()
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Puts a point on the outline's edge it is on, whose triangle becomes
+    /// two. False, and nothing changed, where it is on none or on an end.
+    ///
+    /// Only the outline's: an edge between two triangles, split in one, would
+    /// leave a crack in the other.
+    package mutating fn insertOnOutline(_ point: Vector3) -> Bool {
+        for at in stride(from: 0, to: triangles.count, by: 3) {
+            for slot in 0..<3 {
+                let from = triangles[at + slot]
+                let to = triangles[at + (slot + 1) % 3]
+                if findEdge(from: to, to: from) != none || !DetailSurface.isOn(vertices[from], vertices[to], point) {
+                    continue
+                }
+
+                let opposite = triangles[at + (slot + 2) % 3]
+                let added = vertices.count
+                vertices.append(point)
+                triangles[at + (slot + 1) % 3] = added
+                triangles.append(contentsOf: [added, to, opposite])
+                legalize()
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// Flips the edges between triangles until no triangle's circle holds the
+    /// far corner of the one beside it. The outline is never touched.
+    private mutating fn legalize() {
+        for _ in 0..<DetailSurface.maxSweeps {
+            var flipped = false
+            for at in stride(from: 0, to: triangles.count, by: 3) {
+                for slot in 0..<3 {
+                    let apex = triangles[at + slot]
+                    let from = triangles[at + (slot + 1) % 3]
+                    let to = triangles[at + (slot + 2) % 3]
+                    guard let other = findEdge(from: to, to: from) else {
+                        continue
+                    }
+
+                    let far = triangles[other.triangle + (other.slot + 2) % 3]
+                    // The four have to be convex, or the flip would lay two
+                    // triangles over each other.
+                    if !DetailSurface.isInCircle(vertices[apex], vertices[from], vertices[to], vertices[far]) || !(DetailSurface.side(vertices[apex], vertices[from], vertices[far]) > 0) || !(DetailSurface.side(vertices[apex], vertices[far], vertices[to]) > 0) {
+                        continue
+                    }
+
+                    set(at, apex, from, far)
+                    set(other.triangle, apex, far, to)
+                    flipped = true
+                    break
+                }
+            }
+
+            if !flipped {
+                return
+            }
+        }
+    }
+
+    private mutating fn set(_ at: Int, _ a: Int, _ b: Int, _ c: Int) {
+        triangles[at] = a
+        triangles[at + 1] = b
+        triangles[at + 2] = c
+    }
+
+    private fn holds(_ at: Int, _ point: Vector3) -> Bool {
+        let a = vertices[triangles[at]]
+        let b = vertices[triangles[at + 1]]
+        let c = vertices[triangles[at + 2]]
+        return !(DetailSurface.side(a, b, point) < 0 || DetailSurface.side(b, c, point) < 0 || DetailSurface.side(c, a, point) < 0)
+    }
+
+    private fn findEdge(from: Int, to: Int) -> (triangle: Int, slot: Int)? {
+        for at in stride(from: 0, to: triangles.count, by: 3) {
+            for slot in 0..<3 {
+                if triangles[at + slot] == from && triangles[at + (slot + 1) % 3] == to {
+                    return (triangle: at, slot: slot)
+                }
+            }
+        }
+
+        return none
+    }
+
+    private static fn isOn(_ from: Vector3, _ to: Vector3, _ point: Vector3) -> Bool {
+        if side(from, to, point).abs() > 1e-3 {
+            return false
+        }
+
+        let along = (point.x - from.x) * (to.x - from.x) + (point.z - from.z) * (to.z - from.z)
+        let length = (to.x - from.x) * (to.x - from.x) + (to.z - from.z) * (to.z - from.z)
+        return along > 1e-4 && along < length - 1e-4
+    }
+
+    /// Whether a point is inside the circle through three counter-clockwise
+    /// ones, by more than rounding.
+    ///
+    /// In F64: a difference of fourth powers of voxel indices in the hundreds
+    /// has no sign worth having in F32, and two triangles whose sign flickers
+    /// flip each other to the last sweep.
+    package static fn isInCircle(_ a: Vector3, _ b: Vector3, _ c: Vector3, _ point: Vector3) -> Bool {
+        let ax = F64(a.x - point.x)
+        let az = F64(a.z - point.z)
+        let bx = F64(b.x - point.x)
+        let bz = F64(b.z - point.z)
+        let cx = F64(c.x - point.x)
+        let cz = F64(c.z - point.z)
+        let determinant = (ax * ax + az * az) * (bx * cz - cx * bz) - (bx * bx + bz * bz) * (ax * cz - cx * az) + (cx * cx + cz * cz) * (ax * bz - bx * az)
+        return determinant > 1e-9
+    }
+}

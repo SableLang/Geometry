@@ -1,0 +1,201 @@
+module PolyMeshDetailTests
+
+// PolyMeshDetail (#49): Vixen's vertices to the bit and its triangles
+// exactly, and what differs, the budget of an edge (#4). Vixen's
+// DetailMeshTests are whole bakes, and #50's.
+
+import Geometry.Navigation
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+@test(arguments: ["floor-3", "steep-wall", "floor-10", "floor-20", "floor-box", "floor-box-fine", "doughnut", "step-0.4", "step-2.5", "volume-small", "pillars-tile-1-1", "pillars-tile-0-0", "terrain-small"])
+fn theDetailIsVixens(_ name: String) throws {
+    try compareWithVixen("tests/data", name)
+}
+
+@test(tags: ["nightly"], arguments: ["divided-room", "terrain-hill", "island", "zipline", "volume-water", "volume-water-short", "volume-above", "volume-triangle", "volume-obstacles", "pillars", "ring-48", "asset-level", "corridor", "level-40-0.3", "level-40-0.2", "level-80-0.3", "level-80-0.2"])
+fn theLargeDetailIsVixens(_ name: String) throws {
+    try OracleFiles.need("tools/oracle/data/navigation/\(name).txt")
+    try OracleFiles.need("tools/oracle/data/navigation-detail/\(name).txt")
+    try compareWithVixen("tools/oracle/data", name)
+}
+
+// The polygons, partitioned across areas as Vixen's (#4); PolyMeshTests holds
+// them to the C#'s.
+fn polygons(_ field: CompactHeightfield, _ settings: NavMeshBuildSettings, _ partitioning: NavMeshPartitioning) -> PolyMesh {
+    if partitioning == .Watershed {
+        field.buildRegionsWatershed(minRegionArea: settings.minRegionArea, mergeRegionArea: settings.mergeRegionArea, mergeAcrossAreas: true)
+    } else {
+        field.buildRegionsMonotone(minRegionArea: settings.minRegionArea, mergeRegionArea: settings.mergeRegionArea, mergeAcrossAreas: true)
+    }
+
+    return .build(ContourSet.build(field, maxError: settings.maxSimplificationError, maxEdgeLength: settings.maxEdgeLength / settings.cellSize).contours, maxVerticesPerPoly: settings.maxVerticesPerPoly)
+}
+
+fn compareWithVixen(_ root: String, _ name: String) throws {
+    let stages = try NavStageOracle.read("\(root)/navigation/\(name).txt")
+    let field = try stages.paintedField()
+    let painted = field.areas
+    for theirs in try NavDetailOracle.read("\(root)/navigation-detail/\(name).txt").details {
+        field.areas = painted
+        let mesh = polygons(field, stages.settings, theirs.partitioning)
+        let detail = PolyMeshDetail.build(mesh, field: field, sampleDistance: theirs.sampleDistance, maxError: theirs.maxError, walkableHeight: stages.settings.walkableHeightInCells, sharedEdgeBudget: true)
+        let what = "\(name), \(theirs.partitioning), every \(theirs.sampleDistance) columns"
+        expect(detail.vertices.count == theirs.vertices.count, "\(what): \(detail.vertices.count) vertices, the C# \(theirs.vertices.count)")
+        expect(bits(detail.vertices) == bits(theirs.vertices), "\(what): the vertices")
+        expect(detail.triangles.map { $0 as Int }.toArray() == theirs.triangles, "\(what): the triangles")
+        var polys: Int[] = []
+        for poly in detail.polys {
+            polys.append(contentsOf: [poly.firstVertex as Int, poly.vertexCount as Int, poly.firstTriangle as Int, poly.triangleCount as Int])
+        }
+
+        expect(polys == theirs.polys, "\(what): the polygons")
+    }
+}
+
+fn bits(_ points: Vector3[]) -> U32[] {
+    var all: U32[] = []
+    for point in points {
+        all.append(contentsOf: [point.x.bits, point.y.bits, point.z.bits])
+    }
+
+    return all
+}
+
+// A field of `width` by `depth` columns whose ground is at `height` voxels,
+// all of it one region, and its polygons.
+fn ground(width: Int, depth: Int, height: (Int, Int) -> Int) -> (field: CompactHeightfield, mesh: PolyMesh) {
+    let solid = try! Heightfield(bounds: BoundingBox(.zero, Vector3(F32(width), 100, F32(depth))), cellSize: 1, cellHeight: 0.1)
+    for z in 0..<depth {
+        for x in 0..<width {
+            solid.addSpan(x: x, z: z, min: 0, max: height(x, z) as U16, area: 1, mergeThreshold: 0)
+        }
+    }
+
+    let field = CompactHeightfield.build(solid, walkableHeight: 20, walkableClimb: 8)
+    for index in 0..<field.spans.count {
+        field.spans[index].regionId = 1
+    }
+
+    return (field: field, mesh: .build(ContourSet.build(field, maxError: 0.5, maxEdgeLength: 0).contours, maxVerticesPerPoly: 6))
+}
+
+@test
+fn nothingIsSampledWhereItIsOff() {
+    let (field, mesh) = ground(width: 10, depth: 10) { x, _ in 20 + x }
+    for distance in [0 as F32, -1, .nan] {
+        let detail = PolyMeshDetail.build(mesh, field: field, sampleDistance: distance, maxError: 1, walkableHeight: 20)
+        expect(detail.polys.isEmpty && detail.vertices.isEmpty && detail.triangles.isEmpty)
+    }
+}
+
+@test
+fn flatGroundNeedsNoVertices() {
+    let (field, mesh) = ground(width: 10, depth: 10) { _, _ in 20 }
+    let detail = PolyMeshDetail.build(mesh, field: field, sampleDistance: 2, maxError: 1, walkableHeight: 20)
+    expect(detail.vertices.isEmpty && detail.triangles.count == 6 && detail.polys == [NavMeshDetailData(firstVertex: 0, vertexCount: 0, firstTriangle: 0, triangleCount: 2)])
+}
+
+// Up and down along X, so that every sample of a long edge is off the chord.
+fn waves(_ x: Int, _ _z: Int) -> Int => (x / 2) % 2 == 0 ? 20 : 26
+
+// 200 columns sampled every two are 99 samples an edge. Vixen's budget for
+// the whole outline is spent on the first edge, and the other long one stays
+// flat beside a polygon that may not leave it so.
+@test
+fn anEdgeHasABudgetOfItsOwn() {
+    let (field, mesh) = ground(width: 200, depth: 6, waves)
+    require(mesh.polyCount == 1)
+    fn along(_ detail: PolyMeshDetail, z: F32) -> Int {
+        var count = 0
+        for vertex in detail.vertices {
+            count += vertex.z == z ? 1 : 0
+        }
+
+        return count
+    }
+
+    let ours = PolyMeshDetail.build(mesh, field: field, sampleDistance: 2, maxError: 8, walkableHeight: 20)
+    // The far edge is over the row past the last, and has no ground.
+    let shared = PolyMeshDetail.build(mesh, field: field, sampleDistance: 2, maxError: 8, walkableHeight: 20, sharedEdgeBudget: true)
+    expect(along(ours, z: 0) == 32 && along(shared, z: 0) <= 32, "\(along(ours, z: 0)) and \(along(shared, z: 0))")
+    expect(ours.vertices.count >= shared.vertices.count)
+}
+
+// Two polygons side by side put the same vertices on the edge between them.
+@test
+fn polygonsAgreeAlongTheEdgeTheyShare() {
+    let (field, mesh) = ground(width: 40, depth: 40) { x, z in 20 + ((x / 3) % 3) * 2 + ((z / 4) % 2) * 3 }
+    // Triangles, so that there is an edge between two.
+    let split = PolyMesh.build(ContourSet.build(field, maxError: 0.5, maxEdgeLength: 0).contours, maxVerticesPerPoly: 3)
+    require(mesh.polyCount == 1 && split.polyCount == 2)
+    let detail = PolyMeshDetail.build(split, field: field, sampleDistance: 2, maxError: 8, walkableHeight: 20)
+    // The edge between the two is from corner to corner, along X = Z.
+    fn onDiagonal(_ poly: Int) -> Vector3[] {
+        let entry = detail.polys[poly]
+        var found: Vector3[] = []
+        for vertex in detail.vertices[(entry.firstVertex as Int)..<((entry.firstVertex + entry.vertexCount) as Int)] {
+            if (vertex.x - vertex.z).abs() < 1e-3 {
+                found.append(vertex)
+            }
+        }
+
+        found.sort { $0.x < $1.x }
+        return found
+    }
+
+    expect(!onDiagonal(0).isEmpty && onDiagonal(0) == onDiagonal(1))
+}
+
+// The surface ends within the error of every sample, and covers the polygon.
+@test
+fn theSurfaceIsOnTheGround() {
+    let (field, mesh) = ground(width: 24, depth: 24) { x, z in 20 + (8 * F32.sin(F32(x) / 6) * F32.sin(F32(z) / 6)).floor() as Int }
+    let detail = PolyMeshDetail.build(mesh, field: field, sampleDistance: 3, maxError: 16, walkableHeight: 20)
+    require(mesh.polyCount == 1 && !detail.vertices.isEmpty)
+    var vertices: Vector3[] = []
+    for slot in 0..<mesh.vertexCount(of: 0) {
+        let vertex = mesh.vertices[mesh.polys[slot]]
+        vertices.append(Vector3(F32(vertex.x), F32(vertex.y), F32(vertex.z)))
+    }
+
+    vertices.append(contentsOf: detail.vertices)
+    var area: F32 = 0
+    for at in stride(from: 0, to: detail.triangles.count, by: 3) {
+        area += DetailSurface.side(vertices[detail.triangles[at] as Int], vertices[detail.triangles[at + 1] as Int], vertices[detail.triangles[at + 2] as Int])
+    }
+
+    expect((area - 2 * 24 * 24).abs() < 1e-3, "twice the area is \(area)")
+}
+
+// Closer than a column measures the same voxel again, and far closer would
+// never end.
+@test
+fn samplesAreNoCloserThanAColumn() {
+    let (field, mesh) = ground(width: 12, depth: 12, waves)
+    let finest = PolyMeshDetail.build(mesh, field: field, sampleDistance: 1e-30, maxError: 8, walkableHeight: 20)
+    let column = PolyMeshDetail.build(mesh, field: field, sampleDistance: 1, maxError: 8, walkableHeight: 20)
+    expect(bits(finest.vertices) == bits(column.vertices) && finest.triangles == column.triangles)
+}
+
+// A walkway over a floor: the polygon of the floor does not climb onto it.
+@test
+fn aSampleKeepsToItsOwnStorey() {
+    let solid = try! Heightfield(bounds: BoundingBox(.zero, Vector3(10, 100, 10)), cellSize: 1, cellHeight: 0.1)
+    for z in 0..<10 {
+        for x in 0..<10 {
+            solid.addSpan(x: x, z: z, min: 0, max: 20, area: 1, mergeThreshold: 0)
+            if x >= 4 && x < 6 {
+                solid.addSpan(x: x, z: z, min: 58, max: 60, area: 1, mergeThreshold: 0)
+            }
+        }
+    }
+
+    let field = CompactHeightfield.build(solid, walkableHeight: 20, walkableClimb: 2)
+    field.buildRegionsWatershed(minRegionArea: 0, mergeRegionArea: 20)
+    let mesh = PolyMesh.build(ContourSet.build(field, maxError: 1, maxEdgeLength: 0).contours, maxVerticesPerPoly: 6)
+    expect(mesh.polyCount == 2)
+    expect(PolyMeshDetail.build(mesh, field: field, sampleDistance: 1, maxError: 1, walkableHeight: 20).vertices.isEmpty)
+}
