@@ -238,6 +238,30 @@ static class Baking {
         return points.Count - 1;
     }
 
+    /// <summary>
+    ///     A mesh with the first faces of another after its own, moved, and turned inside out if asked:
+    ///     <c>BakeFixtures.added</c>.
+    /// </summary>
+    internal static EditMesh Added(EditMesh mesh, EditMesh other, Vector3 by, int faces, bool flipped = false) {
+        var added = new Dictionary<int, int>();
+
+        // Only the positions its faces are of, or the ones left over would be in the mesh's bounds.
+        int Position(int corner) =>
+            added.TryGetValue(corner, out var at) ? at : added[corner] = mesh.AddPosition(other.Positions[corner] + by);
+
+        for (var face = 0; face < faces; face++) {
+            int[] loop = [..other.CornersOf(face).ToArray().Select(Position)];
+
+            if (flipped) {
+                Array.Reverse(loop);
+            }
+
+            mesh.AddFace(loop);
+        }
+
+        return mesh;
+    }
+
     /// <summary><c>TangentBakeTests.Band</c>, not mirrored.</summary>
     internal static EditMesh Band(int sides, int rows) {
         var mesh = new EditMesh();

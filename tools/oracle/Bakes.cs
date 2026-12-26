@@ -31,8 +31,8 @@ namespace Geometry.Oracle;
 /// </remarks>
 static class Bakes {
     public static readonly string[] Cases = [
-        "cage", "automatic-cage", "supersampled", "diffused", "masked", "picture", "parts", "position-cube",
-        "position-sphere", "position-none"
+        "cage", "automatic-cage", "supersampled", "diffused", "masked", "picture", "parts", "backfaces",
+        "position-cube", "position-sphere", "position-none"
     ];
 
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
@@ -40,8 +40,14 @@ static class Bakes {
             foreach (var (size, large) in (ReadOnlySpan<(int, bool)>)[(32, false), (256, true)]) {
                 var (source, target, settings) = Case(name, size);
 
-                (large ? sweep : files)[$"bakes/{name}-{size}x{size}.txt"] =
-                    Write(commit, MapBaker.Bake(source, target, settings));
+                var written = Write(commit, MapBaker.Bake(source, target, settings));
+
+                if (name == "diffused" && written == Write(commit, MapBaker.Bake(source, target, settings with { Diffusion = false }))
+                    || name == "backfaces" && written == Write(commit, MapBaker.Bake(source, target, settings with { IgnoreBackfaces = false }))) {
+                    throw new InvalidOperationException($"bakes/{name} at {size} is the same without its setting");
+                }
+
+                (large ? sweep : files)[$"bakes/{name}-{size}x{size}.txt"] = written;
             }
         }
     }
@@ -81,13 +87,13 @@ static class Bakes {
                 sphere with { Supersampling = 3, Gutter = 3 }
             ),
             "diffused" => (
-                Baking.Icosphere(4, 1.2f),
-                Baking.HardBox(),
-                box with {
+                Baking.Icosphere(5, 1f),
+                Baking.Unwrapped(Baking.Icosphere(3, 1f)),
+                sphere with {
                     Gutter = 1,
                     Diffusion = true,
-                    Maps = box.Maps | MeshMaps.Colour,
-                    Colours = new(Corners(Baking.Icosphere(4, 1.2f)), [])
+                    Maps = sphere.Maps | MeshMaps.Colour,
+                    Colours = new(Corners(Baking.Icosphere(5, 1f)), [])
                 }
             ),
             "masked" => (
@@ -112,6 +118,12 @@ static class Bakes {
                     IgnoreBackfaces = true,
                     Parts = new(Alternating(Baking.Icosphere(4, 1.2f).FaceCount, 2), Alternating(6, 3))
                 }
+            ),
+            // Half of a wider sphere round the source, inside out: struck from behind before it.
+            "backfaces" => (
+                Baking.Added(Baking.Icosphere(4, 1.2f), Baking.Icosphere(2, 1.4f), Vector3.Zero, Baking.Icosphere(2, 1.4f).FaceCount / 2, flipped: true),
+                Baking.HardBox(),
+                box with { IgnoreBackfaces = true }
             ),
             "position-cube" => (Baking.Icosphere(4, 1.2f), Baking.HardBox(), box with { PositionRange = PositionRange.Cube }),
             "position-sphere" => (Baking.Icosphere(4, 1.2f), Baking.HardBox(), box with { PositionRange = PositionRange.Sphere }),
