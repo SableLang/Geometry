@@ -142,7 +142,15 @@ package final class EdgeRounding: Sendable {
         let least = F32.cos(angle * (F32.pi / 180))
         let edges = source.edges
         let positions = source.positions
-        var found: RoundedSegment[] = []
+        var flats: Vector3[] = []
+        flats.reserveCapacity(source.faceCount)
+        for face in 0..<source.faceCount {
+            flats.append(source.normal(face))
+        }
+
+        // Numbered first, and then made in an array of their number.
+        var rounded: I32[] = []
+        rounded.reserveCapacity(edges.count)
         for edge in 0..<edges.count {
             let faces = source.faces(of: edge)
             if faces.count != 2 {
@@ -151,8 +159,8 @@ package final class EdgeRounding: Sendable {
 
             let one = faces[0]
             let two = faces[1]
-            let left = source.normal(one)
-            let right = source.normal(two)
+            let left = flats[one]
+            let right = flats[two]
             if left.lengthSquared <= 0 || right.lengthSquared <= 0 {
                 continue
             }
@@ -165,12 +173,20 @@ package final class EdgeRounding: Sendable {
             // Two faces that agree have no edge to turn round, whatever the
             // normals say.
             if round && dot < 0.99999 {
-                found.append(RoundedSegment(positions[a], positions[b], left, right))
+                rounded.append(edge as I32)
             }
         }
 
-        if found.isEmpty {
+        if rounded.isEmpty {
             return none
+        }
+
+        var found: RoundedSegment[] = []
+        found.reserveCapacity(rounded.count)
+        for number in rounded {
+            let edge = number as Int
+            let faces = source.faces(of: edge)
+            found.append(RoundedSegment(positions[edges[edge].a], positions[edges[edge].b], flats[faces[0]], flats[faces[1]]))
         }
 
         var size = width
@@ -189,78 +205,65 @@ package final class EdgeRounding: Sendable {
             size *= 2
         }
 
-        // The cells each edge may be near, and the box of them all.
-        var ranges: (segment: I32, low: Int3, high: Int3)[] = []
-        ranges.reserveCapacity(found.count)
-        let grown = Vector3(repeating: width)
-        for at in 0..<found.count {
-            let segment = found[at]
-            if let low = EdgeRounding.cellOf(segment.a.min(segment.b) - grown, size), let high = EdgeRounding.cellOf(segment.a.max(segment.b) + grown, size) {
-                ranges.append((segment: at as I32, low: low, high: high))
-            }
-        }
-
+        // The box of the cells the edges may be near.
         var origin = Int3(0, 0, 0)
         var last = Int3(-1, -1, -1)
-        for at in 0..<ranges.count {
-            let (_, low, high) = ranges[at]
-            origin = at == 0 ? low : Int3(origin.x.min(low.x), origin.y.min(low.y), origin.z.min(low.z))
-            last = at == 0 ? high : Int3(last.x.max(high.x), last.y.max(high.y), last.z.max(high.z))
+        var isFirst = true
+        for segment in found {
+            guard let (low, high) = EdgeRounding.boxOf(segment, width, size) else {
+                continue
+            }
+
+            origin = isFirst ? low : Int3(origin.x.min(low.x), origin.y.min(low.y), origin.z.min(low.z))
+            last = isFirst ? high : Int3(last.x.max(high.x), last.y.max(high.y), last.z.max(high.z))
+            isFirst = false
         }
 
         // In F64, as neither the sides nor what they come to need fit.
         let volume = (F64(last.x) - F64(origin.x) + 1) * (F64(last.y) - F64(origin.y) + 1) * (F64(last.z) - F64(origin.z) + 1)
         let isBox = volume <= F64(16 * found.count + 32768)
         let extent = isBox ? Int3(last.x - origin.x + 1, last.y - origin.y + 1, last.z - origin.z + 1) : Int3(0, 0, 0)
-        var cells: [Int3: I32] = [:]
-        // How many edges each cell has; and the cells of each edge in turn, with
-        // where each edge's end.
-        var counts = I32[](repeating: 0, count: isBox ? Int(volume) : 0)
-        var near: I32[] = []
-        near.reserveCapacity(Int((F64(total / size + ends) * 9).min(F64(4 * EdgeRounding.mostCells))))
+        var grid = RoundingCells(origin: origin, extent: extent, count: isBox ? Int(volume) : 0)
+        grid.near.reserveCapacity(Int((F64(total / size + ends) * 9).min(F64(4 * EdgeRounding.mostCells))))
         var stops: I32[] = []
-        stops.reserveCapacity(ranges.count)
-        var candidates: Int3[] = []
-        for (at, low, high) in ranges {
-            EdgeRounding.cellsOf(found[at as Int], low, high, width, size, &candidates)
-            for key in candidates {
-                var number = counts.count as I32
-                if isBox {
-                    number = EdgeRounding.place(key, origin, extent)
-                } else if let known = cells[key] {
-                    number = known
-                } else {
-                    cells[key] = number
-                    counts.append(0)
-                }
-
-                counts[number as Int] += 1
-                near.append(number)
+        stops.reserveCapacity(found.count)
+        for segment in found {
+            if let (low, high) = EdgeRounding.boxOf(segment, width, size) {
+                EdgeRounding.cellsOf(segment, low, high, width, size, &grid)
             }
 
-            stops.append(near.count as I32)
+            stops.append(grid.near.count as I32)
         }
 
-        // A stable counting sort by cell keeps each cell's edges ascending.
-        var starts = I32[](repeating: 0, count: counts.count + 1)
-        for number in 0..<counts.count {
-            starts[number + 1] = starts[number] + counts[number]
-            counts[number] = starts[number]
+        // A counting sort by cell, from the last edge to the first and each
+        // cell from its end, so that a cell's edges ascend and what is left
+        // of the ends is where the cells start.
+        var starts = grid.counts
+        grid.counts = []
+        if !isBox {
+            starts.append(0)
         }
 
+        var end: I32 = 0
+        for number in 0..<starts.count {
+            end += starts[number]
+            starts[number] = end
+        }
+
+        let near = grid.near
         var members = I32[](repeating: 0, count: near.count)
-        var next = 0
-        for range in 0..<ranges.count {
-            let segment = ranges[range].segment
-            while next < stops[range] as Int {
+        var next = near.count
+        for segment in (0..<found.count).reversed() {
+            let first = segment == 0 ? 0 : stops[segment - 1] as Int
+            while next > first {
+                next -= 1
                 let number = near[next] as Int
-                members[counts[number] as Int] = segment
-                counts[number] += 1
-                next += 1
+                starts[number] -= 1
+                members[starts[number] as Int] = segment as I32
             }
         }
 
-        return EdgeRounding(found, origin, extent, cells, starts, members, width, size, rounding.profile)
+        return EdgeRounding(found, origin, extent, grid.cells, starts, members, width, size, rounding.profile)
     }
 
     /// The edges the bake's edge map marks on `mesh` (the source or the
@@ -391,11 +394,8 @@ package final class EdgeRounding: Sendable {
         }
 
         let isInside = key.x >= origin.x && key.y >= origin.y && key.z >= origin.z && key.x - origin.x < extent.x && key.y - origin.y < extent.y && key.z - origin.z < extent.z
-        return isInside ? EdgeRounding.place(key, origin, extent) : none
+        return isInside ? roundingPlace(key, origin, extent) : none
     }
-
-    // Where a cell is in a box of them.
-    private static fn place(_ key: Int3, _ origin: Int3, _ extent: Int3) -> I32 => ((key.x - origin.x) * extent.y + key.y - origin.y) * extent.z + key.z - origin.z
 
     // The cell a point is in, or none when it cannot be numbered.
     private static fn cellOf(_ point: Vector3, _ size: F32) -> Int3? {
@@ -410,18 +410,27 @@ package final class EdgeRounding: Sendable {
         return Int3(I32(x), I32(y), I32(z))
     }
 
-    // Every cell from low to high whose center is within the segment's
+    // The cells a segment may be near, or none for one too far to number.
+    private static fn boxOf(_ segment: RoundedSegment, _ width: F32, _ size: F32) -> (Int3, Int3)? {
+        let grown = Vector3(repeating: width)
+        guard let low = EdgeRounding.cellOf(segment.a.min(segment.b) - grown, size), let high = EdgeRounding.cellOf(segment.a.max(segment.b) + grown, size) else {
+            return none
+        }
+
+        return (low, high)
+    }
+
+    // Adds every cell from low to high whose center is within the segment's
     // reach: by the box, or, for a long edge whose box is mostly empty, by
     // walking along it, each cell once.
-    private static fn cellsOf(_ segment: RoundedSegment, _ low: Int3, _ high: Int3, _ width: F32, _ size: F32, _ into: inout Int3[]) {
-        into.removeAll(keepingCapacity: true)
+    private static fn cellsOf(_ segment: RoundedSegment, _ low: Int3, _ high: Int3, _ width: F32, _ size: F32, _ grid: inout RoundingCells) {
         let reach = width + size * 0.8661
         let box = F64(high.x - low.x + 1) * F64(high.y - low.y + 1) * F64(high.z - low.z + 1)
         let steps = Int(((segment.b - segment.a).length / (size * 0.5)).rounded(.Up)) + 1
         let around = Int(((reach + size * 0.25) / size).rounded(.Up)) + 1
         let side = F64(2 * around + 1)
         if box <= F64(steps) * side * side * side {
-            EdgeRounding.within(segment, low, high, size, reach, &into)
+            EdgeRounding.within(segment, low, high, size, reach, &grid)
             return
         }
 
@@ -429,6 +438,7 @@ package final class EdgeRounding: Sendable {
         // reach of the edge is within reach and a quarter of a cell of one
         // of them, so within `around` cells of its cell.
         let spread = I32(around)
+        var walked = WalkedCells()
         for step in 0..<steps {
             let share = steps > 1 ? F32(step) / F32(steps - 1) : 0
             guard let middle = EdgeRounding.cellOf(segment.a + (segment.b - segment.a) * share, size) else {
@@ -437,24 +447,20 @@ package final class EdgeRounding: Sendable {
 
             let from = Int3((middle.x - spread).max(low.x), (middle.y - spread).max(low.y), (middle.z - spread).max(low.z))
             let to = Int3((middle.x + spread).min(high.x), (middle.y + spread).min(high.y), (middle.z + spread).min(high.z))
-            EdgeRounding.within(segment, from, to, size, reach, &into)
+            EdgeRounding.within(segment, from, to, size, reach, &walked)
         }
 
-        into.sort(by: { $0.x != $1.x ? $0.x < $1.x : $0.y != $1.y ? $0.y < $1.y : $0.z < $1.z })
-        var kept = 0
-        for at in 0..<into.count {
-            if kept == 0 || into[at] != into[kept - 1] {
-                into[kept] = into[at]
-                kept += 1
+        walked.cells.sort(by: { $0.x != $1.x ? $0.x < $1.x : $0.y != $1.y ? $0.y < $1.y : $0.z < $1.z })
+        for at in 0..<walked.cells.count {
+            if at == 0 || walked.cells[at] != walked.cells[at - 1] {
+                grid.add(walked.cells[at])
             }
         }
-
-        into.removeLast(into.count - kept)
     }
 
     // Adds the cells from low to high, inclusive, whose centers are within
     // reach of the segment: `distance` of eight centers along Z at a time.
-    private static fn within(_ segment: RoundedSegment, _ low: Int3, _ high: Int3, _ size: F32, _ reach: F32, _ into: inout Int3[]) {
+    private static fn within<Cells: CellList>(_ segment: RoundedSegment, _ low: Int3, _ high: Int3, _ size: F32, _ reach: F32, _ into: inout Cells) {
         alias Lanes = SIMD<F32, 8>
         let along = segment.b - segment.a
         let length = along.lengthSquared
@@ -483,7 +489,7 @@ package final class EdgeRounding: Sendable {
                     let far = (dx * dx + dy * dy + dz * dz).lanesGreater(than: farthest).bits
                     var near = ~far & (((1 as U64) << (count as U64)) - 1)
                     while near != 0 {
-                        into.append(Int3(x, y, z + (near.trailingZeroCount as I32)))
+                        into.add(Int3(x, y, z + (near.trailingZeroCount as I32)))
                         near &= near - 1
                     }
 
@@ -537,5 +543,54 @@ private struct RoundedSegment: Sendable {
         self.b = b
         self.left = left
         self.right = right
+    }
+}
+
+// Where a cell is in a box of them.
+private fn roundingPlace(_ key: Int3, _ origin: Int3, _ extent: Int3) -> I32 => ((key.x - origin.x) * extent.y + key.y - origin.y) * extent.z + key.z - origin.z
+
+// What the cells near an edge are added to.
+private protocol CellList {
+    mutating fn add(_ cell: Int3)
+}
+
+// The cells a walk along an edge met, some more than once.
+private struct WalkedCells: CellList {
+    var cells: Int3[] = []
+
+    mutating fn add(_ cell: Int3) {
+        cells.append(cell)
+    }
+}
+
+// The grid as it is filled: the numbers of the cells near each edge in turn,
+// and how many edges each cell has.
+private struct RoundingCells: CellList {
+    let origin: Int3
+    let extent: Int3
+    var cells: [Int3: I32] = [:]
+    var counts: I32[]
+    var near: I32[] = []
+
+    init(origin: Int3, extent: Int3, count: Int) {
+        self.origin = origin
+        self.extent = extent
+        // One more, where the last cell's edges will end.
+        counts = I32[](repeating: 0, count: count > 0 ? count + 1 : 0)
+    }
+
+    mutating fn add(_ cell: Int3) {
+        var number = counts.count as I32
+        if extent.x > 0 {
+            number = roundingPlace(cell, origin, extent)
+        } else if let known = cells[cell] {
+            number = known
+        } else {
+            cells[cell] = number
+            counts.append(0)
+        }
+
+        counts[number as Int] += 1
+        near.append(number)
     }
 }
