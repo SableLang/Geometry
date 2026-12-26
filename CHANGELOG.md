@@ -77,6 +77,10 @@ user of Vixen's output would notice.
 
 ### `Geometry.Clusters`
 
+- **Clusters and groups are in one piece** (#100), and their borders a third as
+  long, so every level is half the one below. A sphere of 327,680 triangles ends
+  at one root in 13 levels, where Vixen kept 49,932 triangles in its fallback and
+  stored the mesh seven times over.
 - **Many triangles on one edge no longer stall the cluster build** (#104): it
   takes time in proportion to them, and not their cube.
 

@@ -13,21 +13,24 @@ import Sable.Collections
 ///
 /// **Recursive bisection, not multilevel k-way.** Each bisection grows two
 /// fronts from a pseudo-peripheral pair of seeds, each taking the candidate
-/// most attached to it, then swaps misplaced nodes in pairs across the cut.
-/// METIS's coarsening is what makes it fast on millions of nodes; on the
+/// most attached to it, then trades nodes across the cut in passes of Fiduccia
+/// and Mattheyses, and gives what is cut off from the rest of its side to the
+/// other. METIS's coarsening is what makes it fast on millions of nodes; on the
 /// sizes a build hands this, most under ten thousand, it is not needed.
 ///
-/// **Every tie is broken by node index**, so a mesh gives the same
-/// partition on every machine and in every run. Not thread-safe across one
-/// call; separate calls share nothing.
+/// **Every tie goes to the node that was offered first**, so a front grows
+/// evenly, and a mesh gives the same partition on every machine and in every
+/// run. Vixen's went to the lowest index, and it traded only pairs that both
+/// gained at once: its fronts followed the order of the mesh, nearly every part
+/// was in many pieces, and a mesh of a few hundred thousand triangles never got
+/// down to its fallback (#100). Not thread-safe across one call; separate calls
+/// share nothing.
 ///
 /// Ported from Vixen's `GraphPartitioner` (`GraphPartitioner.cs:30`),
 /// internal there and package here.
 ///
 /// ```sable
-/// // Two squares that share nothing, cut in two: four nodes a side. The
-/// // seeds are both in the first square, so each side takes half of it and
-/// // a front gone dry takes the second.
+/// // Two squares that share nothing, cut in two: a square a side.
 /// let graph = Graph(
 ///     offsets: [0, 2, 4, 6, 8, 10, 12, 14, 16],
 ///     neighbors: [1, 3, 0, 2, 1, 3, 0, 2, 5, 7, 4, 6, 5, 7, 4, 6],
@@ -35,7 +38,7 @@ import Sable.Collections
 /// )
 ///
 /// let parts = GraphPartitioner.partition(graph, partCount: 2)
-/// assert(parts.toArray() == [1, 0, 0, 1, 0, 1, 1, 0])
+/// assert(parts.toArray() == [0, 0, 0, 0, 1, 1, 1, 1])
 /// ```
 package enum GraphPartitioner {
     /// How many refinement sweeps a bisection makes before it settles.
@@ -43,12 +46,15 @@ package enum GraphPartitioner {
 
     /// One part index per node, in `0..<partCount`.
     ///
-    /// Every part is exactly the size the recursion asked of it, connected
-    /// or not: each bisection splits the parts in half (the left the
-    /// smaller) and the nodes in proportion, rounded half to even. A part
-    /// may be empty when there are fewer nodes than parts. A `partCount` of
-    /// 1 or less, or a graph of no nodes, gives all zeros.
-    package static fn partition(_ graph: Graph, partCount: Int) -> Int[] {
+    /// Every part is exactly the size the recursion asked of it, and in one
+    /// piece where the graph allows, though that is not promised: each
+    /// bisection splits the parts in half (the left the smaller) and the nodes
+    /// in proportion, rounded half to even. A part may be empty when there are
+    /// fewer nodes than parts. A `partCount` of 1 or less, or a graph of no
+    /// nodes, gives all zeros.
+    ///
+    /// With `asVixen` it is the partition Vixen makes, to compare with.
+    package static fn partition(_ graph: Graph, partCount: Int, asVixen: Bool = false) -> Int[] {
         var parts = Int[](repeating: 0, count: graph.nodeCount)
         if partCount <= 1 || graph.nodeCount == 0 {
             return parts
@@ -59,7 +65,7 @@ package enum GraphPartitioner {
             nodes[node] = node
         }
 
-        let bisector = Bisector(graph)
+        let bisector = Bisector(graph, asVixen: asVixen)
         bisector.recurse(nodes, firstPart: 0, partCount: partCount, parts: &parts)
         return parts
     }
@@ -75,15 +81,30 @@ private class Bisector {
     var side: Int[]
     var distance: Int[]
     var visited: Int[]
+    let asVixen: Bool
+
+    // Which connected piece of its side a node is in, how much a node would take
+    // off the cut by changing sides, and whether it has in this pass.
+    var piece: Int[]
+    var gain: Int[]
+    var isMoved: Bool[]
+
+    // Each side's candidates, and how many were offered since they were emptied.
+    var offered = 0
+    let fronts = [PriorityQueue<Candidate>(), PriorityQueue<Candidate>()]
     var generation = 0
     var walk = 0
 
-    init(_ graph: Graph) {
+    init(_ graph: Graph, asVixen: Bool) {
         self.graph = graph
+        self.asVixen = asVixen
         stamp = Int[](repeating: 0, count: graph.nodeCount)
         side = Int[](repeating: 0, count: graph.nodeCount)
         distance = Int[](repeating: 0, count: graph.nodeCount)
         visited = Int[](repeating: 0, count: graph.nodeCount)
+        piece = Int[](repeating: 0, count: graph.nodeCount)
+        gain = Int[](repeating: 0, count: graph.nodeCount)
+        isMoved = Bool[](repeating: false, count: graph.nodeCount)
     }
 
     // Splits an ascending subset in two until it has one part left to fill,
@@ -128,9 +149,9 @@ private class Bisector {
 
         let rightTarget = nodes.count - leftTarget
         var counts = [0, 0]
-        let fronts = [PriorityQueue<I64>(), PriorityQueue<I64>()]
-        assign(first, 0, &counts, fronts)
-        assign(second, 1, &counts, fronts)
+        clearFronts()
+        assign(first, 0, &counts)
+        assign(second, 1, &counts)
 
         var scan = 0
         while counts[0] + counts[1] < nodes.count {
@@ -143,7 +164,7 @@ private class Bisector {
 
             var chosen = -1
             while let entry = fronts[growing].pop() {
-                let candidate = Int(entry & 0xFFFF_FFFF)
+                let candidate = entry.node
                 if side[candidate] < 0 {
                     chosen = candidate
                     break
@@ -165,10 +186,14 @@ private class Bisector {
                 chosen = nodes[scan]
             }
 
-            assign(chosen, growing, &counts, fronts)
+            assign(chosen, growing, &counts)
         }
 
-        refine(nodes)
+        if asVixen {
+            refine(nodes)
+        } else {
+            settle(nodes, leftTarget: counts[0])
+        }
 
         var left: Int[] = []
         var right: Int[] = []
@@ -192,7 +217,7 @@ private class Bisector {
     // attachment in the high half, the node in the low. A stale entry is
     // left in and skipped when it surfaces; equal entries are the same node
     // at the same cost, so their order cannot reach the result.
-    fn assign(_ node: Int, _ which: Int, _ counts: inout Int[], _ fronts: PriorityQueue<I64>[:]) {
+    fn assign(_ node: Int, _ which: Int, _ counts: inout Int[]) {
         side[node] = which
         counts[which] += 1
         for edge in graph.offsets[node]..<graph.offsets[node + 1] {
@@ -201,7 +226,8 @@ private class Bisector {
                 continue
             }
 
-            fronts[which].push((I64(-attachment(neighbor, which)) << 32) | I64(neighbor))
+            offered += 1
+            fronts[which].push(Candidate(cost: -attachment(neighbor, which), turn: asVixen ? neighbor : offered, node: neighbor))
         }
     }
 
@@ -217,6 +243,208 @@ private class Bisector {
         }
 
         return total
+    }
+
+    fn clearFronts() {
+        fronts[0].removeAll()
+        fronts[1].removeAll()
+        offered = 0
+    }
+
+    // Trades nodes across the cut until neither the passes nor joining cut-off
+    // pieces to the other side makes it better.
+    fn settle(_ nodes: Int[:], leftTarget: Int) {
+        for _ in 0..<GraphPartitioner.refinementPasses {
+            if !trade(nodes, leftTarget: leftTarget) {
+                break
+            }
+        }
+
+        // One side's pieces at a time: both at once would only change places.
+        var best = measure(nodes)
+        var which = 0
+        var failures = 0
+        for _ in 0..<2 * GraphPartitioner.refinementPasses {
+            if best.pieces <= 2 || failures == 2 {
+                return
+            }
+
+            let kept = nodes.map { side[$0] }.toArray()
+            joinPieces(nodes, of: which)
+            for _ in 0..<GraphPartitioner.refinementPasses {
+                if !trade(nodes, leftTarget: leftTarget) {
+                    break
+                }
+            }
+
+            let now = measure(nodes)
+            if now.pieces < best.pieces || (now.pieces == best.pieces && now.cut < best.cut) {
+                best = now
+                failures = 0
+            } else {
+                for at in 0..<nodes.count {
+                    side[nodes[at]] = kept[at]
+                }
+
+                failures += 1
+            }
+
+            which = 1 - which
+        }
+    }
+
+    // How many connected pieces the two sides are in, and the weight cut.
+    fn measure(_ nodes: Int[:]) -> (pieces: Int, cut: Int) {
+        let pieces = findPieces(nodes).count
+        var cut = 0
+        for node in nodes {
+            cut += attachment(node, 1 - side[node])
+        }
+
+        return (pieces: pieces, cut: cut / 2)
+    }
+
+    // Numbers the connected pieces of each side, and gives how many nodes each has
+    // and the side it is on.
+    fn findPieces(_ nodes: Int[:]) -> (size: Int, side: Int)[] {
+        var found: (size: Int, side: Int)[] = []
+        walk += 1
+        var stack: Int[] = []
+        for seed in nodes {
+            if visited[seed] == walk {
+                continue
+            }
+
+            visited[seed] = walk
+            stack.append(seed)
+            var size = 0
+            while let node = stack.popLast() {
+                piece[node] = found.count
+                size += 1
+                for edge in graph.offsets[node]..<graph.offsets[node + 1] {
+                    let neighbor = graph.neighbors[edge]
+                    if stamp[neighbor] == generation && visited[neighbor] != walk && side[neighbor] == side[seed] {
+                        visited[neighbor] = walk
+                        stack.append(neighbor)
+                    }
+                }
+            }
+
+            found.append((size: size, side: side[seed]))
+        }
+
+        return found
+    }
+
+    // Gives every piece of a side but its largest to the other side, where that one
+    // touches it.
+    fn joinPieces(_ nodes: Int[:], of which: Int) {
+        let found = findPieces(nodes)
+        var largest = -1
+        for at in 0..<found.count {
+            if found[at].side == which && (largest < 0 || found[at].size > found[largest].size) {
+                largest = at
+            }
+        }
+
+        var touches = Bool[](repeating: false, count: found.count)
+        for node in nodes {
+            if attachment(node, 1 - side[node]) > 0 {
+                touches[piece[node]] = true
+            }
+        }
+
+        for node in nodes {
+            let at = piece[node]
+            if found[at].side == which && at != largest && touches[at] {
+                side[node] = 1 - which
+            }
+        }
+    }
+
+    // One pass of Fiduccia and Mattheyses: the node whose move takes most off
+    // the cut goes over, from the side that has too many or else from the other
+    // than the last, each node once, and what is kept is the balanced state with
+    // the least cut on the way. Whether it is better than before, or balanced and
+    // was not.
+    fn trade(_ nodes: Int[:], leftTarget: Int) -> Bool {
+        clearFronts()
+        var left = 0
+        for node in nodes {
+            isMoved[node] = false
+            let across = attachment(node, 1 - side[node])
+            gain[node] = across - attachment(node, side[node])
+            left += side[node] == 0 ? 1 : 0
+            if across > 0 {
+                offered += 1
+                fronts[side[node]].push(Candidate(cost: -gain[node], turn: offered, node: node))
+            }
+        }
+
+        let wasBalanced = left == leftTarget
+        var moves: Int[] = []
+        var change = 0
+        var best = 0
+        var bestCount = wasBalanced ? 0 : -1
+        var from = 1
+        var sinceBest = 0
+        var scans = [0, 0]
+        while sinceBest < 200 || bestCount < 0 {
+            from = left > leftTarget ? 0 : left < leftTarget ? 1 : 1 - from
+            var chosen = -1
+            while let entry = fronts[from].pop() {
+                if !isMoved[entry.node] && side[entry.node] == from && -entry.cost == gain[entry.node] {
+                    chosen = entry.node
+                    break
+                }
+            }
+
+            if chosen < 0 {
+                if left == leftTarget {
+                    break
+                }
+
+                // Nothing on the border: any node will do.
+                while scans[from] < nodes.count && (isMoved[nodes[scans[from]]] || side[nodes[scans[from]]] != from) {
+                    scans[from] += 1
+                }
+
+                if scans[from] == nodes.count {
+                    break
+                }
+
+                chosen = nodes[scans[from]]
+            }
+
+            isMoved[chosen] = true
+            side[chosen] = 1 - from
+            left += from == 0 ? -1 : 1
+            change -= gain[chosen]
+            moves.append(chosen)
+            sinceBest += 1
+            for edge in graph.offsets[chosen]..<graph.offsets[chosen + 1] {
+                let neighbor = graph.neighbors[edge]
+                if stamp[neighbor] != generation || isMoved[neighbor] {
+                    continue
+                }
+
+                gain[neighbor] += side[neighbor] == from ? 2 * graph.weights[edge] : -2 * graph.weights[edge]
+                offered += 1
+                fronts[side[neighbor]].push(Candidate(cost: -gain[neighbor], turn: offered, node: neighbor))
+            }
+
+            if left == leftTarget && (bestCount < 0 || change < best) {
+                best = change
+                bestCount = moves.count
+                sinceBest = 0
+            }
+        }
+
+        for at in bestCount.max(0)..<moves.count {
+            side[moves[at]] = 1 - side[moves[at]]
+        }
+
+        return bestCount > 0
     }
 
     // Kernighan–Lin without the lookahead: a node more attached to the far
@@ -307,4 +535,21 @@ private class Bisector {
 
         return best
     }
+}
+
+// A node a front may take: the lowest cost first, then the earliest turn, in the
+// high and the low half of the key. No two of one turn differ.
+@derive(Equatable)
+private struct Candidate: Comparable {
+    let key: I64
+    let node: Int
+
+    init(cost: Int, turn: Int, node: Int) {
+        key = (I64(cost) << 32) | I64(turn)
+        self.node = node
+    }
+
+    var cost: Int => Int(key >> 32)
+
+    operator < (lhs: Candidate, rhs: Candidate) -> Bool => lhs.key < rhs.key
 }
