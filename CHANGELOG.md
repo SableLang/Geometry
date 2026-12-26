@@ -75,6 +75,11 @@ user of Vixen's output would notice.
 - **It takes positions and corners alone** (#191), locks the border unless
   told not to, and can stop at an error (#200).
 
+### `Geometry.Clusters`
+
+- **Many triangles on one edge no longer stall the cluster build** (#104): it
+  takes time in proportion to them, and not their cube.
+
 ### `Geometry.Remeshing`: the conditioning
 
 - **A closed component comes out facing outward, and an open one as most of its
