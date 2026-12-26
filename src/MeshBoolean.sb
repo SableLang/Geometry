@@ -25,6 +25,11 @@ import Sable.Math.Geometry
 /// not made on: its position is arithmetic, in F64, and so is that answer. In a
 /// boolean, one within 1e-7 of the largest coordinate of a plane is on it.
 ///
+/// **Only what is in reach is cut.** Each solid's tree has its faces within the
+/// other's bounds and no others (`BooleanOperand`), and a face of which nothing
+/// is taken comes back whole; Vixen built both trees of every face, and gave
+/// faces far from the other solid back in pieces (#395).
+///
 /// The result's corners within 1e-5 of one another, or within 1e-6 of the
 /// largest coordinate where that is more, are welded into one (so a boolean of
 /// meshes at a scale of 1e-3 welds badly), its faces of no area removed and its
@@ -96,6 +101,13 @@ public enum MeshBoolean {
     /// assert(holed.validate().isSolid && holed.faces.count > 6)
     /// ```
     public static fn apply(_ left: EditMesh, _ right: EditMesh, _ operation: BooleanOperation, transform: Matrix4x4? = none) -> EditMesh? {
+        return MeshBoolean.apply(left, right, operation, transform: transform, everyFace: false)
+    }
+
+    /// `apply`, or with `everyFace` as Vixen has it, to compare with it: every
+    /// face of both solids through both trees, however far from the other solid,
+    /// and back in the pieces their planes cut it to.
+    package static fn apply(_ left: EditMesh, _ right: EditMesh, _ operation: BooleanOperation, transform: Matrix4x4?, everyFace: Bool) -> EditMesh? {
         if left.isEmpty {
             return operation == .Union ? MeshBoolean.copy(right, transform, MeshBoolean.groups(right, past: left)) : none
         }
@@ -115,6 +127,60 @@ public enum MeshBoolean {
             return operation == .Intersection ? none : EditMesh(copying: left)
         }
 
+        let faces = everyFace ? MeshBoolean.throughWholeTrees(table, first, second, operation) : MeshBoolean.combined(table, first, second, operation)
+        let assigned = left.groupSource == .Assigned || right.groupSource == .Assigned
+        return MeshBoolean.assemble(faces, WeldedCorners(faces), assigned ? .Assigned : .Coplanarity)
+    }
+
+    // What is left of two solids' faces. Each is cut by the part of the other
+    // solid that is in its bounds, and one out of the other's bounds is not cut:
+    // it is outside.
+    private static fn combined(_ table: PlaneTable, _ first: BooleanFace[], _ second: BooleanFace[], _ operation: BooleanOperation) -> BooleanFace[] {
+        let one = BooleanOperand.bounds(first)
+        let two = BooleanOperand.bounds(second)
+        let space = (one.high - one.low).length.max((two.high - two.low).length)
+        var here = BooleanOperand(table, first, low: two.low, high: two.high, space: space)
+        var there = BooleanOperand(table, second, low: one.low, high: one.high, space: space)
+        let flipped = { (faces: BooleanFace[]) in
+            faces.map { BspTree.flip(table, $0) }.toArray()
+        }
+
+        // As csg.js has them, with the two solids' faces kept apart. Where the
+        // two lie in one plane, the first's are kept, and the second's go in the
+        // last cut, turned over.
+        let margin = Vector3D(repeating: space * 1e-3)
+        let isNearTwo = { (face: BooleanFace) in BooleanOperand.reaches(face, two.low - margin, two.high + margin) }
+        let isNearOne = { (face: BooleanFace) in BooleanOperand.reaches(face, one.low - margin, one.high + margin) }
+        let near = first.filter(isNearTwo).toArray()
+        let across = second.filter(isNearOne).toArray()
+        var made: BooleanFace[] = []
+        match operation {
+            case .Union => {
+                made.append(contentsOf: first.filter { !isNearTwo($0) })
+                made.append(contentsOf: there.cut(table, near))
+                made.append(contentsOf: second.filter { !isNearOne($0) })
+                made.append(contentsOf: flipped(here.cut(table, flipped(here.cut(table, across)))))
+            }
+            case .Difference => {
+                made.append(contentsOf: first.filter { !isNearTwo($0) })
+                made.append(contentsOf: flipped(there.cut(table, flipped(near))))
+                here.invert(table)
+                made.append(contentsOf: here.cut(table, flipped(here.cut(table, across))))
+            }
+            case .Intersection => {
+                here.invert(table)
+                there.invert(table)
+                made.append(contentsOf: flipped(there.cut(table, flipped(near))))
+                made.append(contentsOf: flipped(here.cut(table, flipped(here.cut(table, across)))))
+            }
+        }
+
+        return made
+    }
+
+    // The same as Vixen has it, step for step: each solid in a tree of all its
+    // faces, which are cut by each other's planes too.
+    private static fn throughWholeTrees(_ table: PlaneTable, _ first: BooleanFace[], _ second: BooleanFace[], _ operation: BooleanOperation) -> BooleanFace[] {
         let one = BspTree()
         let two = BspTree()
         one.build(table, first)
@@ -153,9 +219,7 @@ public enum MeshBoolean {
             }
         }
 
-        let assigned = left.groupSource == .Assigned || right.groupSource == .Assigned
-        let faces = one.all()
-        return MeshBoolean.assemble(faces, WeldedCorners(faces), assigned ? .Assigned : .Coplanarity)
+        return one.all()
     }
 
     /// Cuts a solid by a plane (`n·p + d = 0`, in the mesh's space) and
@@ -281,17 +345,15 @@ public enum MeshBoolean {
         }
 
         let table = PlaneTable()
-        let kept = BspTree()
-        let against = BspTree()
         let (first, second) = MeshBoolean.read(mesh, cutter, table, transform: transform)
-        kept.build(table, first)
-        against.build(table, second)
+        if first.isEmpty || second.isEmpty {
+            return first.isEmpty ? none : EditMesh(copying: mesh)
+        }
 
         // A subtract with its last steps left off.
-        kept.invert(table)
-        kept.clipTo(table, against)
-        kept.invert(table)
-        let faces = kept.all()
+        let (low, high) = BooleanOperand.bounds(first)
+        let against = BooleanOperand(table, second, low: low, high: high, space: (high - low).length)
+        let faces = against.cut(table, first.map { BspTree.flip(table, $0) }.toArray()).map { BspTree.flip(table, $0) }.toArray()
         return faces.isEmpty ? none : MeshBoolean.assemble(faces, WeldedCorners(faces), mesh.groupSource)
     }
 

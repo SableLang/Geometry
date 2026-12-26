@@ -12,6 +12,9 @@ user of Vixen's output would notice.
 - **A boolean's corners are welded by distance** (#105), within 1e-5 or 1e-6 of
   the largest coordinate, and worked out in F64: Vixen's grid left cracks in one
   turned cut in eight, and in nearly all of them 100 m from the origin.
+- **A boolean cuts only the faces in the other solid's reach** (#395), and gives
+  the rest back whole. A small box out of a sphere of 8,192 faces takes 32 ms
+  where Vixen's way took 1.6 s.
 - **`MeshOperations.stitch` takes time in proportion to the faces** (#397), and
   `knife`, `planeCut` and the booleans with it: 65,536 faces in 37 ms, not 3.5 s.
 - **A cut pipe is capped with a ring** (#178) of convex faces, where Vixen also

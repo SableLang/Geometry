@@ -1,0 +1,163 @@
+module Geometry
+
+import Sable.Math
+import Sable.Math.Geometry
+
+/// One solid of a boolean as the other sees it: its faces, and what is inside of
+/// it within the other's bounds (`BooleanOperand.near`).
+///
+/// The other solid's faces are all within its bounds, so to tell which parts of
+/// them are inside this one takes the tree of this one's faces there and no
+/// others. They are cut off at the bounds first: a face reaching out of them
+/// could put a plane in the tree whose own part inside is nowhere near, and the
+/// space beside that plane would get the wrong side. Where no face reaches into
+/// the bounds they are inside or outside as a whole.
+///
+/// Vixen built both trees of every face, which on a round solid is a node a face
+/// and time in the square of them (#395).
+///
+/// ```sable
+/// let table = PlaneTable()
+/// let faces = MeshBoolean.read(MeshShapes.create(ShapeKind.Box), table)
+/// // Seen from well within it, a box is solid all over.
+/// let low = Vector3D(-0.1, 0.9, -0.1)
+/// let operand = BooleanOperand(table, faces, low: low, high: Vector3D(0.1, 1.1, 0.1), space: 2)
+/// assert(operand.cut(table, faces).isEmpty)
+/// ```
+package struct BooleanOperand {
+    private let tree: BspTree
+
+    // What the bounds are where the tree is empty.
+    private var isSolid: Bool
+
+    /// The solid of `faces` within the box from `low` to `high`, of which it is
+    /// told a little more: a thousandth of `space`, the size of what is around.
+    package init(_ table: PlaneTable, _ faces: BooleanFace[:], low: Vector3D, high: Vector3D, space: F64) {
+        let margin = Vector3D(repeating: space * 1e-3)
+        var near: BooleanFace[] = []
+        for face in faces {
+            if BooleanOperand.reaches(face, low - margin, high + margin) {
+                if let part = BooleanOperand.clipped(face, low - margin, high + margin) {
+                    near.append(part)
+                }
+            }
+        }
+
+        tree = BspTree()
+        tree.build(table, near)
+        isSolid = near.isEmpty && BooleanOperand.contains(faces, (low + high) * 0.5)
+    }
+
+    /// Turns the solid inside out.
+    package mutating fn invert(_ table: PlaneTable) {
+        tree.invert(table)
+        isSolid = !isSolid
+    }
+
+    /// What is left of faces within the bounds once the parts inside the solid are
+    /// taken away: a face of which nothing is comes back whole, and not in the
+    /// pieces that the solid's planes cut it to.
+    package fn cut(_ table: PlaneTable, _ faces: BooleanFace[:]) -> BooleanFace[] {
+        if tree.isEmpty {
+            return isSolid ? [] : faces.toArray()
+        }
+
+        var kept: BooleanFace[] = []
+        for face in faces {
+            if let parts = tree.clipped(table, face) {
+                kept.append(contentsOf: parts)
+            } else {
+                kept.append(face)
+            }
+        }
+
+        return kept
+    }
+
+    /// The box round faces.
+    package static fn bounds(_ faces: BooleanFace[:]) -> (low: Vector3D, high: Vector3D) {
+        var low = faces[0].corners[0].exact
+        var high = low
+        for face in faces {
+            for corner in face.corners {
+                low = low.min(corner.exact)
+                high = high.max(corner.exact)
+            }
+        }
+
+        return (low: low, high: high)
+    }
+
+    /// Whether the box round a face meets another.
+    package static fn reaches(_ face: BooleanFace, _ low: Vector3D, _ high: Vector3D) -> Bool {
+        let own = BooleanOperand.bounds([face])
+        return own.low.x <= high.x && own.low.y <= high.y && own.low.z <= high.z && own.high.x >= low.x && own.high.y >= low.y && own.high.z >= low.z
+    }
+
+    // The part of a face in a box, or none.
+    private static fn clipped(_ face: BooleanFace, _ low: Vector3D, _ high: Vector3D) -> BooleanFace? {
+        var corners = face.corners
+        for axis in 0..<3 {
+            corners = BooleanOperand.clipped(corners, axis, low[axis], 1)
+            corners = BooleanOperand.clipped(corners, axis, high[axis], -1)
+        }
+
+        if corners.count < 3 {
+            return none
+        }
+
+        var part = face
+        part.corners = corners
+        return part
+    }
+
+    // The part of a loop on one side of a plane across an axis. A corner made is
+    // on the planes both its neighbors are on, and the same whichever way the
+    // edge is walked, as by 'PlaneTable.between'.
+    private static fn clipped(_ corners: BooleanVertex[], _ axis: Int, _ border: F64, _ sign: F64) -> BooleanVertex[] {
+        if corners.allSatisfy({ ($0.exact[axis] - border) * sign >= 0 }) {
+            return corners
+        }
+
+        var made: BooleanVertex[] = []
+        for at in 0..<corners.count {
+            let here = corners[at]
+            let next = corners[(at + 1) % corners.count]
+            let one = (here.exact[axis] - border) * sign
+            let two = (next.exact[axis] - border) * sign
+            if one >= 0 {
+                made.append(here)
+            }
+
+            if (one > 0 && two < 0) || (one < 0 && two > 0) {
+                let isFirst = one < two
+                let from = isFirst ? here.exact : next.exact
+                let to = isFirst ? next.exact : here.exact
+                let fraction = (border - from[axis]) / (to[axis] - from[axis])
+                made.append(BooleanVertex(exact: from + (to - from) * fraction, planes: here.planes.filter { next.lies(on: $0) }.toArray()))
+            }
+        }
+
+        return made
+    }
+
+    // Whether a point is inside the solid: what its faces, each a fan from its
+    // first corner, subtend there, once round for a solid. One that is inside out
+    // is solid outside.
+    private static fn contains(_ faces: BooleanFace[:], _ point: Vector3D) -> Bool {
+        var turns = 0.0
+        var volume = 0.0
+        for face in faces {
+            let a = face.corners[0].exact - point
+            for corner in 1..<face.corners.count - 1 {
+                let b = face.corners[corner].exact - point
+                let c = face.corners[corner + 1].exact - point
+                let triple = a.dot(b.cross(c))
+                volume += triple
+                turns += 2 * F64.atan2(triple, a.length * b.length * c.length + a.dot(b) * c.length + b.dot(c) * a.length + c.dot(a) * b.length)
+            }
+        }
+
+        return turns / (4 * F64.pi) + (volume < 0 ? 1 : 0) > 0.5
+    }
+}
