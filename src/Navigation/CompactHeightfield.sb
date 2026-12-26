@@ -78,6 +78,10 @@ package final class CompactHeightfield {
     /// One area id per span, beside `spans`.
     package var areas: U8[]
 
+    /// The region each span was partitioned into, or 0; empty until a region
+    /// builder has run.
+    package var regions: U16[] = []
+
     /// How many regions the partition produced, counting the unassigned
     /// zero; 0 until a region builder (#47) has run.
     package var regionCount: Int = 0
@@ -220,7 +224,7 @@ package final class CompactHeightfield {
             return
         }
 
-        let distance = borderDistance(neighborTable())
+        let distance = borderDistance()
         let threshold = radius * 2
         for index in 0..<spans.count {
             if (distance[index] as Int) < threshold {
@@ -317,8 +321,7 @@ package final class CompactHeightfield {
     /// assert(compact.maximumDistance == 4 && compact.distances[12] == 2 && compact.distances[6] == 1 && compact.distances[0] == 0)
     /// ```
     package fn buildDistanceField() {
-        let neighbors = neighborTable()
-        let distance = borderDistance(neighbors)
+        let distance = borderDistance()
         var maximum: U16 = 0
         for value in distance {
             if value > maximum {
@@ -327,12 +330,16 @@ package final class CompactHeightfield {
         }
 
         maximumDistance = maximum
-        distances = CompactHeightfield.blur(distance, neighbors)
+        distances = blur(distance)
     }
 
     // Each span's neighbor in each direction: the first span of the
     // neighboring column the agent fits across to (CompactHeightfield.cs:465).
     private fn connect(walkableHeight: Int, walkableClimb: Int) {
+        // Taken out while the loop holds them, so that nothing is copied.
+        let cells = cells
+        var spans = spans
+        self.spans = []
         for z in 0..<depth {
             for x in 0..<width {
                 let cell = cells[x + z * width]
@@ -367,65 +374,57 @@ package final class CompactHeightfield {
                 }
             }
         }
+
+        self.spans = spans
     }
 
-    // Each span's neighbors, four a span, -1 for none: worked out once and
-    // read by index, as reading the class's own arrays in the loops below
-    // counts a reference each time.
-    private fn neighborTable() -> I32[] {
-        let cells = cells
-        let spans = spans
-        var table = I32[](repeating: -1, count: 4 * spans.count)
-        for z in 0..<depth {
-            for x in 0..<width {
-                let column = x + z * width
-                for index in (cells[column].index as Int)..<((cells[column].index + cells[column].count) as Int) {
-                    let span = spans[index]
-                    for (direction, beside) in [(0, column - 1), (1, column + width), (2, column + 1), (3, column - width)] {
-                        let connection = span.connection(direction)
-                        if connection != CompactSpan.notConnected {
-                            table[4 * index + direction] = cells[beside].index + (connection as I32)
-                        }
-                    }
-                }
-            }
-        }
-
-        return table
+    /// `neighbor`, of arrays a loop holds: reading the class's own counts a
+    /// reference each time. `column` is the one across, which there need only
+    /// be where there is a neighbor.
+    package static fn neighbor(_ cells: CompactCell[], _ spans: CompactSpan[], index: Int, column: Int, direction: Int) -> Int {
+        let connection = spans[index].connection(direction)
+        return connection == CompactSpan.notConnected ? -1 : (cells[column].index as Int) + connection
     }
 
     // The chamfer distance from every span to the border, in half-voxels: 0
     // for a null span and for one with fewer than four walkable connected
     // neighbors, then a forward and a backward sweep (CompactHeightfield.cs:515).
-    //
-    // Spans are in the order of their columns, and none reads another of its
-    // own column, so a sweep goes along them.
-    private fn borderDistance(_ neighbors: I32[]) -> U16[] {
+    private fn borderDistance() -> U16[] {
+        let cells = cells
+        let spans = spans
         let areas = areas
-        var distance = U16[](repeating: 0xffff, count: areas.count)
-        for index in 0..<areas.count {
-            var isInside = areas[index] != NavArea.null
-            for slot in (4 * index)..<(4 * index + 4) {
-                let neighbor = neighbors[slot] as Int
-                isInside = isInside && neighbor >= 0 && areas[neighbor] != NavArea.null
-            }
+        let width = width
+        let steps = [-1, width, 1, -width]
+        var distance = U16[](repeating: 0xffff, count: spans.count)
+        for column in 0..<cells.count {
+            for index in (cells[column].index as Int)..<((cells[column].index + cells[column].count) as Int) {
+                var isInside = areas[index] != NavArea.null
+                for direction in 0..<4 {
+                    let neighbor = isInside ? CompactHeightfield.neighbor(cells, spans, index: index, column: column + steps[direction], direction: direction) : -1
+                    isInside = neighbor >= 0 && areas[neighbor] != NavArea.null
+                }
 
-            if !isInside {
-                distance[index] = 0
+                if !isInside {
+                    distance[index] = 0
+                }
             }
         }
 
         // Against the two directions each sweep has been to, and the diagonal
         // reached through each: that is what makes two enough
         // (CompactHeightfield.cs:554).
-        for index in 0..<areas.count {
-            CompactHeightfield.relax(&distance, neighbors, index: index, direction: 0, diagonal: 3)
-            CompactHeightfield.relax(&distance, neighbors, index: index, direction: 3, diagonal: 2)
+        for column in 0..<cells.count {
+            for index in (cells[column].index as Int)..<((cells[column].index + cells[column].count) as Int) {
+                CompactHeightfield.relax(&distance, cells, spans, index: index, direction: 0, column: column - 1, diagonal: 3, corner: column - 1 - width)
+                CompactHeightfield.relax(&distance, cells, spans, index: index, direction: 3, column: column - width, diagonal: 2, corner: column - width + 1)
+            }
         }
 
-        for index in (0..<areas.count).reversed() {
-            CompactHeightfield.relax(&distance, neighbors, index: index, direction: 2, diagonal: 1)
-            CompactHeightfield.relax(&distance, neighbors, index: index, direction: 1, diagonal: 0)
+        for column in (0..<cells.count).reversed() {
+            for index in (cells[column].index as Int)..<((cells[column].index + cells[column].count) as Int) {
+                CompactHeightfield.relax(&distance, cells, spans, index: index, direction: 2, column: column + 1, diagonal: 1, corner: column + 1 + width)
+                CompactHeightfield.relax(&distance, cells, spans, index: index, direction: 1, column: column + width, diagonal: 0, corner: column + width - 1)
+            }
         }
 
         return distance
@@ -433,43 +432,50 @@ package final class CompactHeightfield {
 
     // Widened to Int before adding, as C# promotes: 0xffff + 2 would trap
     // in U16.
-    private static fn relax(_ distance: inout U16[], _ neighbors: I32[], index: Int, direction: Int, diagonal: Int) {
-        let neighbor = neighbors[4 * index + direction] as Int
-        if neighbor < 0 {
+    private static fn relax(_ distance: inout U16[], _ cells: CompactCell[], _ spans: CompactSpan[], index: Int, direction: Int, column: Int, diagonal: Int, corner: Int) {
+        let beside = neighbor(cells, spans, index: index, column: column, direction: direction)
+        if beside < 0 {
             return
         }
 
-        var least = (distance[index] as Int).min((distance[neighbor] as Int) + 2)
-        let corner = neighbors[4 * neighbor + diagonal] as Int
-        if corner >= 0 {
-            least = least.min((distance[corner] as Int) + 3)
+        var least = (distance[index] as Int).min((distance[beside] as Int) + 2)
+        let across = neighbor(cells, spans, index: beside, column: corner, direction: diagonal)
+        if across >= 0 {
+            least = least.min((distance[across] as Int) + 3)
         }
 
         distance[index] = least as U16
     }
 
     // The three-by-three box blur over the connections (CompactHeightfield.cs:602).
-    private static fn blur(_ distance: U16[], _ neighbors: I32[]) -> U16[] {
+    private fn blur(_ distance: U16[]) -> U16[] {
+        let cells = cells
+        let spans = spans
+        let steps = [-1, width, 1, -width]
         var blurred = distance
-        for index in 0..<distance.count {
-            let center = distance[index] as Int
-            if center <= 1 {
-                continue
-            }
-
-            var total = center
-            for direction in 0..<4 {
-                let neighbor = neighbors[4 * index + direction] as Int
-                if neighbor < 0 {
-                    total += center * 2
+        for column in 0..<cells.count {
+            for index in (cells[column].index as Int)..<((cells[column].index + cells[column].count) as Int) {
+                let center = distance[index] as Int
+                if center <= 1 {
                     continue
                 }
 
-                let corner = neighbors[4 * neighbor + ((direction + 1) & 3)] as Int
-                total += (distance[neighbor] as Int) + (corner < 0 ? center : distance[corner] as Int)
-            }
+                var total = center
+                for direction in 0..<4 {
+                    let besideColumn = column + steps[direction]
+                    let beside = CompactHeightfield.neighbor(cells, spans, index: index, column: besideColumn, direction: direction)
+                    if beside < 0 {
+                        total += center * 2
+                        continue
+                    }
 
-            blurred[index] = ((total + 5) / 9) as U16
+                    let next = (direction + 1) & 3
+                    let corner = CompactHeightfield.neighbor(cells, spans, index: beside, column: besideColumn + steps[next], direction: next)
+                    total += (distance[beside] as Int) + (corner < 0 ? center : distance[corner] as Int)
+                }
+
+                blurred[index] = ((total + 5) / 9) as U16
+            }
         }
 
         return blurred
