@@ -90,6 +90,9 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the conditioning
 
+- **Small and thin triangles no longer leave holes** (#257): their short edge is
+  joined, or the face on their long one split, and `ConditioningReport.slivers`
+  counts them. Vixen dropped them, which opened a closed mesh of fine detail.
 - **Holes are filled without folds** (#259): a concave hole by ear clipping, a
   hole of three corners by one triangle, and a T-junction by splitting the face
   on its long edge. Vixen's fan round the middle gave overlapping triangles and

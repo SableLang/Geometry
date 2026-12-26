@@ -1,0 +1,233 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Takes the triangles with too little area out of a soup without opening it.
+///
+/// A small or thin triangle whose shortest edge is short is taken out by
+/// joining that edge's two ends, the later onto the earlier: it is gone, and
+/// so is the triangle across the edge. A flat one whose edges are all long has
+/// a corner on its longest edge: the triangle goes, and those across that edge
+/// are split there. What folds flat in the course of it, two triangles with
+/// the same corners back to back, goes too. So an edge that had two faces has
+/// two after, unless it is gone, and a closed surface stays closed; Vixen drops
+/// such triangles and leaves a hole at each.
+///
+/// Rounds of both, until one finds nothing, at most `rounds`; what is left
+/// then is dropped. Nothing moves farther than `reach` of the diagonal at a
+/// time.
+///
+/// ```sable
+/// // A corner on the edge of its neighbor, and a triangle without area there.
+/// let soup = TriangleSoup(positions: [Vector3(0, 0, 0), Vector3(2, 0, 0), Vector3(1, 0, 0), Vector3(1, -1, 0)], triangles: [0, 1, 2, 1, 0, 3], groups: [0, 0])
+/// assert(SliverCollapse.run(soup, diagonal: 2) == 1)
+/// assert(soup.triangles.toArray() == [1, 2, 3, 2, 0, 3])
+/// ```
+package enum SliverCollapse {
+    /// The share of the diagonal up to which an edge's ends are joined: a
+    /// triangle of too little area has an edge this short or a corner on its
+    /// longest edge.
+    package static let reach: F32 = 5e-5
+
+    /// The most rounds.
+    package static let rounds: Int = 32
+
+    /// Whether three corners have too little area at this diagonal, which is
+    /// also so where a corner is not finite: `EditMesh.validate`'s bound, or a
+    /// height under `MeshConditioner.crossNoise` of the diagonal.
+    package static fn isSliver(_ a: Vector3, _ b: Vector3, _ c: Vector3, diagonal: F32) -> Bool {
+        let one = b - a
+        let two = c - a
+        let area = one.cross(two).length * 0.5
+        let longer = one.length.maximum(two.length)
+
+        // Not 'area <= bound': an area that overflowed to NaN is too little.
+        return !(area > (diagonal * diagonal * 1e-9).maximum(longer * (diagonal * MeshConditioner.crossNoise)))
+    }
+
+    /// Takes them out, and gives how many triangles went, not counting those
+    /// that were split.
+    /// Leaves the positions no triangle names. Expects finite corners, three
+    /// different ones to a triangle.
+    package static fn run(_ soup: TriangleSoup, diagonal: F32) -> Int {
+        var removed = 0
+        for _ in 0..<SliverCollapse.rounds {
+            let gone = SliverCollapse.join(soup, diagonal) + SliverCollapse.split(soup, diagonal)
+            if gone == 0 {
+                break
+            }
+
+            removed += gone
+        }
+
+        return removed + SliverCollapse.keep(soup) { !SliverCollapse.isSliver(soup, $0, diagonal) }
+    }
+
+    private static fn isSliver(_ soup: TriangleSoup, _ triangle: Int, _ diagonal: F32) -> Bool {
+        return SliverCollapse.isSliver(soup.positions[soup.triangles[triangle * 3]], soup.positions[soup.triangles[triangle * 3 + 1]], soup.positions[soup.triangles[triangle * 3 + 2]], diagonal: diagonal)
+    }
+
+    // Keeps the triangles asked for, in their order, and gives how many went.
+    private static fn keep(_ soup: TriangleSoup, _ isKept: (Int) -> Bool) -> Int {
+        let before = soup.triangleCount
+        var triangles: Int[] = []
+        var groups: Int[] = []
+        for triangle in 0..<soup.triangleCount where isKept(triangle) {
+            triangles.append(contentsOf: soup.triangles[triangle * 3..<triangle * 3 + 3])
+            groups.append(soup.groups[triangle])
+        }
+
+        soup.triangles = triangles
+        soup.groups = groups
+        return before - groups.count
+    }
+
+    // Joins the ends of the slivers' short edges; how many triangles went.
+    private static fn join(_ soup: TriangleSoup, _ diagonal: F32) -> Int {
+        let near = diagonal * SliverCollapse.reach
+        var sets = DisjointSet(count: soup.positions.count)
+        var joined = false
+        for triangle in 0..<soup.triangleCount {
+            let corners = (0..<3).map { sets.root(of: soup.triangles[triangle * 3 + $0]) }
+            if corners[0] == corners[1] || corners[1] == corners[2] || corners[2] == corners[0] {
+                continue
+            }
+
+            let at = corners.map { soup.positions[$0] }
+            if !SliverCollapse.isSliver(at[0], at[1], at[2], diagonal: diagonal) {
+                continue
+            }
+
+            var shortest = 0
+            var length = F32.infinity
+            for side in 0..<3 {
+                let reach = (at[(side + 1) % 3] - at[side]).length
+                if reach < length {
+                    shortest = side
+                    length = reach
+                }
+            }
+
+            if length <= near {
+                sets.join(corners[shortest], corners[(shortest + 1) % 3])
+                joined = true
+            }
+        }
+
+        if !joined {
+            return 0
+        }
+
+        for half in 0..<soup.triangles.count {
+            soup.triangles[half] = sets.root(of: soup.triangles[half])
+        }
+
+        let flat = SliverCollapse.keep(soup) { triangle in
+            let a = soup.triangles[triangle * 3]
+            let b = soup.triangles[triangle * 3 + 1]
+            let c = soup.triangles[triangle * 3 + 2]
+            return a != b && b != c && c != a
+        }
+
+        return flat + SliverCollapse.unfold(soup)
+    }
+
+    // Takes out each pair of triangles with the same corners back to back, and
+    // all but one of those with the same corners the same way; how many went.
+    private static fn unfold(_ soup: TriangleSoup) -> Int {
+        var sums: [Corners: Int] = [:]
+        let sides = (0..<soup.triangleCount).map { SliverCollapse.side(soup, $0) }
+        for (corners, way) in sides {
+            sums.modify(corners, default: 0) { $0 += way }
+        }
+
+        return SliverCollapse.keep(soup) { triangle in
+            let (corners, way) = sides[triangle]
+            let sum = sums[corners] ?? 0
+            if sum * way <= 0 {
+                return false
+            }
+
+            sums[corners] = 0
+            return true
+        }
+    }
+
+    // A triangle's corners, sorted, and which way round it takes them.
+    private static fn side(_ soup: TriangleSoup, _ triangle: Int) -> (Corners, Int) {
+        let a = soup.triangles[triangle * 3]
+        let b = soup.triangles[triangle * 3 + 1]
+        let c = soup.triangles[triangle * 3 + 2]
+        let corners = Corners(a, b, c)
+        let forwards = corners.low == a && corners.middle == b || corners.low == b && corners.middle == c || corners.low == c && corners.middle == a
+        return (corners, forwards ? 1 : -1)
+    }
+
+    // Takes out the slivers with no short edge, and splits what is across the
+    // longest edge of each at the corner that lies on it; how many triangles
+    // went, the split ones not counted. Of slivers that share a triangle, the first in this round.
+    private static fn split(_ soup: TriangleSoup, _ diagonal: F32) -> Int {
+        let count = soup.triangleCount
+        let slivers = (0..<count).filter { SliverCollapse.isSliver(soup, $0, diagonal) }
+        if slivers.isEmpty {
+            return 0
+        }
+
+        let edges = SoupEdges(soup)
+        var touched = Bool[](repeating: false, count: count)
+        var gone = Bool[](repeating: false, count: count)
+        var removed = 0
+        for sliver in slivers where !touched[sliver] {
+            let corners = soup.triangles[sliver * 3..<sliver * 3 + 3].toArray()
+            var longest = 0
+            var length: F32 = -1
+            for side in 0..<3 {
+                let reach = (soup.positions[corners[(side + 1) % 3]] - soup.positions[corners[side]]).length
+                if reach > length {
+                    longest = side
+                    length = reach
+                }
+            }
+
+            let from = corners[longest]
+            let to = corners[(longest + 1) % 3]
+            let on = corners[(longest + 2) % 3]
+            let across = edges.faces(from, to).filter { $0 != sliver }
+            if across.contains(where: { touched[$0] }) {
+                continue
+            }
+
+            touched[sliver] = true
+            gone[sliver] = true
+            removed += 1
+            for face in across {
+                touched[face] = true
+                gone[face] = true
+                var side = 0
+                while !SliverCollapse.isEdge(soup, face, side, from, to) {
+                    side += 1
+                }
+
+                let start = soup.triangles[face * 3 + side]
+                let end = soup.triangles[face * 3 + (side + 1) % 3]
+                let apex = soup.triangles[face * 3 + (side + 2) % 3]
+                if apex != on {
+                    soup.add(start, on, apex, group: soup.groups[face])
+                    soup.add(on, end, apex, group: soup.groups[face])
+                }
+            }
+        }
+
+        _ = SliverCollapse.keep(soup) { $0 >= count || !gone[$0] }
+        return removed + SliverCollapse.unfold(soup)
+    }
+
+    // Whether a side of a face is the edge between two vertices.
+    private static fn isEdge(_ soup: TriangleSoup, _ face: Int, _ side: Int, _ a: Int, _ b: Int) -> Bool {
+        let from = soup.triangles[face * 3 + side]
+        let to = soup.triangles[face * 3 + (side + 1) % 3]
+        return from == a && to == b || from == b && to == a
+    }
+}

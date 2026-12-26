@@ -26,8 +26,9 @@ import Sable.Math.Geometry
 ///
 /// What it does with broken input, none of which throws, traps or loops:
 /// positions within the weld's reach become one; a triangle with two equal
-/// corners, too little area (`crossNoise`), a NaN or infinite corner, or
-/// the same three corners as one before it (either winding) is dropped; an
+/// corners, a NaN or infinite corner, or the same three corners as one before
+/// it (either winding) is dropped; one with too little area is taken out
+/// without leaving a hole (`SliverCollapse`), where Vixen drops it; an
 /// orphaned position is dropped; a non-manifold edge or a bowtie vertex is
 /// cut; an unorientable component is flood-filled as far as it goes and
 /// counted. The diagonal ignores NaN and infinite positions, so one stray
@@ -86,7 +87,9 @@ package enum MeshConditioner {
         // Taken once, before anything moves.
         let diagonal = MeshConditioner.diagonal(soup)
         var report = ConditioningReport()
-        report.welded = MeshConditioner.weld(soup, tolerance: settings.weldTolerance, diagonal: diagonal)
+        let weld = MeshConditioner.weld(soup, tolerance: settings.weldTolerance, diagonal: diagonal)
+        report.welded = weld.welded
+        report.slivers = weld.slivers
         let first = MeshConditioner.orient(soup)
         report.reoriented = first.reoriented
         report.unorientable = first.unorientable
@@ -106,7 +109,9 @@ package enum MeshConditioner {
             // detaches the crumbs hanging off it, which do not exist until
             // the repair has run.
             report.shrinkwrapped = true
-            report.welded += MeshConditioner.weld(soup, tolerance: settings.weldTolerance, diagonal: MeshConditioner.diagonal(soup))
+            let second = MeshConditioner.weld(soup, tolerance: settings.weldTolerance, diagonal: MeshConditioner.diagonal(soup))
+            report.welded += second.welded
+            report.slivers += second.slivers
             let again = MeshConditioner.orient(soup)
             report.reoriented += again.reoriented
             report.unorientable += again.unorientable
@@ -126,7 +131,8 @@ package enum MeshConditioner {
     ///
     /// Unless a few positions are far from all the rest: where the box is
     /// more than `farBox` times the one round the middle half of the
-    /// positions, those farther than that from the middle are left out, so
+    /// positions, those farther than that from the middle are left out where
+    /// there is a gap between them and the rest, so
     /// that a stray corner does not make every other triangle too small to
     /// keep. Vixen measures the whole box.
     package static fn diagonal(_ soup: TriangleSoup) -> F32 {
@@ -174,6 +180,11 @@ package enum MeshConditioner {
     // even mesh, a hundred for a detailed model on a wide floor.
     private static let farBox: F32 = 1000
 
+    // How many times as far from the middle as the farthest near position the
+    // nearest far one is, at least: a mesh graded from coarse to fine has
+    // positions at every distance, and none of them is stray.
+    private static let farGap: F32 = 10
+
     // The most positions the middle half is taken from: every so many of a
     // larger soup, always the same ones.
     private static let sampled = 1024
@@ -183,7 +194,22 @@ package enum MeshConditioner {
     private static fn near(_ soup: TriangleSoup, _ whole: F32) -> Near? {
         let (center, middle) = MeshConditioner.middleHalf(soup)
         let reach = middle * MeshConditioner.farBox
-        return middle > 0 && whole > reach ? Near(center: center, reach: reach) : none
+        if !(middle > 0 && whole > reach) {
+            return none
+        }
+
+        var inner: F32 = 0
+        var outer = F32.infinity
+        for position in soup.positions where position.isFinite {
+            let distance = (position - center).length
+            if distance <= reach {
+                inner = inner.maximum(distance)
+            } else {
+                outer = outer.minimum(distance)
+            }
+        }
+
+        return outer > inner * MeshConditioner.farGap ? Near(center: center, reach: reach) : none
     }
 
     // The box round the middle half of the finite positions, axis by axis:
@@ -222,24 +248,26 @@ package enum MeshConditioner {
     /// Step one: collapses positions within `tolerance · diagonal` of one
     /// another onto the first of them, drops the triangles that leaves
     /// without area and the ones listed twice, compacts, and gives how many
-    /// positions went.
+    /// positions went and how many slivers were taken out.
     ///
     /// The weld is `EditMesh`'s: a grid of cells the size of the reach, the
     /// twenty-seven round each searched, the first kept position within
     /// reach joined rather than the nearest; exact equality at zero
     /// tolerance. A triangle is then dropped when two corners are one, when
-    /// a corner is NaN or infinite, when its area is no more than
-    /// `max(diagonal² · 1e-9, reach · diagonal · crossNoise)` — the first
-    /// term `EditMesh.validate`'s own sliver bound — or when its three
-    /// corners, sorted, are a triangle's already kept: a face and the same
+    /// a corner is NaN or infinite, or when its three corners, sorted, are a triangle's already kept: a face and the same
     /// face wound the other way are one duplicate, and a duplicate would
     /// make each of its edges non-manifold for the repair to cut into a
     /// doubled sheet. The report counts none of these; the difference shows
     /// in `triangles` only.
     ///
+    /// Triangles whose area is no more than
+    /// `max(diagonal² · 1e-9, reach · diagonal · crossNoise)` — the first
+    /// term `EditMesh.validate`'s own sliver bound — are taken out by
+    /// `SliverCollapse`, which leaves no hole, and counted in `slivers`.
+    ///
     /// Expects every index to name a position, as `TriangleSoup.from` and
     /// every step leave them.
-    package static fn weld(_ soup: TriangleSoup, tolerance: F32, diagonal: F32) -> Int {
+    package static fn weld(_ soup: TriangleSoup, tolerance: F32, diagonal: F32) -> (welded: Int, slivers: Int) {
         let before = soup.positions.count
         let epsilon = tolerance > 0 ? diagonal * tolerance : 0
         var kept: Vector3[] = []
@@ -250,8 +278,7 @@ package enum MeshConditioner {
         let groups = soup.groups
         soup.triangles = []
         soup.groups = []
-        let sliver = diagonal * diagonal * 1e-9
-        let noise = diagonal * MeshConditioner.crossNoise
+        var slivers = 0
         var seen = Set<Corners>()
         for triangle in 0..<triangles.count / 3 {
             let a = remap[triangles[triangle * 3]]
@@ -261,32 +288,24 @@ package enum MeshConditioner {
                 continue
             }
 
-            let first = soup.positions[a]
-            let one = soup.positions[b] - first
-            let two = soup.positions[c] - first
-            if !first.isFinite || !soup.positions[b].isFinite || !soup.positions[c].isFinite {
+            if !soup.positions[a].isFinite || !soup.positions[b].isFinite || !soup.positions[c].isFinite {
                 continue
             }
 
-            let area = one.cross(two).length * 0.5
-            let reach = one.length.maximum(two.length)
-
-            // Not 'area <= bound': an area that overflowed to NaN goes too.
-            if !(area > sliver.maximum(reach * noise)) {
+            if !seen.insert(Corners(a, b, c)) {
                 continue
             }
 
-            let low = a.min(b.min(c))
-            let high = a.max(b.max(c))
-            if !seen.insert(Corners(low: low, middle: a + b + c - low - high, high: high)) {
-                continue
+            if SliverCollapse.isSliver(soup.positions[a], soup.positions[b], soup.positions[c], diagonal: diagonal) {
+                slivers += 1
             }
 
             soup.add(a, b, c, group: groups[triangle])
         }
 
+        let removed = slivers > 0 ? SliverCollapse.run(soup, diagonal: diagonal) : 0
         _ = soup.compact()
-        return before - soup.positions.count
+        return (welded: before - soup.positions.count, slivers: removed)
     }
 
     /// Step two: flood-fills a consistent winding over the faces, and gives
@@ -683,14 +702,6 @@ private struct Near {
     let reach: F32
 
     fn contains(_ position: Vector3) -> Bool => position.isFinite && (position - center).length <= reach
-}
-
-// A triangle's corners, sorted: the weld's key for a duplicate.
-@derive(Equatable, Hashable)
-private struct Corners {
-    var low: Int
-    var middle: Int
-    var high: Int
 }
 
 // The corners at a vertex that use the edge to one neighbor: the first
