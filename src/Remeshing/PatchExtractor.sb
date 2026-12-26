@@ -169,47 +169,6 @@ package enum PatchExtractor {
         return extraction
     }
 
-    /// Every position's neighbors across the faces' edges, ascending.
-    ///
-    /// ```sable
-    /// let quad = EditMesh()
-    /// for _ in 0..<5 {
-    ///     _ = quad.addPosition(Vector3.zero)
-    /// }
-    ///
-    /// _ = try! quad.addFace([0, 1, 2, 3])
-    /// assert(PatchExtractor.adjacency(quad) == [[1, 3], [0, 2], [1, 3], [0, 2], []])
-    /// ```
-    package static fn adjacency(_ output: EditMesh) -> Int[][] {
-        var neighbors = Int[][](repeating: [], count: output.positionCount)
-        for face in 0..<output.faceCount {
-            let loop = output.corners(of: face)
-            for at in 0..<loop.count {
-                let a = loop[at]
-                let b = loop[(at + 1) % loop.count]
-                neighbors[a].append(b)
-                neighbors[b].append(a)
-            }
-        }
-
-        for vertex in 0..<neighbors.count {
-            neighbors[vertex].sort()
-            var kept = 0
-            for at in 0..<neighbors[vertex].count {
-                if kept == 0 || neighbors[vertex][kept - 1] != neighbors[vertex][at] {
-                    neighbors[vertex][kept] = neighbors[vertex][at]
-                    kept += 1
-                }
-            }
-
-            while neighbors[vertex].count > kept {
-                neighbors[vertex].removeLast()
-            }
-        }
-
-        return neighbors
-    }
-
     // What makes the input one this cannot extract, or none.
     private static fn malformed(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ patches: LayoutPatch[:], _ quantization: Quantization) -> String? {
         if quantization.counts.count != arcs.count {
@@ -266,8 +225,13 @@ package enum PatchExtractor {
         }
 
         let count = output.positionCount
-        let neighbors = PatchExtractor.adjacency(output)
-        let faces = PatchExtractor.incident(output)
+        let corners = output.corners
+        var starts = output.faces.map { $0.start }.toArray()
+        starts.append(corners.count)
+        let (faces, faceStarts, faceEnds) = PatchExtractor.incident(corners, starts, count)
+        let (neighbors, neighborStarts, neighborEnds) = PatchExtractor.adjacent(corners, starts, count)
+        var positions = output.positions.toArray()
+        let (sourceOf, arcOf) = (extraction.sourceOf, extraction.arcOf)
         var held = Bool[](repeating: false, count: count)
         let slides = arcs.map { $0.isFeature || (holdsRim && PatchExtractor.isRim(mesh, $0)) }.toArray()
         for arc in 0..<arcs.count {
@@ -283,37 +247,94 @@ package enum PatchExtractor {
             }
         }
 
+        for vertex in 0..<count {
+            let isFeature = extraction.pinned[vertex] && sourceOf[vertex] >= 0 && features.isFeatureVertex(sourceOf[vertex])
+            held[vertex] = held[vertex] || isFeature || neighborStarts[vertex] == neighborEnds[vertex]
+        }
+
         for _ in 0..<PatchExtractor.relaxIterations {
             for vertex in 0..<count {
-                let source = extraction.sourceOf[vertex]
-                if held[vertex] || (extraction.pinned[vertex] && source >= 0 && features.isFeatureVertex(source)) {
+                if held[vertex] {
                     continue
                 }
 
-                let ring = neighbors[vertex]
-                if ring.isEmpty {
-                    continue
-                }
-
+                let (first, last) = (neighborStarts[vertex], neighborEnds[vertex])
                 var sum = Vector3.zero
-                for neighbor in ring {
-                    sum += output.positions[neighbor]
+                for at in first..<last {
+                    sum += positions[neighbors[at]]
                 }
 
                 // Vixen's division by a scalar multiplies by its reciprocal.
-                let here = output.positions[vertex]
-                let wanted = here.lerp(to: sum * (1 / F32(ring.count)), by: PatchExtractor.relaxRate)
-                let arc = extraction.arcOf[vertex]
+                let here = positions[vertex]
+                let wanted = here.lerp(to: sum * (1 / F32(last - first)), by: PatchExtractor.relaxRate)
+                let arc = arcOf[vertex]
                 let candidate = arc >= 0 && slides[arc] ? PatchExtractor.slide(mesh, arcs[arc], wanted) : projector.project(wanted)
-                let was = PatchExtractor.around(output, faces[vertex], vertex, here)
-                let now = PatchExtractor.around(output, faces[vertex], vertex, candidate)
-                if now.folded > was.folded || (now.folded == was.folded && was.folded > 0 && now.worst < was.worst) {
-                    continue
+                let around = faces[faceStarts[vertex]..<faceEnds[vertex]]
+                // How it was matters only where it would fold.
+                let now = PatchExtractor.around(positions, corners, starts, around, vertex, candidate)
+                if now.folded > 0 {
+                    let was = PatchExtractor.around(positions, corners, starts, around, vertex, here)
+                    if now.folded > was.folded || (now.folded == was.folded && now.worst < was.worst) {
+                        continue
+                    }
                 }
 
-                output.movePosition(vertex, to: candidate)
+                positions[vertex] = candidate
             }
         }
+
+        for vertex in 0..<count {
+            output.movePosition(vertex, to: positions[vertex])
+        }
+    }
+
+    // Room for so many items a position, one position after the other: where
+    // each one's starts.
+    private static fn starts(_ corners: Int[:], _ each: Int, _ count: Int) -> Int[] {
+        var starts = Int[](repeating: 0, count: count + 1)
+        for corner in corners {
+            starts[corner + 1] += each
+        }
+
+        for vertex in 0..<count {
+            starts[vertex + 1] += starts[vertex]
+        }
+
+        return starts
+    }
+
+    // The positions each one shares an edge with, ascending, each once: from
+    // where it starts to where it ends.
+    private static fn adjacent(_ corners: Int[:], _ faceStarts: Int[:], _ count: Int) -> (items: Int[], starts: Int[], ends: Int[]) {
+        let starts = PatchExtractor.starts(corners, 2, count)
+        var any = Int[](repeating: 0, count: starts[count])
+        var ends = starts[0..<count].toArray()
+        for face in 0..<faceStarts.count - 1 {
+            var a = corners[faceStarts[face + 1] - 1]
+            for at in faceStarts[face]..<faceStarts[face + 1] {
+                let b = corners[at]
+                any[ends[a]] = b
+                ends[a] += 1
+                any[ends[b]] = a
+                ends[b] += 1
+                a = b
+            }
+        }
+
+        // Each is handed to its neighbors in turn, so that theirs ascend.
+        var items = Int[](repeating: 0, count: any.count)
+        ends = starts[0..<count].toArray()
+        for vertex in 0..<count {
+            for at in starts[vertex]..<starts[vertex + 1] {
+                let other = any[at]
+                if ends[other] == starts[other] || items[ends[other] - 1] != vertex {
+                    items[ends[other]] = vertex
+                    ends[other] += 1
+                }
+            }
+        }
+
+        return (items: items, starts: starts, ends: ends)
     }
 
     // Whether an arc runs along the open rim from end to end.
@@ -331,32 +352,36 @@ package enum PatchExtractor {
     }
 
     // Every face each position is a corner of, ascending, each once.
-    private static fn incident(_ output: EditMesh) -> Int[][] {
-        var faces = Int[][](repeating: [], count: output.positionCount)
-        for face in 0..<output.faceCount {
-            for corner in output.corners(of: face) {
-                if faces[corner].isEmpty || faces[corner][faces[corner].count - 1] != face {
-                    faces[corner].append(face)
+    private static fn incident(_ corners: Int[:], _ faceStarts: Int[:], _ count: Int) -> (items: Int[], starts: Int[], ends: Int[]) {
+        let starts = PatchExtractor.starts(corners, 1, count)
+        var items = Int[](repeating: 0, count: starts[count])
+        var ends = starts[0..<count].toArray()
+        for face in 0..<faceStarts.count - 1 {
+            for corner in corners[faceStarts[face]..<faceStarts[face + 1]] {
+                if ends[corner] == starts[corner] || items[ends[corner] - 1] != face {
+                    items[ends[corner]] = face
+                    ends[corner] += 1
                 }
             }
         }
 
-        return faces
+        return (items: items, starts: starts, ends: ends)
     }
 
     // How many of a position's faces fold with it moved to a candidate —
     // no normal, a corner with a missing direction, or a corner wound
     // against the face's normal — and the worst corner seen
     // ('PatchExtractor.cs:1266').
-    private static fn around(_ output: EditMesh, _ faces: Int[:], _ vertex: Int, _ candidate: Vector3) -> (folded: Int, worst: F32) {
+    private static fn around(_ positions: Vector3[:], _ corners: Int[:], _ starts: Int[:], _ faces: Int[:], _ vertex: Int, _ candidate: Vector3) -> (folded: Int, worst: F32) {
         var folded = 0
         var worst: F32 = 1
         for face in faces {
-            let loop = output.corners(of: face)
+            let first = starts[face]
+            let count = starts[face + 1] - first
             var normal = Vector3.zero
-            for at in 0..<loop.count {
-                let here = loop[at] == vertex ? candidate : output.positions[loop[at]]
-                let next = loop[(at + 1) % loop.count] == vertex ? candidate : output.positions[loop[(at + 1) % loop.count]]
+            for at in 0..<count {
+                let here = corners[first + at] == vertex ? candidate : positions[corners[first + at]]
+                let next = corners[first + (at + 1) % count] == vertex ? candidate : positions[corners[first + (at + 1) % count]]
                 normal += PatchExtractor.newell(here, next)
             }
 
@@ -367,12 +392,12 @@ package enum PatchExtractor {
             }
 
             var bad = false
-            for at in 0..<loop.count {
-                let here = loop[at] == vertex ? candidate : output.positions[loop[at]]
-                let one = loop[(at + 1) % loop.count]
-                let two = loop[(at + loop.count - 1) % loop.count]
-                let ahead = ScaleSafe.unit((one == vertex ? candidate : output.positions[one]) - here)
-                let behind = ScaleSafe.unit((two == vertex ? candidate : output.positions[two]) - here)
+            for at in 0..<count {
+                let here = corners[first + at] == vertex ? candidate : positions[corners[first + at]]
+                let one = corners[first + (at + 1) % count]
+                let two = corners[first + (at + count - 1) % count]
+                let ahead = ScaleSafe.unit((one == vertex ? candidate : positions[one]) - here)
+                let behind = ScaleSafe.unit((two == vertex ? candidate : positions[two]) - here)
 
                 // A corner whose edges do not both have a direction is bad
                 // rather than skipped, so the smoothing cannot weld the
