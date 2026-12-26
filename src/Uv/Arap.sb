@@ -2,6 +2,7 @@ module Geometry.Uv
 
 import Geometry
 import Sable.Concurrency
+import Sable.Math
 import Sable.Math.Geometry
 import Sable.Math.Sparse
 
@@ -10,7 +11,7 @@ import Sable.Math.Sparse
 ///
 /// The global step is a cotangent Laplacian over the movable vertices
 /// (`CotangentWeights`), a held neighbor feeding the right-hand side, and
-/// is factored once (`SparseCholesky`): only the right-hand sides move
+/// is factored once (`ChartFactor`): only the right-hand sides move
 /// between rounds, so each round after is a substitution. Vixen iterated
 /// conjugate gradients from the round before, 3 to 16 times slower and on a
 /// large chart short of the answer (#272); they are kept for a matrix that has
@@ -55,182 +56,151 @@ package enum Arap {
     /// next iteration, its coordinates no answer.
     package static fn solve(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ weights: CotangentWeights, _ movable: Bool[:], _ coordinates: inout F64[], iterations: Int, solverIterations: Int, cancel: CancellationToken = .never) -> SolveReport {
         let vertexCount = chart.vertexCount
-        var row = Int[](repeating: -1, count: vertexCount)
         // One that no triangle with area touches is in no equation, and an
         // empty row has no factor.
-        let solid = TriangleFrame.touched(chart, frames)
-        var unknowns = 0
+        var isUnknown = TriangleFrame.touched(chart, frames)
         for vertex in 0..<vertexCount {
-            if movable[vertex] && solid[vertex] {
-                row[vertex] = unknowns
-                unknowns += 1
+            isUnknown[vertex] = isUnknown[vertex] && movable[vertex]
+        }
+
+        let still = SolveReport(iterations: 0, preconditioner: .None, preconditionerFellBack: false, stoppedEarly: false, residual: 0)
+        if iterations <= 0 || !isUnknown.contains(true) {
+            return still
+        }
+
+        var diagonal = F64[](repeating: 0, count: vertexCount)
+        var edges = F64[](repeating: 0, count: chart.adjacent.count)
+        for triangle in 0..<chart.triangleCount where !frames[triangle].isDegenerate {
+            for side in 0..<3 {
+                let first = chart.triangles[triangle * 3 + (side + 1) % 3]
+                let second = chart.triangles[triangle * 3 + (side + 2) % 3]
+                let weight = weights.edge[triangle * 3 + side]
+                diagonal[first] += weight
+                diagonal[second] += weight
+                edges[chart.slot(of: second, beside: first)] -= weight
+                edges[chart.slot(of: first, beside: second)] -= weight
             }
         }
 
-        if unknowns == 0 || iterations <= 0 {
-            return SolveReport(iterations: 0, preconditioner: .None, preconditionerFellBack: false, stoppedEarly: false, residual: 0)
-        }
-
-        let sides = Arap.sides(chart, frames, weights)
-        var builder = SparseMatrixBuilder<F64>(rowCount: unknowns, columnCount: unknowns)
-        builder.reserveCapacity(sides.count * 4)
-        for side in sides {
-            let left = row[side.first]
-            let right = row[side.second]
-            if left >= 0 {
-                builder.add(left, left, side.weight)
-            }
-
-            if right >= 0 {
-                builder.add(right, right, side.weight)
-            }
-
-            if left >= 0 && right >= 0 {
-                builder.add(left, right, -side.weight)
-                builder.add(right, left, -side.weight)
-            }
-        }
-
-        let matrix = builder.build()
-        let factored = SparseCholesky.factor(matrix)
-        let iterating = factored == none ? ConjugateGradient(matrix) : none
-        var abscissa = F64[](repeating: 0, count: unknowns)
-        var ordinate = F64[](repeating: 0, count: unknowns)
+        var places = Complex<F64>[](repeating: .zero, count: vertexCount)
         for vertex in 0..<vertexCount {
-            if row[vertex] >= 0 {
-                abscissa[row[vertex]] = coordinates[vertex * 2]
-                ordinate[row[vertex]] = coordinates[vertex * 2 + 1]
+            places[vertex] = Complex(coordinates[vertex * 2], coordinates[vertex * 2 + 1])
+        }
+
+        var report = still
+        if let factor = ChartFactor.of(chart, .of(chart, isUnknown: isUnknown), diagonal: diagonal, edges: edges) {
+            var right = Complex<F64>[](repeating: .zero, count: vertexCount)
+            var work: Complex<F64>[] = []
+            for _ in 0..<iterations {
+                if cancel.isCancellationRequested {
+                    break
+                }
+
+                Arap.pull(chart, frames, weights, isUnknown, places, &right)
+                factor.solve(right, into: &places, &work)
+            }
+        } else {
+            report = Arap.iterate(chart, frames, weights, isUnknown, diagonal, edges, &places, iterations, solverIterations, cancel)
+        }
+
+        for vertex in 0..<vertexCount where isUnknown[vertex] {
+            coordinates[vertex * 2] = places[vertex].real
+            coordinates[vertex * 2 + 1] = places[vertex].imaginary
+        }
+
+        return report
+    }
+
+    // The rounds of a system without a factor, by conjugate gradients from
+    // the round before.
+    private static fn iterate(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ weights: CotangentWeights, _ isUnknown: Bool[:], _ diagonal: F64[:], _ edges: F64[:], _ places: inout Complex<F64>[], _ iterations: Int, _ solverIterations: Int, _ cancel: CancellationToken) -> SolveReport {
+        var vertices: Int[] = []
+        var row = Int[](repeating: -1, count: chart.vertexCount)
+        for vertex in 0..<chart.vertexCount where isUnknown[vertex] {
+            row[vertex] = vertices.count
+            vertices.append(vertex)
+        }
+
+        let count = vertices.count
+        var builder = SparseMatrixBuilder<F64>(rowCount: count, columnCount: count)
+        for vertex in vertices {
+            builder.add(row[vertex], row[vertex], diagonal[vertex])
+            for at in chart.adjacentStart[vertex]..<chart.adjacentStart[vertex + 1] {
+                let other = row[chart.adjacent[at]]
+                if other >= 0 {
+                    builder.add(row[vertex], other, edges[at])
+                }
             }
         }
 
-        var rightAbscissa = F64[](repeating: 0, count: unknowns)
-        var rightOrdinate = F64[](repeating: 0, count: unknowns)
-        var rotations = F64[](repeating: 0, count: chart.triangleCount * 2)
+        let solver = ConjugateGradient(builder.build())
+        var right = Complex<F64>[](repeating: .zero, count: chart.vertexCount)
+        var abscissa = vertices.map { places[$0].real }.toArray()
+        var ordinate = vertices.map { places[$0].imaginary }.toArray()
         var report = SolveReport(iterations: 0, preconditioner: .None, preconditionerFellBack: false, stoppedEarly: false, residual: 0)
         for _ in 0..<iterations {
             if cancel.isCancellationRequested {
                 break
             }
 
-            Arap.fit(chart, frames, coordinates, &rotations)
-            for index in 0..<unknowns {
-                rightAbscissa[index] = 0
-                rightOrdinate[index] = 0
-            }
-
-            for side in sides {
-                let cos = rotations[side.triangle * 2]
-                let sin = rotations[side.triangle * 2 + 1]
-
-                // R·(xᵢ − xⱼ) in the triangle's own plane: the edge vector
-                // the fitted rotation would like this pair to have.
-                let turnedX = cos * side.x - sin * side.y
-                let turnedY = sin * side.x + cos * side.y
-                let left = row[side.first]
-                let right = row[side.second]
-                if left >= 0 {
-                    rightAbscissa[left] = rightAbscissa[left] + side.weight * turnedX
-                    rightOrdinate[left] = rightOrdinate[left] + side.weight * turnedY
-
-                    // A held vertex is not an unknown: its share of the
-                    // edge's stiffness moves to the free end's right side.
-                    if right < 0 {
-                        rightAbscissa[left] = rightAbscissa[left] + side.weight * coordinates[side.second * 2]
-                        rightOrdinate[left] = rightOrdinate[left] + side.weight * coordinates[side.second * 2 + 1]
-                    }
-                }
-
-                if right >= 0 {
-                    rightAbscissa[right] = rightAbscissa[right] - side.weight * turnedX
-                    rightOrdinate[right] = rightOrdinate[right] - side.weight * turnedY
-                    if left < 0 {
-                        rightAbscissa[right] = rightAbscissa[right] + side.weight * coordinates[side.first * 2]
-                        rightOrdinate[right] = rightOrdinate[right] + side.weight * coordinates[side.first * 2 + 1]
-                    }
-                }
-            }
-
-            if let solver = factored {
-                solver.solve(rightAbscissa, into: &abscissa)
-                solver.solve(rightOrdinate, into: &ordinate)
-            } else if let solver = iterating {
-                report = solver.solve(rightAbscissa, &abscissa, iterations: solverIterations)
-                _ = solver.solve(rightOrdinate, &ordinate, iterations: solverIterations)
-            }
-
-            for vertex in 0..<vertexCount {
-                if row[vertex] >= 0 {
-                    coordinates[vertex * 2] = abscissa[row[vertex]]
-                    coordinates[vertex * 2 + 1] = ordinate[row[vertex]]
-                }
+            Arap.pull(chart, frames, weights, isUnknown, places, &right)
+            report = solver.solve(vertices.map { right[$0].real }.toArray(), &abscissa, iterations: solverIterations)
+            _ = solver.solve(vertices.map { right[$0].imaginary }.toArray(), &ordinate, iterations: solverIterations)
+            for at in 0..<count {
+                places[vertices[at]] = Complex(abscissa[at], ordinate[at])
             }
         }
 
         return report
     }
 
-    // Each edge of each triangle with area, weighted by the cotangent of
-    // the corner opposite, with its vector in the triangle's frame
-    // ('Arap.cs:203').
-    private static fn sides(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ weights: CotangentWeights) -> ArapSide[] {
-        var sides: ArapSide[] = []
-        sides.reserveCapacity(chart.triangleCount * 3)
-        for triangle in 0..<chart.triangleCount {
-            let frame = frames[triangle]
-            if frame.isDegenerate {
-                continue
-            }
-
-            for side in 0..<3 {
-                let first = chart.triangles[triangle * 3 + (side + 1) % 3]
-                let second = chart.triangles[triangle * 3 + (side + 2) % 3]
-                let x = side == 0 ? frame.x1 - frame.x2 : side == 1 ? frame.x2 : -frame.x1
-                let y = side == 0 ? -frame.y2 : side == 1 ? frame.y2 : 0.0
-                sides.append(ArapSide(triangle: triangle, first: first, second: second, weight: weights.edge[triangle * 3 + side], x: x, y: y))
-            }
+    // What each unknown vertex is pulled to: over the triangles with area,
+    // the edges as the closest rotation of the triangle to where it lies now
+    // would have them. For the Jacobian J = U·X⁻¹, X = [[x1, x2], [0, y2]],
+    // X's determinant is positive and cancels out of the rotation, so only
+    // the two combinations read are formed ('Arap.cs:270'). A held vertex's
+    // share of an edge goes with it to the free end.
+    private static fn pull(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ weights: CotangentWeights, _ isUnknown: Bool[:], _ places: Complex<F64>[:], _ right: inout Complex<F64>[]) {
+        for vertex in 0..<right.count {
+            right[vertex] = .zero
         }
 
-        return sides
-    }
-
-    // The closest rotation to each triangle's Jacobian J = U·X⁻¹, X =
-    // [[x1, x2], [0, y2]]: X's determinant is positive and cancels out of
-    // the ratio, so only the two combinations read are formed
-    // ('Arap.cs:270').
-    private static fn fit(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ coordinates: F64[:], _ rotations: inout F64[]) {
-        for triangle in 0..<chart.triangleCount {
+        let triangles = chart.triangles
+        let edge = weights.edge
+        for triangle in 0..<triangles.count / 3 {
             let frame = frames[triangle]
-            rotations[triangle * 2] = 1
-            rotations[triangle * 2 + 1] = 0
             if frame.isDegenerate {
                 continue
             }
 
-            let a = chart.triangles[triangle * 3]
-            let b = chart.triangles[triangle * 3 + 1]
-            let c = chart.triangles[triangle * 3 + 2]
-            let ux = coordinates[b * 2] - coordinates[a * 2]
-            let uy = coordinates[b * 2 + 1] - coordinates[a * 2 + 1]
-            let vx = coordinates[c * 2] - coordinates[a * 2]
-            let vy = coordinates[c * 2 + 1] - coordinates[a * 2 + 1]
-            let symmetric = ux * frame.y2 - uy * frame.x2 + vy * frame.x1
-            let antisymmetric = uy * frame.y2 + ux * frame.x2 - vx * frame.x1
+            let corners: Int[3] = [triangles[triangle * 3], triangles[triangle * 3 + 1], triangles[triangle * 3 + 2]]
+            let u = places[corners[1]] - places[corners[0]]
+            let v = places[corners[2]] - places[corners[0]]
+            let symmetric = u.real * frame.y2 - u.imaginary * frame.x2 + v.imaginary * frame.x1
+            let antisymmetric = u.imaginary * frame.y2 + u.real * frame.x2 - v.real * frame.x1
             let magnitude = (symmetric * symmetric + antisymmetric * antisymmetric).squareRoot()
-            if magnitude > 0 {
-                rotations[triangle * 2] = symmetric / magnitude
-                rotations[triangle * 2 + 1] = antisymmetric / magnitude
+            let turn = magnitude > 0 ? Complex(symmetric / magnitude, antisymmetric / magnitude) : .one
+            // Each corner's opposite edge.
+            let sides: Complex<F64>[3] = [Complex(frame.x1 - frame.x2, -frame.y2), Complex(frame.x2, frame.y2), Complex(-frame.x1, 0)]
+            for side in 0..<3 {
+                let first = corners[side == 2 ? 0 : side + 1]
+                let second = corners[side == 0 ? 2 : side - 1]
+                let weight = edge[triangle * 3 + side]
+                let turned = (turn * sides[side]).multiplied(by: weight)
+                if isUnknown[first] {
+                    right[first] = right[first] + turned
+                    if !isUnknown[second] {
+                        right[first] = right[first] + places[second].multiplied(by: weight)
+                    }
+                }
+
+                if isUnknown[second] {
+                    right[second] = right[second] - turned
+                    if !isUnknown[first] {
+                        right[second] = right[second] + places[first].multiplied(by: weight)
+                    }
+                }
             }
         }
     }
-}
-
-// One edge of one triangle: its ends, its cotangent weight and its vector
-// in the triangle's frame. Arap's alone.
-struct ArapSide {
-    var triangle: Int
-    var first: Int
-    var second: Int
-    var weight: F64
-    var x: F64
-    var y: F64
 }

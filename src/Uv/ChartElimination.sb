@@ -1,0 +1,427 @@
+module Geometry.Uv
+
+/// The order in which the unknown vertices of a chart are eliminated, and
+/// what a factor of any system over its edges then has entries for.
+///
+/// The order is by approximate minimum degree (Amestoy, Davis and Duff):
+/// each step takes the vertex whose elimination would join the fewest others,
+/// as far as a bound tells, the last to have come to that number first. The
+/// vertices it joins are its column of the factor, so the pattern needs no
+/// second pass. Columns that go on alike are one block, and a small block takes in a few
+/// zeros, by CHOLMOD's rule, so that the arithmetic is dense.
+///
+/// One graph and one array of lists serve the whole: Sable's own ordering
+/// has a list for each vertex, and is worked out on the two coordinates of a
+/// vertex apart (#407).
+///
+/// A function of the chart and the unknowns alone.
+package struct ChartElimination: Sendable {
+    /// The unknown vertices, in the order they are eliminated.
+    package let order: I32[]
+
+    /// Where each vertex comes in `order`, or -1 for one that is no unknown.
+    package let place: I32[]
+
+    /// Block `b` has the columns `blockStart[b]..<blockStart[b + 1]`.
+    package let blockStart: I32[]
+
+    /// And the rows `rows[rowStart[b]..<rowStart[b + 1]]`, ascending, the
+    /// first of them its columns.
+    package let rowStart: I32[]
+    package let rows: I32[]
+
+    /// And the entries of a factor from `entryStart[b]`, by columns.
+    package let entryStart: Int[]
+
+    /// The block of each column.
+    package let blockOf: I32[]
+
+    package var count: Int => order.count
+
+    // So few unknowns are one block: a graph of them costs more than zeros.
+    private static let small = 8
+
+    package var blockCount: Int => blockStart.count - 1
+
+    /// The elimination of the vertices of a chart that are `isUnknown`.
+    package static fn of(_ chart: ChartMesh, isUnknown: Bool[:]) -> ChartElimination {
+        var unknowns = 0
+        for vertex in 0..<chart.vertexCount {
+            unknowns += isUnknown[vertex] ? 1 : 0
+        }
+
+        return unknowns <= ChartElimination.small ? ChartElimination(whole: isUnknown, unknowns) : ChartElimination(chart, isUnknown, unknowns)
+    }
+
+    private init(_ chart: ChartMesh, _ isUnknown: Bool[:], _ unknowns: Int) {
+        let vertexCount = chart.vertexCount
+        let start = chart.adjacentStart
+        let adjacent = chart.adjacent
+        var graph = EliminationGraph(vertexCount, room: adjacent.count)
+        for vertex in 0..<vertexCount {
+            graph.start[vertex] = graph.lists.count as I32
+            if !isUnknown[vertex] {
+                continue
+            }
+
+            for at in start[vertex]..<start[vertex + 1] {
+                if isUnknown[adjacent[at]] {
+                    graph.lists.append(adjacent[at] as I32)
+                }
+            }
+
+            graph.length[vertex] = graph.lists.count as I32 - graph.start[vertex]
+        }
+
+        for vertex in 0..<vertexCount where isUnknown[vertex] {
+            graph.enlist(vertex, graph.length[vertex] as Int)
+        }
+
+        var first: I32[] = []
+        first.reserveCapacity(unknowns)
+        while first.count < unknowns {
+            let vertex = graph.least()
+            graph.eliminate(vertex, remaining: unknowns - first.count)
+            first.append(vertex as I32)
+        }
+
+        // The column each goes into: of those it joins, the first to follow.
+        var place = I32[](repeating: -1, count: vertexCount)
+        for at in 0..<unknowns {
+            place[first[at] as Int] = at as I32
+        }
+
+        var parent = I32[](repeating: -1, count: unknowns)
+        for at in 0..<unknowns {
+            let vertex = first[at] as Int
+            var least: I32 = .max
+            for index in graph.start[vertex]..<graph.start[vertex] + graph.length[vertex] {
+                least = least.min(place[graph.lists[index as Int] as Int])
+            }
+
+            parent[at] = least == .max ? -1 : least
+        }
+
+        // Each after those that go into it, so that alike columns meet.
+        let post = ChartElimination.postorder(parent)
+        var order = I32[](repeating: 0, count: unknowns)
+        var above = I32[](repeating: -1, count: unknowns)
+        var newPlace = I32[](repeating: 0, count: unknowns)
+        for at in 0..<unknowns {
+            newPlace[post[at] as Int] = at as I32
+        }
+
+        for at in 0..<unknowns {
+            let old = post[at] as Int
+            order[at] = first[old]
+            place[first[old] as Int] = at as I32
+            above[at] = parent[old] < 0 ? -1 : newPlace[parent[old] as Int]
+        }
+
+        let blocks = ChartElimination.blocks(order, above, graph.length)
+        var rowStart = I32[](repeating: 0, count: blocks.count)
+        var entryStart = Int[](repeating: 0, count: blocks.count)
+        var blockOf = I32[](repeating: 0, count: unknowns)
+        for block in 0..<blocks.count - 1 {
+            let width = blocks[block + 1] - blocks[block]
+            let height = width + graph.length[order[blocks[block + 1] as Int - 1] as Int]
+            rowStart[block + 1] = rowStart[block] + height
+            entryStart[block + 1] = entryStart[block] + (width as Int) * (height as Int)
+            for column in blocks[block]..<blocks[block + 1] {
+                blockOf[column as Int] = block as I32
+            }
+        }
+
+        // A block's rows are its columns and what its last column joins.
+        var rows: I32[] = []
+        rows.reserveCapacity(rowStart[blocks.count - 1] as Int)
+        for block in 0..<blocks.count - 1 {
+            for column in blocks[block]..<blocks[block + 1] {
+                rows.append(column)
+            }
+
+            let last = order[blocks[block + 1] as Int - 1] as Int
+            let from = rows.count
+            for index in graph.start[last]..<graph.start[last] + graph.length[last] {
+                rows.append(place[graph.lists[index as Int] as Int])
+            }
+
+            rows[from..<rows.count].sortUnstable()
+        }
+
+        self.order = order
+        self.place = place
+        blockStart = blocks
+        self.rowStart = rowStart
+        self.rows = rows
+        self.entryStart = entryStart
+        self.blockOf = blockOf
+    }
+
+    // All in one block, in the order of their numbers.
+    private init(whole isUnknown: Bool[:], _ unknowns: Int) {
+        var order: I32[] = []
+        order.reserveCapacity(unknowns)
+        var place = I32[](repeating: -1, count: isUnknown.count)
+        for vertex in 0..<isUnknown.count where isUnknown[vertex] {
+            place[vertex] = order.count as I32
+            order.append(vertex as I32)
+        }
+
+        self.order = order
+        self.place = place
+        blockStart = unknowns == 0 ? [0] : [0, unknowns as I32]
+        rowStart = blockStart
+        rows = I32[](0..<(unknowns as I32))
+        entryStart = unknowns == 0 ? [0] : [0, unknowns * unknowns]
+        blockOf = I32[](repeating: 0, count: unknowns)
+    }
+
+    // The columns in an order that has each after those that go into it,
+    // these ascending.
+    private static fn postorder(_ parent: I32[:]) -> I32[] {
+        let count = parent.count
+        var child = I32[](repeating: -1, count: count)
+        var sibling = I32[](repeating: -1, count: count)
+        var roots: I32 = -1
+        for at in (0..<count).reversed() {
+            let up = parent[at] as Int
+            if up < 0 {
+                sibling[at] = roots
+                roots = at as I32
+            } else {
+                sibling[at] = child[up]
+                child[up] = at as I32
+            }
+        }
+
+        var post: I32[] = []
+        post.reserveCapacity(count)
+        var root = roots
+        while root >= 0 {
+            var at = root
+            while true {
+                while child[at as Int] >= 0 {
+                    at = child[at as Int]
+                }
+
+                post.append(at)
+                while at != root && sibling[at as Int] < 0 {
+                    at = parent[at as Int]
+                    post.append(at)
+                }
+
+                if at == root {
+                    break
+                }
+
+                at = sibling[at as Int]
+            }
+
+            root = sibling[root as Int]
+        }
+
+        return post
+    }
+
+    // Where each block starts, and the end of the last.
+    private static fn blocks(_ order: I32[:], _ above: I32[:], _ length: I32[:]) -> I32[] {
+        let count = order.count
+        var starts: I32[] = []
+        if count == 0 {
+            return [0]
+        }
+
+        starts.append(0)
+        // The entries the factor has in the block so far, zeros apart.
+        var kept = length[order[0] as Int] as Int + 1
+        for at in 1..<count.max(1) {
+            let own = length[order[at] as Int] as Int + 1
+            let width = at - starts[starts.count - 1] as Int + 1
+            let height = width + own - 1
+            let stored = width * height - width * (width - 1) / 2
+            let zeros = F64(stored - kept - own) / F64(stored)
+            let isAlike = width <= 4 || (width <= 16 && zeros < 0.8) || (width <= 48 && zeros < 0.1) || zeros < 0.05
+            if above[at - 1] == at as I32 && (zeros == 0 || isAlike) {
+                kept += own
+            } else {
+                starts.append(at as I32)
+                kept = own
+            }
+        }
+
+        starts.append(count as I32)
+        return starts
+    }
+}
+
+// The graph as it is eliminated. A vertex has a list of the eliminated ones
+// it is joined through, `through` of them, and then of those it is joined to
+// itself; an eliminated one has a list of those it joined.
+private struct EliminationGraph {
+    var lists: I32[] = []
+    var start: I32[]
+    var length: I32[]
+    var through: I32[]
+
+    // The vertices left, in rings by their degree.
+    private var head: I32[]
+    private var next: I32[]
+    private var previous: I32[]
+    private var degree: I32[]
+    private var lowest: Int = 0
+
+    // An eliminated vertex whose list another's takes in is spent.
+    private var isSpent: Bool[]
+
+    // Whether the vertex is in the list being made; and how many of an
+    // eliminated one's list are not, both from `stamp` on.
+    private var mark: Int[]
+    private var stamp: Int = 1
+    private var kept: I32[] = []
+
+    init(_ count: Int, room: Int) {
+        lists.reserveCapacity(room + 12 * count)
+        start = I32[](repeating: 0, count: count)
+        length = start
+        through = start
+        degree = start
+        head = I32[](repeating: -1, count: count + 1)
+        next = I32[](repeating: -1, count: count)
+        previous = next
+        isSpent = Bool[](repeating: false, count: count)
+        mark = Int[](repeating: 0, count: count)
+    }
+
+    mutating fn enlist(_ vertex: Int, _ joined: Int) {
+        degree[vertex] = joined as I32
+        let after = head[joined]
+        next[vertex] = after
+        previous[vertex] = -1
+        if after >= 0 {
+            previous[after as Int] = vertex as I32
+        }
+
+        head[joined] = vertex as I32
+        lowest = lowest.min(joined)
+    }
+
+    private mutating fn delist(_ vertex: Int) {
+        let before = previous[vertex]
+        let after = next[vertex]
+        if before >= 0 {
+            next[before as Int] = after
+        } else {
+            head[degree[vertex] as Int] = after
+        }
+
+        if after >= 0 {
+            previous[after as Int] = before
+        }
+    }
+
+    // The vertex of the least degree, taken out.
+    mutating fn least() -> Int {
+        while head[lowest] < 0 {
+            lowest += 1
+        }
+
+        let vertex = head[lowest] as Int
+        delist(vertex)
+        return vertex
+    }
+
+    mutating fn eliminate(_ vertex: Int, remaining: Int) {
+        // Those it joins: its own, and those of the ones it goes through.
+        let from = lists.count
+        stamp += 1
+        mark[vertex] = stamp
+        let own = start[vertex] as Int
+        let middle = own + through[vertex] as Int
+        for at in own..<middle {
+            let spent = lists[at] as Int
+            isSpent[spent] = true
+            let first = start[spent] as Int
+            for index in first..<first + length[spent] as Int {
+                join(lists[index])
+            }
+        }
+
+        for at in middle..<own + length[vertex] as Int {
+            join(lists[at])
+        }
+
+        start[vertex] = from as I32
+        length[vertex] = (lists.count - from) as I32
+        let joined = lists.count - from
+        // How many of each other list are outside this one, from `base`.
+        let base = stamp + 1
+        for at in from..<from + joined {
+            let other = lists[at] as Int
+            let first = start[other] as Int
+            for index in first..<first + through[other] as Int {
+                let list = lists[index] as Int
+                if isSpent[list] {
+                    continue
+                }
+
+                if mark[list] < base {
+                    mark[list] = base + length[list] as Int
+                }
+
+                mark[list] -= 1
+            }
+        }
+
+        for at in from..<from + joined {
+            let other = lists[at] as Int
+            delist(other)
+            let first = start[other] as Int
+            let turn = first + through[other] as Int
+            let end = first + length[other] as Int
+            var outside = 0
+            kept.removeAll(keepingCapacity: true)
+            for index in first..<turn {
+                let list = lists[index] as Int
+                if isSpent[list] {
+                    continue
+                }
+
+                // One wholly inside this list says nothing more.
+                let beyond = mark[list] - base
+                if beyond > 0 {
+                    outside += beyond
+                    kept.append(list as I32)
+                }
+            }
+
+            kept.append(vertex as I32)
+            through[other] = kept.count as I32
+            for index in turn..<end {
+                let neighbor = lists[index]
+                if mark[neighbor as Int] != stamp {
+                    outside += 1
+                    kept.append(neighbor)
+                }
+            }
+
+            for index in 0..<kept.count {
+                lists[first + index] = kept[index]
+            }
+
+            length[other] = kept.count as I32
+            let most = (degree[other] as Int + joined - 1).min(outside + joined - 1).min(remaining - 2)
+            enlist(other, most.max(0))
+        }
+
+        // Past every count that was kept.
+        stamp = base + joined + remaining
+    }
+
+    private mutating fn join(_ vertex: I32) {
+        if mark[vertex as Int] != stamp {
+            mark[vertex as Int] = stamp
+            lists.append(vertex)
+        }
+    }
+}

@@ -1,6 +1,7 @@
 module Geometry.Uv
 
 import Geometry
+import Sable.Math
 import Sable.Math.Geometry
 import Sable.Math.Sparse
 
@@ -18,7 +19,7 @@ import Sable.Math.Sparse
 /// vertex only such triangles touch is no unknown, and stays where
 /// `coordinates` has it, for `LeftOver` to place).
 ///
-/// The normal equations are factored (`SparseCholesky`) and solved, and the
+/// The normal equations are factored (`ChartFactor`) and solved, and the
 /// solution refined `refinements` times by the residual of the system itself,
 /// since the condition number of the normal equations is the square of the
 /// system's: a flat strip of 10,000 quads is laid out flat. The count is fixed,
@@ -68,23 +69,16 @@ package enum Lscm {
     package static fn solve(_ chart: ChartMesh, _ frames: TriangleFrame[:], _ settings: UvSettings, _ coordinates: inout F64[]) -> Bool {
         let (first, second, distance) = Pins.choose(chart, frames)
         let vertexCount = chart.vertexCount
-        var pinned = F64[](repeating: 0, count: vertexCount * 2)
-        pinned[second * 2] = distance > 0 ? distance : 1.0
-        var free = Int[](repeating: -1, count: vertexCount)
-        let solid = TriangleFrame.touched(chart, frames)
-        var unknowns = 0
-        for vertex in 0..<vertexCount {
-            if solid[vertex] && vertex != first && vertex != second {
-                free[vertex] = unknowns
-                unknowns += 1
-            }
-        }
-
-        let triangleCount = chart.triangleCount
-        var builder = SparseMatrixBuilder<F64>(rowCount: triangleCount * 2, columnCount: unknowns * 2)
-        builder.reserveCapacity(triangleCount * 12)
-        var right = F64[](repeating: 0, count: triangleCount * 2)
-        for triangle in 0..<triangleCount {
+        let span = distance > 0 ? distance : 1.0
+        var isFree = TriangleFrame.touched(chart, frames)
+        isFree[first] = false
+        isFree[second] = false
+        // Each triangle's equation: the opposite edge of each corner, as a
+        // complex number in the triangle's own plane, times the corner's
+        // place, summed, is nothing.
+        let triangles = chart.triangles
+        var weights = Complex<F64>[](repeating: .zero, count: triangles.count)
+        for triangle in 0..<chart.triangleCount {
             let frame = frames[triangle]
             if frame.isDegenerate {
                 continue
@@ -96,117 +90,132 @@ package enum Lscm {
             let across = (frame.x2 - frame.x1) * (frame.x2 - frame.x1) + frame.y2 * frame.y2
             let longest = (frame.x1 * frame.x1).max(far).max(across)
             let weight = (1 / frame.doubleArea).min(Lscm.stiffest / longest).squareRoot()
-
-            // The opposite edge of each corner, as a complex number, in the
-            // triangle's own plane.
-            let realPart: F64[3] = [frame.x2 - frame.x1, -frame.x2, frame.x1]
-            let imaginaryPart: F64[3] = [frame.y2, -frame.y2, 0]
-            let real = triangle * 2
-            let imaginary = real + 1
-            var accumulatedReal = 0.0
-            var accumulatedImaginary = 0.0
-            for corner in 0..<3 {
-                let vertex = chart.triangles[triangle * 3 + corner]
-                let wx = realPart[corner] * weight
-                let wy = imaginaryPart[corner] * weight
-                let column = free[vertex]
-                if column < 0 {
-                    let a = pinned[vertex * 2]
-                    let b = pinned[vertex * 2 + 1]
-                    accumulatedReal = accumulatedReal + (wx * a - wy * b)
-                    accumulatedImaginary = accumulatedImaginary + (wy * a + wx * b)
-                    continue
-                }
-
-                // (wx + i·wy)(a + i·b) = (wx·a − wy·b) + i(wy·a + wx·b).
-                builder.add(real, column * 2, wx)
-                builder.add(real, column * 2 + 1, -wy)
-                builder.add(imaginary, column * 2, wy)
-                builder.add(imaginary, column * 2 + 1, wx)
-            }
-
-            right[real] = -accumulatedReal
-            right[imaginary] = -accumulatedImaginary
+            weights[triangle * 3] = Complex((frame.x2 - frame.x1) * weight, frame.y2 * weight)
+            weights[triangle * 3 + 1] = Complex(-frame.x2 * weight, -frame.y2 * weight)
+            weights[triangle * 3 + 2] = Complex(frame.x1 * weight, 0)
         }
 
-        var solution = F64[](repeating: 0, count: unknowns * 2)
-        for vertex in 0..<vertexCount {
-            if free[vertex] >= 0 {
-                solution[free[vertex] * 2] = coordinates[vertex * 2]
-                solution[free[vertex] * 2 + 1] = coordinates[vertex * 2 + 1]
+        var places = Complex<F64>[](repeating: .zero, count: vertexCount)
+        places[second] = Complex(span, 0)
+        var settled = true
+        if isFree.contains(true) {
+            if let step = Lscm.refine(chart, weights, isFree, &places) {
+                settled = step <= 1e-6 * span
+            } else {
+                settled = Lscm.iterate(chart, weights, isFree, coordinates, &places, Lscm.budget(settings.solverIterations))
             }
         }
 
-        let matrix = builder.build()
-        var settled = false
-        if let refined = Lscm.refined(matrix, right) {
-            solution = refined.solution
-            settled = refined.step <= 1e-6 * pinned[second * 2]
-        } else {
-            settled = LeastSquaresSolver(matrix).solve(right, &solution, iterations: Lscm.budget(settings.solverIterations)).stoppedEarly
-        }
-
-        for vertex in 0..<vertexCount {
-            let column = free[vertex]
-            if column >= 0 {
-                coordinates[vertex * 2] = solution[column * 2]
-                coordinates[vertex * 2 + 1] = solution[column * 2 + 1]
-            } else if vertex == first || vertex == second {
-                coordinates[vertex * 2] = pinned[vertex * 2]
-                coordinates[vertex * 2 + 1] = pinned[vertex * 2 + 1]
-            }
+        for vertex in 0..<vertexCount where isFree[vertex] || vertex == first || vertex == second {
+            coordinates[vertex * 2] = places[vertex].real
+            coordinates[vertex * 2 + 1] = places[vertex].imaginary
         }
 
         Lscm.unmirror(chart, frames, &coordinates)
         return settled
     }
 
-    // The least-squares solution by the factored normal equations, and the
-    // largest number of the last refinement's step; none where they have no
-    // factor or it gives no numbers.
-    private static fn refined(_ matrix: SparseMatrix<F64>, _ right: F64[:]) -> (solution: F64[], step: F64)? {
-        let columns = matrix.columnCount
-        var solution = F64[](repeating: 0, count: columns)
-        // A single triangle has its two pins and a vertex; two pins alone are
-        // no triangle with area.
-        if columns == 0 {
-            return (solution: solution, step: 0)
+    // Moves the free vertices, all at zero, to the least-squares answer by
+    // the factored normal equations, and gives the largest number of the last
+    // refinement's step; none where they have no factor or it gives no
+    // numbers, and the places are then of no use.
+    private static fn refine(_ chart: ChartMesh, _ weights: Complex<F64>[:], _ isFree: Bool[:], _ places: inout Complex<F64>[]) -> F64? {
+        let vertexCount = chart.vertexCount
+        let triangles = chart.triangles
+        var diagonal = F64[](repeating: 0, count: vertexCount)
+        var edges = Complex<F64>[](repeating: .zero, count: chart.adjacent.count)
+        for corner in 0..<triangles.count {
+            let vertex = triangles[corner]
+            if !isFree[vertex] {
+                continue
+            }
+
+            diagonal[vertex] += weights[corner].magnitudeSquared
+            let first = corner - corner % 3
+            for other in first..<first + 3 where other != corner && isFree[triangles[other]] {
+                let at = chart.slot(of: triangles[other], beside: vertex)
+                edges[at] = edges[at] + weights[corner].conjugate * weights[other]
+            }
         }
 
-        let transpose = matrix.transposed()
-        // An ordering costs a chart of a few triangles more than the fill.
-        let ordering = columns <= 64 ? .Natural : SparseOrdering.ApproximateMinimumDegree
-        guard let factored = SparseCholesky.factor(transpose * matrix, ordering: ordering) else {
+        guard let factor = ChartFactor.of(chart, .of(chart, isUnknown: isFree), diagonal: diagonal, edges: edges) else {
             return none
         }
 
-        var residual = right.toArray()
-        var gradient = F64[](repeating: 0, count: columns)
-        var step = F64[](repeating: 0, count: columns)
-        var product = F64[](repeating: 0, count: matrix.rowCount)
+        var gradient = Complex<F64>[](repeating: .zero, count: vertexCount)
+        var step = gradient
+        var work: Complex<F64>[] = []
         for _ in 0...Lscm.refinements {
-            transpose.multiply(residual, into: &gradient)
-            factored.solve(gradient, into: &step)
-            for index in 0..<columns {
-                solution[index] += step[index]
+            for vertex in 0..<vertexCount {
+                gradient[vertex] = .zero
             }
 
-            matrix.multiply(solution, into: &product)
-            for index in 0..<product.count {
-                residual[index] = right[index] - product[index]
+            for triangle in 0..<triangles.count / 3 {
+                let at = triangle * 3
+                let left = weights[at] * places[triangles[at]] + weights[at + 1] * places[triangles[at + 1]] + weights[at + 2] * places[triangles[at + 2]]
+                for corner in at..<at + 3 {
+                    gradient[triangles[corner]] = gradient[triangles[corner]] - weights[corner].conjugate * left
+                }
+            }
+
+            factor.solve(gradient, into: &step, &work)
+            for vertex in 0..<vertexCount where isFree[vertex] {
+                places[vertex] = places[vertex] + step[vertex]
             }
         }
 
         var largest = 0.0
-        for index in 0..<columns {
-            if !solution[index].isFinite {
+        for vertex in 0..<vertexCount where isFree[vertex] {
+            if !places[vertex].isFinite {
                 return none
             }
 
-            largest = largest.max(step[index].abs())
+            largest = largest.max(step[vertex].real.abs()).max(step[vertex].imaginary.abs())
         }
 
-        return (solution: solution, step: largest)
+        return largest
+    }
+
+    // The same by iteration, from the coordinates given; whether it settled.
+    private static fn iterate(_ chart: ChartMesh, _ weights: Complex<F64>[:], _ isFree: Bool[:], _ coordinates: F64[:], _ places: inout Complex<F64>[], _ iterations: Int) -> Bool {
+        var column = Int[](repeating: -1, count: chart.vertexCount)
+        var solution: F64[] = []
+        for vertex in 0..<chart.vertexCount where isFree[vertex] {
+            column[vertex] = solution.count
+            solution.append(coordinates[vertex * 2])
+            solution.append(coordinates[vertex * 2 + 1])
+        }
+
+        var builder = SparseMatrixBuilder<F64>(rowCount: chart.triangleCount * 2, columnCount: solution.count)
+        var right = F64[](repeating: 0, count: chart.triangleCount * 2)
+        for corner in 0..<chart.triangles.count {
+            let vertex = chart.triangles[corner]
+            let weight = weights[corner]
+            let real = corner / 3 * 2
+            if weight.isZero {
+                continue
+            }
+
+            if column[vertex] < 0 {
+                let held = weight * places[vertex]
+                right[real] -= held.real
+                right[real + 1] -= held.imaginary
+                continue
+            }
+
+            // (wx + i·wy)(a + i·b) = (wx·a − wy·b) + i(wy·a + wx·b).
+            builder.add(real, column[vertex], weight.real)
+            builder.add(real, column[vertex] + 1, -weight.imaginary)
+            builder.add(real + 1, column[vertex], weight.imaginary)
+            builder.add(real + 1, column[vertex] + 1, weight.real)
+        }
+
+        let settled = LeastSquaresSolver(builder.build()).solve(right, &solution, iterations: iterations).stoppedEarly
+        for vertex in 0..<chart.vertexCount where isFree[vertex] {
+            places[vertex] = Complex(solution[column[vertex]], solution[column[vertex] + 1])
+        }
+
+        return settled
     }
 
     // The cold budget, saturating rather than overflowing on a huge count

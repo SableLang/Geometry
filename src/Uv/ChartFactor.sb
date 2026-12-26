@@ -1,0 +1,236 @@
+module Geometry.Uv
+
+import Sable.Math
+
+/// A system over the edges of a chart, factored: `L·D·Lᴴ`, where every
+/// unknown is the place of a vertex.
+///
+/// The blocks of `ChartElimination` are taken left to right, each from those
+/// before it, the arithmetic dense. There is none where a pivot is not
+/// positive, or is too small beside its column to be anything but rounding:
+/// a system that does not hold every vertex.
+///
+/// It is `Sable.Math.Sparse`'s way of doing it. This one has the two
+/// coordinates of a place in one unknown, so that a chart is ordered and gone
+/// through once and not twice, and the conformal system, whose entries turn
+/// as well, has half as many numbers (#407).
+package struct ChartFactor<Entry: FactorEntry>: Sendable {
+    // A pivot no larger than this share of its column is rounding.
+    private static var leastPivot: F64 => 1e-12
+
+    private let elimination: ChartElimination
+    private let entries: Entry[]
+
+    private init(_ elimination: ChartElimination, _ entries: Entry[]) {
+        self.elimination = elimination
+        self.entries = entries
+    }
+
+    /// The factor of the system with `diagonal` at each vertex and, for the
+    /// neighbor `chart.adjacent[at]` of a vertex `v`, `edges[at]` in the row
+    /// of `v`: `edges` of the other way is its conjugate, and read is but one
+    /// of the two.
+    package static fn of(_ chart: ChartMesh, _ elimination: ChartElimination, diagonal: F64[:], edges: Entry[:]) -> ChartFactor<Entry>? {
+        let blocks = elimination.blockCount
+        let blockStart = elimination.blockStart
+        let rowStart = elimination.rowStart
+        let rows = elimination.rows
+        let entryStart = elimination.entryStart
+        let blockOf = elimination.blockOf
+        let order = elimination.order
+        let place = elimination.place
+        let adjacentStart = chart.adjacentStart
+        let adjacent = chart.adjacent
+        var values = Entry[](repeating: Entry.zero, count: entryStart[blocks])
+        var link = I32[](repeating: -1, count: blocks)
+        var following = link
+        // The first row of each block not taken by one after it yet.
+        var reached = link
+        var row = I32[](repeating: -1, count: elimination.count)
+        var update: Entry[] = []
+        for block in 0..<blocks {
+            let first = blockStart[block] as Int
+            let end = blockStart[block + 1] as Int
+            let width = end - first
+            let rowsAt = rowStart[block] as Int
+            let height = rowStart[block + 1] as Int - rowsAt
+            let base = entryStart[block]
+            for at in 0..<height {
+                row[rows[rowsAt + at] as Int] = at as I32
+            }
+
+            // The system's own entries.
+            for column in first..<end {
+                let vertex = order[column] as Int
+                let target = base + (column - first) * height
+                values[target + column - first] = Entry.diagonal(diagonal[vertex])
+                for at in adjacentStart[vertex]..<adjacentStart[vertex + 1] {
+                    let other = place[adjacent[at]] as Int
+                    if other > column {
+                        values[target + row[other] as Int] = edges[at].mirrored
+                    }
+                }
+            }
+
+            var before = link[block]
+            while before >= 0 {
+                let from = before as Int
+                before = following[from]
+                let fromWidth = (blockStart[from + 1] - blockStart[from]) as Int
+                let fromRows = rowStart[from] as Int
+                let fromHeight = rowStart[from + 1] as Int - fromRows
+                let top = reached[from] as Int
+                var bottom = top
+                while bottom < fromHeight && (rows[fromRows + bottom] as Int) < end {
+                    bottom += 1
+                }
+
+                let tall = fromHeight - top
+                if update.count < tall {
+                    update = Entry[](repeating: Entry.zero, count: tall.max(2 * update.count))
+                }
+
+                for column in top..<bottom {
+                    ChartFactor.gather(values, entryStart[from], fromWidth, fromHeight, column, &update)
+                    let target = base + ((rows[fromRows + column] as Int) - first) * height
+                    for at in column..<fromHeight {
+                        let into = target + row[rows[fromRows + at] as Int] as Int
+                        values[into] = values[into] - update[at - column]
+                    }
+                }
+
+                reached[from] = bottom as I32
+                if bottom < fromHeight {
+                    let next = blockOf[rows[fromRows + bottom] as Int] as Int
+                    following[from] = link[next]
+                    link[next] = from as I32
+                }
+            }
+
+            // Then its columns, each from those before it in the block.
+            if update.count < height {
+                update = Entry[](repeating: Entry.zero, count: height.max(2 * update.count))
+            }
+
+            for column in 0..<width {
+                let target = base + column * height
+                if column > 0 {
+                    ChartFactor.gather(values, base, column, height, column, &update)
+                    for at in column..<height {
+                        values[target + at] = values[target + at] - update[at - column]
+                    }
+                }
+
+                let vertex = order[first + column] as Int
+                let pivot = values[target + column].onDiagonal
+                if !(pivot > ChartFactor.leastPivot * diagonal[vertex]) {
+                    return none
+                }
+
+                values[target + column] = Entry.diagonal(pivot)
+                let share = 1 / pivot
+                for at in column + 1..<height {
+                    values[target + at] = values[target + at].multiplied(by: share)
+                }
+            }
+
+            if height > width {
+                reached[block] = width as I32
+                let next = blockOf[rows[rowsAt + width] as Int] as Int
+                following[block] = link[next]
+                link[next] = block as I32
+            }
+        }
+
+        return ChartFactor(elimination, values)
+    }
+
+    // What the columns of a block take from the entries from a row down of
+    // that row's column, into the start of `update`.
+    private static fn gather(_ values: Entry[:], _ base: Int, _ width: Int, _ height: Int, _ row: Int, _ update: inout Entry[]) {
+        let count = height - row
+        for at in 0..<count {
+            update[at] = Entry.zero
+        }
+
+        var k = 0
+        while k + 4 <= width {
+            let one = base + k * height
+            let two = one + height
+            let three = two + height
+            let four = three + height
+            let a = values[one + row].mirrored.multiplied(by: values[one + k].onDiagonal)
+            let b = values[two + row].mirrored.multiplied(by: values[two + k + 1].onDiagonal)
+            let c = values[three + row].mirrored.multiplied(by: values[three + k + 2].onDiagonal)
+            let d = values[four + row].mirrored.multiplied(by: values[four + k + 3].onDiagonal)
+            for at in 0..<count {
+                let first = update[at] + values[one + row + at] * a + values[two + row + at] * b
+                update[at] = first + values[three + row + at] * c + values[four + row + at] * d
+            }
+
+            k += 4
+        }
+
+        while k < width {
+            let column = base + k * height
+            let share = values[column + row].mirrored.multiplied(by: values[column + k].onDiagonal)
+            for at in 0..<count {
+                update[at] = update[at] + values[column + row + at] * share
+            }
+
+            k += 1
+        }
+    }
+
+    /// The places that answer `right`, both by vertex: those of the vertices
+    /// that are no unknowns stay as they are. `work` is for its own use.
+    package fn solve(_ right: Complex<F64>[:], into places: inout Complex<F64>[], _ work: inout Complex<F64>[]) {
+        let entries = entries
+        let order = elimination.order
+        let blockStart = elimination.blockStart
+        let rowStart = elimination.rowStart
+        let rows = elimination.rows
+        let entryStart = elimination.entryStart
+        let blocks = elimination.blockCount
+        let count = order.count
+        if work.count < count {
+            work = Complex<F64>[](repeating: .zero, count: count)
+        }
+
+        for at in 0..<count {
+            work[at] = right[order[at] as Int]
+        }
+
+        for block in 0..<blocks {
+            let rowsAt = rowStart[block] as Int
+            let height = rowStart[block + 1] as Int - rowsAt
+            for column in 0..<(blockStart[block + 1] - blockStart[block]) as Int {
+                let source = entryStart[block] + column * height
+                let known = work[(blockStart[block] as Int) + column]
+                for at in column + 1..<height {
+                    let into = rows[rowsAt + at] as Int
+                    work[into] = work[into] - entries[source + at].applied(to: known)
+                }
+            }
+        }
+
+        for block in (0..<blocks).reversed() {
+            let rowsAt = rowStart[block] as Int
+            let height = rowStart[block + 1] as Int - rowsAt
+            for column in (0..<(blockStart[block + 1] - blockStart[block]) as Int).reversed() {
+                let source = entryStart[block] + column * height
+                let own = (blockStart[block] as Int) + column
+                var sum = work[own].multiplied(by: 1 / entries[source + column].onDiagonal)
+                for at in column + 1..<height {
+                    sum = sum - entries[source + at].mirrored.applied(to: work[rows[rowsAt + at] as Int])
+                }
+
+                work[own] = sum
+            }
+        }
+
+        for at in 0..<count {
+            places[order[at] as Int] = work[at]
+        }
+    }
+}
