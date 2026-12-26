@@ -87,14 +87,7 @@ package final class Heightfield {
     /// The height of a voxel.
     package let cellHeight: F32
 
-    // The bottom span of each column, x + z · width, or -1.
-    private var columns: I32[]
-
-    // Every span, live or on the free list.
-    private var spans: HeightfieldSpan[] = []
-
-    // The first span on the free list, chained through `next`, or -1.
-    private var freeSpan: I32 = -1
+    private var store: SpanStore
 
     /// An empty field over a volume: `max(1, ceil(size / cellSize))`
     /// columns across X and across Z, every one empty.
@@ -128,7 +121,7 @@ package final class Heightfield {
         self.cellHeight = cellHeight
         self.width = Heightfield.truncate(((bounds.maximum.x - bounds.minimum.x) / cellSize).ceiling()).max(1)
         self.depth = Heightfield.truncate(((bounds.maximum.z - bounds.minimum.z) / cellSize).ceiling()).max(1)
-        self.columns = I32[](repeating: -1, count: width * depth)
+        self.store = SpanStore(columns: width * depth)
     }
 
     /// C#'s `(int)` of a float: toward zero, saturating at `I32`'s bounds,
@@ -141,20 +134,20 @@ package final class Heightfield {
     package static fn truncate(_ value: F32) -> Int => (value unchecked as I32) as Int
 
     /// The bottom span of a column, or -1 if it is empty.
-    package fn first(x: Int, z: Int) -> Int => columns[x + z * width] as Int
+    package fn first(x: Int, z: Int) -> Int => store.columns[x + z * width] as Int
 
     /// A span, by index.
-    package fn span(_ index: Int) -> HeightfieldSpan => spans[index]
+    package fn span(_ index: Int) -> HeightfieldSpan => store.spans[index]
 
     /// How many spans are in the columns, counted by walking them.
     package var spanCount: Int {
         get {
             var total = 0
-            for column in 0..<columns.count {
-                var index = columns[column] as Int
+            for column in 0..<store.columns.count {
+                var index = store.columns[column] as Int
                 while index >= 0 {
                     total += 1
-                    index = spans[index].next as Int
+                    index = store.spans[index].next as Int
                 }
             }
 
@@ -191,60 +184,7 @@ package final class Heightfield {
     /// assert(field.spanCount == 1 && field.span(field.first(x: 0, z: 0)) == HeightfieldSpan(min: 2, max: 6, drop: 8, area: 9))
     /// ```
     package fn addSpan(x: Int, z: Int, min: U16, max: U16, area: U8, mergeThreshold: Int, drop: U8 = 0) {
-        let column = x + z * width
-        var added = HeightfieldSpan(min: min, max: max, drop: drop, area: area)
-        var previous = -1
-        var current = columns[column] as Int
-        while current >= 0 {
-            let span = spans[current]
-            if span.min > added.max {
-                break
-            }
-
-            if span.max < added.min {
-                previous = current
-                current = span.next as Int
-                continue
-            }
-
-            if span.min < added.min {
-                added.min = span.min
-            }
-
-            if span.max > added.max || (span.max == added.max && span.drop < added.drop) {
-                added.drop = span.drop
-            }
-
-            // Before the tops are made one: whose surface it is, or both's.
-            if ((added.max as Int) - (span.max as Int)).abs() <= mergeThreshold {
-                added.area = added.area.max(span.area)
-            } else if span.max > added.max {
-                added.area = span.area
-            }
-
-            if span.max > added.max {
-                added.max = span.max
-            }
-
-            let next = span.next
-            release(current)
-            if previous >= 0 {
-                spans[previous].next = next
-            } else {
-                columns[column] = next
-            }
-
-            current = next as Int
-        }
-
-        let index = allocate(added)
-        if previous >= 0 {
-            spans[index].next = spans[previous].next
-            spans[previous].next = index as I32
-        } else {
-            spans[index].next = columns[column]
-            columns[column] = index as I32
-        }
+        store.add(column: x + z * width, HeightfieldSpan(min: min, max: max, drop: drop, area: area), mergeThreshold: mergeThreshold)
     }
 
     /// The area of each triangle by its slope: `walkableArea` where the
@@ -299,12 +239,17 @@ package final class Heightfield {
     /// assert(field.span(field.first(x: 0, z: 0)) == HeightfieldSpan(min: 0, max: 4, drop: 0, area: NavArea.null))
     /// ```
     package fn rasterizeTriangles(vertices: Vector3[:], indices: Int[:], areas: U8[:], mergeThreshold: Int) {
+        // Taken out while the triangles are added, so that nothing is copied.
+        var store = self.store
+        self.store = SpanStore(columns: 0)
         var clip = Clip()
         for triangle in 0..<(indices.count / 3).min(areas.count) {
             if let corners = Heightfield.corners(vertices, indices, triangle) {
-                rasterize(corners.a, corners.b, corners.c, area: areas[triangle], mergeThreshold: mergeThreshold, clip: &clip)
+                rasterize(corners.a, corners.b, corners.c, area: areas[triangle], mergeThreshold: mergeThreshold, &store, &clip)
             }
         }
+
+        self.store = store
     }
 
     /// Rasterizes one triangle.
@@ -339,10 +284,14 @@ package final class Heightfield {
     /// assert(field.span(field.first(x: 1, z: 0)) == HeightfieldSpan(min: 1, max: 3, drop: 8, area: 7))
     /// ```
     package fn rasterizeTriangle(_ a: Vector3, _ b: Vector3, _ c: Vector3, area: U8, mergeThreshold: Int) {
+        var store = self.store
+        self.store = SpanStore(columns: 0)
         var clip = Clip()
         if Heightfield.isFinite(a) && Heightfield.isFinite(b) && Heightfield.isFinite(c) {
-            rasterize(a, b, c, area: area, mergeThreshold: mergeThreshold, clip: &clip)
+            rasterize(a, b, c, area: area, mergeThreshold: mergeThreshold, &store, &clip)
         }
+
+        self.store = store
     }
 
     /// Makes a small step onto an obstacle walkable, so an agent can climb
@@ -368,6 +317,9 @@ package final class Heightfield {
     /// assert(field.span(field.span(field.first(x: 0, z: 0)).next as Int).area == 5)
     /// ```
     package fn filterLowHangingWalkableObstacles(walkableClimb: Int) {
+        let columns = store.columns
+        var spans = store.spans
+        store.spans = []
         for column in 0..<columns.count {
             var previousWalkable = false
             var previousArea = NavArea.null
@@ -385,6 +337,8 @@ package final class Heightfield {
                 index = spans[index].next as Int
             }
         }
+
+        store.spans = spans
     }
 
     /// Unmarks the surface at the top of a drop, so an agent does not walk
@@ -417,58 +371,21 @@ package final class Heightfield {
     /// ```
     package fn filterLedgeSpans(walkableHeight: Int, walkableClimb: Int) {
         // Taken out while the loop holds them, so that nothing is copied.
-        let columns = columns
-        var spans = spans
-        self.spans = []
+        let columns = store.columns
+        var spans = store.spans
+        store.spans = []
+        let width = width
+        let depth = depth
+        let steps: Int[4] = [-1, width, 1, -width]
         for z in 0..<depth {
             for x in 0..<width {
-                var index = columns[x + z * width] as Int
+                let column = x + z * width
+                // The volume's own edge is a drop, whatever stands there.
+                let isEdge = x == 0 || z == 0 || x == width - 1 || z == depth - 1
+                var index = columns[column] as Int
                 while index >= 0 {
                     let span = spans[index]
-                    if span.area == NavArea.null {
-                        index = span.next as Int
-                        continue
-                    }
-
-                    let bottom = span.max as Int
-                    let top = span.next >= 0 ? spans[span.next as Int].min as Int : Heightfield.sky
-                    var lowestNeighbor = Heightfield.sky
-                    var lowestReachable = bottom
-                    var highestReachable = bottom
-                    for direction in 0..<4 {
-                        let neighborX = x + CompactHeightfield.offsetX[direction]
-                        let neighborZ = z + CompactHeightfield.offsetZ[direction]
-                        if neighborX < 0 || neighborZ < 0 || neighborX >= width || neighborZ >= depth {
-                            lowestNeighbor = lowestNeighbor.min(-walkableClimb - bottom)
-                            continue
-                        }
-
-                        var neighborBottom = -walkableClimb
-                        var other = columns[neighborX + neighborZ * width] as Int
-                        var neighborTop = other >= 0 ? spans[other].min as Int : Heightfield.sky
-                        if top.min(neighborTop) - bottom.max(neighborBottom) > walkableHeight {
-                            lowestNeighbor = lowestNeighbor.min(neighborBottom - bottom)
-                        }
-
-                        while other >= 0 {
-                            let neighbor = spans[other]
-                            neighborBottom = neighbor.max as Int
-                            neighborTop = neighbor.next >= 0 ? spans[neighbor.next as Int].min as Int : Heightfield.sky
-                            other = neighbor.next as Int
-                            if top.min(neighborTop) - bottom.max(neighborBottom) <= walkableHeight {
-                                continue
-                            }
-
-                            let step = neighborBottom - bottom
-                            lowestNeighbor = lowestNeighbor.min(step)
-                            if step.abs() <= walkableClimb {
-                                lowestReachable = lowestReachable.min(neighborBottom)
-                                highestReachable = highestReachable.max(neighborBottom)
-                            }
-                        }
-                    }
-
-                    if lowestNeighbor < -walkableClimb || highestReachable - lowestReachable > walkableClimb {
+                    if span.area != NavArea.null && (isEdge || Heightfield.isLedge(columns, spans, span, column, steps, walkableHeight, walkableClimb)) {
                         spans[index].area = NavArea.null
                     }
 
@@ -477,7 +394,7 @@ package final class Heightfield {
             }
         }
 
-        self.spans = spans
+        store.spans = spans
     }
 
     /// Unmarks surfaces an agent cannot stand up on: a span whose gap to the
@@ -494,6 +411,9 @@ package final class Heightfield {
     /// assert(field.span(field.first(x: 0, z: 0)).area == NavArea.null)
     /// ```
     package fn filterWalkableLowHeightSpans(walkableHeight: Int) {
+        let columns = store.columns
+        var spans = store.spans
+        store.spans = []
         for column in 0..<columns.count {
             var index = columns[column] as Int
             while index >= 0 {
@@ -506,11 +426,55 @@ package final class Heightfield {
                 index = span.next as Int
             }
         }
+
+        store.spans = spans
+    }
+
+    // Whether a span away from the volume's edge has a neighbor further down
+    // than a step, or neighbors a step from it and more than one from each
+    // other. A drop is one whatever else stands around, and ends the search.
+    private static fn isLedge(_ columns: I32[], _ spans: HeightfieldSpan[], _ span: HeightfieldSpan, _ column: Int, _ steps: Int[4], _ walkableHeight: Int, _ walkableClimb: Int) -> Bool {
+        let bottom = span.max as Int
+        let top = span.next >= 0 ? spans[span.next as Int].min as Int : Heightfield.sky
+        var lowestReachable = bottom
+        var highestReachable = bottom
+        for direction in 0..<4 {
+            // The gap below the neighbor's first span, whose floor is a step
+            // under the volume, and then the gap over each of its spans.
+            var neighborBottom = -walkableClimb
+            var isFirst = true
+            var other = columns[column + steps[direction]] as Int
+            while true {
+                let neighbor = other >= 0 ? spans[other] : HeightfieldSpan(min: 0, max: 0, area: NavArea.null)
+                let neighborTop = other >= 0 ? neighbor.min as Int : Heightfield.sky
+                if top.min(neighborTop) - bottom.max(neighborBottom) > walkableHeight {
+                    let step = neighborBottom - bottom
+                    if step < -walkableClimb {
+                        return true
+                    }
+
+                    if !isFirst && step <= walkableClimb {
+                        lowestReachable = lowestReachable.min(neighborBottom)
+                        highestReachable = highestReachable.max(neighborBottom)
+                    }
+                }
+
+                if other < 0 {
+                    break
+                }
+
+                isFirst = false
+                neighborBottom = neighbor.max as Int
+                other = neighbor.next as Int
+            }
+        }
+
+        return highestReachable - lowestReachable > walkableClimb
     }
 
     // One triangle, its corners already known to be finite, clipped row by
     // row and column by column (Heightfield.cs:301-396).
-    private fn rasterize(_ a: Vector3, _ b: Vector3, _ c: Vector3, area: U8, mergeThreshold: Int, clip: inout Clip) {
+    private fn rasterize(_ a: Vector3, _ b: Vector3, _ c: Vector3, area: U8, mergeThreshold: Int, _ store: inout SpanStore, _ clip: inout Clip) {
         let minimum = a.min(b.min(c))
         let maximum = a.max(b.max(c))
         if minimum.x > bounds.maximum.x || maximum.x < bounds.minimum.x || minimum.z > bounds.maximum.z || maximum.z < bounds.minimum.z || maximum.y < bounds.minimum.y {
@@ -522,23 +486,25 @@ package final class Heightfield {
         let inverseCellHeight = 1 / cellHeight
         let firstRow = Heightfield.truncate((minimum.z - bounds.minimum.z) * inverseCellSize).clamped(to: 0...(depth - 1))
         let lastRow = Heightfield.truncate((maximum.z - bounds.minimum.z) * inverseCellSize).clamped(to: 0...(depth - 1))
-        clip.remaining.removeAll(keepingCapacity: true)
-        clip.remaining.append(contentsOf: [a, b, c])
+        clip.remaining.count = 0
+        clip.remaining.append(a)
+        clip.remaining.append(b)
+        clip.remaining.append(c)
         var z = firstRow
         while z <= lastRow && clip.remaining.count >= 3 {
             let rowMaximum = bounds.minimum.z + F32(z + 1) * cellSize
             Heightfield.divide(clip.remaining, below: &clip.row, above: &clip.scratch, value: rowMaximum, axis: 2)
-            Memory.swap(&clip.remaining, &clip.scratch)
+            clip.remaining.take(clip.scratch)
             z += 1
             if clip.row.count < 3 {
                 continue
             }
 
-            var rowMinX = clip.row[0].x
-            var rowMaxX = clip.row[0].x
+            var rowMinX = clip.row.points[0].x
+            var rowMaxX = clip.row.points[0].x
             for index in 1..<clip.row.count {
-                rowMinX = rowMinX.minimum(clip.row[index].x)
-                rowMaxX = rowMaxX.maximum(clip.row[index].x)
+                rowMinX = rowMinX.minimum(clip.row.points[index].x)
+                rowMaxX = rowMaxX.maximum(clip.row.points[index].x)
             }
 
             let firstColumn = Heightfield.truncate((rowMinX - bounds.minimum.x) * inverseCellSize).clamped(to: 0...(width - 1))
@@ -547,17 +513,17 @@ package final class Heightfield {
             while x <= lastColumn && clip.row.count >= 3 {
                 let columnMaximum = bounds.minimum.x + F32(x + 1) * cellSize
                 Heightfield.divide(clip.row, below: &clip.cell, above: &clip.scratch, value: columnMaximum, axis: 0)
-                Memory.swap(&clip.row, &clip.scratch)
+                clip.row.take(clip.scratch)
                 x += 1
                 if clip.cell.count < 3 {
                     continue
                 }
 
-                var low = clip.cell[0].y
-                var high = clip.cell[0].y
+                var low = clip.cell.points[0].y
+                var high = clip.cell.points[0].y
                 for index in 1..<clip.cell.count {
-                    low = low.minimum(clip.cell[index].y)
-                    high = high.maximum(clip.cell[index].y)
+                    low = low.minimum(clip.cell.points[index].y)
+                    high = high.maximum(clip.cell.points[index].y)
                 }
 
                 low -= bounds.minimum.y
@@ -571,7 +537,7 @@ package final class Heightfield {
                 let spanMin = Heightfield.truncate((low * inverseCellHeight).floor()).clamped(to: 0...(Heightfield.maxHeight - 1))
                 let spanMax = Heightfield.truncate((high * inverseCellHeight).ceiling()).clamped(to: (spanMin + 1)...Heightfield.maxHeight)
                 let drop = Heightfield.truncate(((F32(spanMax) - high * inverseCellHeight) * F32(HeightfieldSpan.dropScale)).roundedToNearestOrEven()).clamped(to: 0...HeightfieldSpan.dropScale)
-                addSpan(x: x - 1, z: z - 1, min: spanMin as U16, max: spanMax as U16, area: area, mergeThreshold: mergeThreshold, drop: drop as U8)
+                store.add(column: x - 1 + (z - 1) * width, HeightfieldSpan(min: spanMin as U16, max: spanMax as U16, drop: drop as U8, area: area), mergeThreshold: mergeThreshold)
             }
         }
     }
@@ -582,32 +548,31 @@ package final class Heightfield {
     // p_prev + (p - p_prev) · d_prev / (d_prev - d) goes to both sides and
     // the vertex to its own (d > 0 below, d < 0 above, d == 0 neither
     // again); a vertex on the plane with no sign change goes to both
-    // (Heightfield.cs:552-600). The outputs are appended to, cleared first,
-    // so a polygon of any size fits.
-    private static fn divide(_ input: Vector3[:], below: inout Vector3[], above: inout Vector3[], value: F32, axis: Int) {
-        below.removeAll(keepingCapacity: true)
-        above.removeAll(keepingCapacity: true)
+    // (Heightfield.cs:552-600).
+    private static fn divide(_ input: Polygon, below: inout Polygon, above: inout Polygon, value: F32, axis: Int) {
+        below.count = 0
+        above.count = 0
         var previous = input.count - 1
         for index in 0..<input.count {
-            let previousDistance = value - (axis == 0 ? input[previous].x : input[previous].z)
-            let distance = value - (axis == 0 ? input[index].x : input[index].z)
+            let previousDistance = value - (axis == 0 ? input.points[previous].x : input.points[previous].z)
+            let distance = value - (axis == 0 ? input.points[index].x : input.points[index].z)
             if (previousDistance >= 0) != (distance >= 0) {
                 let fraction = previousDistance / (previousDistance - distance)
-                let crossing = input[previous] + (input[index] - input[previous]) * fraction
+                let crossing = input.points[previous] + (input.points[index] - input.points[previous]) * fraction
                 below.append(crossing)
                 above.append(crossing)
                 if distance > 0 {
-                    below.append(input[index])
+                    below.append(input.points[index])
                 } else if distance < 0 {
-                    above.append(input[index])
+                    above.append(input.points[index])
                 }
             } else if distance >= 0 {
-                below.append(input[index])
+                below.append(input.points[index])
                 if distance == 0 {
-                    above.append(input[index])
+                    above.append(input.points[index])
                 }
             } else {
-                above.append(input[index])
+                above.append(input.points[index])
             }
 
             previous = index
@@ -635,8 +600,123 @@ package final class Heightfield {
     }
 
     private static fn isFinite(_ point: Vector3) -> Bool => point.x.isFinite && point.y.isFinite && point.z.isFinite
+}
 
-    private fn allocate(_ span: HeightfieldSpan) -> Int {
+// The polygons a triangle is clipped through: what is left of the triangle
+// for the rows after this one, the row being cut into cells, the cell, and
+// the other side of the cut being made.
+private struct Clip {
+    var remaining = Polygon()
+    var row = Polygon()
+    var cell = Polygon()
+    var scratch = Polygon()
+
+    init() { }
+}
+
+// A convex polygon in place. A triangle cut on four sides has seven corners,
+// which is what Vixen's buffers hold. Rounding may make one ragged and give it
+// more: there is room for sixteen, and a corner past them is left out.
+private struct Polygon {
+    static let most = 16
+
+    var points: Vector3[16] = Vector3[16](repeating: .zero)
+
+    var count = 0
+
+    init() { }
+
+    mutating fn append(_ point: Vector3) {
+        if count < Polygon.most {
+            points[count] = point
+            count += 1
+        }
+    }
+
+    // Becomes the other, whose corners alone are copied.
+    mutating fn take(_ other: Polygon) {
+        for index in 0..<other.count {
+            points[index] = other.points[index]
+        }
+
+        count = other.count
+    }
+}
+
+// The spans of a field, which are taken out of it while triangles are added:
+// through the field every span would be counted and checked for another owner.
+private struct SpanStore {
+    // The bottom span of each column, x + z · width, or -1.
+    var columns: I32[]
+
+    // Every span, live or on the free list.
+    var spans: HeightfieldSpan[] = []
+
+    // The first span on the free list, chained through `next`, or -1.
+    private var freeSpan: I32 = -1
+
+    init(columns: Int) {
+        self.columns = I32[](repeating: -1, count: columns)
+    }
+
+    // Puts a span into its column, joined with those it meets.
+    mutating fn add(column: Int, _ span: HeightfieldSpan, mergeThreshold: Int) {
+        var added = span
+        var previous = -1
+        var current = columns[column] as Int
+        while current >= 0 {
+            let standing = spans[current]
+            if standing.min > added.max {
+                break
+            }
+
+            if standing.max < added.min {
+                previous = current
+                current = standing.next as Int
+                continue
+            }
+
+            if standing.min < added.min {
+                added.min = standing.min
+            }
+
+            if standing.max > added.max || (standing.max == added.max && standing.drop < added.drop) {
+                added.drop = standing.drop
+            }
+
+            // Before the tops are made one: whose surface it is, or both's.
+            if ((added.max as Int) - (standing.max as Int)).abs() <= mergeThreshold {
+                added.area = added.area.max(standing.area)
+            } else if standing.max > added.max {
+                added.area = standing.area
+            }
+
+            if standing.max > added.max {
+                added.max = standing.max
+            }
+
+            let next = standing.next
+            release(current)
+            if previous >= 0 {
+                spans[previous].next = next
+            } else {
+                columns[column] = next
+            }
+
+            current = next as Int
+        }
+
+        let index = allocate(added)
+        if previous >= 0 {
+            spans[index].next = spans[previous].next
+            spans[previous].next = index as I32
+        } else {
+            spans[index].next = columns[column]
+            columns[column] = index as I32
+        }
+    }
+
+    private mutating fn allocate(_ span: HeightfieldSpan) -> Int {
         if freeSpan < 0 {
             spans.append(span)
             return spans.count - 1
@@ -648,21 +728,8 @@ package final class Heightfield {
         return index
     }
 
-    private fn release(_ index: Int) {
+    private mutating fn release(_ index: Int) {
         spans[index].next = freeSpan
         freeSpan = index as I32
     }
-}
-
-// The polygons a triangle is clipped through: what is left of the triangle
-// for the rows after this one, the row being cut into cells, the cell, and
-// the other side of the cut being made. Vixen's are four stackalloc'd
-// buffers of seven; these grow, kept for a whole soup.
-private struct Clip {
-    var remaining: Vector3[] = []
-    var row: Vector3[] = []
-    var cell: Vector3[] = []
-    var scratch: Vector3[] = []
-
-    init() { }
 }

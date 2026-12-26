@@ -58,9 +58,19 @@ package struct ContourSet: Sendable {
     package static fn build(_ field: CompactHeightfield, maxError: F32, maxEdgeLength: F32, tile: (columns: Range<Int>, rows: Range<Int>)? = none) -> ContourSet {
         var set = ContourSet(field)
         var flags = outlineEdges(field)
+        // The outline being traced, its room for once round the
+        // tile and kept from one to the next.
+        var raw: ContourPoint[] = []
+        raw.reserveCapacity(2 * (field.width + field.depth))
+        // Read once: through the field each would be counted for every corner.
+        let cells = field.cells
+        let spans = field.spans
+        let regions = field.regions
+        let areas = field.areas
+        let width = field.width
         for z in 0..<field.depth {
-            for x in 0..<field.width {
-                let cell = field.cells[x + z * field.width]
+            for x in 0..<width {
+                let cell = cells[x + z * width]
                 for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
                     // Nothing to trace, or a voxel by itself, which cannot
                     // make a polygon.
@@ -69,10 +79,10 @@ package struct ContourSet: Sendable {
                         continue
                     }
 
-                    let raw = walk(field, &flags, x: x, z: z, index: index, tile: tile)
+                    walk(cells, spans, regions, areas, width, &flags, &raw, x: x, z: z, index: index, tile: tile)
                     let points = simplify(raw, maxError: maxError, maxEdgeLength: maxEdgeLength)
                     if points.count >= 3 {
-                        set.contours.append(Contour(points: points, regionId: field.regions[index], area: field.areas[index]))
+                        set.contours.append(Contour(points: points, regionId: regions[index], area: areas[index]))
                     }
                 }
             }
@@ -89,7 +99,7 @@ package struct ContourSet: Sendable {
         let spans = field.spans
         let regions = field.regions
         let areas = field.areas
-        let steps = [-1, field.width, 1, -field.width]
+        let steps: Int[4] = [-1, field.width, 1, -field.width]
         var flags = U8[](repeating: 0, count: spans.count)
         for column in 0..<cells.count {
             for index in (cells[column].index as Int)..<((cells[column].index + cells[column].count) as Int) {
@@ -119,23 +129,25 @@ package struct ContourSet: Sendable {
     // Vixen's walk could go round for ever beside such a pair. A walk that
     // meets no outline edge in as many steps as there are spans to stand on
     // and ways to face is going round, and has no outline (ContourSet.cs:167).
-    private static fn walk(_ field: CompactHeightfield, _ flags: inout U8[], x startX: Int, z startZ: Int, index start: Int, tile: (columns: Range<Int>, rows: Range<Int>)?) -> ContourPoint[] {
+    private static fn walk(_ cells: CompactCell[], _ spans: CompactSpan[], _ regions: U16[], _ areas: U8[], _ width: Int, _ flags: inout U8[], _ points: inout ContourPoint[], x startX: Int, z startZ: Int, index start: Int, tile: (columns: Range<Int>, rows: Range<Int>)?) {
         var x = startX
         var z = startZ
         var index = start
         var direction = flags[start].trailingZeroCount
         let startDirection = direction
-        let area = field.areas[start]
-        var points: ContourPoint[] = []
+        let area = areas[start]
+        let steps: Int[4] = [-1, width, 1, -width]
+        points.removeAll(keepingCapacity: true)
         var idle = 0
         repeat {
             let bit = (1 as U8) << (direction as U32)
-            let neighbor = field.neighbor(index: index, x: x, z: z, direction: direction)
+            let column = x + z * width
+            let neighbor = CompactHeightfield.neighbor(cells, spans, index: index, column: column + steps[direction], direction: direction)
             if (flags[index] & bit) != 0 {
                 var across = 0
                 if neighbor >= 0 {
-                    across = field.regions[neighbor] as Int
-                    if field.areas[neighbor] != area {
+                    across = regions[neighbor] as Int
+                    if areas[neighbor] != area {
                         across |= ContourPoint.areaBorder
                     }
                 }
@@ -146,24 +158,26 @@ package struct ContourSet: Sendable {
                     }
                 }
 
-                points.append(ContourPoint(x: direction == 1 || direction == 2 ? x + 1 : x, y: cornerHeight(field, x: x, z: z, index: index, direction: direction), z: direction <= 1 ? z + 1 : z, across: across))
+                points.append(ContourPoint(x: direction == 1 || direction == 2 ? x + 1 : x, y: cornerHeight(cells, spans, steps, column: column, index: index, direction: direction), z: direction <= 1 ? z + 1 : z, across: across))
                 flags[index] &= ~bit
                 direction = (direction + 1) & 3
                 idle = 0
             } else {
                 idle += 1
-                if neighbor < 0 || idle > 4 * field.spans.count {
-                    return neighbor < 0 ? points : []
+                if neighbor < 0 || idle > 4 * spans.count {
+                    if neighbor >= 0 {
+                        points.removeAll(keepingCapacity: true)
+                    }
+
+                    return
                 }
 
-                x += CompactHeightfield.offsetX[direction]
-                z += CompactHeightfield.offsetZ[direction]
+                x += direction == 0 ? -1 : direction == 2 ? 1 : 0
+                z += direction == 1 ? 1 : direction == 3 ? -1 : 0
                 index = neighbor
                 direction = (direction + 3) & 3
             }
         } while index != start || direction != startDirection
-
-        return points
     }
 
     // Whether what is across is another tile's.
@@ -177,19 +191,20 @@ package struct ContourSet: Sendable {
     // The highest of the up to four spans that share a corner: the lowest
     // would sink the polygon's corner below the floor it belongs to
     // (ContourSet.cs:257).
-    private static fn cornerHeight(_ field: CompactHeightfield, x: Int, z: Int, index: Int, direction: Int) -> Int {
-        var height = field.spans[index].surface
-        let next = (direction + 1) & 3
-        for (first, second) in [(direction, next), (next, direction)] {
-            let beside = field.neighbor(index: index, x: x, z: z, direction: first)
+    private static fn cornerHeight(_ cells: CompactCell[], _ spans: CompactSpan[], _ steps: Int[4], column: Int, index: Int, direction: Int) -> Int {
+        var height = spans[index].surface
+        for way in 0..<2 {
+            let first = (direction + way) & 3
+            let second = (direction + 1 - way) & 3
+            let beside = CompactHeightfield.neighbor(cells, spans, index: index, column: column + steps[first], direction: first)
             if beside < 0 {
                 continue
             }
 
-            height = height.max(field.spans[beside].surface)
-            let diagonal = field.neighbor(index: beside, x: x + CompactHeightfield.offsetX[first], z: z + CompactHeightfield.offsetZ[first], direction: second)
+            height = height.max(spans[beside].surface)
+            let diagonal = CompactHeightfield.neighbor(cells, spans, index: beside, column: column + steps[first] + steps[second], direction: second)
             if diagonal >= 0 {
-                height = height.max(field.spans[diagonal].surface)
+                height = height.max(spans[diagonal].surface)
             }
         }
 
@@ -198,7 +213,7 @@ package struct ContourSet: Sendable {
 
     // The corners that matter (ContourSet.cs:305). Kept as places in `raw`
     // until the end.
-    package static fn simplify(_ raw: ContourPoint[], maxError: F32, maxEdgeLength: F32) -> ContourPoint[] {
+    package static fn simplify(_ raw: ContourPoint[:], maxError: F32, maxEdgeLength: F32) -> ContourPoint[] {
         if raw.count < 3 {
             return []
         }
@@ -245,7 +260,7 @@ package struct ContourSet: Sendable {
     // border come to the same corners.
     private static fn isForward(_ start: ContourPoint, _ end: ContourPoint) -> Bool => end.x > start.x || (end.x == start.x && end.z > start.z)
 
-    private static fn addDeviations(_ raw: ContourPoint[], _ kept: inout Int[], maxError: F32) {
+    private static fn addDeviations(_ raw: ContourPoint[:], _ kept: inout Int[], maxError: F32) {
         var index = 0
         while index < kept.count {
             var start = kept[index]
@@ -283,7 +298,7 @@ package struct ContourSet: Sendable {
 
     // Walls only: a split border would be a disagreement about where the two
     // regions meet (ContourSet.cs:435).
-    private static fn splitLongEdges(_ raw: ContourPoint[], _ kept: inout Int[], maxEdgeLength: F32) {
+    private static fn splitLongEdges(_ raw: ContourPoint[:], _ kept: inout Int[], maxEdgeLength: F32) {
         if !(maxEdgeLength > 0) {
             return
         }
