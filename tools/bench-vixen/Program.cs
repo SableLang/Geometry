@@ -94,9 +94,10 @@ static class Program {
         var values = report.BenchmarkCase.Parameters.Items.Select(static item => item.Value switch {
             bool flag => flag ? "true" : "false",
             var other => Convert.ToString(other, CultureInfo.InvariantCulture) ?? "",
-        });
+        }).ToList();
+        var name = $"{char.ToLowerInvariant(method[0])}{method[1..]}";
 
-        return $"{char.ToLowerInvariant(method[0])}{method[1..]}/{string.Join(",", values)}";
+        return values.Count == 0 ? name : $"{name}/{string.Join(",", values)}";
     }
 
     /// <summary>What git prints, or null where it fails; its own message goes to the error stream.</summary>
