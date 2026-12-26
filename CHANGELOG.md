@@ -119,6 +119,11 @@ user of Vixen's output would notice.
   hole of three corners by one triangle, and a T-junction by splitting the face
   on its long edge. Vixen's fan round the middle gave overlapping triangles and
   triangles without area.
+- **A shrinkwrap is closed and manifold** (#415), whatever it wraps: a grid cell
+  has a vertex for each sheet through it, where Vixen's one glued the two sides of a
+  thin wall together and the repair then cut them open. Of seven solids at three
+  sizes ten came out open. Its grid is half a cell off the box, so that a wall along
+  the axes is not on the samples.
 - **The shrinkwrap follows the surface** (#260): its vertices are where the
   grid meets the surface, not near the middle of the grid's edges, so that a
   flat wall stays flat and a finer grid is smoother. Vixen's leans by about

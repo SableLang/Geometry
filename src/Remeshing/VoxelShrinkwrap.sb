@@ -5,12 +5,13 @@ import Sable.Math.Geometry
 
 /// Conditioning's last resort: sample the winding number on a grid and
 /// extract a fresh surface where it crosses a half, by dual contouring
-/// with one vertex per cell, where the grid's edges meet the surface.
+/// with a vertex for each sheet through a cell, where the grid's edges meet
+/// the surface.
 ///
 /// **For input nothing else will run on, and never the default.**
 /// Interpenetrating parts, a self-intersecting blockout, a surface with no
 /// consistent inside: the winding number (`WindingNumberField`) still has
-/// an inside for all of them, and the extraction is one closed-ish
+/// an inside for all of them, and the extraction is a closed manifold
 /// surface. It destroys every feature thinner than a cell, which is why it
 /// is off unless asked for and why the report says when it fired.
 ///
@@ -20,8 +21,8 @@ import Sable.Math.Geometry
 /// `minimumResolution…maximumResolution`; two cells of padding all round,
 /// so a surface touching its box still has an outside. Each cell with a
 /// change of side (`inside` is a winding number of a half or more) on any
-/// of its twelve edges gets one vertex, at the mean of the edges'
-/// crossings, each **where the grid edge meets the surface**: the first
+/// of its twelve edges gets a vertex for each sheet there (`CellSheets`), at the
+/// mean of the crossings of its edges, each **where the grid edge meets the surface**: the first
 /// triangle a ray along the edge hits from its outer end. The winding number
 /// says which side a point is on and not how far from the surface it is, so
 /// it places a crossing only where the edge meets no triangle, in the
@@ -32,9 +33,10 @@ import Sable.Math.Geometry
 /// Each grid edge with a change of side, among the four cells round it,
 /// becomes a quad of two triangles in group 0, wound from inside to out.
 ///
-/// Where a cell's inside corners are diagonally opposite, the one vertex
-/// pinches two sheets together: the extraction is not manifold there, and
-/// conditioning runs its weld, orient, repair and de-speck over it again.
+/// Vixen gives a cell one vertex, which pinches two sheets of it together, and
+/// starts its grid two cells off the box, so that a wall along the axes lies on its
+/// samples and is inside or not by rounding: its extraction is not manifold there,
+/// and what conditioning cuts it apart with leaves it open (#415).
 ///
 /// What it does with broken input: no triangle, a box of no extent or one
 /// not finite, or a field that changes side nowhere leaves the soup as it was
@@ -88,7 +90,10 @@ package enum VoxelShrinkwrap {
 
         steps = steps.clamped(to: VoxelShrinkwrap.minimumResolution...VoxelShrinkwrap.maximumResolution)
         let spacing = longest / F32(steps)
-        let origin = box.minimum - Vector3(repeating: spacing * 2)
+
+        // Half a cell off the box, so that a wall along the axes is not on the
+        // samples, whose side would then be a matter of rounding.
+        let origin = box.minimum - Vector3(repeating: spacing * (asVixen ? 2 : 1.5))
         let counts = Counts(x: VoxelShrinkwrap.count(size.x, spacing), y: VoxelShrinkwrap.count(size.y, spacing), z: VoxelShrinkwrap.count(size.z, spacing))
         let field = WindingNumberField.build(positions: soup.positions, triangles: soup.triangles)
         var values = F32[](repeating: 0, count: counts.x * counts.y * counts.z)
@@ -98,6 +103,13 @@ package enum VoxelShrinkwrap {
                 let x = index % counts.x
                 let y = index / counts.x % counts.y
                 let z = index / (counts.x * counts.y)
+                if !asVixen && (x == 0 || y == 0 || z == 0 || x == counts.x - 1 || y == counts.y - 1 || z == counts.z - 1) {
+                    // Outside, whatever a field of many shells says, or the surface
+                    // would end there.
+                    chunk[at] = 0
+                    continue
+                }
+
                 chunk[at] = field.at(origin + Vector3(F32(x) * spacing, F32(y) * spacing, F32(z) * spacing))
             }
         }
@@ -128,6 +140,10 @@ package enum VoxelShrinkwrap {
                     chunk[at] = VoxelShrinkwrap.crossing(tree, from, to, one, two)
                 }
             }
+        }
+
+        if !asVixen {
+            return VoxelShrinkwrap.sheets(soup, values, crossings, size: (counts.x, counts.y, counts.z), origin: origin, spacing: spacing)
         }
 
         let cells = Counts(x: counts.x - 1, y: counts.y - 1, z: counts.z - 1)
@@ -178,6 +194,152 @@ package enum VoxelShrinkwrap {
         return soup.triangleCount > 0
     }
 
+    /// The surface of a grid of winding numbers in place of the soup's, and whether
+    /// it has a triangle: a vertex for each sheet through a cell, and a polygon for
+    /// each grid edge that changes side. `crossings` has three shares to a sample,
+    /// where its edge along each axis is crossed.
+    ///
+    /// **Closed and manifold** where the grid's outer samples are all outside, whatever
+    /// the others are: every side of a polygon is a line on a face, and so two
+    /// polygons', and the polygons round a vertex are its sheet's one loop. Two lines of
+    /// a face may join the same two vertices, the two sides of a narrow neck; each then
+    /// gets a vertex of its own, or four triangles would share an edge.
+    package static fn sheets(_ soup: TriangleSoup, _ values: F32[:], _ crossings: F32[:], size: (Int, Int, Int), origin: Vector3, spacing: F32) -> Bool {
+        let counts = Counts(x: size.0, y: size.1, z: size.2)
+        let cells = Counts(x: counts.x - 1, y: counts.y - 1, z: counts.z - 1)
+        let table = (0..<256).map { CellSheets(corners: $0) }.toArray()
+        var masks = U8[](repeating: 0, count: cells.x * cells.y * cells.z)
+        var firsts = I32[](repeating: -1, count: masks.count)
+        var points: Vector3[] = []
+        for z in 0..<cells.z {
+            for y in 0..<cells.y {
+                for x in 0..<cells.x {
+                    var mask = 0
+                    for corner in 0..<8 {
+                        if VoxelShrinkwrap.inside(values[counts.index(x + (corner & 1), y + (corner >> 1 & 1), z + (corner >> 2))]) {
+                            mask |= 1 << corner
+                        }
+                    }
+
+                    if mask == 0 || mask == 255 {
+                        continue
+                    }
+
+                    let cell = cells.index(x, y, z)
+                    masks[cell] = U8(mask)
+                    firsts[cell] = I32(points.count)
+                    for sheet in 0..<table[mask].count {
+                        var total = Vector3.zero
+                        var found = 0
+                        for edge in 0..<12 where table[mask].sheets[edge] == sheet {
+                            total += VoxelShrinkwrap.point(crossings, counts, origin, spacing, x, y, z, edge)
+                            found += 1
+                        }
+
+                        points.append(total * (1 / F32(found)))
+                    }
+                }
+            }
+        }
+
+        if points.isEmpty {
+            return false
+        }
+
+        soup.triangles = []
+        soup.groups = []
+        var onLines: [Line: Int] = [:]
+        let strides = [1, cells.x, cells.x * cells.y]
+        for z in 0..<cells.z {
+            for y in 0..<cells.y {
+                for x in 0..<cells.x {
+                    let here = VoxelShrinkwrap.inside(values[counts.index(x, y, z)])
+                    for axis in 0..<3 {
+                        // An edge on the outside of the grid joins two outer samples.
+                        if x == 0 && axis != 0 || y == 0 && axis != 1 || z == 0 && axis != 2 {
+                            continue
+                        }
+
+                        if here == VoxelShrinkwrap.inside(values[counts.index(x + (axis == 0 ? 1 : 0), y + (axis == 1 ? 1 : 0), z + (axis == 2 ? 1 : 0))]) {
+                            continue
+                        }
+
+                        // The four cells round the edge, and its place in each.
+                        let (one, two) = ((axis + 1) % 3, (axis + 2) % 3)
+                        let last = cells.index(x, y, z)
+                        let round: Int[4] = [last - strides[one] - strides[two], last - strides[two], last, last - strides[one]]
+                        let places: Int[4] = [1 << one | 1 << two, 1 << two, 0, 1 << one]
+                        var corners: Int[] = []
+                        var turn = 0
+                        for at in 0..<4 {
+                            let edge = CellSheets.edge(axis: axis, at: places[at])
+                            corners.append(Int(firsts[round[at]]) + table[Int(masks[round[at]])].sheets[edge])
+
+                            // The face to the next cell: across `one`, then across `two`.
+                            let normal = at % 2 == 0 ? one : two
+                            let side = at < 2 ? 1 : 0
+                            let next = round[(at + 1) % 4]
+                            guard let line = VoxelShrinkwrap.neck(table, Int(masks[round[at]]), Int(masks[next]), normal, side, edge) else {
+                                continue
+                            }
+
+                            let (cx, cy, cz) = (round[at] % cells.x, round[at] / cells.x % cells.y, round[at] / strides[2])
+                            let key = Line(cell: round[at].min(next), normal: normal, isFirst: line.isFirst)
+                            if turn == 0 {
+                                turn = corners.count
+                            }
+
+                            if let made = onLines[key] {
+                                corners.append(made)
+                            } else {
+                                let middle = VoxelShrinkwrap.point(crossings, counts, origin, spacing, cx, cy, cz, line.ends.0) + VoxelShrinkwrap.point(crossings, counts, origin, spacing, cx, cy, cz, line.ends.1)
+                                onLines[key] = points.count
+                                corners.append(points.count)
+                                points.append(middle * 0.5)
+                            }
+                        }
+
+                        // From a line's own vertex where there is one: no other
+                        // polygon has an edge from it but those along the line.
+                        for at in 1..<corners.count - 1 {
+                            let (a, b, c) = (corners[turn % corners.count], corners[(turn + at) % corners.count], corners[(turn + at + 1) % corners.count])
+                            soup.add(a, here ? b : c, here ? c : b, group: 0)
+                        }
+                    }
+                }
+            }
+        }
+
+        soup.positions = points
+        _ = soup.compact()
+        return soup.triangleCount > 0
+    }
+
+    // The line on the face between two cells that an edge of the first is on, where
+    // the face has two and both join the same two vertices. `isFirst` says which.
+    private static fn neck(_ table: CellSheets[:], _ mask: Int, _ next: Int, _ normal: Int, _ side: Int, _ edge: Int) -> (ends: (Int, Int), isFirst: Bool)? {
+        let lines = CellSheets.lines(corners: mask, normal: normal, side: side)
+        let others = CellSheets.lines(corners: next, normal: normal, side: 1 - side)
+        if lines[1].0 < 0 || table[mask].sheets[lines[0].0] != table[mask].sheets[lines[1].0] || table[next].sheets[others[0].0] != table[next].sheets[others[1].0] {
+            return none
+        }
+
+        let isFirst = lines[0].0 == edge || lines[0].1 == edge
+        return (ends: isFirst ? lines[0] : lines[1], isFirst: isFirst)
+    }
+
+    // Where the surface crosses an edge of a cell.
+    private static fn point(_ crossings: F32[:], _ counts: Counts, _ origin: Vector3, _ spacing: F32, _ x: Int, _ y: Int, _ z: Int, _ edge: Int) -> Vector3 {
+        let axis = edge / 4
+        var at: Int[3] = [x, y, z]
+        at[(axis + 1) % 3] += edge & 1
+        at[(axis + 2) % 3] += edge >> 1 & 1
+        var place = Vector3(F32(at[0]), F32(at[1]), F32(at[2]))
+        let amount = crossings[counts.index(at[0], at[1], at[2]) * 3 + axis]
+        place += axis == 0 ? Vector3(amount, 0, 0) : axis == 1 ? Vector3(0, amount, 0) : Vector3(0, 0, amount)
+        return origin + place * spacing
+    }
+
     // The samples along one axis: the side and the padding, in cells, and
     // one more for the far corner.
     private static fn count(_ side: F32, _ spacing: F32) -> Int => Int.clamping(((side + spacing * 4) / spacing).rounded(.Up)) + 1
@@ -224,6 +386,12 @@ package enum VoxelShrinkwrap {
     // rounding would put it on neither.
     private static let slack: F32 = 1e-3
 
+    // How near a sample a crossing is put, as a share of the edge. The eight cells
+    // round a sample may each have a vertex a third of that from it: a triangle of
+    // them is then no sliver (`EditMesh.validate`'s 1e-9 of the diagonal squared) on
+    // the finest grid, whose diagonal is up to 166 cells.
+    private static let clear: F32 = 0.0125
+
     // Where the edge between two samples on either side meets the surface, as
     // a share of it from the first.
     private static fn crossing(_ tree: TriangleTree?, _ from: Vector3, _ to: Vector3, _ one: F32, _ two: F32) -> F32 {
@@ -234,13 +402,14 @@ package enum VoxelShrinkwrap {
         let direction = along * (1 / length)
         let margin = length * VoxelShrinkwrap.slack
         if let hit = tree?.raycast(Ray(outer - direction * margin, direction), within: length + margin * 2) {
-            let amount = ((hit.distance - margin) / length).clamped(to: 0...1)
+            let amount = ((hit.distance - margin) / length).clamped(to: VoxelShrinkwrap.clear...1 - VoxelShrinkwrap.clear)
             return turned ? 1 - amount : amount
         }
 
         // Linear in the winding number toward the half, as Vixen's are.
         let span = two - one
-        return (span != 0 ? (0.5 - one) / span : 0.5).clamped(to: 0...1)
+        let clear = tree == none ? 0 : VoxelShrinkwrap.clear
+        return (span != 0 ? (0.5 - one) / span : 0.5).clamped(to: clear...1 - clear)
     }
 
     // The soup's triangles to cast at, without those naming no position.
@@ -286,4 +455,12 @@ private struct Counts: Sendable {
     var z: Int
 
     fn index(_ x: Int, _ y: Int, _ z: Int) -> Int => (z * self.y + y) * self.x + x
+}
+
+// One of the two lines on the face across an axis on a cell's high side.
+@derive(Hashable)
+private struct Line {
+    let cell: Int
+    let normal: Int
+    let isFirst: Bool
 }
