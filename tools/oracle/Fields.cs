@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry.Remeshing;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -62,7 +62,7 @@ static class Fields {
 
         foreach (var (input, stages) in runs) {
             var (name, mesh, settings, curvature, density) = (stages.Name, stages.Mesh, stages.Settings, stages.Curvature, stages.Density);
-            var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+            var text = Text.Begin(commit);
 
             text.Append("input ").Append(input).Append('\n');
             text.Append("settings ").Append(Float(settings.Adaptivity)).Append(' ').Append(Int(settings.FieldIterations))
@@ -118,8 +118,4 @@ static class Fields {
 
         text.Append('\n');
     }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

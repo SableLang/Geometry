@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry;
 using Vixen.Geometry.Remeshing;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -36,30 +36,28 @@ static class Remeshing {
 
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
         foreach (var kind in Enum.GetValues<ShapeKind>()) {
-            var name = string.Concat(kind.ToString().Select(static (c, at) => at > 0 && char.IsUpper(c) ? "-" + char.ToLowerInvariant(c) : char.ToLowerInvariant(c).ToString()));
+            var name = Name(kind);
             var soup = TriangleSoup.From(MeshShapes.Create(kind));
             var view = ManifoldMesh.Build(soup);
             var projector = SurfaceProjector.Build([..soup.Positions], [..soup.Triangles]);
             var seed = 0x9E3779B9u ^ (uint)kind;
-            var text = Header(commit);
+            var text = Text.Begin(commit);
 
             Soup(text, soup);
             View(text, view);
             Queries(text, projector, view.Bounds, 100, seed);
             (Large.Contains(kind) ? sweep : files)[$"remeshing/{name}.txt"] = text.ToString();
 
-            var queries = Header(commit);
+            var queries = Text.Begin(commit);
 
             Queries(queries, projector, view.Bounds, 10000, seed);
             sweep[$"remeshing/{name}-queries.txt"] = queries.ToString();
         }
     }
 
-    static StringBuilder Header(string commit) => new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
-
     static void Soup(StringBuilder text, TriangleSoup soup) {
         foreach (var position in soup.Positions) {
-            Vector(text, "position", position);
+            Line(text, "position", Vector(position));
         }
 
         Line(text, "triangles", soup.Triangles);
@@ -95,15 +93,15 @@ static class Remeshing {
         Line(text, "boundary", boundary);
 
         for (var vertex = 0; vertex < view.VertexCount; vertex++) {
-            Vector(text, "normal", view.VertexNormal(vertex));
+            Line(text, "normal", Vector(view.VertexNormal(vertex)));
         }
 
         for (var vertex = 0; vertex < view.VertexCount; vertex++) {
-            Vector(text, "tangent", view.Frame(vertex).Tangent);
+            Line(text, "tangent", Vector(view.Frame(vertex).Tangent));
         }
 
         for (var triangle = 0; triangle < view.TriangleCount; triangle++) {
-            Vector(text, "triangle-normal", view.TriangleNormal(triangle));
+            Line(text, "triangle-normal", Vector(view.TriangleNormal(triangle)));
         }
 
         text.Append("defects ").Append(Int(view.Defects)).Append('\n');
@@ -140,21 +138,4 @@ static class Remeshing {
                 .Append(Float(point.X)).Append(' ').Append(Float(point.Y)).Append(' ').Append(Float(point.Z)).Append('\n');
         }
     }
-
-    static void Vector(StringBuilder text, string keyword, Vector3 value) =>
-        text.Append(keyword).Append(' ').Append(Float(value.X)).Append(' ').Append(Float(value.Y)).Append(' ').Append(Float(value.Z)).Append('\n');
-
-    static void Line(StringBuilder text, string keyword, IEnumerable<int> values) {
-        text.Append(keyword);
-
-        foreach (var value in values) {
-            text.Append(' ').Append(Int(value));
-        }
-
-        text.Append('\n');
-    }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

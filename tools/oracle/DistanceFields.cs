@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Rendering.DistanceFields;
 using Shapes = Vixen.Rendering.DistanceFields.Tests.Shapes;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -48,7 +48,7 @@ static class DistanceFields {
         var field = MeshDistanceFieldBaker.Bake(vertices, indices, settings);
         var text = new StringBuilder();
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
 
         foreach (var vertex in vertices) {
             text.Append("position ").Append(Float(vertex.X)).Append(' ').Append(Float(vertex.Y)).Append(' ').Append(Float(vertex.Z)).Append('\n');
@@ -79,8 +79,4 @@ static class DistanceFields {
 
         return text.ToString();
     }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

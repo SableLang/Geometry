@@ -7,6 +7,7 @@ using Vixen.Core.Mathematics;
 using Vixen.Geometry;
 using Vixen.Geometry.Uv;
 using Vixen.Geometry.Uv.Tests;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -93,7 +94,7 @@ static class UvCharts {
 
         // UvFacetedGroupTests' roughened dome, its groups guessed and then called an assignment.
         {
-            var mesh = Faceted(16, 16);
+            var mesh = Fixtures.Faceted(16, 16);
 
             Case(commit, files, sweep, "faceted", mesh, new(), true);
             mesh.GroupSource = MeshGroupSource.Assigned;
@@ -108,7 +109,7 @@ static class UvCharts {
         writer.Mesh("input", mesh);
         into[$"uv-charts/{name}.txt"] = writer.ToString();
 
-        var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        var text = Text.Begin(commit);
         var cost = settings.SeamCost;
 
         text.Append("settings ").Append(Bits(settings.DistortionThreshold)).Append(' ').Append(Int(settings.MaxDepth)).Append(' ').Append(settings.KeepGroups ? '1' : '0').Append(' ').Append(mergeBack ? '1' : '0').Append(' ').Append(Bits(settings.FeatureAngle));
@@ -183,8 +184,6 @@ static class UvCharts {
 
     static string Bits(double value) => BitConverter.DoubleToUInt64Bits(value).ToString("x16", CultureInfo.InvariantCulture);
 
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
-
     /// <summary>A decomposition into the region's first half and the rest: deterministic and geometrically silly.</summary>
     sealed class Halves : IChartDecomposition {
         public IReadOnlyList<int> Decompose(EditMesh mesh, IReadOnlyList<int> faces, int parts) {
@@ -196,36 +195,5 @@ static class UvCharts {
 
             return split;
         }
-    }
-
-    /// <summary>UvFacetedGroupTests.Faceted, as it is (internal to Vixen's tests).</summary>
-    static EditMesh Faceted(int around, int up) {
-        var positions = new List<Vector3>();
-        var indices = new List<int>();
-
-        for (var ring = 0; ring <= up; ring++) {
-            var phi = MathF.PI * 0.5f * ring / up;
-
-            for (var step = 0; step < around; step++) {
-                var theta = MathF.Tau * step / around;
-                var noise = ((ring * 73856093) ^ (step * 19349663) ^ ((ring + step) * 83492791)) & 0xFFFF;
-                var rough = 1f + 0.02f * noise / 0xFFFF;
-
-                positions.Add(rough * new Vector3(MathF.Cos(theta) * MathF.Cos(phi), MathF.Sin(phi), MathF.Sin(theta) * MathF.Cos(phi)));
-            }
-        }
-
-        for (var ring = 0; ring < up; ring++) {
-            for (var step = 0; step < around; step++) {
-                var next = (step + 1) % around;
-                var low = ring * around;
-                var high = (ring + 1) * around;
-
-                indices.AddRange([low + step, high + step, high + next]);
-                indices.AddRange([low + step, high + next, low + next]);
-            }
-        }
-
-        return EditMesh.FromTriangles([..positions], [..indices]);
     }
 }

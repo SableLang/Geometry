@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry;
 using Vixen.Geometry.Remeshing;
 using Vixen.Geometry.Remeshing.Tests;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -36,7 +36,7 @@ static class Layouts {
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
         foreach (var stages in Stages.All) {
             var (name, mesh, features, field) = (stages.Name, stages.Mesh, stages.Features, stages.Field);
-            var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+            var text = Text.Begin(commit);
 
             text.Append("input ").Append(name).Append('\n');
 
@@ -50,10 +50,10 @@ static class Layouts {
             var seeds = SeparatrixTracer.SeedsOf(mesh, stages.Singularities);
             var traced = SeparatrixTracer.Trace(mesh, field, features, seeds, cut, out var exhausted);
 
-            Ints(text, "seeds", seeds);
+            Line(text, "seeds", seeds);
 
             foreach (var curve in traced) {
-                Ints(text, "curve " + curve.Stop, curve.Vertices);
+                Line(text, "curve " + curve.Stop, curve.Vertices);
             }
 
             text.Append("traced-exhausted ").Append(Int(exhausted)).Append('\n');
@@ -74,7 +74,7 @@ static class Layouts {
             }
 
             foreach (var patch in layout.Patches) {
-                Ints(text, "patch", patch.Triangles);
+                Line(text, "patch", patch.Triangles);
 
                 foreach (var side in patch.Sides) {
                     text.Append("side");
@@ -129,16 +129,6 @@ static class Layouts {
         )
         ?? throw new InvalidOperationException("The boolean fixture came back empty.");
 
-    static void Ints(StringBuilder text, string keyword, IEnumerable<int> values) {
-        text.Append(keyword);
-
-        foreach (var value in values) {
-            text.Append(' ').Append(Int(value));
-        }
-
-        text.Append('\n');
-    }
-
     static void Bits(StringBuilder text, string keyword, bool[] values) {
         text.Append(keyword).Append(' ');
 
@@ -148,8 +138,4 @@ static class Layouts {
 
         text.Append('\n');
     }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

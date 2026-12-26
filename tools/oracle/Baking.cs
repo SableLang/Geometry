@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Reflection;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry;
 using Vixen.Geometry.Remeshing;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -65,7 +65,7 @@ static class Baking {
         var triangles = (Array)Field(charts, "triangles").GetValue(built)!;
         var text = new StringBuilder();
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
         text.Append("atlas ").Append(Int(width)).Append(' ').Append(Int(rows)).Append(' ').Append(Int(triangles.Length)).Append('\n');
 
         for (var row = 0; row < rows; row++) {
@@ -102,8 +102,6 @@ static class Baking {
 
         text.Append('\n');
     }
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 
     // ---- Vixen's test fixtures, copied (see the remarks) ----
 

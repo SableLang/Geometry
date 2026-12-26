@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Geometry.Remeshing;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -19,7 +19,7 @@ namespace Geometry.Oracle;
 /// </remarks>
 static class Remeshes {
     public static void Export(string commit, SortedDictionary<string, string> files) {
-        var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        var text = Text.Begin(commit);
 
         foreach (var (name, source) in Layouts.Fixtures()) {
             foreach (var budget in new[] { 200, 400, 2000 }) {
@@ -48,11 +48,4 @@ static class Remeshes {
 
         files["remesh/reports.txt"] = text.ToString();
     }
-
-    static void Line(StringBuilder text, string keyword, params string[] values) =>
-        text.Append(keyword).Append(' ').AppendJoin(' ', values).Append('\n');
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
 }

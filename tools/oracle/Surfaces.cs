@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry;
 using Vixen.Geometry.Tests;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -50,7 +50,7 @@ static class Surfaces {
 
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
         foreach (var kind in Enum.GetValues<ShapeKind>()) {
-            var name = string.Concat(kind.ToString().Select(static (c, at) => at > 0 && char.IsUpper(c) ? "-" + char.ToLowerInvariant(c) : char.ToLowerInvariant(c).ToString()));
+            var name = Name(kind);
             var into = Large.Contains(kind) ? sweep : files;
 
             into[$"surfaces/{name}.txt"] = Run(commit, () => MeshShapes.Create(kind));
@@ -72,7 +72,7 @@ static class Surfaces {
     static string Run(string commit, Func<EditMesh> make) {
         var text = new StringBuilder();
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
 
         Coordinates(text, "world", make(), static mesh => MeshSurfaces.Project(mesh, null));
         Coordinates(text, "world-moved", make(), static mesh => MeshSurfaces.Project(mesh, null, UvProjection.World, toWorld: Moved));
@@ -137,8 +137,4 @@ static class Surfaces {
             text.Append("normal ").Append(Float(value.X)).Append(' ').Append(Float(value.Y)).Append(' ').Append(Float(value.Z)).Append('\n');
         }
     }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

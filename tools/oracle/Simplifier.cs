@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Rendering.VirtualGeometry;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -26,8 +26,8 @@ static class Simplifier {
     public static void Export(string commit, SortedDictionary<string, string> files) {
         var sphere = Shapes.Sphere(3);
         var grid = Shapes.Grid(12);
-        var strip = Strip();
-        var cylinder = Cylinder(16, 8);
+        var strip = Fixtures.Strip();
+        var cylinder = Fixtures.Cylinder(16, 8);
 
         files["simplifier/sphere.txt"] = Case(commit, sphere, Locked.None, sphere.TriangleCount / 4);
         files["simplifier/sphere-eighth.txt"] = Case(commit, sphere, Locked.None, sphere.TriangleCount / 8);
@@ -73,7 +73,7 @@ static class Simplifier {
         var result = Vixen.Geometry.MeshSimplifier.Simplify(mesh.Positions, welded, seam, vertexError, corners, locked, target);
         var text = new StringBuilder();
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
 
         foreach (var position in mesh.Positions) {
             text.Append("position ").Append(Float(position.X)).Append(' ').Append(Float(position.Y)).Append(' ').Append(Float(position.Z)).Append('\n');
@@ -108,75 +108,4 @@ static class Simplifier {
 
         return text.ToString();
     }
-
-    /// <summary>The strip of <c>MeshSimplifierTests.ASeamIsNeverCollapsedInto</c>, line for line.</summary>
-    static MeshletBuildInput Strip() {
-        var positions = new List<Vector3>();
-        var texcoords = new List<Vector2>();
-        var indices = new List<int>();
-
-        for (var x = 0; x <= 8; x++) {
-            positions.Add(new(x / 8f, 0, 0));
-            texcoords.Add(new(x / 8f, 0));
-            positions.Add(new(x / 8f, 0, 0.5f));
-            texcoords.Add(new(x / 8f, 1));
-            positions.Add(new(x / 8f, 0, 0.5f));
-            texcoords.Add(new(x / 8f, 0));
-            positions.Add(new(x / 8f, 0, 1f));
-            texcoords.Add(new(x / 8f, 1));
-        }
-
-        for (var x = 0; x < 8; x++) {
-            indices.AddRange([x * 4, x * 4 + 1, x * 4 + 4, x * 4 + 4, x * 4 + 1, x * 4 + 5]);
-            indices.AddRange([x * 4 + 2, x * 4 + 3, x * 4 + 6, x * 4 + 6, x * 4 + 3, x * 4 + 7]);
-        }
-
-        return new() { Positions = [..positions], TexCoords = [..texcoords], Indices = [..indices] };
-    }
-
-    /// <summary>
-    ///     An open cylinder of unit radius round y, <paramref name="sides" /> quads round and
-    ///     <paramref name="rings" /> along, with a UV seam: each ring has <c>sides + 1</c> vertices, the
-    ///     last a copy of the first's position (the same floats) at u = 1 rather than 0. New for #22; the
-    ///     positions are written to the file, so the Sable test reads them rather than rebuilding them.
-    /// </summary>
-    static MeshletBuildInput Cylinder(int sides, int rings) {
-        var positions = new List<Vector3>();
-        var texcoords = new List<Vector2>();
-        var indices = new List<int>();
-
-        for (var ring = 0; ring <= rings; ring++) {
-            for (var side = 0; side <= sides; side++) {
-                var angle = side % sides * (2 * MathF.PI / sides);
-
-                positions.Add(new(MathF.Cos(angle), (float)ring / rings, MathF.Sin(angle)));
-                texcoords.Add(new((float)side / sides, (float)ring / rings));
-            }
-        }
-
-        for (var ring = 0; ring < rings; ring++) {
-            for (var side = 0; side < sides; side++) {
-                var a = ring * (sides + 1) + side;
-                var b = a + sides + 1;
-
-                indices.AddRange([a, b, a + 1, a + 1, b, b + 1]);
-            }
-        }
-
-        return new() { Positions = [..positions], TexCoords = [..texcoords], Indices = [..indices] };
-    }
-
-    static void Line(StringBuilder text, string keyword, ReadOnlySpan<int> values) {
-        text.Append(keyword);
-
-        foreach (var value in values) {
-            text.Append(' ').Append(Int(value));
-        }
-
-        text.Append('\n');
-    }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

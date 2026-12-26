@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry;
 using Vixen.Geometry.Remeshing;
 using Vixen.Geometry.Remeshing.Tests;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -37,7 +37,7 @@ namespace Geometry.Oracle;
 static class Transfer {
     public static void Export(string commit, SortedDictionary<string, string> files) {
         foreach (var scale in (ReadOnlySpan<float>)[1e-3f, 1f, 1e+3f]) {
-            var label = scale.ToString("R", CultureInfo.InvariantCulture);
+            var label = Float(scale);
 
             {
                 var source = TransferFixtures.Scaled(TransferFixtures.TwoGroups(32, 2f), scale);
@@ -124,7 +124,7 @@ static class Transfer {
 
         var text = new StringBuilder();
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
         text.Append("settings ")
             .Append(settings.KeepTexCoords ? '1' : '0')
             .Append(' ')
@@ -220,8 +220,4 @@ static class Transfer {
             text.Append(keyword).Append(' ').Append(Int(influence.Bone)).Append(' ').Append(Float(influence.Weight)).Append('\n');
         }
     }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

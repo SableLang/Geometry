@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry;
 using Vixen.Geometry.Tests;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -42,7 +42,7 @@ static class Cleanup {
         Write(files, "box-1", Run(commit, "test-shapes/box-1.txt", "box-1", static () => TestShapes.Box()));
 
         foreach (var kind in Enum.GetValues<ShapeKind>()) {
-            var name = string.Concat(kind.ToString().Select(static (c, at) => at > 0 && char.IsUpper(c) ? "-" + char.ToLowerInvariant(c) : char.ToLowerInvariant(c).ToString()));
+            var name = Name(kind);
 
             Write(Large.Contains(kind) ? sweep : files, name, Run(commit, $"shapes/{name}.txt", "shape", () => MeshShapes.Create(kind)));
         }
@@ -56,7 +56,7 @@ static class Cleanup {
     static (string Manifest, string Meshes) Run(string commit, string source, string mesh, Func<EditMesh> make) {
         var manifest = new StringBuilder();
         var meshes = new StringBuilder();
-        var header = $"# Vixen {commit}: written by tools/oracle; regenerate, do not edit.\n";
+        var header = Text.Header(commit);
 
         manifest.Append(header).Append("source ").Append(source).Append(' ').Append(mesh).Append('\n');
         meshes.Append(header);
@@ -112,7 +112,7 @@ static class Cleanup {
             }
 
             manifest.Append('\n');
-            Mesh(meshes, name, target);
+            new OracleWriter(meshes).Mesh(name, target, triangles: false);
         }
 
         void Knife(string name, KnifeCut[] cuts) =>
@@ -169,11 +169,11 @@ static class Cleanup {
         int[] copied = [next];
 
         Case("detach-move", "detach", $"faces={List(taken)} keep=false", target => {
-            Mesh(meshes, "detach-move-taken", MeshOperations.Detach(target, taken)!);
+            new OracleWriter(meshes).Mesh("detach-move-taken", MeshOperations.Detach(target, taken)!, triangles: false);
             return [];
         });
         Case("detach-copy", "detach", $"faces={List(copied)} keep=true", target => {
-            Mesh(meshes, "detach-copy-taken", MeshOperations.Detach(target, copied, true)!);
+            new OracleWriter(meshes).Mesh("detach-copy-taken", MeshOperations.Detach(target, copied, true)!, triangles: false);
             return [];
         });
 
@@ -186,51 +186,5 @@ static class Cleanup {
         return (manifest.ToString(), meshes.ToString());
     }
 
-    /// <summary>A mesh as <c>OracleWriter.Mesh</c> writes it, less the triangles, which no comparison here reads.</summary>
-    static void Mesh(StringBuilder text, string name, EditMesh mesh) {
-        text.Append("mesh ").Append(name).Append('\n');
-        text.Append("groups ").Append(mesh.GroupSource == MeshGroupSource.Assigned ? "assigned" : "coplanarity").Append('\n');
-
-        foreach (var position in mesh.Positions) {
-            text.Append("position ").Append(Vector(position, ' ')).Append('\n');
-        }
-
-        for (var at = 0; at < mesh.FaceCount; at++) {
-            var face = mesh.Faces[at];
-
-            text.Append("face ").Append(Int(face.Group)).Append(' ').Append(Int(face.Smoothing));
-
-            foreach (var corner in mesh.CornersOf(at)) {
-                text.Append(' ').Append(Int(corner));
-            }
-
-            text.Append('\n');
-        }
-
-        var report = mesh.Validate();
-
-        Line(text, "non-manifold", report.NonManifold.ToArray());
-        Line(text, "boundary", report.Boundary.ToArray());
-        Line(text, "reversed", report.Reversed.ToArray());
-        Line(text, "degenerate", report.Degenerate.ToArray());
-        text.Append("orphans ").Append(Int(report.Orphans)).Append('\n');
-    }
-
-    static void Line(StringBuilder text, string keyword, int[] values) {
-        text.Append(keyword);
-
-        foreach (var value in values) {
-            text.Append(' ').Append(Int(value));
-        }
-
-        text.Append('\n');
-    }
-
-    static string Vector(Vector3 value, char separator) => $"{Float(value.X)}{separator}{Float(value.Y)}{separator}{Float(value.Z)}";
-
-    static string List(int[] values) => string.Join(',', values.Select(Int));
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
+    static string List(int[] values) => string.Join(',', values.Select(static value => Int(value)));
 }

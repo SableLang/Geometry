@@ -3,6 +3,7 @@
 using System.Globalization;
 using System.Text;
 using Vixen.Geometry.Remeshing;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -31,7 +32,7 @@ static class Quantizations {
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
         foreach (var stages in Stages.All) {
             var (name, layout) = (stages.Name, stages.Layout);
-            var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+            var text = Text.Begin(commit);
 
             text.Append("layout ").Append(name).Append('\n');
 
@@ -66,7 +67,7 @@ static class Quantizations {
     static void Write(StringBuilder text, PatchLayout layout, QuantizeMode mode, float scale) {
         var quantization = Quantizer.Solve(layout, mode, scale);
 
-        text.Append("solve ").Append(mode).Append(' ').Append(scale.ToString("R", CultureInfo.InvariantCulture)).Append('\n');
+        text.Append("solve ").Append(mode).Append(' ').Append(Float(scale)).Append('\n');
         text.Append("counts");
 
         foreach (var count in quantization.Counts) {
@@ -88,6 +89,4 @@ static class Quantizations {
 
         text.Append("quads ").Append(Quantizer.QuadCount(layout, quantization).ToString(CultureInfo.InvariantCulture)).Append('\n');
     }
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

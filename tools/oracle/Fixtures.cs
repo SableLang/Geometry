@@ -1,13 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using Vixen.Core.Mathematics;
+using Vixen.Geometry;
+using Vixen.Rendering.VirtualGeometry;
 
 namespace Geometry.Oracle;
 
 /// <summary>
 ///     The fixtures Vixen keeps private inside its test classes, copied here line for line because they
 ///     cannot be compiled on their own (their files need xUnit). `TestShapes.cs` and `MikkFixtures.cs`
-///     are compiled from the Vixen checkout instead.
+///     are compiled from the Vixen checkout instead. A mesh more than one exporter uses is here too, and nowhere else.
 /// </summary>
 static class Fixtures {
     /// <summary><c>EditMeshTests.CubeSoup</c> (<c>EditMeshTests.cs:53</c>).</summary>
@@ -43,7 +45,7 @@ static class Fixtures {
     ///     The soup <c>MeshGroupSourceTests.Faceted</c> (<c>MeshGroupSourceTests.cs:142</c>) welds, before
     ///     it calls <c>FromTriangles</c>.
     /// </summary>
-    public static (Vector3[] Positions, int[] Indices) FacetedSoup(int around, int up) {
+    public static (Vector3[] Positions, int[] Indices) FacetedSoup(int around, int up, float roughness = 0.02f) {
         var positions = new List<Vector3>();
         var indices = new List<int>();
 
@@ -53,7 +55,7 @@ static class Fixtures {
             for (var step = 0; step < around; step++) {
                 var theta = MathF.Tau * step / around;
                 var noise = unchecked((ring * 73856093) ^ (step * 19349663) ^ ((ring + step) * 83492791)) & 0xFFFF;
-                var rough = 1f + 0.02f * noise / 0xFFFF;
+                var rough = 1f + roughness * noise / 0xFFFF;
 
                 positions.Add(
                     rough
@@ -80,6 +82,16 @@ static class Fixtures {
         return ([..positions], [..indices]);
     }
 
+    /// <summary>
+    ///     <see cref="FacetedSoup" /> welded: <c>UvFacetedGroupTests.Faceted</c>, and <c>FacetedSurfaceTests.Dome</c>
+    ///     with its roughness.
+    /// </summary>
+    public static EditMesh Faceted(int around, int up, float roughness = 0.02f) {
+        var (positions, indices) = FacetedSoup(around, up, roughness);
+
+        return EditMesh.FromTriangles(positions, indices);
+    }
+
     /// <summary>The soup <c>MeshGroupSourceTests.Flat</c> (<c>MeshGroupSourceTests.cs:180</c>) welds.</summary>
     public static (Vector3[] Positions, int[] Indices) FlatSoup(int across, int along) {
         var positions = new List<Vector3>();
@@ -102,5 +114,62 @@ static class Fixtures {
         }
 
         return ([..positions], [..indices]);
+    }
+
+    /// <summary>The strip of <c>MeshSimplifierTests.ASeamIsNeverCollapsedInto</c>, line for line.</summary>
+    public static MeshletBuildInput Strip() {
+        var positions = new List<Vector3>();
+        var texcoords = new List<Vector2>();
+        var indices = new List<int>();
+
+        for (var x = 0; x <= 8; x++) {
+            positions.Add(new(x / 8f, 0, 0));
+            texcoords.Add(new(x / 8f, 0));
+            positions.Add(new(x / 8f, 0, 0.5f));
+            texcoords.Add(new(x / 8f, 1));
+            positions.Add(new(x / 8f, 0, 0.5f));
+            texcoords.Add(new(x / 8f, 0));
+            positions.Add(new(x / 8f, 0, 1f));
+            texcoords.Add(new(x / 8f, 1));
+        }
+
+        for (var x = 0; x < 8; x++) {
+            indices.AddRange([x * 4, x * 4 + 1, x * 4 + 4, x * 4 + 4, x * 4 + 1, x * 4 + 5]);
+            indices.AddRange([x * 4 + 2, x * 4 + 3, x * 4 + 6, x * 4 + 6, x * 4 + 3, x * 4 + 7]);
+        }
+
+        return new() { Positions = [..positions], TexCoords = [..texcoords], Indices = [..indices] };
+    }
+
+    /// <summary>
+    ///     An open cylinder of unit radius round y, <paramref name="sides" /> quads round and
+    ///     <paramref name="rings" /> along, with a UV seam: each ring has <c>sides + 1</c> vertices, the
+    ///     last a copy of the first's position (the same floats) at u = 1 rather than 0. New for #22; the
+    ///     positions are written to the file, so the Sable test reads them rather than rebuilding them.
+    /// </summary>
+    public static MeshletBuildInput Cylinder(int sides, int rings) {
+        var positions = new List<Vector3>();
+        var texcoords = new List<Vector2>();
+        var indices = new List<int>();
+
+        for (var ring = 0; ring <= rings; ring++) {
+            for (var side = 0; side <= sides; side++) {
+                var angle = side % sides * (2 * MathF.PI / sides);
+
+                positions.Add(new(MathF.Cos(angle), (float)ring / rings, MathF.Sin(angle)));
+                texcoords.Add(new((float)side / sides, (float)ring / rings));
+            }
+        }
+
+        for (var ring = 0; ring < rings; ring++) {
+            for (var side = 0; side < sides; side++) {
+                var a = ring * (sides + 1) + side;
+                var b = a + sides + 1;
+
+                indices.AddRange([a, b, a + 1, a + 1, b, b + 1]);
+            }
+        }
+
+        return new() { Positions = [..positions], TexCoords = [..texcoords], Indices = [..indices] };
     }
 }

@@ -35,7 +35,7 @@ static class Packs {
     }
 
     static void Set(JobScheduler scheduler, string commit, SortedDictionary<string, string> into, string name, UvIsland[] islands, int resolution, int margin, int core, float density) {
-        var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        var text = Text.Begin(commit);
 
         foreach (var island in islands) {
             var points = island.Coordinates;

@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Reflection;
 using System.Text;
 using Vixen.Core.Mathematics;
@@ -8,6 +7,7 @@ using Vixen.Navigation;
 using Vixen.Navigation.Baking;
 using Vixen.Navigation.Tests;
 using BenchmarkLevel = Vixen.Benchmarks.Navigation.Level;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -190,7 +190,7 @@ static class Navigation {
     static void Write(SortedDictionary<string, string> into, string name, string commit, Vector3[] vertices, int[] indices, BoundingBox bounds, NavMeshBuildSettings settings, NavAreaVolume[] volumes) {
         var text = new StringBuilder();
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
         Line(text, "settings", Float(settings.CellSize), Float(settings.CellHeight), Float(settings.AgentHeight), Float(settings.AgentRadius), Float(settings.AgentMaxClimb), Float(settings.AgentMaxSlope), Int(settings.WalkableArea));
         Line(text, "derived", Int(settings.WalkableHeightInCells), Int(settings.WalkableClimbInCells), Int(settings.WalkableRadiusInCells));
         Line(text, "bounds", Float(bounds.Minimum.X), Float(bounds.Minimum.Y), Float(bounds.Minimum.Z), Float(bounds.Maximum.X), Float(bounds.Maximum.Y), Float(bounds.Maximum.Z));
@@ -271,7 +271,7 @@ static class Navigation {
         var outline = Assembly.GetType("Vixen.Navigation.Baking.ContourSet", true)!.GetMethod("Build")!;
         var polygons = Assembly.GetType("Vixen.Navigation.Baking.PolyMesh", true)!.GetMethod("Build")!;
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
 
         foreach (var partitioning in (string[])["Watershed", "Monotone"]) {
             foreach (var (edge, corners) in ((float, int)[])[(settings.MaxEdgeLength / settings.CellSize, 6), (0f, 3)]) {
@@ -306,7 +306,7 @@ static class Navigation {
         var areas = (byte[])Get(compact, "Areas");
         var painted = (byte[])areas.Clone();
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
 
         foreach (var partitioning in (string[])["Watershed", "Monotone"]) {
             foreach (var minimum in (int[])[0, 8]) {
@@ -334,7 +334,7 @@ static class Navigation {
         var polygons = Assembly.GetType("Vixen.Navigation.Baking.PolyMesh", true)!.GetMethod("Build")!;
         var sample = Assembly.GetType("Vixen.Navigation.Baking.PolyMeshDetail", true)!.GetMethod("Build")!;
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
 
         foreach (var partitioning in (string[])["Watershed", "Monotone"]) {
             painted.CopyTo(areas, 0);
@@ -450,18 +450,4 @@ static class Navigation {
     static object Field(object owner, string name) => owner.GetType().GetField(name)!.GetValue(owner)!;
 
     static void Call(object owner, string name, params object[] arguments) => owner.GetType().GetMethod(name)!.Invoke(owner, arguments);
-
-    internal static void Line(StringBuilder text, string keyword, params string[] values) {
-        text.Append(keyword);
-
-        foreach (var value in values) {
-            text.Append(' ').Append(value);
-        }
-
-        text.Append('\n');
-    }
-
-    internal static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    internal static string Int(long value) => value.ToString(CultureInfo.InvariantCulture);
 }

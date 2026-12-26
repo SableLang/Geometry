@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -28,9 +28,12 @@ namespace Geometry.Oracle;
 ///     </para>
 /// </remarks>
 sealed class OracleWriter {
-    readonly StringBuilder text = new();
+    readonly StringBuilder text;
 
-    public OracleWriter(string commit) => text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+    public OracleWriter(string commit) => text = Text.Begin(commit);
+
+    /// <summary>A writer at the end of a text already begun.</summary>
+    public OracleWriter(StringBuilder text) => this.text = text;
 
     public override string ToString() => text.ToString();
 
@@ -42,11 +45,12 @@ sealed class OracleWriter {
         Triangles(indices);
 
         if (!remap.IsEmpty) {
-            Line("remap", remap);
+            Line(text, "remap", remap.ToArray());
         }
     }
 
-    public void Mesh(string name, EditMesh mesh) {
+    /// <summary>A mesh; without <paramref name="triangles" /> for a reader that compares none.</summary>
+    public void Mesh(string name, EditMesh mesh, bool triangles = true) {
         text.Append("mesh ").Append(name).Append('\n');
         text.Append("groups ").Append(mesh.GroupSource == MeshGroupSource.Assigned ? "assigned" : "coplanarity").Append('\n');
         Positions(mesh.Positions);
@@ -65,26 +69,29 @@ sealed class OracleWriter {
 
         Normals(mesh.Normals);
         TexCoords(mesh.TexCoords);
-        Triangles(mesh.Triangulate());
+
+        if (triangles) {
+            Triangles(mesh.Triangulate());
+        }
 
         var report = mesh.Validate();
 
-        Line("non-manifold", report.NonManifold.ToArray());
-        Line("boundary", report.Boundary.ToArray());
-        Line("reversed", report.Reversed.ToArray());
-        Line("degenerate", report.Degenerate.ToArray());
+        Line(text, "non-manifold", report.NonManifold.ToArray());
+        Line(text, "boundary", report.Boundary.ToArray());
+        Line(text, "reversed", report.Reversed.ToArray());
+        Line(text, "degenerate", report.Degenerate.ToArray());
         text.Append("orphans ").Append(Int(report.Orphans)).Append('\n');
     }
 
     void Positions(ReadOnlySpan<Vector3> values) {
         foreach (var value in values) {
-            text.Append("position ").Append(Float(value.X)).Append(' ').Append(Float(value.Y)).Append(' ').Append(Float(value.Z)).Append('\n');
+            text.Append("position ").Append(Vector(value)).Append('\n');
         }
     }
 
     void Normals(ReadOnlySpan<Vector3> values) {
         foreach (var value in values) {
-            text.Append("normal ").Append(Float(value.X)).Append(' ').Append(Float(value.Y)).Append(' ').Append(Float(value.Z)).Append('\n');
+            text.Append("normal ").Append(Vector(value)).Append('\n');
         }
     }
 
@@ -99,18 +106,4 @@ sealed class OracleWriter {
             text.Append("triangle ").Append(Int(indices[index])).Append(' ').Append(Int(indices[index + 1])).Append(' ').Append(Int(indices[index + 2])).Append('\n');
         }
     }
-
-    void Line(string keyword, ReadOnlySpan<int> values) {
-        text.Append(keyword);
-
-        foreach (var value in values) {
-            text.Append(' ').Append(Int(value));
-        }
-
-        text.Append('\n');
-    }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

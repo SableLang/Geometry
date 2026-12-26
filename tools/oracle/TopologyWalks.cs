@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Text;
 using Vixen.Geometry;
 using Vixen.Geometry.Tests;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -27,7 +28,7 @@ namespace Geometry.Oracle;
 static class TopologyWalks {
     public static void Export(string commit, SortedDictionary<string, string> files) {
         foreach (var kind in Enum.GetValues<ShapeKind>()) {
-            var name = string.Concat(kind.ToString().Select(static (c, at) => at > 0 && char.IsUpper(c) ? "-" + char.ToLowerInvariant(c) : char.ToLowerInvariant(c).ToString()));
+            var name = Name(kind);
             var shape = MeshShapes.Create(kind);
 
             files[$"topology/{name}.txt"] = Walks(commit, $"shapes/{name}.txt", "shape", shape);
@@ -47,30 +48,29 @@ static class TopologyWalks {
         var text = new StringBuilder();
         List<int> into = [];
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
         text.Append("source ").Append(source).Append(' ').Append(mesh).Append('\n');
         text.Append("counts ").Append(Int(walked.Edges.Count)).Append(' ').Append(Int(walked.FaceCount)).Append('\n');
 
         for (var edge = 0; edge < walked.Edges.Count; edge++) {
             MeshTopology.EdgeLoop(walked, edge, into);
-            Line(text, "loop", edge, into);
+            Line(text, "loop", into.Prepend(edge));
         }
 
         for (var edge = 0; edge < walked.Edges.Count; edge++) {
             MeshTopology.EdgeRing(walked, edge, into);
-            Line(text, "ring", edge, into);
+            Line(text, "ring", into.Prepend(edge));
         }
 
         for (var edge = 0; edge < walked.Edges.Count; edge++) {
             var closed = MeshTopology.BoundaryLoop(walked, edge, into);
 
-            text.Append("boundary ").Append(Int(edge)).Append(closed ? " true" : " false");
-            Values(text, into);
+            Line(text, $"boundary {Int(edge)} {(closed ? "true" : "false")}", into);
         }
 
         for (var face = 0; face < walked.FaceCount; face++) {
             MeshTopology.Coplanar(walked, face, into);
-            Line(text, "coplanar", face, into);
+            Line(text, "coplanar", into.Prepend(face));
         }
 
         for (var face = 0; face < walked.FaceCount; face++) {
@@ -88,23 +88,10 @@ static class TopologyWalks {
 
         foreach (var group in groups) {
             MeshTopology.Group(walked, group, into);
-            Line(text, "group", group, into);
+            Line(text, "group", into.Prepend(group));
         }
 
         return text.ToString();
-    }
-
-    static void Line(StringBuilder text, string keyword, int seed, List<int> values) {
-        text.Append(keyword).Append(' ').Append(Int(seed));
-        Values(text, values);
-    }
-
-    static void Values(StringBuilder text, List<int> values) {
-        foreach (var value in values) {
-            text.Append(' ').Append(Int(value));
-        }
-
-        text.Append('\n');
     }
 
     /// <summary>
@@ -121,6 +108,4 @@ static class TopologyWalks {
 
         return hash.ToString("x16", CultureInfo.InvariantCulture);
     }
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

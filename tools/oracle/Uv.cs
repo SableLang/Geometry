@@ -8,6 +8,7 @@ using Vixen.Core.Mathematics;
 using Vixen.Geometry;
 using Vixen.Geometry.Uv;
 using Vixen.Geometry.Uv.Tests;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -109,7 +110,7 @@ static class Uv {
         into[$"uv/flatten/{name}.txt"] = writer.ToString();
 
         var outcome = Detail(mesh, charts, settings);
-        var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        var text = Text.Begin(commit);
 
         text.Append("settings ").Append(Bits(settings.DistortionThreshold)).Append(' ').Append(Int(settings.FlattenIterations)).Append(' ').Append(Int(settings.SolverIterations)).Append('\n');
         text.Append("charts");
@@ -166,6 +167,4 @@ static class Uv {
         $"{Bits(value.Angular)} {Bits(value.Area)} {Bits(value.StretchL2)} {Bits(value.StretchLInf)} {Int(value.Flipped)}";
 
     static string Bits(float value) => BitConverter.SingleToUInt32Bits(value).ToString("x8", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

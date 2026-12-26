@@ -5,6 +5,7 @@ using Vixen.Core.Mathematics;
 using Vixen.Navigation;
 using Vixen.Navigation.Baking;
 using Vixen.Navigation.Tests;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -29,7 +30,7 @@ static class NavigationBakes {
         foreach (var partitioning in (NavMeshPartitioning[])[NavMeshPartitioning.Watershed, NavMeshPartitioning.Monotone]) {
             var asked = settings with { Partitioning = partitioning };
 
-            Navigation.Line(text, "bake", partitioning.ToString(), "0");
+            Line(text, "bake", partitioning.ToString(), "0");
 
             if (NavMeshBaker.Bake(vertices, indices, bounds, asked, volumes) is { } whole) {
                 Tile(text, whole);
@@ -38,7 +39,7 @@ static class NavigationBakes {
             foreach (var size in (int[])[32, 48, 64]) {
                 var result = NavMeshBaker.BakeTiles(vertices, indices, bounds, asked, size, volumes);
 
-                Navigation.Line(text, "bake", partitioning.ToString(), Navigation.Int(size));
+                Line(text, "bake", partitioning.ToString(), Int(size));
                 Params(text, result.Params);
 
                 foreach (var tile in result.Tiles) {
@@ -57,7 +58,7 @@ static class NavigationBakes {
         var mesh = cache.CreateNavMesh();
         var handles = new List<NavObstacleHandle>();
 
-        Navigation.Line(text, "bake", "Monotone", "32");
+        Line(text, "bake", "Monotone", "32");
         Params(text, cache.Params);
 
         for (var z = 0; z < cache.Rows; z++) {
@@ -69,7 +70,7 @@ static class NavigationBakes {
         }
 
         void Drain() {
-            Navigation.Line(text, "pending", Navigation.Int(cache.PendingTiles));
+            Line(text, "pending", Int(cache.PendingTiles));
 
             while (cache.PendingTiles > 0) {
                 var before = new Dictionary<(int, int), NavMeshTileData?>();
@@ -90,7 +91,7 @@ static class NavigationBakes {
                     }
 
                     if (now is null) {
-                        Navigation.Line(text, "gone", Navigation.Int(x), Navigation.Int(z));
+                        Line(text, "gone", Int(x), Int(z));
                     } else {
                         Tile(text, now);
                     }
@@ -100,13 +101,13 @@ static class NavigationBakes {
 
         void Add(NavAreaVolume volume) {
             handles.Add(cache.AddObstacle(volume));
-            Navigation.Line(text, "add", [Navigation.Int(volume.Area), Navigation.Float(volume.MinimumY), Navigation.Float(volume.MaximumY), ..volume.Shape.ToArray().SelectMany(static point => Three(point))]);
+            Line(text, "add", [Int(volume.Area), Float(volume.MinimumY), Float(volume.MaximumY), ..volume.Shape.ToArray().SelectMany(static point => Three(point))]);
             Drain();
         }
 
         void Remove(int at) {
             cache.RemoveObstacle(handles[at]);
-            Navigation.Line(text, "remove", Navigation.Int(handles[at].Index));
+            Line(text, "remove", Int(handles[at].Index));
             Drain();
         }
 
@@ -122,21 +123,21 @@ static class NavigationBakes {
     }
 
     static StringBuilder Start(string commit) =>
-        new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        Text.Begin(commit);
 
     static void Params(StringBuilder text, NavMeshParams grid) =>
-        Navigation.Line(text, "params", [..Three(grid.Origin), Navigation.Float(grid.TileWidth), Navigation.Float(grid.TileDepth), Navigation.Float(grid.BorderTolerance), Navigation.Float(grid.ClimbTolerance)]);
+        Line(text, "params", [..Three(grid.Origin), Float(grid.TileWidth), Float(grid.TileDepth), Float(grid.BorderTolerance), Float(grid.ClimbTolerance)]);
 
     static void Tile(StringBuilder text, NavMeshTileData tile) {
-        Navigation.Line(text, "tile", Navigation.Int(tile.X), Navigation.Int(tile.Z));
-        Navigation.Line(text, "vertices", [..tile.Vertices.SelectMany(static vertex => Three(vertex))]);
-        Navigation.Line(text, "polys", [..tile.Polys.SelectMany(static poly => (string[])[Navigation.Int(poly.FirstVertex), Navigation.Int(poly.VertexCount), Navigation.Int(poly.Area), Navigation.Int((long)poly.Flags)])]);
-        Navigation.Line(text, "corners", [..tile.PolyVertices.Select(static value => Navigation.Int(value))]);
-        Navigation.Line(text, "neighbors", [..tile.PolyNeighbours.Select(static value => Navigation.Int(value))]);
-        Navigation.Line(text, "detail", [..tile.Detail.SelectMany(static poly => (string[])[Navigation.Int(poly.FirstVertex), Navigation.Int(poly.VertexCount), Navigation.Int(poly.FirstTriangle), Navigation.Int(poly.TriangleCount)])]);
-        Navigation.Line(text, "detail-vertices", [..tile.DetailVertices.SelectMany(static vertex => Three(vertex))]);
-        Navigation.Line(text, "detail-triangles", [..tile.DetailTriangles.Select(static value => Navigation.Int(value))]);
+        Line(text, "tile", Int(tile.X), Int(tile.Z));
+        Line(text, "vertices", [..tile.Vertices.SelectMany(static vertex => Three(vertex))]);
+        Line(text, "polys", [..tile.Polys.SelectMany(static poly => (string[])[Int(poly.FirstVertex), Int(poly.VertexCount), Int(poly.Area), Int((long)poly.Flags)])]);
+        Line(text, "corners", [..tile.PolyVertices.Select(static value => Int(value))]);
+        Line(text, "neighbors", [..tile.PolyNeighbours.Select(static value => Int(value))]);
+        Line(text, "detail", [..tile.Detail.SelectMany(static poly => (string[])[Int(poly.FirstVertex), Int(poly.VertexCount), Int(poly.FirstTriangle), Int(poly.TriangleCount)])]);
+        Line(text, "detail-vertices", [..tile.DetailVertices.SelectMany(static vertex => Three(vertex))]);
+        Line(text, "detail-triangles", [..tile.DetailTriangles.Select(static value => Int(value))]);
     }
 
-    static string[] Three(Vector3 point) => [Navigation.Float(point.X), Navigation.Float(point.Y), Navigation.Float(point.Z)];
+    static string[] Three(Vector3 point) => [Float(point.X), Float(point.Y), Float(point.Z)];
 }

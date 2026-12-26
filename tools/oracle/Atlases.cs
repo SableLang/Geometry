@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Collections;
-using System.Globalization;
 using System.Reflection;
 using System.Text;
 using Vixen.Geometry;
 using Vixen.Geometry.Remeshing;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -31,7 +31,7 @@ static class Atlases {
 
             var projector = SurfaceProjector.Build([..mesh.Positions], [..mesh.Triangles]);
             var extraction = PatchExtractor.Extract(mesh, features, layout, Quantizer.Solve(layout), projector);
-            var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+            var text = Text.Begin(commit);
 
             foreach (var budget in (float[])[0.05f, 0f, 1f]) {
                 var atlas = new AtlasSettings { SeamBudget = budget };
@@ -76,8 +76,4 @@ static class Atlases {
     static MethodInfo Method(string name) => typeof(LayoutAtlas).GetMethod(name, BindingFlags.Static | BindingFlags.NonPublic)!;
 
     static object Call(string name, params object[] arguments) => Method(name).Invoke(null, arguments)!;
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
 }

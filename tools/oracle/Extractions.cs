@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Geometry.Remeshing;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -45,7 +45,7 @@ static class Extractions {
             var projector = SurfaceProjector.Build([..mesh.Positions], [..mesh.Triangles]);
             var extraction = PatchExtractor.Extract(mesh, features, layout, quantization, projector);
             var output = extraction.Mesh;
-            var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+            var text = Text.Begin(commit);
 
             text.Append("input ").Append(name).Append('\n');
             text.Append("group-source ").Append(output.GroupSource).Append('\n');
@@ -55,21 +55,21 @@ static class Extractions {
             }
 
             for (var face = 0; face < output.FaceCount; face++) {
-                Ints(text, "face " + Int(output.Faces[face].Group), output.CornersOf(face).ToArray());
+                Line(text, "face " + Int(output.Faces[face].Group), output.CornersOf(face).ToArray());
             }
 
-            Ints(text, "arc-of", extraction.ArcOf);
-            Ints(text, "source-of", extraction.SourceOf);
+            Line(text, "arc-of", extraction.ArcOf);
+            Line(text, "source-of", extraction.SourceOf);
             text.Append("pinned ").Append(string.Concat(extraction.Pinned.Select(static flag => flag ? '1' : '0'))).Append('\n');
 
             foreach (var run in extraction.Samples) {
-                Ints(text, "samples", run);
+                Line(text, "samples", run);
             }
 
             foreach (var grid in extraction.Grids) {
                 text.Append("grid ").Append(Int(grid.Patch)).Append(' ').Append(Int(grid.Wide)).Append(' ').Append(Int(grid.Tall)).Append(' ').Append(Int(grid.FirstFace)).Append(' ');
                 text.Append(string.Concat(grid.IsFeature.Select(static flag => flag ? '1' : '0'))).Append('\n');
-                Ints(text, "cells", grid.Vertices.SelectMany(static column => column));
+                Line(text, "cells", grid.Vertices.SelectMany(static column => column));
 
                 if (grid.Blended is { } reason) {
                     text.Append("blended ").Append(reason).Append('\n');
@@ -83,18 +83,4 @@ static class Extractions {
             (name.StartsWith("remesher-", StringComparison.Ordinal) ? files : sweep)[$"extract/{name}.txt"] = text.ToString();
         }
     }
-
-    static void Ints(StringBuilder text, string keyword, IEnumerable<int> values) {
-        text.Append(keyword);
-
-        foreach (var value in values) {
-            text.Append(' ').Append(Int(value));
-        }
-
-        text.Append('\n');
-    }
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
 }

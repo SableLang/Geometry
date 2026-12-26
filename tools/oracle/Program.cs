@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 using System.Diagnostics;
-using System.Globalization;
 using System.Runtime.CompilerServices;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry;
 using Vixen.Geometry.Tests;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -164,7 +164,7 @@ static class Program {
                 var scaled = new OracleWriter(commit);
 
                 scaled.Mesh("shape", MeshShapes.Create(defaults with { Size = defaults.Size * scale }));
-                sweep[$"shapes/{name}-size-{scale.ToString("R", CultureInfo.InvariantCulture)}.txt"] = scaled.ToString();
+                sweep[$"shapes/{name}-size-{Float(scale)}.txt"] = scaled.ToString();
             }
 
             foreach (var sides in (int[])[3, 16, 256]) {
@@ -230,10 +230,6 @@ static class Program {
         Write("grid-3-3", TestShapes.Grid());
         Write("box-1", TestShapes.Box());
     }
-
-    /// <summary><c>ShapeKind.DoorFrame</c> is <c>door-frame</c>.</summary>
-    static string Name(ShapeKind kind) =>
-        string.Concat(kind.ToString().Select(static (c, at) => at > 0 && char.IsUpper(c) ? "-" + char.ToLowerInvariant(c) : char.ToLowerInvariant(c).ToString()));
 
     /// <summary>The weld's remap, which <c>FromTriangles</c> keeps to itself.</summary>
     static int[] Weld(ReadOnlySpan<Vector3> source, float tolerance) => WeldOf(null, source, tolerance, []);

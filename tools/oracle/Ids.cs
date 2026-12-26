@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry.Remeshing;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -28,7 +28,7 @@ namespace Geometry.Oracle;
 /// </remarks>
 static class Ids {
     public static void Export(string commit, SortedDictionary<string, string> files) {
-        var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        var text = Text.Begin(commit);
 
         for (var id = -1; id < 4096; id++) {
             Colour(text.Append("idcolour ").Append(Int(id)), MapBaker.IdColour(id)).Append('\n');
@@ -99,8 +99,4 @@ static class Ids {
         text.Append(' ').Append(Float(colour.X)).Append(' ').Append(Float(colour.Y)).Append(' ').Append(Float(colour.Z));
 
     static string Hex(string value) => value.Length == 0 ? "-" : Convert.ToHexStringLower(System.Text.Encoding.UTF8.GetBytes(value));
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

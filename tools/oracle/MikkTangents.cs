@@ -5,6 +5,7 @@ using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry;
 using Vixen.Geometry.Tests;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -26,7 +27,7 @@ static class MikkTangents {
     public static void Export(string commit, SortedDictionary<string, string> files) {
         var tangents = new StringBuilder();
 
-        tangents.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        tangents.Append(Text.Header(commit));
 
         foreach (var soup in MikkFixtures.All) {
             Tangents(tangents, soup.Name, MikkTSpace.Generate(soup.Positions, soup.Normals, soup.TexCoords));
@@ -103,6 +104,4 @@ static class MikkTangents {
 
         return new($"pole-{sides}", [..points], [..normals], [..uvs]);
     }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
 }

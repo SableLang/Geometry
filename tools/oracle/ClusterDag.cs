@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Reflection;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Rendering.VirtualGeometry;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -64,8 +64,8 @@ static class ClusterDag {
             }
         }
 
-        files["cluster-dag/strip.txt"] = Case(commit, Strip(), new() { MaxTriangles = 4, GroupSize = 2, Parallel = false }, input: true);
-        files["cluster-dag/cylinder.txt"] = Case(commit, Cylinder(16, 8), new() { MaxTriangles = 16, GroupSize = 4, FallbackTriangles = 100, Parallel = false }, input: true);
+        files["cluster-dag/strip.txt"] = Case(commit, Fixtures.Strip(), new() { MaxTriangles = 4, GroupSize = 2, Parallel = false }, input: true);
+        files["cluster-dag/cylinder.txt"] = Case(commit, Fixtures.Cylinder(16, 8), new() { MaxTriangles = 16, GroupSize = 4, FallbackTriangles = 100, Parallel = false }, input: true);
         files["cluster-dag/validate.txt"] = Validate(commit);
     }
 
@@ -77,7 +77,7 @@ static class ClusterDag {
         ("grid-8", Shapes.Grid(8)),
         ("grid-24", Shapes.Grid(24)),
         ("grid-16-skinned", Skinned(Shapes.Grid(16))),
-        ("strip", Strip()),
+        ("strip", Fixtures.Strip()),
     ];
 
     /// <summary>
@@ -111,7 +111,7 @@ static class ClusterDag {
 
     /// <summary>The hand-broken DAGs of <c>MeshletValidatorTests.cs</c>, each broken as its test breaks it, and what the validator says.</summary>
     static string Validate(string commit) {
-        var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        var text = Text.Begin(commit);
         var sphere3 = Shapes.Sphere(3);
         var sphere2 = Shapes.Sphere(2);
         var built3 = MeshletBuilder.Build(sphere3, new() { Parallel = false });
@@ -140,39 +140,9 @@ static class ClusterDag {
         }
     }
 
-    /// <summary>
-    ///     The seamed 16 × 8 cylinder of <c>Simplifier.cs</c>, line for line: its first and last columns share
-    ///     positions and differ in the texture coordinate's u, so a UV seam runs up one side.
-    /// </summary>
-    internal static MeshletBuildInput Cylinder(int sides, int rings) {
-        var positions = new List<Vector3>();
-        var texcoords = new List<Vector2>();
-        var indices = new List<int>();
-
-        for (var ring = 0; ring <= rings; ring++) {
-            for (var side = 0; side <= sides; side++) {
-                var angle = side % sides * (2 * MathF.PI / sides);
-
-                positions.Add(new(MathF.Cos(angle), (float)ring / rings, MathF.Sin(angle)));
-                texcoords.Add(new((float)side / sides, (float)ring / rings));
-            }
-        }
-
-        for (var ring = 0; ring < rings; ring++) {
-            for (var side = 0; side < sides; side++) {
-                var a = ring * (sides + 1) + side;
-                var b = a + sides + 1;
-
-                indices.AddRange([a, b, a + 1, a + 1, b, b + 1]);
-            }
-        }
-
-        return new() { Positions = [..positions], TexCoords = [..texcoords], Indices = [..indices] };
-    }
-
     static string Case(string commit, MeshletBuildInput mesh, MeshletBuildSettings settings, bool input) {
         var built = MeshletBuilder.Build(mesh, settings);
-        var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        var text = Text.Begin(commit);
 
         text.Append("settings ").Append(Int(settings.MaxTriangles)).Append(' ').Append(Int(settings.MaxVertices)).Append(' ')
             .Append(Int(settings.GroupSize)).Append(' ').Append(Float(settings.SimplifyRatio)).Append(' ')
@@ -248,43 +218,4 @@ static class ClusterDag {
 
         return text.ToString();
     }
-
-    /// <summary>The seamed strip of <c>MeshSimplifierTests.ASeamIsNeverCollapsedInto</c>, line for line.</summary>
-    internal static MeshletBuildInput Strip() {
-        var positions = new List<Vector3>();
-        var texcoords = new List<Vector2>();
-        var indices = new List<int>();
-
-        for (var x = 0; x <= 8; x++) {
-            positions.Add(new(x / 8f, 0, 0));
-            texcoords.Add(new(x / 8f, 0));
-            positions.Add(new(x / 8f, 0, 0.5f));
-            texcoords.Add(new(x / 8f, 1));
-            positions.Add(new(x / 8f, 0, 0.5f));
-            texcoords.Add(new(x / 8f, 0));
-            positions.Add(new(x / 8f, 0, 1f));
-            texcoords.Add(new(x / 8f, 1));
-        }
-
-        for (var x = 0; x < 8; x++) {
-            indices.AddRange([x * 4, x * 4 + 1, x * 4 + 4, x * 4 + 4, x * 4 + 1, x * 4 + 5]);
-            indices.AddRange([x * 4 + 2, x * 4 + 3, x * 4 + 6, x * 4 + 6, x * 4 + 3, x * 4 + 7]);
-        }
-
-        return new() { Positions = [..positions], TexCoords = [..texcoords], Indices = [..indices] };
-    }
-
-    static void Line(StringBuilder text, string keyword, ReadOnlySpan<int> values) {
-        text.Append(keyword);
-
-        foreach (var value in values) {
-            text.Append(' ').Append(Int(value));
-        }
-
-        text.Append('\n');
-    }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

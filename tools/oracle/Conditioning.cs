@@ -34,7 +34,7 @@ namespace Geometry.Oracle;
 /// </remarks>
 static class Conditioning {
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
-        var reports = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        var reports = Text.Begin(commit);
         var bare = new ConditioningSettings { PreRemeshIterations = 0 };
         var filled = new ConditioningSettings { PreRemeshIterations = 0, FillHoles = true, HoleSize = 0.3f };
 

@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Rendering.VirtualGeometry;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -47,7 +47,7 @@ static class Clusters {
 
     static string MeshCase(string commit, MeshletBuildInput mesh) {
         var welded = Topology.Weld(mesh.Positions);
-        var text = Header(commit);
+        var text = Text.Begin(commit);
 
         foreach (var position in mesh.Positions) {
             text.Append("position ").Append(Float(position.X)).Append(' ').Append(Float(position.Y)).Append(' ').Append(Float(position.Z)).Append('\n');
@@ -61,15 +61,12 @@ static class Clusters {
     }
 
     static string GraphCase(string commit, Graph graph) {
-        var text = Header(commit);
+        var text = Text.Begin(commit);
 
         Rows(text, graph);
 
         return text.ToString();
     }
-
-    static StringBuilder Header(string commit) =>
-        new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
 
     static void Rows(StringBuilder text, Graph graph) {
         Line(text, "offsets", graph.Offsets);
@@ -164,18 +161,4 @@ static class Clusters {
 
         return Topology.FromPairs(clusters, pairs);
     }
-
-    static void Line(StringBuilder text, string keyword, ReadOnlySpan<int> values) {
-        text.Append(keyword);
-
-        foreach (var value in values) {
-            text.Append(' ').Append(Int(value));
-        }
-
-        text.Append('\n');
-    }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

@@ -45,7 +45,7 @@ static class UvAll {
         files[$"uv-all/{name}.txt"] = writer.ToString();
 
         var settings = new UvSettings();
-        var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        var text = Text.Begin(commit);
 
         foreach (var island in UvUnwrap.Flatten(mesh, UvUnwrap.Charts(mesh, settings), settings)) {
             text.Append("island ").Append(Bits(island.Scale));

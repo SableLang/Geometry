@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Imaging;
 using Vixen.Core.Mathematics;
 using Vixen.Editor.Assets.MeshMaps;
 using Vixen.Geometry;
 using Vixen.Geometry.Remeshing;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -88,7 +88,7 @@ static class Encoding {
     static string Write(string commit, BakedMaps maps) {
         var text = new StringBuilder();
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
         text.Append("bake ").Append(Int(maps.Resolution)).Append(' ').Append(Int(maps.Rows)).Append(' ')
             .Append(maps.Space == BakeSpace.Tangent ? "tangent" : "object").Append(' ')
             .Append(Float(maps.DisplacementRange)).Append(' ').Append(Float(maps.CurvatureRange)).Append(' ')
@@ -186,8 +186,4 @@ static class Encoding {
             text.Append('\n');
         }
     }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

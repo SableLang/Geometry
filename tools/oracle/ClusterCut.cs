@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Rendering.VirtualGeometry;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -34,18 +34,18 @@ static class ClusterCut {
         files["cluster-cut/sphere-3.txt"] = Case(commit, Shapes.Sphere(3), new() { Parallel = false });
         files["cluster-cut/sphere-4.txt"] = Case(commit, Shapes.Sphere(4), new() { Parallel = false });
         files["cluster-cut/grid-24.txt"] = Case(commit, Shapes.Grid(24), new() { Parallel = false });
-        files["cluster-cut/strip.txt"] = Case(commit, ClusterDag.Strip(), new() { MaxTriangles = 4, GroupSize = 2, Parallel = false });
-        files["cluster-cut/cylinder.txt"] = Case(commit, ClusterDag.Cylinder(16, 8), new() { MaxTriangles = 16, GroupSize = 4, FallbackTriangles = 100, Parallel = false });
+        files["cluster-cut/strip.txt"] = Case(commit, Fixtures.Strip(), new() { MaxTriangles = 4, GroupSize = 2, Parallel = false });
+        files["cluster-cut/cylinder.txt"] = Case(commit, Fixtures.Cylinder(16, 8), new() { MaxTriangles = 16, GroupSize = 4, FallbackTriangles = 100, Parallel = false });
         files["cluster-cut/sphere-2.txt"] = Case(commit, Shapes.Sphere(2), new() { Parallel = false });
         files["cluster-cut/grid-8.txt"] = Case(commit, Shapes.Grid(8), new() { Parallel = false });
         files["cluster-cut/grid-16-skinned.txt"] = Case(commit, ClusterDag.Skinned(Shapes.Grid(16)), new() { Parallel = false });
-        files["cluster-cut/strip-default.txt"] = Case(commit, ClusterDag.Strip(), new() { Parallel = false });
+        files["cluster-cut/strip-default.txt"] = Case(commit, Fixtures.Strip(), new() { Parallel = false });
         files["cluster-cut/pixels.txt"] = Pixels(commit);
     }
 
     static string Case(string commit, MeshletBuildInput input, MeshletBuildSettings settings) {
         var mesh = MeshletBuilder.Build(input, settings);
-        var text = Header(commit);
+        var text = Text.Begin(commit);
 
         foreach (var meshlet in mesh.Meshlets) {
             text.Append("meshlet ").Append(Float(meshlet.Error)).Append(' ').Append(Float(meshlet.ParentError)).Append(' ')
@@ -112,7 +112,7 @@ static class ClusterCut {
     }
 
     static string Pixels(string commit) {
-        var text = Header(commit);
+        var text = Text.Begin(commit);
         float[] fovs = [MathF.PI / 3f, MathF.PI / 2f, 1.2f, 0.1f];
 
         foreach (var error in (float[])[0f, 0.001f, 0.01f, 0.5f, 3f]) {
@@ -131,16 +131,9 @@ static class ClusterCut {
         return text.ToString();
     }
 
-    static StringBuilder Header(string commit) =>
-        new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
-
     static void Values(StringBuilder text, ReadOnlySpan<int> values) {
         foreach (var value in values) {
             text.Append(' ').Append(Int(value));
         }
     }
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

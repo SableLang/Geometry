@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Reflection;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry;
 using Vixen.Geometry.Remeshing;
 using Vixen.Geometry.Remeshing.Tests;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -67,7 +67,7 @@ static class Occlusion {
         var basis = Sampler.GetMethod("Basis", BindingFlags.Public | BindingFlags.Static)!;
         var text = new StringBuilder();
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
 
         foreach (var texel in (int[])[0, 1, 2, 3, 7, 1000, 65535, 65536, 1048575, 16777216, int.MaxValue, -1, int.MinValue]) {
             text.Append("turn ").Append(Int(texel)).Append(' ').Append(Float((float)turn.Invoke(null, [texel])!)).Append('\n');
@@ -252,7 +252,7 @@ static class Occlusion {
         var text = new StringBuilder();
         var width = maps.Resolution;
 
-        text.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        text.Append(Text.Header(commit));
         text.Append("bake ").Append(Int(width)).Append(' ').Append(Int(maps.Rows)).Append(' ')
             .Append(Int(maps.Covered)).Append(' ').Append(Int(maps.Missed)).Append(' ')
             .Append(Float(maps.CurvatureRange)).Append('\n');
@@ -289,10 +289,4 @@ static class Occlusion {
             text.Append('\n');
         }
     }
-
-    static string Vector(Vector3 value) => Float(value.X) + " " + Float(value.Y) + " " + Float(value.Z);
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry;
 using Vixen.Geometry.Remeshing;
 using Vixen.Geometry.Remeshing.Tests;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -35,7 +35,7 @@ namespace Geometry.Oracle;
 static class Features {
     public static void Export(string commit, SortedDictionary<string, string> files, SortedDictionary<string, string> sweep) {
         foreach (var stages in Stages.All) {
-            var text = new StringBuilder().Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+            var text = Text.Begin(commit);
 
             Write(text, stages.Mesh, stages.Settings, stages.Curves, stages.Features);
             stages.Of(files, sweep)[$"features/{stages.Name}.txt"] = text.ToString();
@@ -106,7 +106,7 @@ static class Features {
 
         guessed.GroupSource = MeshGroupSource.Coplanarity;
         cases.Add(("halved-coplanarity", Condition(guessed), new(), []));
-        cases.Add(("faceted", Condition(Dome(24, 16, 0.02f)), new(), []));
+        cases.Add(("faceted", Condition(Fixtures.Faceted(24, 16, 0.02f)), new(), []));
 
         foreach (var (name, mesh) in BrokenMeshes.Corpus()) {
             cases.Add(($"broken-{name}", MeshConditioner.Condition(mesh, new(), out _), new(), []));
@@ -132,11 +132,11 @@ static class Features {
             .Append(' ').Append(Bit(settings.KeepUvSeams)).Append(' ').Append(Bit(settings.FreezeBorder)).Append('\n');
 
         foreach (var position in mesh.Positions) {
-            Vector(text, "position", position);
+            Line(text, "position", Vector(position));
         }
 
-        Ints(text, "triangles", mesh.Triangles.ToArray());
-        Ints(text, "groups", Enumerable.Range(0, mesh.TriangleCount).Select(mesh.Group));
+        Line(text, "triangles", mesh.Triangles.ToArray());
+        Line(text, "groups", Enumerable.Range(0, mesh.TriangleCount).Select(mesh.Group));
         text.Append("source ").Append(mesh.GroupSource == MeshGroupSource.Assigned ? "assigned" : "coplanarity").Append('\n');
 
         foreach (var curve in curves) {
@@ -152,7 +152,7 @@ static class Features {
         var halves = Enumerable.Range(0, mesh.Triangles.Length).ToArray();
         var vertices = Enumerable.Range(0, mesh.VertexCount).ToArray();
 
-        Ints(text, "half-sources", halves.Select(half => (int)graph.EdgeSource(half)));
+        Line(text, "half-sources", halves.Select(half => (int)graph.EdgeSource(half)));
         text.Append("half-strength");
 
         foreach (var half in halves) {
@@ -160,19 +160,19 @@ static class Features {
         }
 
         text.Append('\n');
-        Ints(text, "vertex-sources", VertexSources(mesh, graph).Select(static flags => (int)flags));
-        Ints(text, "degree", vertices.Select(graph.Degree));
-        Ints(text, "corners", graph.Corners);
+        Line(text, "vertex-sources", VertexSources(mesh, graph).Select(static flags => (int)flags));
+        Line(text, "degree", vertices.Select(graph.Degree));
+        Line(text, "corners", graph.Corners);
         text.Append("pruned ").Append(Int(graph.PrunedChains)).Append(' ').Append(Int(graph.PrunedEdges)).Append('\n');
 
         foreach (var chain in graph.Polylines) {
             text.Append("polyline ").Append(Int((int)chain.Sources)).Append(' ').Append(Float(chain.Strength)).Append(' ').Append(Bit(chain.IsClosed)).Append('\n');
-            Ints(text, "vertices", chain.Vertices);
-            Ints(text, "keys", chain.Keys);
+            Line(text, "vertices", chain.Vertices);
+            Line(text, "keys", chain.Keys);
         }
 
         foreach (var vertex in vertices) {
-            Vector(text, "tangent", graph.Tangent(vertex));
+            Line(text, "tangent", Vector(graph.Tangent(vertex)));
         }
     }
 
@@ -231,7 +231,7 @@ static class Features {
 
     /// <summary>FacetedSurfaceTests.Halved: the smooth dome, grouped 3 and 7 by side of x = 0.</summary>
     static EditMesh Halved(int around, int up) {
-        var mesh = Dome(around, up, 0f);
+        var mesh = Fixtures.Faceted(around, up, 0f);
 
         for (var face = 0; face < mesh.FaceCount; face++) {
             var middle = Vector3.Zero;
@@ -246,53 +246,5 @@ static class Features {
         return mesh;
     }
 
-    /// <summary>FacetedSurfaceTests.Dome, as it is.</summary>
-    static EditMesh Dome(int around, int up, float roughness) {
-        var positions = new List<Vector3>();
-        var indices = new List<int>();
-
-        for (var ring = 0; ring <= up; ring++) {
-            var phi = MathF.PI * 0.5f * ring / up;
-
-            for (var step = 0; step < around; step++) {
-                var theta = MathF.Tau * step / around;
-                var noise = ((ring * 73856093) ^ (step * 19349663) ^ ((ring + step) * 83492791)) & 0xFFFF;
-                var rough = 1f + roughness * noise / 0xFFFF;
-
-                positions.Add(rough * new Vector3(MathF.Cos(theta) * MathF.Cos(phi), MathF.Sin(phi), MathF.Sin(theta) * MathF.Cos(phi)));
-            }
-        }
-
-        for (var ring = 0; ring < up; ring++) {
-            for (var step = 0; step < around; step++) {
-                var next = (step + 1) % around;
-                var low = ring * around;
-                var high = (ring + 1) * around;
-
-                indices.AddRange([low + step, high + step, high + next]);
-                indices.AddRange([low + step, high + next, low + next]);
-            }
-        }
-
-        return EditMesh.FromTriangles([..positions], [..indices]);
-    }
-
-    static void Vector(StringBuilder text, string keyword, Vector3 value) =>
-        text.Append(keyword).Append(' ').Append(Float(value.X)).Append(' ').Append(Float(value.Y)).Append(' ').Append(Float(value.Z)).Append('\n');
-
-    static void Ints(StringBuilder text, string keyword, IEnumerable<int> values) {
-        text.Append(keyword);
-
-        foreach (var value in values) {
-            text.Append(' ').Append(Int(value));
-        }
-
-        text.Append('\n');
-    }
-
     static string Bit(bool value) => value ? "1" : "0";
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
-
-    static string Int(int value) => value.ToString(CultureInfo.InvariantCulture);
 }

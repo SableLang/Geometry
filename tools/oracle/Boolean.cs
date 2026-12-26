@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
-using System.Globalization;
 using System.Text;
 using Vixen.Core.Mathematics;
 using Vixen.Geometry;
+using static Geometry.Oracle.Text;
 
 namespace Geometry.Oracle;
 
@@ -49,7 +49,7 @@ static class Boolean {
         var random = new Random(1);
         OracleWriter? meshes = null;
 
-        cases.Append("# Vixen ").Append(commit).Append(": written by tools/oracle; regenerate, do not edit.\n");
+        cases.Append(Text.Header(commit));
 
         for (var pair = 0; pair < Pairs; pair++) {
             if (pair % PerFile == 0) {
@@ -174,9 +174,4 @@ static class Boolean {
 
         return total;
     }
-
-    static string Name(ShapeKind kind) =>
-        string.Concat(kind.ToString().Select(static (c, at) => at > 0 && char.IsUpper(c) ? "-" + char.ToLowerInvariant(c) : char.ToLowerInvariant(c).ToString()));
-
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
 }
