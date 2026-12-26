@@ -88,6 +88,20 @@ user of Vixen's output would notice.
 - **Many triangles on one edge no longer stall the cluster build** (#104): it
   takes time in proportion to them, and not their cube.
 
+### `Geometry.Navigation`
+
+- **The last strip of a level is kept** (#47, #50). A tile whose floor is no
+  more than two columns wide was empty by the watershed: a 20 m floor in tiles
+  of 64 cells lost a strip along two of its sides.
+- **An area too small for a region of its own keeps its cost** (#4): it was
+  merged into the ground around it, and its cost lost.
+- **A tile rebuilt around an obstacle is the tile a bake would give** (#4).
+  Under the watershed Vixen went on with the distances from before the first.
+- **Polygons agree in height along the edge they share** (#49): one ran out of
+  detail vertices where its neighbor had not.
+- **Off-mesh connections that belong to no tile are counted** (#4), in
+  `NavMeshBakeResult.droppedConnections`.
+
 ### `Geometry.Remeshing`: the conditioning
 
 - **Small and thin triangles no longer leave holes** (#257): their short edge is

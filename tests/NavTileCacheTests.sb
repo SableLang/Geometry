@@ -1,0 +1,282 @@
+module NavTileCacheTests
+
+// NavTileCache (#50): Vixen's tests of it, its tiles to the bit as obstacles
+// come and go, and that they are always the baker's with the obstacles as
+// volumes, which under the watershed Vixen's were not (#4).
+
+import Geometry.Navigation
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// Two rooms and a corridor, the one way across.
+fn level() -> NavTestGeometry => NavTestGeometry().floor(minX: 0, minZ: 0, maxX: 30, maxZ: 30).box(minimum: Vector3(0, 0, 13), maximum: Vector3(12, 3, 17)).box(minimum: Vector3(18, 0, 13), maximum: Vector3(30, 3, 17))
+
+fn cache(_ settings: NavMeshBuildSettings = NavMeshBuildSettings(), volumes: NavAreaVolume[] = [], degree: Int = 1) -> NavTileCache {
+    let level = level()
+    return try! NavTileCache(vertices: level.vertices, indices: level.indices, settings: settings, tileSize: 32, volumes: volumes, degree: degree)
+}
+
+fn bake(_ volumes: NavAreaVolume[], _ settings: NavMeshBuildSettings = NavMeshBuildSettings()) -> NavMeshBakeResult {
+    let level = level()
+    return try! NavMeshBaker.bakeTiles(vertices: level.vertices, indices: level.indices, settings: settings, tileSize: 32, volumes: volumes)
+}
+
+fn crate(_ x: F32, _ z: F32, radius: F32, area: U8 = NavArea.null) -> NavAreaVolume => try! .cylinder(center: Vector3(x, 0, z), radius: radius, height: 2, area: area)
+
+fn box(_ minimum: Vector3, _ maximum: Vector3, area: U8 = NavArea.null) -> NavAreaVolume => .box(BoundingBox(minimum, maximum), area: area)
+
+// The tiles there are now, as the engine would keep them.
+struct Live {
+    var tiles: NavMeshTileData?[]
+
+    let cache: NavTileCache
+
+    init(_ cache: NavTileCache) {
+        self.cache = cache
+        self.tiles = NavMeshTileData?[](repeating: none, count: cache.columns * cache.rows)
+        for tile in cache.bakeAll().tiles {
+            tiles[Int(tile.x) + Int(tile.z) * cache.columns] = tile
+        }
+    }
+
+    mutating fn drain() {
+        while cache.pendingTiles > 0 {
+            for update in cache.update(maxTiles: 4) {
+                tiles[update.x + update.z * cache.columns] = update.tile
+            }
+        }
+    }
+
+    var result: NavMeshBakeResult {
+        get {
+            var there: NavMeshTileData[] = []
+            for tile in tiles {
+                if let tile = tile {
+                    there.append(tile)
+                }
+            }
+
+            return NavMeshBakeResult(params: cache.params, tiles: there)
+        }
+    }
+
+    var canCross: Bool => TileWalk(result).canReach(from: Vector3(15, 0, 4), to: Vector3(15, 0, 26))
+}
+
+@test
+fn theTilesAreVixensAsObstaclesComeAndGo() throws {
+    let oracle = try NavBakeOracle.read("tests/data/navigation-cache/corridor.txt")
+    let cache = cache(NavMeshBuildSettings(partitioning: .Monotone))
+    cache.asVixen = true
+    let built = cache.bakeAll()
+    expect(built.params == oracle.bakes[0].params && built.tiles == oracle.bakes[0].tiles)
+    var isThere = Bool[](repeating: false, count: cache.columns * cache.rows)
+    for tile in built.tiles {
+        isThere[Int(tile.x) + Int(tile.z) * cache.columns] = true
+    }
+
+    var handles: Dictionary<Int, NavObstacleHandle> = [:]
+    for at in 0..<oracle.steps.count {
+        let step = oracle.steps[at]
+        if let shape = step.added {
+            let handle = try cache.addObstacle(shape)!
+            handles[handle.index] = handle
+        }
+
+        if let slot = step.removed {
+            expect(cache.removeObstacle(handles[slot]!), "step \(at)")
+        }
+
+        expect(cache.pendingTiles == step.pending, "step \(at)")
+        // The exporter does not see a tile that had nothing and has nothing.
+        var updates: NavTileUpdate[] = []
+        for update in cache.update(maxTiles: 100) {
+            let place = update.x + update.z * cache.columns
+            if update.tile != none || isThere[place] {
+                updates.append(update)
+            }
+
+            isThere[place] = update.tile != none
+        }
+
+        expect(updates.count == step.updates.count, "step \(at): \(updates.count), the C# \(step.updates.count)")
+        for tile in 0..<updates.count.min(step.updates.count) {
+            let ours = updates[tile]
+            let theirs = step.updates[tile]
+            expect(ours == theirs, "step \(at): \(ours.x), \(ours.z), the C#'s \(theirs.x), \(theirs.z)")
+        }
+    }
+}
+
+// NavTileCacheTests.
+
+@test
+fn aCachedLevelStartsOutTheSameAsABakedOne() {
+    expect(cache().bakeAll() == bake([]) && cache(degree: 0).bakeAll() == bake([]))
+    expect(Live(cache()).canCross)
+}
+
+@test
+fn aCrateInTheCorridorClosesIt() throws {
+    var live = Live(cache())
+    let empty = live.result
+    let handle = try live.cache.addObstacle(crate(15, 15, radius: 2.5))!
+    expect(live.cache.pendingTiles > 0)
+    live.drain()
+    expect(!live.canCross)
+    expect(live.cache.removeObstacle(handle))
+    live.drain()
+    expect(live.canCross && live.result == empty)
+}
+
+// 2.2 m and not the 2.6 m erosion gives: simplifying an outline can move a
+// wall by up to 1.3 cells.
+@test
+fn anObstacleIsErodedByTheAgentRadiusLikeEverythingElse() throws {
+    var live = Live(cache())
+    _ = try live.cache.addObstacle(crate(8, 8, radius: 2))
+    live.drain()
+    let probe = TileProbe(tiles: live.result.tiles)
+    for angle in 0..<16 {
+        let radians = F32(angle) / 16 * F32.tau
+        let point = Vector3(8 + 2.2 * F32.cos(radians), 0, 8 + 2.2 * F32.sin(radians))
+        expect(probe.nearestPoly(center: point, halfExtents: Vector3(0.05, 1, 0.05)) == none, "\(point)")
+    }
+}
+
+@test
+fn theKeptVoxelsAreCounted() {
+    let bytes = cache().residentBytes
+    expect(bytes > 100_000 && bytes < 4 * 1024 * 1024, "\(bytes)")
+}
+
+@test
+fn rebuildingRespectsItsBudget() throws {
+    let cache = cache()
+    _ = cache.bakeAll()
+    _ = try cache.addObstacle(box(Vector3(2, -1, 2), Vector3(28, 3, 28)))
+    let pending = cache.pendingTiles
+    expect(pending > 1)
+    expect(cache.update().count == 1 && cache.pendingTiles == pending - 1)
+    expect(cache.update(maxTiles: 0).isEmpty && cache.update(maxTiles: -1).isEmpty)
+    expect(cache.update(maxTiles: 1000).count == pending - 1 && cache.pendingTiles == 0)
+    expect(cache.update().isEmpty)
+}
+
+@test
+fn anObstacleOutsideTheLevelIsRefusedRatherThanQueued() throws {
+    let cache = cache()
+    for x in [F32(500), -500, 1e30, -1e30] {
+        expect(try cache.addObstacle(crate(x, 500, radius: 1)) == none)
+    }
+
+    expect(cache.pendingTiles == 0 && cache.obstacleCount == 0)
+}
+
+@test
+fn aStaleHandleRemovesNothing() throws {
+    let cache = cache()
+    let first = try cache.addObstacle(crate(8, 8, radius: 1))!
+    expect(cache.removeObstacle(first) && !cache.removeObstacle(first))
+    let second = try cache.addObstacle(crate(20, 8, radius: 1))!
+    expect(second.index == first.index && second != first)
+    expect(!cache.removeObstacle(first) && cache.obstacleCount == 1)
+    expect(!cache.removeObstacle(NavObstacleHandle(index: -1, generation: 1)) && !cache.removeObstacle(NavObstacleHandle(index: 9, generation: 1)))
+}
+
+@test
+fn aVolumeWithAnAreaStampsACostRatherThanCarving() throws {
+    var live = Live(cache())
+    _ = try live.cache.addObstacle(box(Vector3(2, -1, 2), Vector3(10, 3, 10), area: 8))
+    live.drain()
+    let probe = TileProbe(tiles: live.result.tiles)
+    let found = probe.nearestPoly(center: Vector3(6, 0, 6), halfExtents: Vector3(2, 4, 2))!
+    expect(probe.area(tile: found.tile, poly: found.poly) == 8)
+}
+
+// New here.
+
+@test(arguments: [NavMeshPartitioning.Watershed, NavMeshPartitioning.Monotone])
+fn theTilesAreTheBakersWithTheObstaclesAsVolumes(_ partitioning: NavMeshPartitioning) throws {
+    let settings = NavMeshBuildSettings(partitioning: partitioning)
+    let carpet = box(Vector3(20, -1, 2), Vector3(26, 3, 9), area: 12)
+    let water = box(Vector3(2, -1, 2), Vector3(10, 3, 10), area: 8)
+    let crates = [crate(15, 15, radius: 1), water, crate(8, 8, radius: 2), crate(22, 5, radius: 1.5)]
+    var live = Live(cache(settings, volumes: [carpet]))
+    var handles: NavObstacleHandle[] = []
+    for at in 0..<crates.count {
+        handles.append(try live.cache.addObstacle(crates[at])!)
+        live.drain()
+        var volumes = [carpet]
+        volumes.append(contentsOf: crates[0..<(at + 1)])
+        expect(live.result == bake(volumes, settings), "\(at + 1) obstacles")
+    }
+
+    expect(live.cache.removeObstacle(handles[1]) && live.cache.removeObstacle(handles[0]))
+    live.drain()
+    expect(live.result == bake([carpet, crates[2], crates[3]], settings))
+}
+
+// Nothing is left of the corner tile, and then it is there again.
+@test
+fn aTileCanEmptyAndComeBack() throws {
+    var live = Live(cache())
+    let empty = live.result
+    let handle = try live.cache.addObstacle(box(Vector3(-1, -1, -1), Vector3(12, 3, 12)))!
+    live.drain()
+    expect(live.tiles[0] == none && live.result.tiles.count < empty.tiles.count)
+    expect(live.cache.removeObstacle(handle))
+    live.drain()
+    expect(live.result == empty)
+}
+
+@test
+fn bakingAllLeavesNothingWaiting() throws {
+    let cache = cache()
+    let shape = crate(15, 15, radius: 2.5)
+    _ = try cache.addObstacle(shape)
+    expect(cache.bakeAll() == bake([shape]) && cache.pendingTiles == 0 && cache.update().isEmpty)
+}
+
+@test
+fn connectionsStayWithTheirTile() throws {
+    let level = level()
+    let inside = NavOffMeshConnectionData(start: Vector3(5, 0, 5), end: Vector3(5, 0, 25), radius: 1, bidirectional: true, area: 1, flags: .Walk, userId: 7)
+    let outside = NavOffMeshConnectionData(start: Vector3(-50, 0, 5), end: Vector3(5, 0, 25), radius: 1, bidirectional: true, area: 1, flags: .Walk, userId: 8)
+    let cache = try NavTileCache(vertices: level.vertices, indices: level.indices, settings: NavMeshBuildSettings(), tileSize: 32, connections: [inside, outside])
+    let built = cache.bakeAll()
+    expect(built.tiles[0].offMeshConnections == [inside] && built.droppedConnections == 1)
+    _ = try cache.addObstacle(crate(3, 3, radius: 1))
+    expect(cache.update()[0].tile!.offMeshConnections == [inside])
+}
+
+@test
+fn anEmptyLevelIsEmpty() throws {
+    let cache = try NavTileCache(vertices: [], indices: [], settings: NavMeshBuildSettings())
+    expect(cache.bakeAll().tiles.isEmpty && cache.residentBytes == 0)
+    _ = try cache.addObstacle(crate(0, 0, radius: 1))
+    for update in cache.update(maxTiles: 10) {
+        expect(update.tile == none)
+    }
+}
+
+@test
+fn whatIsNotValidIsRefused() {
+    let level = level()
+    expectThrows {
+        _ = try NavTileCache(vertices: level.vertices, indices: level.indices, settings: NavMeshBuildSettings(), tileSize: 7)
+    }
+
+    expectThrows {
+        _ = try NavTileCache(vertices: level.vertices, indices: level.indices, bounds: BoundingBox(.zero, Vector3(10, 1e6, 10)), settings: NavMeshBuildSettings())
+    }
+
+    let cache = cache()
+    expectThrows {
+        _ = try cache.addObstacle(box(Vector3(0, 1, 0), Vector3(1, 0, 1)))
+    }
+
+    expect(cache.obstacleCount == 0 && cache.pendingTiles == 0)
+}

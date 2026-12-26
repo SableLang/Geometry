@@ -1,0 +1,316 @@
+module Geometry.Navigation
+
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// Turns level geometry into a navmesh: rasterize, filter, erode, partition,
+/// trace, make polygons, and sample the ground inside them.
+///
+/// A bake takes triangles and gives data; loading it, finding paths and
+/// drawing it are the engine's. It is offline work: a content build's step or
+/// an editor's, and not a frame's. `NavTileCache` is for a level whose
+/// obstacles move.
+///
+/// A triangle that names a vertex that is not there, or one with a coordinate
+/// that is not finite, is skipped.
+///
+/// What differs from Vixen's tiles, by decision (#4) or found in the port, is
+/// in the tables of `RegionMerge`, `Watershed` and `PolyMeshDetail`: painted
+/// areas keep their own polygons, a narrow path alone in a tile is kept, and
+/// polygons agree in height along the edges they share.
+///
+/// Ported from Vixen's `NavMeshBaker` (`NavMeshBaker.cs`).
+///
+/// ```sable
+/// let vertices = [Vector3(0, 0, 0), Vector3(0, 0, 10), Vector3(10, 0, 10), Vector3(10, 0, 0)]
+/// let tile = try! NavMeshBaker.bake(vertices: vertices, indices: [0, 1, 2, 0, 2, 3], settings: NavMeshBuildSettings())
+/// assert(tile!.polys.count == 1 && tile!.polys[0].area == NavArea.walkable)
+/// ```
+public enum NavMeshBaker {
+    /// Bakes one tile covering `bounds`, or the geometry's own (`volume`).
+    /// None if nothing in it is walkable.
+    ///
+    /// The tile is the only one of a mesh with `NavMeshParams.single`. A level
+    /// big enough that a new bake should not touch all of it is `bakeTiles`'.
+    /// Every one of `connections` is the tile's, wherever it starts.
+    ///
+    /// Throws `NavMeshBuildError` for settings or volumes that are not valid
+    /// and for bounds a grid cannot hold.
+    ///
+    /// Ported from `NavMeshBaker.Bake` (`NavMeshBaker.cs:97`).
+    ///
+    /// ```sable
+    /// let vertices = [Vector3(0, 0, 0), Vector3(0, 0, 10), Vector3(10, 0, 10), Vector3(10, 0, 0)]
+    /// let water = NavAreaVolume.box(BoundingBox(Vector3(4, -1, -1), Vector3(6, 1, 11)), area: 9)
+    /// let tile = try! NavMeshBaker.bake(vertices: vertices, indices: [0, 1, 2, 0, 2, 3], settings: NavMeshBuildSettings(), volumes: [water])
+    /// assert(tile!.polys.map { $0.area }.toArray().contains(9))
+    /// assert(try! NavMeshBaker.bake(vertices: [], indices: [], settings: NavMeshBuildSettings()) == none)
+    /// ```
+    public static fn bake(vertices: Vector3[:], indices: Int[:], bounds: BoundingBox? = none, settings: NavMeshBuildSettings, volumes: NavAreaVolume[] = [], connections: NavOffMeshConnectionData[] = []) throws(NavMeshBuildError) -> NavMeshTileData? {
+        return try bake(vertices, indices, bounds, settings, volumes, connections, asVixen: false)
+    }
+
+    /// `bake`, as Vixen baked where `asVixen`, for the comparison with it:
+    /// merging regions across areas, losing a path alone in a tile, and
+    /// spending the budget of an edge once for each of its sides.
+    package static fn bake(_ vertices: Vector3[:], _ indices: Int[:], _ bounds: BoundingBox?, _ settings: NavMeshBuildSettings, _ volumes: NavAreaVolume[], _ connections: NavOffMeshConnectionData[], asVixen: Bool) throws(NavMeshBuildError) -> NavMeshTileData? {
+        try validate(settings, volumes)
+        guard let box = bounds ?? volume(vertices, settings: settings) else {
+            return none
+        }
+
+        if vertices.isEmpty || indices.count < 3 {
+            return none
+        }
+
+        let placement = TilePlacement(whole: box, settings: settings)
+        let areas = Heightfield.markWalkableTriangles(maxSlopeDegrees: settings.agentMaxSlope, vertices: vertices, indices: indices, walkableArea: settings.walkableArea)
+        let surface = try buildSurface(vertices, indices, areas, placement, settings)
+        return buildTile(surface, placement, settings, volumes, connections, asVixen: asVixen)
+    }
+
+    /// Bakes a grid of tiles of `tileSize` cells, 8 at the least, over
+    /// `bounds` or the geometry's own (`volume`).
+    ///
+    /// Each tile is baked with the geometry a little way outside it, the
+    /// agent's radius and three cells, so that erosion at its edge sees the
+    /// wall on the other side. The margin is then made unwalkable before the
+    /// partition, so that the polygons of two neighbors meet on the tile's
+    /// edge. They need not agree about the vertices along it: the engine joins
+    /// partial edges.
+    ///
+    /// A connection belongs to the tile it starts in, so that unloading a tile
+    /// takes its connections along. One that starts outside the grid is
+    /// dropped, and counted in `NavMeshBakeResult.droppedConnections`, as is
+    /// one whose tile has no polygons. On at most `degree` threads, 0 for as
+    /// many as there are; the tiles are the same.
+    ///
+    /// Throws `NavMeshBuildError` for settings or volumes that are not valid,
+    /// for bounds a grid cannot hold, and for more than a million tiles.
+    ///
+    /// Ported from `NavMeshBaker.BakeTiles` (`NavMeshBaker.cs:158`).
+    ///
+    /// ```sable
+    /// let vertices = [Vector3(0, 0, 0), Vector3(0, 0, 30), Vector3(30, 0, 30), Vector3(30, 0, 0)]
+    /// let result = try! NavMeshBaker.bakeTiles(vertices: vertices, indices: [0, 1, 2, 0, 2, 3], settings: NavMeshBuildSettings(), tileSize: 64)
+    /// assert(result.tiles.count == 4 && result.tiles[3].x == 1 && result.tiles[3].z == 1)
+    /// ```
+    public static fn bakeTiles(vertices: Vector3[:], indices: Int[:], bounds: BoundingBox? = none, settings: NavMeshBuildSettings, tileSize: Int = 64, volumes: NavAreaVolume[] = [], connections: NavOffMeshConnectionData[] = [], degree: Int = 1) throws(NavMeshBuildError) -> NavMeshBakeResult {
+        return try bakeTiles(vertices, indices, bounds, settings, tileSize, volumes, connections, degree: degree, asVixen: false)
+    }
+
+    /// `bakeTiles`, as Vixen baked them where `asVixen`.
+    package static fn bakeTiles(_ vertices: Vector3[:], _ indices: Int[:], _ bounds: BoundingBox?, _ settings: NavMeshBuildSettings, _ tileSize: Int, _ volumes: NavAreaVolume[], _ connections: NavOffMeshConnectionData[], degree: Int, asVixen: Bool) throws(NavMeshBuildError) -> NavMeshBakeResult {
+        try validate(settings, volumes)
+        let box = bounds ?? volume(vertices, settings: settings) ?? BoundingBox(.zero, .zero)
+        let (placements, columns, rows) = try TilePlacement.grid(box, settings: settings, tileSize: tileSize)
+        let params = params(box, settings, tileSize: tileSize)
+        if vertices.isEmpty || indices.count < 3 {
+            return NavMeshBakeResult(params: params, tiles: [], droppedConnections: connections.count)
+        }
+
+        let owned = owners(of: connections, params, columns: columns, rows: rows)
+        let areas = Heightfield.markWalkableTriangles(maxSlopeDegrees: settings.agentMaxSlope, vertices: vertices, indices: indices, walkableArea: settings.walkableArea)
+        var baked = BakedTile[](repeating: .Empty, count: placements.count)
+        baked.parallelModifyChunks(of: 1, degree: degree) { chunk in
+            let at = chunk.startIndex
+            do {
+                let surface = try buildSurface(vertices, indices, areas, placements[at], settings)
+                if let tile = buildTile(surface, placements[at], settings, volumes, owned[at] ?? [], asVixen: asVixen) {
+                    chunk[0] = .Tile(tile)
+                }
+            } catch let error {
+                chunk[0] = .Refused(error)
+            }
+        }
+
+        var tiles: NavMeshTileData[] = []
+        var kept = 0
+        for entry in baked {
+            match entry {
+                case .Empty              => continue
+                case .Refused(let error) => throw error
+                case .Tile(let tile) => {
+                    kept += tile.offMeshConnections.count
+                    tiles.append(tile)
+                }
+            }
+        }
+
+        return NavMeshBakeResult(params: params, tiles: tiles, droppedConnections: connections.count - kept)
+    }
+
+    /// The volume geometry occupies, with a cell of slack so that nothing sits
+    /// on its boundary; none where no vertex is finite.
+    ///
+    /// Ported from `NavMeshBaker.Volume` (`NavMeshBaker.cs:235`), which an odd
+    /// vertex could make infinite.
+    ///
+    /// ```sable
+    /// let volume = NavMeshBaker.volume([Vector3(1, 2, 3)], settings: NavMeshBuildSettings(cellSize: 0.5, cellHeight: 0.25))
+    /// assert(volume == BoundingBox(Vector3(0.5, 1.75, 2.5), Vector3(1.5, 2.25, 3.5)))
+    /// ```
+    public static fn volume(_ vertices: Vector3[:], settings: NavMeshBuildSettings) -> BoundingBox? {
+        var box: BoundingBox? = none
+        for vertex in vertices {
+            if vertex.isFinite {
+                box = box?.merged(with: vertex) ?? BoundingBox(vertex, vertex)
+            }
+        }
+
+        guard let tight = box else {
+            return none
+        }
+
+        let padding = Vector3(settings.cellSize, settings.cellHeight, settings.cellSize)
+        return BoundingBox(tight.minimum - padding, tight.maximum + padding)
+    }
+
+    package static fn validate(_ settings: NavMeshBuildSettings, _ volumes: NavAreaVolume[]) throws(NavMeshBuildError) {
+        try settings.validate()
+        for volume in volumes {
+            try volume.validate()
+        }
+    }
+
+    /// The grid the tiles over `bounds` are laid out on.
+    package static fn params(_ bounds: BoundingBox, _ settings: NavMeshBuildSettings, tileSize: Int) -> NavMeshParams {
+        let extent = F32(tileSize) * settings.cellSize
+        return NavMeshParams(origin: bounds.minimum, tileWidth: extent, tileDepth: extent, borderTolerance: settings.cellSize * 0.5, climbTolerance: settings.agentMaxClimb)
+    }
+
+    /// The connections that start in each tile, by its place in the grid;
+    /// none for those outside it.
+    package static fn owners(of connections: NavOffMeshConnectionData[], _ params: NavMeshParams, columns: Int, rows: Int) -> Dictionary<Int, NavOffMeshConnectionData[]> {
+        var owned: Dictionary<Int, NavOffMeshConnectionData[]> = [:]
+        for connection in connections {
+            let x = ((connection.start.x - params.origin.x) / params.tileWidth).floor()
+            let z = ((connection.start.z - params.origin.z) / params.tileDepth).floor()
+            if x >= 0 && x < F32(columns) && z >= 0 && z < F32(rows) {
+                let at = (x as Int) + (z as Int) * columns
+                owned[at, default: []].append(connection)
+            }
+        }
+
+        return owned
+    }
+
+    /// Voxelizes geometry into the walkable surface, before anything decides
+    /// its shape: the expensive half, and the half an obstacle does not
+    /// change. `areas` is the slope test's, an area a triangle.
+    ///
+    /// Ported from `NavMeshBaker.BuildSurface` (`NavMeshBaker.cs:276`).
+    package static fn buildSurface(_ vertices: Vector3[:], _ indices: Int[:], _ areas: U8[], _ placement: TilePlacement, _ settings: NavMeshBuildSettings) throws(NavMeshBuildError) -> CompactHeightfield {
+        let field = try Heightfield(bounds: placement.volume, cellSize: settings.cellSize, cellHeight: settings.cellHeight)
+        field.rasterizeTriangles(vertices: vertices, indices: indices, areas: areas, mergeThreshold: settings.walkableClimbInCells)
+        field.filterLowHangingWalkableObstacles(walkableClimb: settings.walkableClimbInCells)
+        field.filterLedgeSpans(walkableHeight: settings.walkableHeightInCells, walkableClimb: settings.walkableClimbInCells)
+        field.filterWalkableLowHeightSpans(walkableHeight: settings.walkableHeightInCells)
+        return .build(field, walkableHeight: settings.walkableHeightInCells, walkableClimb: settings.walkableClimbInCells)
+    }
+
+    /// Erodes, partitions, traces and makes polygons of a surface; none if
+    /// there are none. The surface's areas are rewritten: whoever plays this
+    /// again puts them back first.
+    ///
+    /// What makes ground unwalkable is applied before erosion, which promises
+    /// that a body fits at every point of the mesh; what only stamps a cost is
+    /// applied after, so that it does not bring back ground the bake found out
+    /// of reach.
+    ///
+    /// Ported from `NavMeshBaker.BuildTile` (`NavMeshBaker.cs:319`).
+    package static fn buildTile(_ surface: CompactHeightfield, _ placement: TilePlacement, _ settings: NavMeshBuildSettings, _ volumes: NavAreaVolume[], _ connections: NavOffMeshConnectionData[], asVixen: Bool) -> NavMeshTileData? {
+        for volume in volumes {
+            if volume.area == NavArea.null {
+                surface.markArea(volume)
+            }
+        }
+
+        surface.erodeWalkableArea(radius: settings.walkableRadiusInCells)
+        for volume in volumes {
+            if volume.area != NavArea.null {
+                surface.markArea(volume)
+            }
+        }
+
+        discardBorder(surface, placement)
+        if settings.partitioning == .Monotone {
+            surface.buildRegionsMonotone(minRegionArea: settings.minRegionArea, mergeRegionArea: settings.mergeRegionArea, mergeAcrossAreas: asVixen)
+        } else {
+            surface.buildRegionsWatershed(minRegionArea: settings.minRegionArea, mergeRegionArea: settings.mergeRegionArea, mergeAcrossAreas: asVixen, keepsPaths: !asVixen)
+        }
+
+        let outlines = ContourSet.build(surface, maxError: settings.maxSimplificationError, maxEdgeLength: settings.maxEdgeLength / settings.cellSize)
+        let mesh = PolyMesh.build(outlines.contours, maxVerticesPerPoly: settings.maxVerticesPerPoly)
+        if mesh.polyCount == 0 {
+            return none
+        }
+
+        let detail = PolyMeshDetail.build(mesh, field: surface, sampleDistance: settings.detailSampleDistance / settings.cellSize, maxError: settings.detailSampleMaxError / settings.cellHeight * F32(HeightfieldSpan.dropScale), walkableHeight: settings.walkableHeightInCells, sharedEdgeBudget: asVixen)
+        return tile(mesh, detail, placement, settings, connections)
+    }
+
+    // Counted from the margin and not back from the far edge: the field's
+    // width is a division rounded up, and can be a cell more than the tile and
+    // its margins (NavMeshBaker.cs:381).
+    private static fn discardBorder(_ field: CompactHeightfield, _ placement: TilePlacement) {
+        if placement.border == 0 {
+            return
+        }
+
+        let columns = placement.border..<(placement.border + placement.innerWidth)
+        let rows = placement.border..<(placement.border + placement.innerDepth)
+        for z in 0..<field.depth {
+            for x in 0..<field.width {
+                if columns.contains(x) && rows.contains(z) {
+                    continue
+                }
+
+                let cell = field.cells[x + z * field.width]
+                for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
+                    field.areas[index] = NavArea.null
+                }
+            }
+        }
+    }
+
+    // Into the world: columns across X and Z, sixteenths of a voxel in Y
+    // (NavMeshBaker.cs:412).
+    private static fn tile(_ mesh: PolyMesh, _ detail: PolyMeshDetail, _ placement: TilePlacement, _ settings: NavMeshBuildSettings, _ connections: NavOffMeshConnectionData[]) -> NavMeshTileData {
+        let origin = placement.volume.minimum
+        let heightScale = settings.cellHeight / F32(HeightfieldSpan.dropScale)
+        var polys: NavMeshPolyData[] = []
+        var polyVertices: I32[] = []
+        var polyNeighbors: I32[] = []
+        for poly in 0..<mesh.polyCount {
+            let count = mesh.vertexCount(of: poly)
+            polys.append(NavMeshPolyData(firstVertex: polyVertices.count as I32, vertexCount: count as U8, area: mesh.areas[poly], flags: settings.walkableFlags))
+            for slot in (poly * mesh.maxVerticesPerPoly)..<(poly * mesh.maxVerticesPerPoly + count) {
+                polyVertices.append(mesh.polys[slot] as I32)
+                polyNeighbors.append(mesh.neighbors[slot] as I32)
+            }
+        }
+
+        return NavMeshTileData(
+            x: placement.x as I32,
+            z: placement.z as I32,
+            vertices: mesh.vertices.map { Vector3(origin.x + F32($0.x) * settings.cellSize, origin.y + F32($0.y) * heightScale, origin.z + F32($0.z) * settings.cellSize) }.toArray(),
+            polys: polys,
+            polyVertices: polyVertices,
+            polyNeighbors: polyNeighbors,
+            detail: detail.polys,
+            detailVertices: detail.vertices.map { Vector3(origin.x + $0.x * settings.cellSize, origin.y + $0.y * heightScale, origin.z + $0.z * settings.cellSize) }.toArray(),
+            detailTriangles: detail.triangles,
+            offMeshConnections: connections,
+        )
+    }
+}
+
+// What came of a tile, by its place in the grid.
+private union BakedTile {
+    Empty
+
+    Tile(NavMeshTileData)
+
+    Refused(NavMeshBuildError)
+}

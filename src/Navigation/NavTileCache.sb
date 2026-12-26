@@ -1,0 +1,315 @@
+module Geometry.Navigation
+
+import Sable.Concurrency
+import Sable.Math.Geometry
+
+/// A level's voxels, kept, so that a crate can be dropped on it and the tiles
+/// under the crate rebuilt without the geometry.
+///
+/// A bake is two halves: triangles become a walkable surface, and the surface
+/// gets a shape. An obstacle changes only the second, so this keeps the first
+/// for each tile and plays the second again.
+///
+/// **That costs memory** (`residentBytes`): a level 80 m across at 0.3 m cells
+/// holds some two megabytes. A level without moving obstacles is baked once,
+/// by `NavMeshBaker`, and its voxels dropped.
+///
+/// **A rebuild is not free.** `update` takes a budget in tiles, so an obstacle
+/// can appear over a few frames and none of them stall.
+///
+/// Whatever obstacles are in place, the tiles are those `NavMeshBaker` bakes
+/// with them as volumes. Vixen's were not under the watershed, which went on
+/// with the distances from before the first obstacle (#4).
+///
+/// Ported from Vixen's `NavTileCache` (`NavTileCache.cs`). The live mesh it
+/// kept up to date is the engine's: `bakeAll` and `update` give tiles.
+///
+/// ```sable
+/// let vertices = [Vector3(0, 0, 0), Vector3(0, 0, 30), Vector3(30, 0, 30), Vector3(30, 0, 0)]
+/// let cache = try! NavTileCache(vertices: vertices, indices: [0, 1, 2, 0, 2, 3], settings: NavMeshBuildSettings())
+/// let level = cache.bakeAll()
+/// let crate = try! cache.addObstacle(.cylinder(center: Vector3(5, 0, 5), radius: 1, height: 2, area: NavArea.null))
+/// let changed = cache.update(maxTiles: 4)
+/// assert(crate != none && changed.count == 1 && changed[0].tile != level.tiles[0])
+/// _ = cache.removeObstacle(crate!)
+/// assert(cache.update(maxTiles: 4)[0].tile == level.tiles[0])
+/// ```
+public final class NavTileCache {
+    /// The grid the tiles are laid out on.
+    public let params: NavMeshParams
+
+    /// How many tiles across X the grid is.
+    public let columns: Int
+
+    /// How many tiles across Z.
+    public let rows: Int
+
+    // Whether tiles are built as Vixen's were, for the comparison with it.
+    package var asVixen = false
+
+    private let settings: NavMeshBuildSettings
+
+    private let volumes: NavAreaVolume[]
+
+    private let droppedConnections: Int
+
+    private var tiles: CachedTile[]
+
+    private var obstacles: Obstacle[] = []
+
+    // The tiles to rebuild, first come first served, from `nextWaiting`.
+    private var waiting: Int[] = []
+
+    private var nextWaiting = 0
+
+    /// Voxelizes a level and keeps it, in tiles of `tileSize` cells, 8 at the
+    /// least.
+    ///
+    /// Smaller tiles than a static bake's: a tile is what a rebuild takes, so
+    /// its size is how long a crate takes to appear. `volumes` are applied to
+    /// every rebuild, before the obstacles, and `connections` belong to the
+    /// tile they start in. On at most `degree` threads, 0 for as many as
+    /// there are.
+    ///
+    /// Throws what `NavMeshBaker.bakeTiles` does.
+    ///
+    /// Ported from `NavTileCache.Build` (`NavTileCache.cs:134`).
+    public init(vertices: Vector3[:], indices: Int[:], bounds: BoundingBox? = none, settings: NavMeshBuildSettings, tileSize: Int = 48, volumes: NavAreaVolume[] = [], connections: NavOffMeshConnectionData[] = [], degree: Int = 1) throws(NavMeshBuildError) {
+        try NavMeshBaker.validate(settings, volumes)
+        let box = bounds ?? NavMeshBaker.volume(vertices, settings: settings) ?? BoundingBox(.zero, .zero)
+        let (placements, columns, rows) = try TilePlacement.grid(box, settings: settings, tileSize: tileSize)
+        let params = NavMeshBaker.params(box, settings, tileSize: tileSize)
+        let owned = NavMeshBaker.owners(of: connections, params, columns: columns, rows: rows)
+        var tiles: CachedTile[] = []
+        var kept = 0
+        for at in 0..<placements.count {
+            tiles.append(CachedTile(placement: placements[at], connections: owned[at] ?? []))
+            kept += tiles[at].connections.count
+        }
+
+        if !vertices.isEmpty && indices.count >= 3 {
+            let areas = Heightfield.markWalkableTriangles(maxSlopeDegrees: settings.agentMaxSlope, vertices: vertices, indices: indices, walkableArea: settings.walkableArea)
+            tiles.parallelModifyChunks(of: 1, degree: degree) { chunk in
+                let at = chunk.startIndex
+                do {
+                    let surface = try NavMeshBaker.buildSurface(vertices, indices, areas, placements[at], settings)
+                    chunk[0].surface = KeptSurface(surface)
+                } catch let error {
+                    chunk[0].refused = error
+                }
+            }
+
+            for tile in tiles {
+                if let error = tile.refused {
+                    throw error
+                }
+            }
+        }
+
+        self.params = params
+        self.columns = columns
+        self.rows = rows
+        self.settings = settings
+        self.volumes = volumes
+        self.droppedConnections = connections.count - kept
+        self.tiles = tiles
+    }
+
+    /// How many tiles are waiting to be rebuilt.
+    public var pendingTiles: Int => waiting.count - nextWaiting
+
+    /// How many obstacles are in place.
+    public var obstacleCount: Int {
+        get {
+            var count = 0
+            for obstacle in obstacles {
+                count += obstacle.shape == none ? 0 : 1
+            }
+
+            return count
+        }
+    }
+
+    /// How much memory the kept voxels take, in bytes: the spans, the columns
+    /// and their areas, and nothing the allocator adds.
+    ///
+    /// Ported from `NavTileCache.ResidentBytes` (`NavTileCache.cs:83`), whose
+    /// cache kept the areas twice.
+    public var residentBytes: Int {
+        get {
+            var total = 0
+            for tile in tiles {
+                if let surface = tile.surface {
+                    total += surface.byteCount
+                }
+            }
+
+            return total
+        }
+    }
+
+    /// Builds every tile with the obstacles there are, after which none is
+    /// waiting.
+    ///
+    /// In place of `CreateNavMesh` (`NavTileCache.cs:213`).
+    public fn bakeAll() -> NavMeshBakeResult {
+        var built: NavMeshTileData[] = []
+        var kept = 0
+        for at in 0..<tiles.count {
+            if let tile = rebuild(at) {
+                built.append(tile)
+                kept += tile.offMeshConnections.count
+            }
+
+            tiles[at].isWaiting = false
+        }
+
+        waiting = []
+        nextWaiting = 0
+        var connections = droppedConnections - kept
+        for tile in tiles {
+            connections += tile.connections.count
+        }
+
+        return NavMeshBakeResult(params: params, tiles: built, droppedConnections: connections)
+    }
+
+    /// Adds an obstacle, and queues the tiles it touches. None, and nothing
+    /// changed, if it touches none.
+    ///
+    /// With `NavArea.null` it is carved out of the surface; any other area is
+    /// a cost on ground that stays walkable. Obstacles are applied in the
+    /// order of their slots, a later one over an earlier.
+    ///
+    /// Throws `NavMeshBuildError` for a shape that is not valid.
+    ///
+    /// Ported from `NavTileCache.AddObstacle` (`NavTileCache.cs:234`).
+    public fn addObstacle(_ shape: NavAreaVolume) throws(NavMeshBuildError) -> NavObstacleHandle? {
+        try shape.validate()
+        if !queue(shape) {
+            return none
+        }
+
+        for index in 0..<obstacles.count {
+            if obstacles[index].shape == none {
+                obstacles[index].shape = shape
+                obstacles[index].generation += 1
+                return NavObstacleHandle(index: index, generation: obstacles[index].generation)
+            }
+        }
+
+        obstacles.append(Obstacle(shape: shape, generation: 1))
+        return NavObstacleHandle(index: obstacles.count - 1, generation: 1)
+    }
+
+    /// Removes an obstacle, and queues the tiles it touched. False if the
+    /// handle names none, as a stale one does.
+    ///
+    /// Ported from `NavTileCache.RemoveObstacle` (`NavTileCache.cs:262`).
+    public fn removeObstacle(_ handle: NavObstacleHandle) -> Bool {
+        if handle.index < 0 || handle.index >= obstacles.count || obstacles[handle.index].generation != handle.generation {
+            return false
+        }
+
+        guard let shape = obstacles[handle.index].shape else {
+            return false
+        }
+
+        _ = queue(shape)
+        obstacles[handle.index].shape = none
+        return true
+    }
+
+    /// Rebuilds up to `maxTiles` of the tiles waiting, longest first, for the
+    /// engine to swap into its mesh.
+    ///
+    /// Ported from `NavTileCache.Update` (`NavTileCache.cs:287`).
+    public fn update(maxTiles: Int = 1) -> NavTileUpdate[] {
+        var updates: NavTileUpdate[] = []
+        while updates.count < maxTiles && nextWaiting < waiting.count {
+            let at = waiting[nextWaiting]
+            nextWaiting += 1
+            tiles[at].isWaiting = false
+            updates.append(NavTileUpdate(x: at % columns, z: at / columns, tile: rebuild(at)))
+        }
+
+        if nextWaiting == waiting.count {
+            waiting.removeAll(keepingCapacity: true)
+            nextWaiting = 0
+        }
+
+        return updates
+    }
+
+    // Queues every tile a footprint reaches, and gives whether there is one.
+    // Widened by the agent's radius, as erosion reaches that far past an
+    // obstacle: a crate against a border thins the mesh next door
+    // (NavTileCache.cs:317).
+    private fn queue(_ shape: NavAreaVolume) -> Bool {
+        let margin = settings.agentRadius + settings.cellSize
+        let bounds = shape.bounds
+        let columns = NavTileCache.reached(bounds.minimum.x - margin, bounds.maximum.x + margin, origin: params.origin.x, extent: params.tileWidth, count: columns)
+        let rows = NavTileCache.reached(bounds.minimum.z - margin, bounds.maximum.z + margin, origin: params.origin.z, extent: params.tileDepth, count: rows)
+        for z in rows {
+            for x in columns {
+                let at = x + z * self.columns
+                if !tiles[at].isWaiting {
+                    tiles[at].isWaiting = true
+                    waiting.append(at)
+                }
+            }
+        }
+
+        return !rows.isEmpty && !columns.isEmpty
+    }
+
+    // The places of the grid from one coordinate to another, those outside it
+    // left out before they are integers.
+    private static fn reached(_ low: F32, _ high: F32, origin: F32, extent: F32, count: Int) -> Range<Int> {
+        let first = ((low - origin) / extent).floor().max(0)
+        let last = ((high - origin) / extent).floor().min(F32(count - 1))
+        return first <= last ? (first as Int)..<((last as Int) + 1) : 0..<0
+    }
+
+    // The second half of the bake, over the surface as voxelizing left it
+    // (NavTileCache.cs:345).
+    private fn rebuild(_ at: Int) -> NavMeshTileData? {
+        guard let surface = tiles[at].surface else {
+            return none
+        }
+
+        var applied = volumes
+        for obstacle in obstacles {
+            if let shape = obstacle.shape {
+                applied.append(shape)
+            }
+        }
+
+        return NavMeshBaker.buildTile(surface.field(), tiles[at].placement, settings, applied, tiles[at].connections, asVixen: asVixen)
+    }
+}
+
+// A tile's kept voxels, and what it is always rebuilt with.
+private struct CachedTile: Sendable {
+    let placement: TilePlacement
+
+    let connections: NavOffMeshConnectionData[]
+
+    var surface: KeptSurface? = none
+
+    var isWaiting = false
+
+    var refused: NavMeshBuildError? = none
+
+    init(placement: TilePlacement, connections: NavOffMeshConnectionData[]) {
+        self.placement = placement
+        self.connections = connections
+    }
+}
+
+// A slot: without a shape it is free, and remembers how often it was used.
+private struct Obstacle {
+    var shape: NavAreaVolume?
+
+    var generation: Int
+}

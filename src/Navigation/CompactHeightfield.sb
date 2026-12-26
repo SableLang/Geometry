@@ -92,6 +92,18 @@ package final class CompactHeightfield {
     /// above.
     package var maximumDistance: U16 = 0
 
+    /// A field of these columns, spans and areas, before any partition.
+    package init(width: Int, depth: Int, bounds: BoundingBox, cellSize: F32, cellHeight: F32, cells: CompactCell[], spans: CompactSpan[], areas: U8[]) {
+        self.width = width
+        self.depth = depth
+        self.bounds = bounds
+        self.cellSize = cellSize
+        self.cellHeight = cellHeight
+        self.cells = cells
+        self.spans = spans
+        self.areas = areas
+    }
+
     private init(width: Int, depth: Int, bounds: BoundingBox, cellSize: F32, cellHeight: F32, spanCount: Int) {
         self.width = width
         self.depth = depth
@@ -208,7 +220,7 @@ package final class CompactHeightfield {
             return
         }
 
-        let distance = borderDistance()
+        let distance = borderDistance(neighborTable())
         let threshold = radius * 2
         for index in 0..<spans.count {
             if (distance[index] as Int) < threshold {
@@ -305,7 +317,8 @@ package final class CompactHeightfield {
     /// assert(compact.maximumDistance == 4 && compact.distances[12] == 2 && compact.distances[6] == 1 && compact.distances[0] == 0)
     /// ```
     package fn buildDistanceField() {
-        let distance = borderDistance()
+        let neighbors = neighborTable()
+        let distance = borderDistance(neighbors)
         var maximum: U16 = 0
         for value in distance {
             if value > maximum {
@@ -314,7 +327,7 @@ package final class CompactHeightfield {
         }
 
         maximumDistance = maximum
-        distances = blur(distance)
+        distances = CompactHeightfield.blur(distance, neighbors)
     }
 
     // Each span's neighbor in each direction: the first span of the
@@ -356,111 +369,107 @@ package final class CompactHeightfield {
         }
     }
 
-    // The chamfer distance from every span to the border, in half-voxels: 0
-    // for a null span and for one with fewer than four walkable connected
-    // neighbors, then a forward and a backward sweep (CompactHeightfield.cs:515).
-    private fn borderDistance() -> U16[] {
-        var distance = U16[](repeating: 0xffff, count: spans.count)
+    // Each span's neighbors, four a span, -1 for none: worked out once and
+    // read by index, as reading the class's own arrays in the loops below
+    // counts a reference each time.
+    private fn neighborTable() -> I32[] {
+        let cells = cells
+        let spans = spans
+        var table = I32[](repeating: -1, count: 4 * spans.count)
         for z in 0..<depth {
             for x in 0..<width {
-                let cell = cells[x + z * width]
-                for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
-                    if areas[index] == NavArea.null {
-                        distance[index] = 0
-                        continue
-                    }
-
-                    var walkable = 0
-                    for direction in 0..<4 {
-                        let neighbor = neighbor(index: index, x: x, z: z, direction: direction)
-                        if neighbor >= 0 && areas[neighbor] != NavArea.null {
-                            walkable += 1
+                let column = x + z * width
+                for index in (cells[column].index as Int)..<((cells[column].index + cells[column].count) as Int) {
+                    let span = spans[index]
+                    for (direction, beside) in [(0, column - 1), (1, column + width), (2, column + 1), (3, column - width)] {
+                        let connection = span.connection(direction)
+                        if connection != CompactSpan.notConnected {
+                            table[4 * index + direction] = cells[beside].index + (connection as I32)
                         }
-                    }
-
-                    if walkable != 4 {
-                        distance[index] = 0
                     }
                 }
             }
         }
 
-        sweep(&distance, forward: true)
-        sweep(&distance, forward: false)
-        return distance
+        return table
     }
 
-    // One pass of the chamfer transform: forward over the columns relaxing
-    // against -X then its diagonal through -Z, and -Z then its diagonal
-    // through +X; backward against +X then +Z, and +Z then -X. Each pass
-    // relaxes against the two directions it has already visited, plus the
-    // diagonal reached through each, which is what makes two passes enough
-    // (CompactHeightfield.cs:554).
-    private fn sweep(_ distance: inout U16[], forward: Bool) {
-        let first = forward ? 0 : 2
-        let firstDiagonal = forward ? 3 : 1
-        let second = forward ? 3 : 1
-        let secondDiagonal = forward ? 2 : 0
-        let columns = width * depth
-        for step in 0..<columns {
-            let column = forward ? step : columns - 1 - step
-            let x = column % width
-            let z = column / width
-            let cell = cells[column]
-            for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
-                relax(&distance, index: index, x: x, z: z, direction: first, diagonal: firstDiagonal)
-                relax(&distance, index: index, x: x, z: z, direction: second, diagonal: secondDiagonal)
+    // The chamfer distance from every span to the border, in half-voxels: 0
+    // for a null span and for one with fewer than four walkable connected
+    // neighbors, then a forward and a backward sweep (CompactHeightfield.cs:515).
+    //
+    // Spans are in the order of their columns, and none reads another of its
+    // own column, so a sweep goes along them.
+    private fn borderDistance(_ neighbors: I32[]) -> U16[] {
+        let areas = areas
+        var distance = U16[](repeating: 0xffff, count: areas.count)
+        for index in 0..<areas.count {
+            var isInside = areas[index] != NavArea.null
+            for slot in (4 * index)..<(4 * index + 4) {
+                let neighbor = neighbors[slot] as Int
+                isInside = isInside && neighbor >= 0 && areas[neighbor] != NavArea.null
+            }
+
+            if !isInside {
+                distance[index] = 0
             }
         }
+
+        // Against the two directions each sweep has been to, and the diagonal
+        // reached through each: that is what makes two enough
+        // (CompactHeightfield.cs:554).
+        for index in 0..<areas.count {
+            CompactHeightfield.relax(&distance, neighbors, index: index, direction: 0, diagonal: 3)
+            CompactHeightfield.relax(&distance, neighbors, index: index, direction: 3, diagonal: 2)
+        }
+
+        for index in (0..<areas.count).reversed() {
+            CompactHeightfield.relax(&distance, neighbors, index: index, direction: 2, diagonal: 1)
+            CompactHeightfield.relax(&distance, neighbors, index: index, direction: 1, diagonal: 0)
+        }
+
+        return distance
     }
 
     // Widened to Int before adding, as C# promotes: 0xffff + 2 would trap
     // in U16.
-    private fn relax(_ distance: inout U16[], index: Int, x: Int, z: Int, direction: Int, diagonal: Int) {
-        let neighbor = neighbor(index: index, x: x, z: z, direction: direction)
+    private static fn relax(_ distance: inout U16[], _ neighbors: I32[], index: Int, direction: Int, diagonal: Int) {
+        let neighbor = neighbors[4 * index + direction] as Int
         if neighbor < 0 {
             return
         }
 
-        if (distance[neighbor] as Int) + 2 < (distance[index] as Int) {
-            distance[index] = ((distance[neighbor] as Int) + 2) as U16
+        var least = (distance[index] as Int).min((distance[neighbor] as Int) + 2)
+        let corner = neighbors[4 * neighbor + diagonal] as Int
+        if corner >= 0 {
+            least = least.min((distance[corner] as Int) + 3)
         }
 
-        let corner = self.neighbor(index: neighbor, x: x + CompactHeightfield.offsetX[direction], z: z + CompactHeightfield.offsetZ[direction], direction: diagonal)
-        if corner >= 0 && (distance[corner] as Int) + 3 < (distance[index] as Int) {
-            distance[index] = ((distance[corner] as Int) + 3) as U16
-        }
+        distance[index] = least as U16
     }
 
     // The three-by-three box blur over the connections (CompactHeightfield.cs:602).
-    private fn blur(_ distance: U16[]) -> U16[] {
-        var blurred = U16[](repeating: 0, count: distance.count)
-        for z in 0..<depth {
-            for x in 0..<width {
-                let cell = cells[x + z * width]
-                for index in (cell.index as Int)..<((cell.index + cell.count) as Int) {
-                    let center = distance[index] as Int
-                    if center <= 1 {
-                        blurred[index] = distance[index]
-                        continue
-                    }
-
-                    var total = center
-                    for direction in 0..<4 {
-                        let neighbor = neighbor(index: index, x: x, z: z, direction: direction)
-                        if neighbor < 0 {
-                            total += center * 2
-                            continue
-                        }
-
-                        total += distance[neighbor] as Int
-                        let diagonal = self.neighbor(index: neighbor, x: x + CompactHeightfield.offsetX[direction], z: z + CompactHeightfield.offsetZ[direction], direction: (direction + 1) & 3)
-                        total += diagonal >= 0 ? distance[diagonal] as Int : center
-                    }
-
-                    blurred[index] = ((total + 5) / 9) as U16
-                }
+    private static fn blur(_ distance: U16[], _ neighbors: I32[]) -> U16[] {
+        var blurred = distance
+        for index in 0..<distance.count {
+            let center = distance[index] as Int
+            if center <= 1 {
+                continue
             }
+
+            var total = center
+            for direction in 0..<4 {
+                let neighbor = neighbors[4 * index + direction] as Int
+                if neighbor < 0 {
+                    total += center * 2
+                    continue
+                }
+
+                let corner = neighbors[4 * neighbor + ((direction + 1) & 3)] as Int
+                total += (distance[neighbor] as Int) + (corner < 0 ? center : distance[corner] as Int)
+            }
+
+            blurred[index] = ((total + 5) / 9) as U16
         }
 
         return blurred

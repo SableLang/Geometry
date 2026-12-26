@@ -134,6 +134,7 @@ static class Navigation {
         Bake(sweep, "ring-48", Ring(), defaults);
         Bake(sweep, "asset-level", new NavTestGeometry().Floor(0, 0, 30, 30).Box(new(9, 0, 9), new(12, 2, 21)).Box(new(18, 0, 9), new(21, 2, 21)), defaults);
         Bake(sweep, "corridor", corridor, defaults);
+        files["navigation-cache/corridor.txt"] = NavigationBakes.Cache(commit, corridor, defaults);
 
         foreach (var size in (float[])[40f, 80f]) {
             var (vertices, indices) = BenchmarkLevel.Build(size);
@@ -259,6 +260,7 @@ static class Navigation {
         into[$"navigation-regions/{name}.txt"] = Regions(commit, compact);
         into[$"navigation-polys/{name}.txt"] = Polys(commit, compact, settings);
         into[$"navigation-detail/{name}.txt"] = Detail(commit, compact, settings);
+        into[$"navigation-bake/{name}.txt"] = NavigationBakes.Bakes(commit, vertices, indices, bounds, settings, volumes);
     }
 
     /// <summary>The field's outlines and polygons, its areas put back between two partitions.</summary>
@@ -449,7 +451,7 @@ static class Navigation {
 
     static void Call(object owner, string name, params object[] arguments) => owner.GetType().GetMethod(name)!.Invoke(owner, arguments);
 
-    static void Line(StringBuilder text, string keyword, params string[] values) {
+    internal static void Line(StringBuilder text, string keyword, params string[] values) {
         text.Append(keyword);
 
         foreach (var value in values) {
@@ -459,7 +461,7 @@ static class Navigation {
         text.Append('\n');
     }
 
-    static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
+    internal static string Float(float value) => value.ToString("R", CultureInfo.InvariantCulture);
 
-    static string Int(long value) => value.ToString(CultureInfo.InvariantCulture);
+    internal static string Int(long value) => value.ToString(CultureInfo.InvariantCulture);
 }

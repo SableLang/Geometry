@@ -1,0 +1,434 @@
+module NavMeshBakerTests
+
+// NavMeshBaker (#50): Vixen's whole bakes to the bit, and its tests of them.
+// Those of its NavMeshBakeTests, WatershedTests, RegionMergeTests,
+// NavAreaVolumeTests, HeightfieldTests, NavMeshAssetTests,
+// CrossTileConnectionTests and OffMeshConnectionTests that bake are here; how
+// long a path is and where it turns, a ray cast and a crowd are the engine's,
+// and are asked in vixen-engine.
+
+import Geometry.Navigation
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Serialize
+import Sable.Serialize.Cbor
+import Sable.Testing
+
+let extents: Vector3 = Vector3(2, 4, 2)
+
+let water: U8 = 9
+
+fn bake(_ geometry: NavTestGeometry, _ settings: NavMeshBuildSettings = NavMeshBuildSettings(), volumes: NavAreaVolume[] = [], connections: NavOffMeshConnectionData[] = []) -> NavMeshTileData {
+    let tile = try! NavMeshBaker.bake(vertices: geometry.vertices, indices: geometry.indices, settings: settings, volumes: volumes, connections: connections)!
+    try! tile.validate()
+    return tile
+}
+
+fn bakeTiles(_ geometry: NavTestGeometry, _ settings: NavMeshBuildSettings = NavMeshBuildSettings(), tileSize: Int = 32, connections: NavOffMeshConnectionData[] = [], degree: Int = 1) -> NavMeshBakeResult {
+    return try! NavMeshBaker.bakeTiles(vertices: geometry.vertices, indices: geometry.indices, settings: settings, tileSize: tileSize, connections: connections, degree: degree)
+}
+
+fn floor(_ size: F32) -> NavTestGeometry => NavTestGeometry().floor(minX: 0, minZ: 0, maxX: size, maxZ: size)
+
+fn doughnut() -> NavTestGeometry => floor(10).floor(minX: 3, minZ: 3, maxX: 7, maxZ: 7, y: 1)
+
+fn pillars() -> NavTestGeometry {
+    var level = floor(40)
+    for row in 1..<5 {
+        for column in 1..<5 {
+            let x = 8 * F32(column)
+            let z = 8 * F32(row)
+            level = level.box(minimum: Vector3(x - 0.75, 0, z - 0.75), maximum: Vector3(x + 0.75, 3, z + 0.75))
+        }
+    }
+
+    return level
+}
+
+fn walls() -> NavTestGeometry => floor(30).box(minimum: Vector3(9, 0, 9), maximum: Vector3(12, 2, 21)).box(minimum: Vector3(18, 0, 9), maximum: Vector3(21, 2, 21))
+
+// The comparison with Vixen.
+
+@test(arguments: ["floor-3", "steep-wall", "floor-10", "floor-20", "floor-box", "floor-box-fine", "doughnut", "step-0.4", "step-2.5", "volume-small", "pillars-tile-1-1", "pillars-tile-0-0", "terrain-small"])
+fn theTilesAreVixens(_ name: String) throws {
+    try compareWithVixen("tests/data", name)
+}
+
+@test(tags: ["nightly"], arguments: ["divided-room", "terrain-hill", "island", "zipline", "volume-water", "volume-water-short", "volume-above", "volume-triangle", "volume-obstacles", "pillars", "ring-48", "asset-level", "corridor", "level-40-0.3", "level-40-0.2", "level-80-0.3", "level-80-0.2"])
+fn theLargeTilesAreVixens(_ name: String) throws {
+    try OracleFiles.need("tools/oracle/data/navigation/\(name).txt")
+    try OracleFiles.need("tools/oracle/data/navigation-bake/\(name).txt")
+    try compareWithVixen("tools/oracle/data", name)
+}
+
+fn compareWithVixen(_ root: String, _ name: String) throws {
+    let stages = try NavStageOracle.read("\(root)/navigation/\(name).txt")
+    let volumes = stages.volumes.map { try! NavAreaVolume.convex(footprint: $0.footprint, minimumY: $0.minimumY, maximumY: $0.maximumY, area: $0.area) }.toArray()
+    for theirs in try NavBakeOracle.read("\(root)/navigation-bake/\(name).txt").bakes {
+        var settings = stages.settings
+        settings.partitioning = theirs.partitioning
+        var tiles: NavMeshTileData[] = []
+        if theirs.tileSize == 0 {
+            if let tile = try NavMeshBaker.bake(stages.vertices, stages.indices, stages.bounds, settings, volumes, [], asVixen: true) {
+                tiles = [tile]
+            }
+        } else {
+            let result = try NavMeshBaker.bakeTiles(stages.vertices, stages.indices, stages.bounds, settings, theirs.tileSize, volumes, [], degree: 0, asVixen: true)
+            expect(result.params == theirs.params, "\(name): the grid of \(theirs.tileSize)")
+            tiles = result.tiles
+        }
+
+        let what = "\(name), \(theirs.partitioning), \(theirs.tileSize)"
+        expect(tiles.count == theirs.tiles.count, "\(what): \(tiles.count) tiles, the C# \(theirs.tiles.count)")
+        for at in 0..<tiles.count.min(theirs.tiles.count) {
+            expect(tiles[at] == theirs.tiles[at], "\(what): tile \(tiles[at].x), \(tiles[at].z), the C#'s \(theirs.tiles[at].x), \(theirs.tiles[at].z)")
+        }
+    }
+}
+
+// NavMeshBakeTests.
+
+@test
+fn aFlatFloorBakesIntoPolygons() {
+    expect(!bake(floor(10)).polys.isEmpty)
+}
+
+@test
+fn thePolygonsAreCounterClockwiseInXz() {
+    expectConvex(bake(floor(10)))
+}
+
+fn expectConvex(_ tile: NavMeshTileData) {
+    for poly in 0..<tile.polys.count {
+        let corners = TileProbe(tile).polygonCorners(tile: 0, poly: poly)
+        expect(NavGeometry.signedArea2D(corners) > 0, "polygon \(poly)")
+        for corner in 0..<corners.count {
+            expect(NavGeometry.side2D(corners[corner], corners[(corner + 1) % corners.count], corners[(corner + 2) % corners.count]) >= -1e-3, "polygon \(poly) at \(corner)")
+        }
+    }
+}
+
+@test
+fn theWalkableSurfaceIsErodedByTheAgentRadius() {
+    let settings = NavMeshBuildSettings()
+    let inset = settings.agentRadius - settings.cellSize
+    for vertex in bake(floor(10)).vertices {
+        expect(vertex.x >= inset && vertex.x <= 10 - inset && vertex.z >= inset && vertex.z <= 10 - inset, "\(vertex)")
+    }
+}
+
+@test
+fn geometryStandingOnTheFloorIsNotWalkableAroundItsBase() {
+    let probe = TileProbe(bake(floor(10).box(minimum: Vector3(4, 0, 4), maximum: Vector3(6, 2, 6))))
+    expect(probe.nearestPoly(center: Vector3(5, 0, 5), halfExtents: Vector3(0.4, 2, 0.4)) == none)
+    expect(probe.nearestPoly(center: Vector3(1, 0, 1), halfExtents: Vector3(0.4, 2, 0.4)) != none)
+}
+
+@test
+fn aSecondBakeOfTheSameGeometryProducesTheSameMesh() {
+    let level = floor(12).box(minimum: Vector3(3, 0, 3), maximum: Vector3(5, 2, 7))
+    expect(bake(level) == bake(level))
+}
+
+@test(arguments: [0, 4000])
+fn adjacentPolygonsAgreeAboutBeingAdjacent(_ merge: Int) {
+    for level in [floor(20), pillars()] {
+        let tile = bake(level, NavMeshBuildSettings(mergeRegionArea: merge))
+        for poly in 0..<tile.polys.count {
+            for (edge, neighbor) in edges(tile, poly) {
+                if neighbor >= 0 {
+                    expect(edges(tile, neighbor).contains { $0.edge.0 == edge.1 && $0.edge.1 == edge.0 && $0.neighbor == poly }, "polygon \(poly) and \(neighbor)")
+                }
+            }
+        }
+    }
+}
+
+fn edges(_ tile: NavMeshTileData, _ poly: Int) -> (edge: (I32, I32), neighbor: Int)[] {
+    let first = Int(tile.polys[poly].firstVertex)
+    let count = Int(tile.polys[poly].vertexCount)
+    var edges: (edge: (I32, I32), neighbor: Int)[] = []
+    for corner in 0..<count {
+        edges.append((edge: (tile.polyVertices[first + corner], tile.polyVertices[first + (corner + 1) % count]), neighbor: Int(tile.polyNeighbors[first + corner])))
+    }
+
+    return edges
+}
+
+// WatershedTests.
+
+@test
+fn theMiddleOfADoughnutIsNotFloor() {
+    let probe = TileProbe(bake(doughnut()))
+    let shallow = Vector3(1, 0.4, 1)
+    expect(probe.nearestPoly(center: Vector3(5, 0, 5), halfExtents: shallow) == none)
+    expect(probe.nearestPoly(center: Vector3(1, 0, 1), halfExtents: shallow) != none)
+    // APathRoundADoughnutGoesRound: there is a way, and none of the floor is
+    // under the slab, so it goes round.
+    let walk = TileWalk(.single, probe.tiles)
+    expect(walk.canReach(from: Vector3(1, 0, 5), to: Vector3(9, 0, 5), halfExtents: shallow))
+}
+
+@test
+fn noPolygonCoversAPillar() {
+    let probe = TileProbe(bake(pillars()))
+    for row in 1..<5 {
+        for column in 1..<5 {
+            expect(probe.nearestPoly(center: Vector3(8 * F32(column), 0, 8 * F32(row)), halfExtents: Vector3(0.5, 0.5, 0.5)) == none)
+        }
+    }
+}
+
+@test
+fn watershedFollowsAShapeTheSweepCannot() {
+    var ring = floor(40)
+    for angle in 0..<48 {
+        let radians = F32(angle) / 48 * F32.tau
+        let x = 20 + 10 * F32.cos(radians)
+        let z = 20 + 10 * F32.sin(radians)
+        ring = ring.box(minimum: Vector3(x - 0.7, 0, z - 0.7), maximum: Vector3(x + 0.7, 3, z + 0.7))
+    }
+
+    expect(bake(ring).polys.count < bake(ring, NavMeshBuildSettings(partitioning: .Monotone)).polys.count)
+}
+
+// RegionMergeTests. How long the path is, is the engine's to ask.
+
+@test
+fn mergingProducesFewerPolygons() {
+    let apart = bake(pillars(), NavMeshBuildSettings(mergeRegionArea: 0))
+    let merged = bake(pillars(), NavMeshBuildSettings(mergeRegionArea: 4000))
+    expect(merged.polys.count < apart.polys.count, "\(merged.polys.count) and \(apart.polys.count)")
+    expectConvex(merged)
+    for tile in [apart, merged] {
+        expect(TileWalk(.single, [tile]).canReach(from: Vector3(2, 0, 2), to: Vector3(38, 0, 38)))
+    }
+}
+
+@test
+fn anIslandNothingCanReachIsStillRemoved() {
+    let level = floor(20).floor(minX: 40, minZ: 0, maxX: 41, maxZ: 41.5)
+    expect(TileProbe(bake(level)).nearestPoly(center: Vector3(40.5, 0, 40.5), halfExtents: extents) == none)
+}
+
+// NavAreaVolumeTests.
+
+fn stripe(maxZ: F32 = 20) -> NavAreaVolume => .box(BoundingBox(Vector3(8, -1, 0), Vector3(12, 3, maxZ)), area: water)
+
+fn areaNear(_ tile: NavMeshTileData, _ point: Vector3) -> U8? {
+    let probe = TileProbe(tile)
+    return probe.nearestPoly(center: point, halfExtents: extents).map { probe.area(tile: 0, poly: $0.poly) }
+}
+
+@test
+fn aVolumeStampsItsAreaOnTheSurfaceInsideIt() {
+    let tile = bake(floor(20), volumes: [stripe()])
+    expect(areaNear(tile, Vector3(10, 0, 10)) == water && areaNear(tile, Vector3(3, 0, 10)) == NavArea.walkable)
+}
+
+@test(arguments: [NavMeshPartitioning.Watershed, NavMeshPartitioning.Monotone])
+fn aPolygonIsNeverPartlyInsideAVolume(_ partitioning: NavMeshPartitioning) {
+    let tile = bake(floor(20), NavMeshBuildSettings(partitioning: partitioning), volumes: [stripe()])
+    for poly in 0..<tile.polys.count {
+        let box = BoundingBox(containing: TileProbe(tile).polygonCorners(tile: 0, poly: poly))
+        if tile.polys[poly].area == water {
+            expect(box.minimum.x >= 7.7 && box.maximum.x <= 12.3, "\(box)")
+        } else {
+            expect(box.maximum.x <= 8.3 || box.minimum.x >= 11.7, "\(box)")
+        }
+    }
+}
+
+@test
+fn anExpensiveVolumeCanBeWalkedRound() {
+    let probe = TileProbe(bake(floor(20), volumes: [stripe(maxZ: 14)]))
+    let start = probe.nearestPoly(center: Vector3(4, 0, 7), halfExtents: extents)!
+    let end = probe.nearestPoly(center: Vector3(16, 0, 7), halfExtents: extents)!
+    expect(probe.isReachable(from: start.poly, to: end.poly, areaCost: { $0 == water ? F32.infinity : 1 }))
+    let whole = TileProbe(bake(floor(20), volumes: [stripe()]))
+    let left = whole.nearestPoly(center: Vector3(4, 0, 7), halfExtents: extents)!
+    let right = whole.nearestPoly(center: Vector3(16, 0, 7), halfExtents: extents)!
+    expect(!whole.isReachable(from: left.poly, to: right.poly, areaCost: { $0 == water ? F32.infinity : 1 }))
+}
+
+@test
+fn aVolumeAboveTheSurfaceStampsNothing() {
+    let above = NavAreaVolume.box(BoundingBox(Vector3(8, 5, 0), Vector3(12, 9, 20)), area: water)
+    expect(areaNear(bake(floor(20), volumes: [above]), Vector3(10, 0, 10)) == NavArea.walkable)
+}
+
+@test
+fn aConvexFootprintStampsItsOwnShape() {
+    let triangle = try! NavAreaVolume.convex(footprint: [Vector3(10, 0, 10), Vector3(19, 0, 10), Vector3(19, 0, 19)], minimumY: -1, maximumY: 3, area: water)
+    let tile = bake(floor(20), volumes: [triangle])
+    expect(areaNear(tile, Vector3(17, 0, 12)) == water && areaNear(tile, Vector3(11, 0, 18)) == NavArea.walkable)
+}
+
+// HeightfieldTests' three bakes.
+
+@test
+fn groundUnderALowCeilingIsNotWalkable() {
+    let probe = TileProbe(bake(doughnut()))
+    expect(probe.nearestPoly(center: Vector3(5, 0, 5), halfExtents: Vector3(0.2, 0.5, 0.2)) == none)
+    expect(probe.nearestPoly(center: Vector3(1, 0, 1), halfExtents: extents) != none)
+}
+
+@test(arguments: [(F32(0.4), true), (F32(2.5), false)])
+fn aStepConnectsTheTwoLevelsIfTheAgentCanClimbIt(_ step: F32, _ climbs: Bool) {
+    let level = NavTestGeometry().floor(minX: 0, minZ: 0, maxX: 10, maxZ: 5).floor(minX: 0, minZ: 5, maxX: 10, maxZ: 10, y: step).wall(from: Vector3(0, 0, 5), to: Vector3(10, step, 5))
+    let probe = TileProbe(bake(level))
+    let low = probe.nearestPoly(center: Vector3(5, 0, 2), halfExtents: extents)!
+    let high = probe.nearestPoly(center: Vector3(5, step, 8), halfExtents: extents)!
+    expect(probe.isReachable(from: low.poly, to: high.poly) == climbs)
+}
+
+// NavMeshAssetTests. The path on a mesh read back is the path on the one
+// written, as the tiles are the same.
+
+@test
+fn aTiledBakeSurvivesTheRoundTripWithItsGrid() throws {
+    let result = bakeTiles(walls())
+    expect(result.tiles.count > 1 && result == bakeTiles(walls()))
+    let bytes = try Cbor.encode(result, conformance: .Deterministic)
+    let read = try Cbor.decode(NavMeshBakeResult.self, from: bytes, conformance: .Deterministic)
+    expect(read == result && (try Cbor.encode(read, conformance: .Deterministic)) == bytes)
+    expect(TileWalk(read).canReach(from: Vector3(2, 0, 2), to: Vector3(28, 0, 28)))
+}
+
+// CrossTileConnectionTests and OffMeshConnectionTests.
+
+fn bridge(from: F32, to: F32, isTwoWay: Bool = true, flags: NavPolyFlags = [.Walk, .Jump]) -> NavOffMeshConnectionData {
+    return NavOffMeshConnectionData(start: Vector3(from, 0, 5), end: Vector3(to, 0, 5), radius: 2, bidirectional: isTwoWay, area: NavArea.walkable, flags: flags, userId: 42)
+}
+
+fn split(_ far: F32) -> NavTestGeometry => floor(10).floor(minX: far, minZ: 0, maxX: far + 10, maxZ: 10)
+
+fn crosses(_ connections: NavOffMeshConnectionData[], back: Bool = false, flags: NavPolyFlags = .All) -> Bool {
+    let tile = bake(split(16), connections: connections)
+    expect(tile.offMeshConnections == connections)
+    let west = Vector3(5, 0, 5)
+    let east = Vector3(21, 0, 5)
+    return TileWalk(.single, [tile]).canReach(from: back ? east : west, to: back ? west : east, flags: flags)
+}
+
+@test
+fn aConnectionMakesAPathAcrossTheGap() {
+    expect(!crosses([]))
+    expect(crosses([bridge(from: 9, to: 17)]) && crosses([bridge(from: 9, to: 17)], back: true))
+    expect(!crosses([bridge(from: 9, to: 17, flags: .Jump)], flags: .Walk) && crosses([bridge(from: 9, to: 17, flags: .Jump)]))
+    expect(crosses([bridge(from: 9, to: 17, isTwoWay: false)]) && !crosses([bridge(from: 9, to: 17, isTwoWay: false)], back: true))
+    expect(!crosses([bridge(from: 9, to: 60)]), "nothing is under the far end")
+}
+
+@test
+fn aConnectionAcrossFourTilesBelongsToTheTileItStartsIn() {
+    let zipline = bridge(from: 5, to: 55)
+    let result = bakeTiles(split(50), connections: [zipline])
+    let start = result.params.tileCoordinates(of: zipline.start)
+    let end = result.params.tileCoordinates(of: zipline.end)
+    expect(end.x - start.x > 1)
+    expect(result.droppedConnections == 0)
+    for tile in result.tiles {
+        expect(tile.offMeshConnections == (Int(tile.x) == start.x && Int(tile.z) == start.z ? [zipline] : []))
+    }
+
+    let near = result.tiles.filter { Int($0.x) != end.x || Int($0.z) != end.z }.toArray()
+    expect(near.count < result.tiles.count)
+    expect(TileWalk(result).canReach(from: Vector3(2, 0, 5), to: Vector3(58, 0, 5)))
+    expect(!TileWalk(result.params, near).canReach(from: Vector3(2, 0, 5), to: Vector3(58, 0, 5)))
+}
+
+// New here.
+
+// Vixen dropped them without a word (#4).
+@test
+fn connectionsInNoTileAreCounted() {
+    let outside = bridge(from: -40, to: 5)
+    let nowhere = bridge(from: .nan, to: 5)
+    let inTheGap = bridge(from: 30, to: 5)
+    let result = bakeTiles(split(50), connections: [outside, bridge(from: 5, to: 55), nowhere, inTheGap])
+    expect(result.droppedConnections == 3)
+    expect(bakeTiles(NavTestGeometry(), connections: [outside]).droppedConnections == 1)
+    expect(bake(split(50), connections: [outside]).offMeshConnections == [outside], "the only tile has them all")
+}
+
+@test(arguments: [NavMeshPartitioning.Watershed, NavMeshPartitioning.Monotone])
+fn everyThreadCountGivesTheSameTiles(_ partitioning: NavMeshPartitioning) {
+    let settings = NavMeshBuildSettings(partitioning: partitioning)
+    let serial = bakeTiles(pillars(), settings)
+    expect(serial.tiles.count == 25)
+    for degree in [0, 2, 7] {
+        expect(bakeTiles(pillars(), settings, degree: degree) == serial, "\(degree) threads")
+    }
+}
+
+// Not in tiles of 32, whose borders run past the pillars: #408, which Vixen
+// has too.
+@test
+fn theBordersOfTilesMeet() {
+    expect(TileWalk(bakeTiles(pillars(), tileSize: 48)).canReach(from: Vector3(2, 0, 2), to: Vector3(38, 0, 38)))
+}
+
+// In tiles of 64 cells the last of the floor is a strip two columns wide in
+// tiles of its own, which Vixen's watershed lost.
+@test(arguments: [NavMeshPartitioning.Watershed, NavMeshPartitioning.Monotone])
+fn theLastStripOfAFloorIsKept(_ partitioning: NavMeshPartitioning) {
+    let level = floor(20)
+    let settings = NavMeshBuildSettings(minRegionArea: 0, partitioning: partitioning)
+    let result = bakeTiles(level, settings, tileSize: 64)
+    expect(result.tiles.count == 3, "the corner is one column, and has no outline")
+    for point in [Vector3(19, 0, 10), Vector3(10, 0, 19)] {
+        expect(TileProbe(tiles: result.tiles).nearestPoly(center: point, halfExtents: Vector3(0.05, 1, 0.05)) != none)
+    }
+
+    let old = try! NavMeshBaker.bakeTiles(level.vertices, level.indices, none, settings, 64, [], [], degree: 1, asVixen: true)
+    expect(old.tiles.count == (partitioning == .Watershed ? 1 : 3))
+}
+
+@test
+fn nothingToWalkOnIsNoTile() throws {
+    let settings = NavMeshBuildSettings()
+    let wall = NavTestGeometry().wall(from: .zero, to: Vector3(4, 10, 4))
+    expect(try NavMeshBaker.bake(vertices: wall.vertices, indices: wall.indices, settings: settings) == none)
+    expect(try NavMeshBaker.bake(vertices: floor(5).vertices, indices: [0, 1], settings: settings) == none)
+    expect(try NavMeshBaker.bake(vertices: [Vector3(F32.nan, 0, 0)], indices: [0, 0, 0], settings: settings) == none)
+    expect(bakeTiles(wall).tiles.isEmpty && bakeTiles(NavTestGeometry()).tiles.isEmpty)
+}
+
+// A vertex that is not finite, one no triangle can use, and an index past the
+// end take only their own triangles with them.
+@test
+fn trianglesThatCannotBeReadAreSkipped() {
+    let level = floor(10)
+    var broken = level
+    broken.vertices.append(Vector3(.infinity, 0, 0))
+    broken.indices.append(contentsOf: [0, 1, 4, 0, 1, 99, -1, 0, 1, 2])
+    expect(bake(broken) == bake(level))
+    expect(bakeTiles(broken) == bakeTiles(level))
+}
+
+@test
+fn settingsAndVolumesAreChecked() {
+    let level = floor(10)
+    expectThrows(NavMeshBuildError.InvalidSetting(name: "tileSize", reason: "must be at least 8 cells, and is 7")) {
+        _ = try NavMeshBaker.bakeTiles(vertices: level.vertices, indices: level.indices, settings: NavMeshBuildSettings(), tileSize: 7)
+    }
+
+    expectThrows {
+        _ = try NavMeshBaker.bake(vertices: level.vertices, indices: level.indices, settings: NavMeshBuildSettings(cellSize: 0))
+    }
+
+    expectThrows {
+        _ = try NavMeshBaker.bake(vertices: level.vertices, indices: level.indices, settings: NavMeshBuildSettings(), volumes: [.box(BoundingBox(Vector3(0, 1, 0), Vector3(1, 0, 1)), area: 1)])
+    }
+
+    expectThrows {
+        _ = try NavMeshBaker.bakeTiles(vertices: level.vertices, indices: level.indices, bounds: BoundingBox(.zero, Vector3(1e9, 1, 1e9)), settings: NavMeshBuildSettings())
+    }
+
+    // Too tall for a grid, found out by a tile.
+    expectThrows {
+        _ = try NavMeshBaker.bakeTiles(vertices: level.vertices, indices: level.indices, bounds: BoundingBox(.zero, Vector3(10, 1e6, 10)), settings: NavMeshBuildSettings())
+    }
+}

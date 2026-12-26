@@ -1,0 +1,178 @@
+module Geometry.Testing
+
+import Geometry.Navigation
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Whether one place of a baked mesh can be walked to from another, across
+/// the borders of its tiles and along its off-mesh connections: what
+/// `TileProbe` answers within a tile.
+///
+/// Tiles are joined as the engine's runtime joins them: two edges with no
+/// neighbor on the line between two tiles that are side by side, within
+/// `borderTolerance` of it and `climbTolerance` of each other's height, and
+/// overlapping for more than `borderTolerance`. A connection joins the nearest
+/// polygon within its radius of each end, in the tile that end is in.
+///
+/// After Vixen's `NavMesh.ConnectSide`, `ConnectEdge` and `ConnectOffMesh`
+/// (`NavMesh.cs`), which are the engine's.
+///
+/// ```sable
+/// let level = NavTestGeometry().floor(minX: 0, minZ: 0, maxX: 20, maxZ: 20)
+/// let result = try! NavMeshBaker.bakeTiles(vertices: level.vertices, indices: level.indices, settings: NavMeshBuildSettings(), tileSize: 32)
+/// assert(TileWalk(result).canReach(from: Vector3(2, 0, 2), to: Vector3(18, 0, 18)))
+/// ```
+public struct TileWalk {
+    /// What is asked about its tiles one at a time.
+    public let probe: TileProbe
+
+    // Where each tile's polygons start among all of them.
+    private let first: Int[]
+
+    // Where each polygon can be left for, and with which flags: a
+    // connection's, or all.
+    private let links: (to: Int, flags: NavPolyFlags)[][]
+
+    /// The mesh of a bake.
+    public init(_ result: NavMeshBakeResult) {
+        self.init(result.params, result.tiles)
+    }
+
+    /// The mesh of these tiles on this grid.
+    public init(_ params: NavMeshParams, _ tiles: NavMeshTileData[]) {
+        let probe = TileProbe(tiles: tiles)
+        var first: Int[] = []
+        var count = 0
+        for tile in tiles {
+            first.append(count)
+            count += tile.polys.count
+        }
+
+        var links = (to: Int, flags: NavPolyFlags)[][](repeating: [], count: count)
+        for at in 0..<tiles.count {
+            for poly in 0..<tiles[at].polys.count {
+                let polygon = tiles[at].polys[poly]
+                for edge in 0..<Int(polygon.vertexCount) {
+                    let neighbor = Int(tiles[at].polyNeighbors[Int(polygon.firstVertex) + edge])
+                    if neighbor >= 0 {
+                        links[first[at] + poly].append((to: first[at] + neighbor, flags: .All))
+                    }
+                }
+            }
+        }
+
+        // Across X, then across Z; both ways at once.
+        for one in 0..<tiles.count {
+            for other in 0..<tiles.count {
+                let isAcrossX = tiles[other].x == tiles[one].x + 1 && tiles[other].z == tiles[one].z
+                let isAcrossZ = tiles[other].z == tiles[one].z + 1 && tiles[other].x == tiles[one].x
+                if !isAcrossX && !isAcrossZ {
+                    continue
+                }
+
+                let border = isAcrossX ? params.origin.x + F32(tiles[other].x) * params.tileWidth : params.origin.z + F32(tiles[other].z) * params.tileDepth
+                let far = TileWalk.edges(probe, other, on: border, isAcrossX: isAcrossX, params.borderTolerance)
+                for near in TileWalk.edges(probe, one, on: border, isAcrossX: isAcrossX, params.borderTolerance) {
+                    for edge in far {
+                        if (edge.height - near.height).abs() <= params.climbTolerance && edge.high.min(near.high) - edge.low.max(near.low) > params.borderTolerance {
+                            links[first[one] + near.poly].append((to: first[other] + edge.poly, flags: .All))
+                            links[first[other] + edge.poly].append((to: first[one] + near.poly, flags: .All))
+                        }
+                    }
+                }
+            }
+        }
+
+        for tile in tiles {
+            for connection in tile.offMeshConnections {
+                if let entry = TileWalk.landing(probe, params, connection.start, connection.radius) {
+                    if let exit = TileWalk.landing(probe, params, connection.end, connection.radius) {
+                        let from = first[entry.tile] + entry.poly
+                        let to = first[exit.tile] + exit.poly
+                        links[from].append((to: to, flags: connection.flags))
+                        if connection.bidirectional {
+                            links[to].append((to: from, flags: connection.flags))
+                        }
+                    }
+                }
+            }
+        }
+
+        self.probe = probe
+        self.first = first
+        self.links = links
+    }
+
+    /// Whether the ground nearest `to` can be walked to from the ground
+    /// nearest `from`, each looked for within `halfExtents`, by an agent that
+    /// takes the connections with one of `flags`; false if either has none.
+    ///
+    /// ```sable
+    /// let level = NavTestGeometry().floor(minX: 0, minZ: 0, maxX: 5, maxZ: 5).floor(minX: 10, minZ: 0, maxX: 15, maxZ: 5)
+    /// let tile = try! NavMeshBaker.bake(vertices: level.vertices, indices: level.indices, settings: NavMeshBuildSettings())!
+    /// assert(!TileWalk(.single, [tile]).canReach(from: Vector3(2, 0, 2), to: Vector3(12, 0, 2)))
+    /// ```
+    public fn canReach(from: Vector3, to: Vector3, halfExtents: Vector3 = Vector3(2, 4, 2), flags: NavPolyFlags = .All) -> Bool {
+        guard let start = probe.nearestPoly(center: from, halfExtents: halfExtents) else {
+            return false
+        }
+
+        guard let end = probe.nearestPoly(center: to, halfExtents: halfExtents) else {
+            return false
+        }
+
+        var visited = Bool[](repeating: false, count: links.count)
+        var queue = [first[start.tile] + start.poly]
+        visited[queue[0]] = true
+        var head = 0
+        while head < queue.count {
+            for link in links[queue[head]] {
+                if !visited[link.to] && (link.flags & flags) != .None {
+                    visited[link.to] = true
+                    queue.append(link.to)
+                }
+            }
+
+            head += 1
+        }
+
+        return visited[first[end.tile] + end.poly]
+    }
+
+    // A tile's edges on a border: which polygon's, from where to where along
+    // it, and how high in the middle.
+    private static fn edges(_ probe: TileProbe, _ tile: Int, on border: F32, isAcrossX: Bool, _ tolerance: F32) -> (poly: Int, low: F32, high: F32, height: F32)[] {
+        let data = probe.tiles[tile]
+        var edges: (poly: Int, low: F32, high: F32, height: F32)[] = []
+        for poly in 0..<data.polys.count {
+            let corners = probe.polygonCorners(tile: tile, poly: poly)
+            for edge in 0..<corners.count {
+                let a = corners[edge]
+                let b = corners[(edge + 1) % corners.count]
+                let isOn = ((isAcrossX ? a.x : a.z) - border).abs() <= tolerance && ((isAcrossX ? b.x : b.z) - border).abs() <= tolerance
+                if isOn && data.polyNeighbors[Int(data.polys[poly].firstVertex) + edge] < 0 {
+                    let from = isAcrossX ? a.z : a.x
+                    let to = isAcrossX ? b.z : b.x
+                    edges.append((poly: poly, low: from.min(to), high: from.max(to), height: (a.y + b.y) * 0.5))
+                }
+            }
+        }
+
+        return edges
+    }
+
+    // The nearest polygon within `radius` of one end of a connection, in the
+    // tile that end is in.
+    private static fn landing(_ probe: TileProbe, _ params: NavMeshParams, _ point: Vector3, _ radius: F32) -> (tile: Int, poly: Int)? {
+        let place = params.tileCoordinates(of: point)
+        for at in 0..<probe.tiles.count {
+            if Int(probe.tiles[at].x) == place.x && Int(probe.tiles[at].z) == place.z {
+                if let found = TileProbe(probe.tiles[at]).nearestPoly(center: point, halfExtents: Vector3(radius, radius, radius)) {
+                    return found.point.distance(to: point) <= radius ? (tile: at, poly: found.poly) : none
+                }
+            }
+        }
+
+        return none
+    }
+}

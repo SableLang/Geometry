@@ -1,0 +1,187 @@
+module Geometry.Testing
+
+import Geometry.Navigation
+import Sable.IO
+import Sable.Math.Geometry
+
+/// One of `tests/data/navigation-bake` or `tests/data/navigation-cache`: the
+/// tiles Vixen baked of a fixture (#50, `tools/oracle/NavigationBakes.cs`),
+/// and what its tile cache rebuilt as obstacles came and went.
+///
+/// ```sable
+/// let oracle = try! NavBakeOracle.parse("bake Monotone 0\ntile 0 0\nvertices 0 0 0 1 0 0 0 0 1\npolys 0 3 63 1\ncorners 0 2 1\nneighbors -1 -1 -1\n")
+/// assert(oracle.bakes[0].tileSize == 0 && oracle.bakes[0].tiles[0].polyVertices == [0, 2, 1])
+/// ```
+public struct NavBakeOracle {
+    /// Each bake: how it was partitioned, its tiles' cells across or 0 for
+    /// one tile, the grid, and the tiles there were.
+    public var bakes: (partitioning: NavMeshPartitioning, tileSize: Int, params: NavMeshParams, tiles: NavMeshTileData[])[] = []
+
+    /// What was done to the cache of the last bake, in order: the obstacle
+    /// added or the slot emptied, how many tiles that left waiting, and what
+    /// each became, one at a time.
+    public var steps: (added: NavAreaVolume?, removed: Int?, pending: Int, updates: NavTileUpdate[])[] = []
+
+    // The tile the records are about, and its place.
+    private var tile: TileRecords? = none
+
+    /// None.
+    public init() { }
+
+    /// The file at `path`.
+    public static fn read(_ path: some PathLike) throws -> NavBakeOracle {
+        return try parse(try OracleRecord.read(path))
+    }
+
+    /// The file's text. Throws `OracleDataError` for a line no record is.
+    public static fn parse(_ text: String) throws(OracleDataError) -> NavBakeOracle {
+        return try parse(OracleRecord.parse(text))
+    }
+
+    private static fn parse(_ records: OracleRecord[:]) throws(OracleDataError) -> NavBakeOracle {
+        var oracle = NavBakeOracle()
+        for record in records {
+            if !(try oracle.tile?.take(record) ?? false) {
+                try oracle.take(record)
+            }
+        }
+
+        oracle.finish()
+        return oracle
+    }
+
+    private mutating fn take(_ record: OracleRecord) throws(OracleDataError) {
+        finish()
+        let last = bakes.count - 1
+        if record.keyword == "bake" && record.count == 2 {
+            let word = try record.word(at: 1)
+            if word != "Watershed" && word != "Monotone" {
+                throw record.malformed("\(word) is no partitioning")
+            }
+
+            bakes.append((partitioning: word == "Watershed" ? .Watershed : .Monotone, tileSize: try record.int(at: 2), params: .single, tiles: []))
+        } else if last < 0 {
+            throw record.unknown()
+        } else if record.keyword == "params" && record.count == 7 {
+            bakes[last].params = NavMeshParams(origin: try record.vector3(at: 1), tileWidth: try record.float(at: 4), tileDepth: try record.float(at: 5), borderTolerance: try record.float(at: 6), climbTolerance: try record.float(at: 7))
+        } else if record.keyword == "tile" && record.count == 2 {
+            tile = TileRecords(x: try record.int(at: 1), z: try record.int(at: 2))
+        } else if record.keyword == "add" && record.count % 3 == 0 && record.count >= 12 {
+            var footprint: Vector3[] = []
+            for at in 1..<record.count / 3 {
+                footprint.append(try record.vector3(at: 3 * at + 1))
+            }
+
+            let area = try record.byte(at: 1)
+            let minimumY = try record.float(at: 2)
+            let maximumY = try record.float(at: 3)
+            guard let volume = try? NavAreaVolume.convex(footprint: footprint, minimumY: minimumY, maximumY: maximumY, area: area) else {
+                throw record.malformed("no volume is \(record.text)")
+            }
+
+            steps.append((added: volume, removed: none, pending: 0, updates: []))
+        } else if record.keyword == "remove" && record.count == 1 {
+            steps.append((added: none, removed: try record.int(), pending: 0, updates: []))
+        } else if steps.isEmpty {
+            throw record.unknown()
+        } else if record.keyword == "pending" && record.count == 1 {
+            steps[steps.count - 1].pending = try record.int()
+        } else if record.keyword == "gone" && record.count == 2 {
+            steps[steps.count - 1].updates.append(NavTileUpdate(x: try record.int(at: 1), z: try record.int(at: 2), tile: none))
+        } else {
+            throw record.unknown()
+        }
+    }
+
+    // Puts the tile read last where it belongs.
+    private mutating fn finish() {
+        guard let read = tile else {
+            return
+        }
+
+        tile = none
+        if steps.isEmpty {
+            bakes[bakes.count - 1].tiles.append(read.data)
+        } else {
+            steps[steps.count - 1].updates.append(NavTileUpdate(x: read.x, z: read.z, tile: read.data))
+        }
+    }
+}
+
+// The records of one tile.
+private struct TileRecords {
+    let x: Int
+
+    let z: Int
+
+    var vertices: Vector3[] = []
+
+    var polys: NavMeshPolyData[] = []
+
+    var corners: I32[] = []
+
+    var neighbors: I32[] = []
+
+    var detail: NavMeshDetailData[] = []
+
+    var detailVertices: Vector3[] = []
+
+    var detailTriangles: I32[] = []
+
+    init(x: Int, z: Int) {
+        self.x = x
+        self.z = z
+    }
+
+    var data: NavMeshTileData => NavMeshTileData(x: x as I32, z: z as I32, vertices: vertices, polys: polys, polyVertices: corners, polyNeighbors: neighbors, detail: detail, detailVertices: detailVertices, detailTriangles: detailTriangles)
+
+    // Whether the record is one of a tile's, which it then has.
+    mutating fn take(_ record: OracleRecord) throws(OracleDataError) -> Bool {
+        if record.keyword == "vertices" && record.count % 3 == 0 {
+            vertices = try TileRecords.points(record)
+        } else if record.keyword == "polys" && record.count % 4 == 0 {
+            for at in 0..<record.count / 4 {
+                polys.append(NavMeshPolyData(firstVertex: try record.int(at: 4 * at + 1) as I32, vertexCount: try record.byte(at: 4 * at + 2), area: try record.byte(at: 4 * at + 3), flags: try TileRecords.flags(record, at: 4 * at + 4)))
+            }
+        } else if record.keyword == "corners" {
+            corners = try record.ints().map { $0 as I32 }.toArray()
+        } else if record.keyword == "neighbors" {
+            neighbors = try record.ints().map { $0 as I32 }.toArray()
+        } else if record.keyword == "detail" && record.count % 4 == 0 {
+            for at in 0..<record.count / 4 {
+                detail.append(NavMeshDetailData(firstVertex: try record.int(at: 4 * at + 1) as I32, vertexCount: try record.int(at: 4 * at + 2) as I32, firstTriangle: try record.int(at: 4 * at + 3) as I32, triangleCount: try record.int(at: 4 * at + 4) as I32))
+            }
+        } else if record.keyword == "detail-vertices" && record.count % 3 == 0 {
+            detailVertices = try TileRecords.points(record)
+        } else if record.keyword == "detail-triangles" && record.count % 3 == 0 {
+            detailTriangles = try record.ints().map { $0 as I32 }.toArray()
+        } else {
+            return false
+        }
+
+        return true
+    }
+
+    // The flags of their number.
+    private static fn flags(_ record: OracleRecord, at place: Int) throws(OracleDataError) -> NavPolyFlags {
+        let bits = try record.int(at: place)
+        var flags = NavPolyFlags.None
+        for flag in [NavPolyFlags.Walk, .Swim, .Door, .Jump, .Disabled] {
+            if (bits & Int(flag as U16)) != 0 {
+                flags = flags | flag
+            }
+        }
+
+        return flags
+    }
+
+    private static fn points(_ record: OracleRecord) throws(OracleDataError) -> Vector3[] {
+        var points: Vector3[] = []
+        points.reserveCapacity(record.count / 3)
+        for at in 0..<record.count / 3 {
+            points.append(try record.vector3(at: 3 * at + 1))
+        }
+
+        return points
+    }
+}
