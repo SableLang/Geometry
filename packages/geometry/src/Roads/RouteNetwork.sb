@@ -1,0 +1,111 @@
+module Geometry.Roads
+
+import Geometry
+import Geometry.Fields
+import Geometry.Planar
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Routes that join places over land: roads, trails, railways and power lines.
+///
+/// Every route is put together of straight pieces and arcs, none steeper or tighter than the
+/// rules of its kind allow. That is so by how they are found and not mended afterwards, so a
+/// link that cannot be built so is in `missing` with the reason. Between the ends of the moves
+/// it is made of a road is cut into the ground or raised above it to stay even.
+///
+/// Links are built by their kind, railways and highways first, and later ones use the roads
+/// that are there where it is cheaper, and meet them in junctions. Railways and power lines
+/// meet only their own kind; see `crossings`.
+///
+/// ```sable
+/// let land = RouteLand(Field(FieldGrid(width: 65, depth: 65, spacing: 20)) { at in at.x * 0.02 })
+/// let places = [RoutePlace(Vector2(100, 100)), RoutePlace(Vector2(1100, 900))]
+/// let network = try! RouteNetwork(land, places, [RouteLink(from: 0, to: 1, .Minor)])
+/// assert(network.missing.isEmpty && network.routes.count == 1 && network.routes[0].steepest <= 0.1)
+/// ```
+public struct RouteNetwork: Sendable {
+    /// Where routes end and meet.
+    public let nodes: Vector3[]
+
+    /// The routes.
+    public let routes: Route[]
+
+    /// The node of each place, or -1 for one that nothing leads to. A place is put on the
+    /// nearest of those the ways are looked for on, so its node is up to 0.71 of
+    /// `RouteSettings.step` from it.
+    public let places: Int[]
+
+    /// The links that could not be made, by their number, and why.
+    public let missing: (link: Int, reason: RouteMissing)[]
+
+    /// Joins places by links; by `RouteLink.between` if none are given.
+    ///
+    /// Takes about 220 bytes for each place that ways are looked for on, `RouteSettings.step`
+    /// apart. Throws `InvalidSetting`, `GridsDiffer`, `TooLarge` or `Canceled`.
+    public init(_ land: RouteLand, _ places: RoutePlace[], _ links: RouteLink[]? = none, _ settings: RouteSettings = RouteSettings(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(RoadError) {
+        try settings.validate()
+        for field in [land.water, land.cost] {
+            if let field, field.grid != land.height.grid {
+                throw .GridsDiffer
+            }
+        }
+
+        let wanted = links ?? (try RouteLink.between(places))
+        var builder = try RouteBuilder(land, places, settings, limits.memory)
+        let order = (0..<wanted.count).toArray().sorted { wanted[$0].kind.rank != wanted[$1].kind.rank ? wanted[$0].kind.rank < wanted[$1].kind.rank : $0 < $1 }
+        var missing: (link: Int, reason: RouteMissing)[] = []
+        for number in 0..<order.count {
+            if cancel.isCancellationRequested {
+                throw .Canceled
+            }
+
+            progress(F32(number) / F32(order.count))
+            if let reason = builder.build(wanted[order[number]]) {
+                missing.append((link: order[number], reason: reason))
+            }
+        }
+
+        if cancel.isCancellationRequested {
+            throw .Canceled
+        }
+
+        builder.finish()
+        progress(1)
+        nodes = builder.nodes
+        routes = builder.routes
+        self.places = builder.placeNodes
+        self.missing = missing.sorted { $0.link < $1.link }
+    }
+
+    /// Where routes cross that cannot meet each other, being of kinds that do not join.
+    public fn crossings() -> RouteCrossing[] {
+        var found: RouteCrossing[] = []
+        let lines = routes.map { $0.line }.toArray()
+        for two in 0..<routes.count {
+            for one in 0..<two where !routes[one].kind.joins(routes[two].kind) {
+                for (along, other) in lines[one].crossings(with: lines[two]) {
+                    found.append(RouteCrossing(one: one, two: two, position: lines[one].point(at: along), gap: RouteNetwork.level(routes[two], other) - RouteNetwork.level(routes[one], along)))
+                }
+            }
+        }
+
+        return found
+    }
+
+    // How high a route is so far along it.
+    private static fn level(_ route: Route, _ along: F32) -> F32 {
+        var left = along
+        for at in 1..<route.points.count {
+            let (a, b) = (route.points[at - 1], route.points[at])
+            let long = Vector2(b.x - a.x, b.z - a.z).length
+            if left <= long && long > 0 {
+                return a.y + (b.y - a.y) * (left / long)
+            }
+
+            left -= long
+        }
+
+        return route.points[route.points.count - 1].y
+    }
+}

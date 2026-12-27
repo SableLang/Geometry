@@ -1,0 +1,736 @@
+module Geometry.Roads
+
+import Geometry
+import Geometry.Fields
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+// Builds links one after the other: finds the cheapest chain of moves (A*, over places and
+// headings), gives what is new of it its heights, and at the end puts pieces between nodes
+// together to routes.
+struct RouteBuilder {
+    // One move that was built, from a cell to another.
+    private struct Piece {
+        var from: Int
+        var to: Int
+        var heading: Int
+        var last: Int
+        var kind: RouteKind
+        var long: F32
+        var points: Vector3[]
+        var stretches: RouteStretch[]
+    }
+
+    // How a state was come to.
+    private union Step {
+        Start
+        Turn
+        Move(Int)
+        Span(Int)
+        Built(Int)
+    }
+
+    private let land: RouteLand
+    private let settings: RouteSettings
+    private let origin: Vector2
+    private let width: Int
+    private let depth: Int
+    private let ground: F32[]
+    private let extra: F32[]
+    private let isWater: Bool[]
+    private let isBarred: Bool[]
+    private let hasBarred: Bool
+    private let cells: Int[]
+    private let isPlace: Bool[]
+
+    // What is built of those that join each other.
+    private var family: RouteKind? = none
+    private var levels: F32[]
+    private var pieces: Piece[] = []
+    private var around: [Int: Int[]] = [:]
+    private var near: [Int: Int[]] = [:]
+    private var isNear: Bool[]
+    private var moves: (kind: RouteKind, moves: RouteMoves)? = none
+
+    private var nodeOf: [Int: Int] = [:]
+    private(set) var nodes: Vector3[] = []
+    private(set) var routes: Route[] = []
+    private(set) var placeNodes: Int[]
+
+    init(_ land: RouteLand, _ places: RoutePlace[], _ settings: RouteSettings, _ memory: Int) throws(RoadError) {
+        self.land = land
+        self.settings = settings
+        let grid = land.height.grid
+        origin = grid.isEmpty ? .zero : grid.position(0, 0)
+        let step = settings.step
+        let (wide, deep) = ((grid.size.x / step).rounded(.Down) + 1, (grid.size.y / step).rounded(.Down) + 1)
+        let bytes = wide < 1e7 && deep < 1e7 ? Int(wide) * Int(deep) * 220 : .max
+        if bytes > (memory > 0 ? memory : 1 << 38) {
+            throw .TooLarge(bytes: bytes, limit: memory)
+        }
+
+        (width, depth) = grid.isEmpty ? (0, 0) : (Int(wide), Int(deep))
+        var (ground, extra, isWater, isBarred): (F32[], F32[], Bool[], Bool[]) = ([], [], [], [])
+        for z in 0..<depth {
+            for x in 0..<width {
+                let at = origin + Vector2(F32(x), F32(z)) * step
+                let level = land.height.sample(at)
+                let more = land.cost.map { $0.sample(at) } ?? 0
+                ground.append(level.isFinite ? level : 0)
+                extra.append(more.isFinite && more > 0 ? more : 0)
+                isWater.append((land.water.map { $0.sample(at) } ?? 0) > 0.05)
+                // An infinite cost is no number between samples.
+                isBarred.append(!level.isFinite || !more.isFinite)
+            }
+        }
+
+        (self.ground, self.extra, self.isWater, self.isBarred) = (ground, extra, isWater, isBarred)
+        hasBarred = isBarred.contains(true)
+        levels = ground
+        isNear = Bool[](repeating: false, count: ground.count)
+        var held = Bool[](repeating: false, count: ground.count)
+        var cells: Int[] = []
+        for place in places {
+            let at = (place.position - origin) * (1 / step)
+            let isOn = at.isFinite && at.x >= -0.5 && at.y >= -0.5 && at.x < F32(width) && at.y < F32(depth)
+            let cell = isOn && width > 0 ? Int(at.y.rounded()).max(0).min(depth - 1) * width + Int(at.x.rounded()).max(0).min(width - 1) : -1
+            cells.append(cell)
+            if cell >= 0 {
+                held[cell] = true
+            }
+        }
+
+        self.cells = cells
+        isPlace = held
+        placeNodes = Int[](repeating: -1, count: places.count)
+    }
+
+    private fn place(_ cell: Int) -> Vector2 => origin + Vector2(F32(cell % width), F32(cell / width)) * settings.step
+
+    // Builds one link, or says why not.
+    mutating fn build(_ link: RouteLink) -> RouteMissing? {
+        if link.from < 0 || link.to < 0 || link.from >= cells.count || link.to >= cells.count || cells[link.from] < 0 || cells[link.to] < 0 {
+            return .NoPlace
+        }
+
+        let (start, end) = (cells[link.from], cells[link.to])
+        for cell in [start, end] {
+            if isBarred[cell] {
+                return .Blocked
+            }
+
+            if isWater[cell] {
+                return .InWater
+            }
+        }
+
+        if let family, !family.joins(link.kind) {
+            gather()
+        }
+
+        family = link.kind
+        if start == end {
+            _ = node(start)
+            return none
+        }
+
+        let rules = settings.rules(of: link.kind)
+        if moves?.kind != link.kind {
+            moves = (kind: link.kind, moves: RouteMoves(rules, settings.step, width))
+        }
+
+        guard let way = find(start, end, rules, moves!.moves) else {
+            return .NoWay
+        }
+
+        lay(way, link.kind, rules, moves!.moves)
+        return none
+    }
+
+    private fn find(_ start: Int, _ end: Int, _ rules: RouteRules, _ moves: RouteMoves) -> (state: Int, step: Step)[]? {
+        let count = width * depth * 16
+        var costs = F32[](repeating: .infinity, count: count)
+        var before = I32[](repeating: -1, count: count)
+        var steps = Step[](repeating: .Start, count: count)
+        var isDone = Bool[](repeating: false, count: count)
+        // Which way it goes by now, and went at the least and at the most, in sixteenths of a turn
+        // from its start: one that never turned about does not come to itself.
+        var turned = (now: Int, least: Int, most: Int)[](repeating: (now: 0, least: 0, most: 0), count: count)
+        // No way is cheaper than this for each meter.
+        let least = pieces.isEmpty ? 1.0.minimum(F64(rules.bridge)).minimum(F64(rules.tunnel)) : F64(settings.sharing).minimum(F64(rules.bridge)).minimum(F64(rules.tunnel))
+        let goal = place(end)
+        fn left(_ cell: Int) -> F32 => (place(cell) - goal).length * F32(least) * 0.999
+        let waiting = PriorityQueue<RouteState>()
+        for heading in 0..<16 {
+            costs[start * 16 + heading] = 0
+            waiting.push(RouteState(cost: left(start), at: start * 16 + heading))
+        }
+
+        while let next = waiting.pop() {
+            let state = next.at
+            if isDone[state] {
+                continue
+            }
+
+            // What turns about on a slope may come to itself again, and is no way then.
+            if before[state] >= 0 {
+                let from = Int(before[state])
+                let turn = turned[from].now + (state % 16 - from % 16 + 24) % 16 - 8
+                turned[state] = (now: turn, least: turned[from].least.min(turn), most: turned[from].most.max(turn))
+            }
+
+            if turned[state].most - turned[state].least >= 7 && !isApart(state, before, steps, moves) {
+                costs[state] = .infinity
+                continue
+            }
+
+            isDone[state] = true
+            let (cell, heading) = (state / 16, state % 16)
+            if cell == end {
+                var way: (state: Int, step: Step)[] = []
+                var at = state
+                while at >= 0 {
+                    way.append((state: at, step: steps[at]))
+                    at = Int(before[at])
+                }
+
+                way.reverse()
+                return way
+            }
+
+            let own = costs[state]
+            fn visit(_ to: Int, _ price: F32, _ step: Step) {
+                let cost = own + price
+                if !isDone[to] && cost < costs[to] {
+                    costs[to] = cost
+                    before[to] = I32(state)
+                    steps[to] = step
+                    waiting.push(RouteState(cost: cost + left(to / 16), at: to))
+                }
+            }
+
+            if let built = around[cell] {
+                for other in 0..<16 where other != heading {
+                    visit(cell * 16 + other, settings.junction, .Turn)
+                }
+
+                for number in built {
+                    let piece = pieces[number]
+                    let price = piece.long * settings.sharing
+                    if piece.from == cell && piece.heading == heading {
+                        visit(piece.to * 16 + piece.last, price, .Built(number))
+                    }
+
+                    if piece.to == cell && (piece.last + 8) % 16 == heading {
+                        visit(piece.from * 16 + (piece.heading + 8) % 16, price, .Built(number))
+                    }
+                }
+            }
+
+            let own16 = moves.moves[heading]
+            for number in 0..<own16.count {
+                let leg = own16[number]
+                let to = beside(cell, leg.x, leg.z)
+                // It costs its length at the least.
+                if to >= 0 && (isDone[to * 16 + leg.heading] || own + leg.long * leg.factor >= costs[to * 16 + leg.heading]) {
+                    continue
+                }
+
+                let cost = price(cell, leg, rules)
+                if cost < .infinity {
+                    visit(to * 16 + leg.heading, cost, .Move(number))
+                } else if number == 0 && rules.longest > 0 {
+                    span(cell, heading, rules, moves, visit)
+                }
+            }
+        }
+
+        return none
+    }
+
+    private fn beside(_ from: Int, _ x: Int, _ z: Int) -> Int {
+        let (toX, toZ) = (from % width + x, from / width + z)
+        return toX >= 0 && toZ >= 0 && toX < width && toZ < depth ? toZ * width + toX : -1
+    }
+
+    // The line of the last step to a state, if it is newly built.
+    private fn line(_ state: Int, _ before: I32[], _ steps: Step[], _ moves: RouteMoves) -> Vector2[] {
+        let from = Int(before[state])
+        if from < 0 {
+            return []
+        }
+
+        let start = place(from / 16)
+        return match steps[state] {
+            case .Move(let number) => moves.moves[from % 16][number].line(start)
+            case .Span(_)          => [start, place(state / 16)]
+            case _                 => []
+        }
+    }
+
+    // Where the last step to a state strays, if it is newly built.
+    private fn box(_ state: Int, _ before: I32[], _ steps: Step[], _ moves: RouteMoves) -> (low: Vector2, high: Vector2)? {
+        let from = Int(before[state])
+        if from < 0 {
+            return none
+        }
+
+        match steps[state] {
+            case .Move(let number) => {
+                let start = place(from / 16)
+                return (low: start + moves.moves[from % 16][number].low, high: start + moves.moves[from % 16][number].high)
+            }
+            case .Span(_) => {
+                let (start, end) = (place(from / 16), place(state / 16))
+                return (low: start.min(end), high: start.max(end))
+            }
+            case _ => return none
+        }
+    }
+
+    // Whether the last step to a state stays off all before it.
+    private fn isApart(_ state: Int, _ before: I32[], _ steps: Step[], _ moves: RouteMoves) -> Bool {
+        guard let last = box(state, before, steps, moves) else {
+            return true
+        }
+
+        let room = settings.step * 0.25
+        let (low, high) = (last.low - Vector2(room, room), last.high + Vector2(room, room))
+        var own: Vector2[] = []
+        // The step just before it goes over into it.
+        var at = Int(before[state])
+        let cell = state / 16
+        var isNext = true
+        while at >= 0 {
+            if at / 16 == cell {
+                return false
+            }
+
+            if !isNext, let other = box(at, before, steps, moves), other.low.x <= high.x && other.high.x >= low.x && other.low.y <= high.y && other.high.y >= low.y {
+                if own.isEmpty {
+                    own = line(state, before, steps, moves)
+                }
+
+                if RouteBuilder.touches(own, line(at, before, steps, moves), room) {
+                    return false
+                }
+            }
+
+            isNext = false
+            at = Int(before[at])
+        }
+
+        return true
+    }
+
+    private static fn touches(_ one: Vector2[], _ two: Vector2[], _ room: F32) -> Bool {
+        for i in 1..<one.count.max(1) {
+            let (a, b) = (one[i - 1], one[i])
+            for k in 1..<two.count.max(1) {
+                let (c, d) = (two[k - 1], two[k])
+                if c.x.maximum(d.x) < a.x.minimum(b.x) - room || c.y.maximum(d.y) < a.y.minimum(b.y) - room || c.x.minimum(d.x) > a.x.maximum(b.x) + room || c.y.minimum(d.y) > a.y.maximum(b.y) + room {
+                    continue
+                }
+
+                if isCrossed(a, b, c, d, 0) || gap(a, c, d) < room || gap(b, c, d) < room || gap(c, a, b) < room || gap(d, a, b) < room {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    private static fn gap(_ at: Vector2, _ a: Vector2, _ b: Vector2) -> F32 {
+        let long = (b - a).lengthSquared
+        let along = long > 0 ? ((at - a).dot(b - a) / long).maximum(0).minimum(1) : 0
+        return (a + (b - a) * along - at).length
+    }
+
+    private static fn isCrossed(_ a: Vector2, _ b: Vector2, _ c: Vector2, _ d: Vector2, _ least: F32) -> Bool {
+        fn side(_ p: Vector2, _ q: Vector2, _ r: Vector2) -> F32 => (q.x - p.x) * (r.y - p.y) - (q.y - p.y) * (r.x - p.x)
+        let (u, v, w, t) = (side(a, b, c), side(a, b, d), side(c, d, a), side(c, d, b))
+        return (u > least && v < -least || u < -least && v > least) && (w > least && t < -least || w < -least && t > least)
+    }
+
+    // What a move costs from a cell, infinite where it cannot be.
+    private fn price(_ from: Int, _ leg: RouteMoves.Leg, _ rules: RouteRules) -> F32 {
+        let (x, z) = (from % width, from / width)
+        if x + leg.from.x < 0 || z + leg.from.z < 0 || x + leg.to.x >= width || z + leg.to.z >= depth {
+            return .infinity
+        }
+
+        let to = from + leg.z * width + leg.x
+        // A little less than allowed, for what an arc is longer than its pieces.
+        let rise = levels[to] - levels[from]
+        if isWater[to] || rise.abs() > rules.grade * leg.long * 0.995 {
+            return .infinity
+        }
+
+        if hasBarred && leg.corners.contains(where: { isBarred[from + $0] }) {
+            return .infinity
+        }
+
+        var (sum, isClose) = (0 as F32, false)
+        for (offset, share) in leg.passed {
+            let passed = from + offset
+            let off = levels[from] + rise * share - ground[passed]
+            // Higher and deeper is for spans; and it may end where the road there is higher.
+            if isWater[passed] || share < 1 && (off > settings.bridge || off < -settings.tunnel) {
+                return .infinity
+            }
+
+            sum += extra[passed] + off.abs() * rules.digging
+            isClose = isClose || isNear[passed]
+        }
+
+        if isClose && !isFree(from, to, leg.points) {
+            return .infinity
+        }
+
+        let steep = rise / (rules.grade * leg.long)
+        return leg.long * (leg.factor + rules.climbing * steep * steep + sum / F32(leg.passed.count))
+    }
+
+    // Bridges and tunnels straight on, for where a road over the ground cannot go.
+    private fn span(_ from: Int, _ heading: Int, _ rules: RouteRules, _ moves: RouteMoves, _ visit: (Int, F32, Step) -> Void) {
+        let way = RouteMoves.ways[heading]
+        let one = moves.longs[heading]
+        let most = Int((rules.longest / one).minimum(1e4))
+        var found = 0
+        let corners = moves.moves[heading][0].corners
+        for count in 1..<most.max(1) + 1 {
+            let to = beside(from, way.x * count, way.z * count)
+            let before = beside(from, way.x * (count - 1), way.z * (count - 1))
+            if to < 0 || found == 4 || hasBarred && corners.contains(where: { isBarred[before + $0] }) {
+                return
+            }
+
+            if count == 1 {
+                continue
+            }
+
+            let (rise, long) = (levels[to] - levels[from], one * F32(count))
+            if isWater[to] || rise.abs() > rules.grade * long * 0.995 {
+                continue
+            }
+
+            var sum: F32 = 0
+            var points: Vector2[] = []
+            for step in 1..<count {
+                let passed = beside(from, way.x * step, way.z * step)
+                let off = levels[from] + rise * F32(step) / F32(count) - ground[passed]
+                sum += isWater[passed] || off > 2 ? rules.bridge : off < -2 ? rules.tunnel : 1
+                points.append(Vector2(F32(way.x * step), F32(way.z * step)) * settings.step)
+            }
+
+            points.append(Vector2(F32(way.x * count), F32(way.z * count)) * settings.step)
+            if !isFree(from, to, points) {
+                return
+            }
+
+            found += 1
+            visit(to * 16 + heading, long * sum / F32(count - 1), .Span(count))
+        }
+    }
+
+    // Whether a move crosses or touches nothing that is built but at its ends.
+    private fn isFree(_ from: Int, _ to: Int, _ points: Vector2[]) -> Bool {
+        let start = place(from)
+        var line = [start]
+        line.append(contentsOf: points.map { start + $0 })
+        let room = settings.step * 0.25
+        var seen: Int[] = []
+        for number in 0..<line.count * 2 - 1 {
+            let at = (line[number / 2] + line[(number + 1) / 2]) * 0.5
+            let own = (at - origin) * (1 / settings.step)
+            let passed = Int(own.y.rounded()) * width + Int(own.x.rounded())
+            for number in near[passed] ?? [] where !seen.contains(number) {
+                seen.append(number)
+            }
+        }
+
+        for number in seen {
+            let piece = pieces[number]
+            // Where both begin or end they may be near.
+            let shared = [from, to].filter { $0 == piece.from || $0 == piece.to }.map { place($0) }.toArray()
+            fn isApart(_ at: Vector2, _ a: Vector2, _ b: Vector2) -> Bool {
+                return RouteBuilder.gap(at, a, b) >= room || shared.contains(where: { ($0 - at).length < settings.step * 1.5 })
+            }
+
+            for one in 1..<line.count {
+                let (a, b) = (line[one - 1], line[one])
+                for two in 1..<piece.points.count {
+                    let (c, d) = (Vector2(piece.points[two - 1].x, piece.points[two - 1].z), Vector2(piece.points[two].x, piece.points[two].z))
+                    let (low, high) = (a.min(b), a.max(b))
+                    if c.x.maximum(d.x) < low.x - room || c.y.maximum(d.y) < low.y - room || c.x.minimum(d.x) > high.x + room || c.y.minimum(d.y) > high.y + room {
+                        continue
+                    }
+
+                    if RouteBuilder.isCrossed(a, b, c, d, settings.step * settings.step * 1e-3) {
+                        return false
+                    }
+
+                    if !isApart(a, c, d) || !isApart(b, c, d) || !isApart(c, a, b) || !isApart(d, a, b) {
+                        return false
+                    }
+                }
+            }
+        }
+
+        return true
+    }
+
+    // Builds what is new on a way, from one place where its height is known to the next.
+    private mutating fn lay(_ way: (state: Int, step: Step)[], _ kind: RouteKind, _ rules: RouteRules, _ moves: RouteMoves) {
+        var part: (from: Int, to: Int, heading: Int, last: Int, long: F32, points: Vector2[], isSpan: Bool)[] = []
+        for at in 1..<way.count {
+            let (from, to) = (way[at - 1].state, way[at].state)
+            let start = place(from / 16)
+            match way[at].step {
+                case .Move(let number) => {
+                    let leg = moves.moves[from % 16][number]
+                    part.append((from: from / 16, to: to / 16, heading: from % 16, last: to % 16, long: leg.long, points: leg.points.map { start + $0 }.toArray(), isSpan: false))
+                }
+                case .Span(let count) => {
+                    let one = Vector2(F32(RouteMoves.ways[from % 16].x), F32(RouteMoves.ways[from % 16].z)) * settings.step
+                    let points = (1..<count * 2 + 1).map { start + one * (F32($0) * 0.5) }.toArray()
+                    part.append((from: from / 16, to: to / 16, heading: from % 16, last: to % 16, long: moves.longs[from % 16] * F32(count), points: points, isSpan: true))
+                }
+                case _ => { }
+            }
+
+            // A junction, a place and the end have their heights.
+            let isKnown = around[to / 16] != none || isPlace[to / 16] || at == way.count - 1
+            if !part.isEmpty && isKnown {
+                build(part, kind, rules)
+                part = []
+            }
+        }
+    }
+
+    private mutating fn build(_ part: (from: Int, to: Int, heading: Int, last: Int, long: F32, points: Vector2[], isSpan: Bool)[], _ kind: RouteKind, _ rules: RouteRules) {
+        var line = [place(part[0].from)]
+        var (spans, far): ((from: Int, to: Int, low: F32, high: F32)[], F32[]) = ([], [0])
+        for leg in part {
+            if leg.isSpan {
+                spans.append((from: line.count - 1, to: line.count - 1 + leg.points.count, low: levels[leg.from], high: levels[leg.to]))
+            }
+
+            for number in 0..<leg.points.count {
+                // To the bit where the next begins.
+                let at = number == leg.points.count - 1 ? place(leg.to) : leg.points[number]
+                far.append(far[far.count - 1] + (at - line[line.count - 1]).length)
+                line.append(at)
+            }
+        }
+
+        let heights = heights(line, far, spans, levels[part[0].from], levels[part[part.count - 1].to], rules)
+        var first = 0
+        for leg in part {
+            let last = first + leg.points.count
+            let points = (first..<last + 1).map { Vector3(line[$0].x, heights[$0], line[$0].y) }.toArray()
+            let stretches = (first..<last).map { stretch((line[$0] + line[$0 + 1]) * 0.5, (heights[$0] + heights[$0 + 1]) * 0.5) }.toArray()
+            pieces.append(Piece(from: leg.from, to: leg.to, heading: leg.heading, last: leg.last, kind: kind, long: leg.long, points: points, stretches: stretches))
+            let number = pieces.count - 1
+            for cell in [leg.from, leg.to] {
+                around[cell, default: []].append(number)
+            }
+
+            levels[leg.to] = heights[last]
+            mark(number)
+            first = last
+        }
+    }
+
+    // Puts a piece down in the cells about it.
+    private mutating fn mark(_ number: Int) {
+        let points = pieces[number].points
+        for half in 0..<points.count * 2 - 1 {
+            let at = (points[half / 2] + points[(half + 1) / 2]) * 0.5
+            let own = (Vector2(at.x, at.z) - origin) * (1 / settings.step)
+            let (x, z) = (Int(own.x.rounded()), Int(own.y.rounded()))
+            for toZ in (z - 1).max(0)..<(z + 2).min(depth) {
+                for toX in (x - 1).max(0)..<(x + 2).min(width) {
+                    let cell = toZ * width + toX
+                    if near[cell]?.last != number {
+                        near[cell, default: []].append(number)
+                    }
+
+                    isNear[cell] = true
+                }
+            }
+        }
+    }
+
+    private fn stretch(_ at: Vector2, _ level: F32) -> RouteStretch {
+        if (land.water.map { $0.sample(at) } ?? 0) > 0.05 {
+            return .Bridge
+        }
+
+        let off = level - land.height.sample(at)
+        if off > settings.bridge {
+            return .Bridge
+        }
+
+        if off < -settings.tunnel {
+            return .Tunnel
+        }
+
+        return off > settings.level ? .Embankment : off < -settings.level ? .Cutting : .Ground
+    }
+
+    // The heights along a line, of which the first and last are given: near the ground, evened
+    // out, above water, and nowhere steeper than allowed.
+    private fn heights(_ line: Vector2[], _ far: F32[], _ spans: (from: Int, to: Int, low: F32, high: F32)[], _ first: F32, _ last: F32, _ rules: RouteRules) -> F32[] {
+        let count = line.count
+        let own = line.map { land.height.sample($0) }.toArray()
+        // The mean of as much as a wheel does not feel, more where it goes faster.
+        let room = (rules.radius * 0.3).minimum(120)
+        var wanted: F32[] = []
+        var (low, high, sum) = (0, 0, 0 as F64)
+        for at in 0..<count {
+            while high < count && far[high] <= far[at] + room {
+                sum += F64(own[high])
+                high += 1
+            }
+
+            while far[low] < far[at] - room {
+                sum -= F64(own[low])
+                low += 1
+            }
+
+            wanted.append(F32(sum / F64(high - low)))
+        }
+
+        for span in spans {
+            let long = far[span.to] - far[span.from]
+            for at in span.from..<span.to + 1 {
+                wanted[at] = span.low + (span.high - span.low) * ((far[at] - far[span.from]) / long)
+            }
+        }
+
+        // The middle between the lowest line above it and the highest below it that are not too
+        // steep is neither, and is nearest to it.
+        let grade = rules.grade * 0.999
+        fn spread(_ values: F32[], _ sign: F32) -> F32[] {
+            var made = values
+            for at in 1..<count {
+                let next = made[at - 1] + sign * grade * (far[at] - far[at - 1])
+                made[at] = sign > 0 ? made[at].minimum(next) : made[at].maximum(next)
+            }
+
+            for at in (0..<count - 1).reversed() {
+                let next = made[at + 1] + sign * grade * (far[at + 1] - far[at])
+                made[at] = sign > 0 ? made[at].minimum(next) : made[at].maximum(next)
+            }
+
+            return made
+        }
+
+        let (under, over) = (spread(wanted, 1), spread(wanted, -1))
+        var made = (0..<count).map { (under[$0] + over[$0]) * 0.5 }.toArray()
+        if let water = land.water {
+            let least = (0..<count).map { at in
+                let deep = water.sample(line[at])
+                return deep > 0.05 ? own[at] + deep + settings.clearance : -1e30
+            }.toArray()
+
+            if least.contains(where: { $0 > -1e29 }) {
+                let dry = spread(least, -1)
+                made = (0..<count).map { made[$0].maximum(dry[$0]) }.toArray()
+            }
+        }
+
+        let long = far[count - 1]
+        return (0..<count).map { at in
+            let (gone, left) = (far[at] * grade, (long - far[at]) * grade)
+            return at == 0 ? first : at == count - 1 ? last : made[at].maximum((first - gone).maximum(last - left)).minimum((first + gone).minimum(last + left))
+        }.toArray()
+    }
+
+    private mutating fn node(_ cell: Int) -> Int {
+        if let known = nodeOf[cell] {
+            return known
+        }
+
+        let at = place(cell)
+        nodes.append(Vector3(at.x, levels[cell], at.y))
+        nodeOf[cell] = nodes.count - 1
+        for place in 0..<cells.count where cells[place] == cell {
+            placeNodes[place] = nodes.count - 1
+        }
+
+        return nodes.count - 1
+    }
+
+    // Puts the pieces of one family together to routes, and starts anew.
+    private mutating fn gather() {
+        // Nodes are where routes end, meet, change or turn on the spot.
+        fn away(_ number: Int, _ cell: Int) -> Int => pieces[number].from == cell ? pieces[number].heading : (pieces[number].last + 8) % 16
+        var isNode = Bool[](repeating: false, count: ground.count)
+        var order: Int[] = []
+        for piece in pieces {
+            for cell in [piece.from, piece.to] where !isNode[cell] {
+                let own = around[cell]!
+                if isPlace[cell] || own.count != 2 || pieces[own[0]].kind != pieces[own[1]].kind || (away(own[0], cell) + 8) % 16 != away(own[1], cell) {
+                    isNode[cell] = true
+                    order.append(cell)
+                }
+            }
+        }
+
+        var isUsed = Bool[](repeating: false, count: pieces.count)
+        for start in order {
+            for begin in around[start]! where !isUsed[begin] {
+                let kind = pieces[begin].kind
+                var (points, stretches): (Vector3[], RouteStretch[]) = ([], [])
+                var (cell, number) = (start, begin)
+                while true {
+                    isUsed[number] = true
+                    let piece = pieces[number]
+                    let isBack = piece.from != cell
+                    if !points.isEmpty {
+                        points.removeLast()
+                    }
+
+                    points.append(contentsOf: isBack ? piece.points.reversed().toArray() : piece.points)
+                    stretches.append(contentsOf: isBack ? piece.stretches.reversed().toArray() : piece.stretches)
+                    cell = isBack ? piece.from : piece.to
+                    if isNode[cell] {
+                        break
+                    }
+
+                    let own = around[cell]!
+                    number = own[0] == number ? own[1] : own[0]
+                }
+
+                let (from, to) = (node(start), node(cell))
+                routes.append(Route(kind: kind, from: from, to: to, points: points, stretches: stretches))
+            }
+        }
+
+        // A place keeps its node, as every family has it at the height of the ground.
+        var kept: [Int: Int] = [:]
+        for cell in cells where cell >= 0 {
+            if let own = nodeOf[cell] {
+                kept[cell] = own
+            }
+        }
+
+        nodeOf = kept
+        (levels, pieces, around, near, isNear) = (ground, [], [:], [:], Bool[](repeating: false, count: ground.count))
+    }
+
+    mutating fn finish() => gather()
+}
+
+private struct RouteState: Comparable {
+    let cost: F32
+    let at: Int
+
+    static operator < (lhs: RouteState, rhs: RouteState) -> Bool => lhs.cost < rhs.cost || lhs.cost == rhs.cost && lhs.at < rhs.at
+
+    static operator == (lhs: RouteState, rhs: RouteState) -> Bool => lhs.cost == rhs.cost && lhs.at == rhs.at
+}

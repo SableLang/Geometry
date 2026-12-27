@@ -1,0 +1,258 @@
+module RouteNetworkTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Planar
+import Geometry.Roads
+import Geometry.Testing
+import Sable.Drawing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn level(_ side: Int = 101, _ height: @escaping @Sendable (Vector2) -> F32 = { _ in 0 }) -> Field => Field(FieldGrid(width: side, depth: side, spacing: 20), height)
+
+// What must be true of any network, whatever it is of.
+fn problems(_ network: RouteNetwork, _ links: RouteLink[], _ settings: RouteSettings) -> String[] {
+    var found: String[] = []
+    for at in 0..<network.routes.count {
+        let route = network.routes[at]
+        let rules = settings.rules(of: route.kind)
+        // Heights are rounded, and so are places far from the origin.
+        if route.steepest > rules.grade * 1.001 + 1e-4 {
+            found.append("route \(at) (\(route.kind)) is as steep as \(route.steepest)")
+        }
+
+        if route.tightest < rules.hairpin * 0.995 {
+            found.append("route \(at) (\(route.kind)) has a curve of \(route.tightest)")
+        }
+
+        if route.points.count < 2 || route.stretches.count != route.points.count - 1 || route.points[0] != network.nodes[route.from] || route.points[route.points.count - 1] != network.nodes[route.to] {
+            found.append("route \(at) does not go from its node to its node")
+        }
+
+        for point in route.points where !point.isFinite {
+            found.append("route \(at) is no number")
+        }
+    }
+
+    // Every link is made, by routes that join its kind, or said not to be.
+    for number in 0..<links.count where !network.missing.contains(where: { $0.link == number }) {
+        let link = links[number]
+        let (from, to) = (network.places[link.from], network.places[link.to])
+        let own = network.routes.filter { $0.kind.joins(link.kind) }.map { (from: $0.from, to: $0.to, cost: 1 as F32) }.toArray()
+        if from < 0 || to < 0 {
+            found.append("link \(number) has no node")
+        } else if let paths = try? ShortestPaths(network.nodes.count, links: own, isBothWays: true, from: [from]), !(paths.costs[to] < .infinity) {
+            found.append("link \(number) is not made, and nothing says so")
+        }
+    }
+
+    // Roads that may meet do so in nodes only.
+    let lines = network.routes.map { $0.line }.toArray()
+    for two in 0..<lines.count {
+        for one in 0..<two where network.routes[one].kind.joins(network.routes[two].kind) {
+            for (along, _) in lines[one].crossings(with: lines[two]) {
+                let at = lines[one].point(at: along)
+                if !network.nodes.contains(where: { (Vector2($0.x, $0.z) - at).length < settings.step * 1.6 }) {
+                    found.append("routes \(one) and \(two) cross at \(at)")
+                }
+            }
+        }
+    }
+
+    return found
+}
+
+@test
+fn overLevelGroundARoadIsNearlyStraight() throws {
+    let network = try RouteNetwork(RouteLand(level()), [RoutePlace(Vector2(200, 200)), RoutePlace(Vector2(1800, 1300))], [RouteLink(from: 0, to: 1, .Minor)])
+    require(network.routes.count == 1)
+    let route = network.routes[0]
+    expect(route.line.length < Vector2(1600, 1100).length * 1.03 && route.tightest >= 70, "\(route.line.length) \(route.tightest)")
+    expect(route.stretches.allSatisfy { $0 == .Ground } && route.steepest == 0 && network.nodes.count == 2)
+}
+
+@test
+fn aSteepSlopeIsClimbedInHairpins() throws {
+    // 300 m up over 1000 m, where a road may do 100.
+    let land = level { at in (at.x - 500).maximum(0).minimum(1000) * 0.3 }
+    let network = try RouteNetwork(RouteLand(land), [RoutePlace(Vector2(200, 1000)), RoutePlace(Vector2(1800, 1000))], [RouteLink(from: 0, to: 1, .Minor)])
+    require(network.routes.count == 1, "\(network.missing)")
+    let route = network.routes[0]
+    expect(route.line.length > 3000 && route.steepest <= 0.1 && route.tightest >= 13.9, "\(route.line.length) \(route.steepest) \(route.tightest)")
+    // On foot it goes up more directly.
+    let trail = try RouteNetwork(RouteLand(land), [RoutePlace(Vector2(200, 1000)), RoutePlace(Vector2(1800, 1000))], [RouteLink(from: 0, to: 1, .Trail)])
+    expect(trail.routes[0].line.length < route.line.length * 0.7)
+}
+
+@test
+fn aRiverIsBridgedAndARidgeIsTunneled() throws {
+    let grid = level().grid
+    let river = Field(grid) { at in (at.x - 1000).abs() < 45 ? 3 : 0 }
+    let places = [RoutePlace(Vector2(200, 1000)), RoutePlace(Vector2(1800, 1000))]
+    let links = [RouteLink(from: 0, to: 1, .Minor)]
+    let over = try RouteNetwork(RouteLand(level(), water: river), places, links)
+    require(over.routes.count == 1)
+    var wet: F32 = 0
+    for at in 1..<over.routes[0].points.count {
+        let (a, b) = (over.routes[0].points[at - 1], over.routes[0].points[at])
+        if over.routes[0].stretches[at - 1] == .Bridge {
+            wet += (b - a).length
+            expect((a.y + b.y) * 0.5 > 3)
+        }
+    }
+
+    expect(wet >= 80 && wet <= 180, "\(wet)")
+    // A river wider than the longest bridge is not crossed, and that is said.
+    let wide = try RouteNetwork(RouteLand(level(), water: Field(grid) { at in (at.x - 1000).abs() < 200 ? 3 : 0 }), places, links)
+    expect(wide.routes.isEmpty && wide.missing.count == 1 && wide.missing[0].reason == .NoWay)
+
+    let ridge = level { at in (150 - (at.x - 1000).abs()).maximum(0) }
+    let under = try RouteNetwork(RouteLand(ridge), places, [RouteLink(from: 0, to: 1, .Railway)])
+    require(under.routes.count == 1)
+    expect(under.routes[0].stretches.contains(.Tunnel) && under.routes[0].steepest <= 0.025)
+}
+
+@test
+fn whatIsNotAllowedIsNotCrossedAndSaid() throws {
+    let grid = level().grid
+    let wall = Field(grid) { at in (at.x - 1000).abs() < 100 && at.y > 400 ? .infinity : 0 }
+    let places = [RoutePlace(Vector2(200, 1000)), RoutePlace(Vector2(1800, 1000)), RoutePlace(Vector2(1000, 1000)), RoutePlace(Vector2(9000, 0)), RoutePlace(Vector2(.nan, 0))]
+    let links = [RouteLink(from: 0, to: 1, .Minor), RouteLink(from: 0, to: 2, .Minor), RouteLink(from: 0, to: 3, .Minor), RouteLink(from: 4, to: 0, .Minor), RouteLink(from: 0, to: 7, .Minor), RouteLink(from: 0, to: 0, .Minor)]
+    let network = try RouteNetwork(RouteLand(level(), cost: wall), places, links)
+    expect(network.missing.map { $0.link }.toArray() == [1, 2, 3, 4] && network.missing.map { $0.reason }.toArray() == [.Blocked, .NoPlace, .NoPlace, .NoPlace])
+    require(network.routes.count == 1)
+    expect(network.routes[0].points.allSatisfy { ($0.x - 1000).abs() >= 99 || $0.z <= 401 })
+    // The same place joined with itself has a node and no road.
+    expect(network.places[0] >= 0 && network.places[2] == -1)
+    // And nothing at all.
+    expect(try RouteNetwork(RouteLand(Field(FieldGrid(width: 0, depth: 0, spacing: 1))), places, links).routes.isEmpty)
+}
+
+@test
+fn roadsAreSharedAndMeetInJunctions() throws {
+    // Two villages beside each other, both far from the town.
+    let places = [RoutePlace(Vector2(100, 1000)), RoutePlace(Vector2(1900, 900)), RoutePlace(Vector2(1900, 1100))]
+    let links = [RouteLink(from: 0, to: 1, .Minor), RouteLink(from: 0, to: 2, .Minor)]
+    let network = try RouteNetwork(RouteLand(level()), places, links)
+    let long = network.routes.reduce(0 as F32) { $0 + $1.line.length }
+    expect(long < 2300 && network.nodes.count == 4 && network.routes.count == 3, "\(long) \(network.nodes.count) \(network.routes.count)")
+    expect(problems(network, links, RouteSettings()).isEmpty)
+    // A railway does not use roads, and crosses them.
+    let both = [RouteLink(from: 0, to: 1, .Minor), RouteLink(from: 3, to: 4, .Railway)]
+    let crossed = try RouteNetwork(RouteLand(level()), [places[0], places[1], places[2], RoutePlace(Vector2(1000, 200)), RoutePlace(Vector2(1000, 1800))], both)
+    expect(crossed.crossings().count == 1 && crossed.crossings()[0].gap.abs() < 1, "\(crossed.crossings())")
+}
+
+@test
+fn placesAreJoinedBySizeAndDistance() throws {
+    // A square: its sides, and no diagonal, as the way round is short enough.
+    let square = [RoutePlace(Vector2(0, 0)), RoutePlace(Vector2(1000, 0)), RoutePlace(Vector2(1000, 1000)), RoutePlace(Vector2(0, 1000))]
+    expect(try RouteLink.between(square).count == 4 && RouteLink.between(square, detour: 1.2).count == 6)
+    // Two cities, and villages.
+    let places = [RoutePlace(Vector2(0, 0), size: 1000), RoutePlace(Vector2(10_000, 0), size: 1000), RoutePlace(Vector2(5000, 9000), size: 5), RoutePlace(Vector2(-3000, 0), size: 5)]
+    let links = try RouteLink.between(places)
+    expect(links.contains(RouteLink(from: 0, to: 1, .Highway)) && links.filter { $0.kind == .Highway }.toArray().count == 1, "\(links)")
+    expect(try RouteLink.between([]).isEmpty && RouteLink.between([RoutePlace(Vector2(.nan, 0)), RoutePlace(.zero)]).isEmpty)
+    expectThrows(RoadError.self) { _ = try RouteLink.between(places, detour: 0.5) }
+}
+
+@test
+fn itIsTheSameOnEverySystem() throws {
+    let network = try RouteNetwork(RouteLand(hills(Seed(8), 20)), [RoutePlace(Vector2(100, 100)), RoutePlace(Vector2(1500, 1300)), RoutePlace(Vector2(200, 1500))])
+    GeneratorChecks.expectSameOnEverySystem(network.routes.flatMap { $0.points.flatMap { [$0.x, $0.y, $0.z] } }.toArray(), named: "routes")
+}
+
+@test
+fn badSettingsAreRefused() throws {
+    let (land, places) = (RouteLand(level(11)), [RoutePlace(.zero), RoutePlace(Vector2(200, 200))])
+    for settings in [RouteSettings(step: 0), RouteSettings(sharing: 2), RouteSettings(junction: -1), RouteSettings(level: 9), RouteSettings(rules: [RouteRules(.Main, grade: 0, radius: 1, hairpin: 1)]), RouteSettings(rules: [RouteRules(.Main, grade: 1, radius: 1, hairpin: 2)])] {
+        expectThrows(RoadError.self) { _ = try RouteNetwork(land, places, none, settings) }
+    }
+
+    expectThrows(RoadError.GridsDiffer) { _ = try RouteNetwork(RouteLand(level(11), water: level(12)), places) }
+    GeneratorChecks.expectKeepsToMemory { limits in _ = try RouteNetwork(land, places, limits: limits) }
+    GeneratorChecks.expectReportsAndStops { progress, cancel in _ = try RouteNetwork(land, places, progress: progress, cancel: cancel) }
+}
+
+fn hills(_ seed: Seed, _ high: F32) -> Field {
+    let noise = seed.branch(1)
+    let waves = (0..<6).map { at in (way: Vector2(noise.unit(at * 4) - 0.5, noise.unit(at * 4 + 1) - 0.5) * 0.02, from: noise.unit(at * 4 + 2) * 6, high: high * (0.3 + noise.unit(at * 4 + 3))) }.toArray()
+    return level(81) { at in
+        waves.reduce(0 as F32) { $0 + $1.high * PortableMath.sin(at.dot($1.way) + $1.from) }
+    }
+}
+
+@test(tags: ["property"])
+fn noRouteIsSteeperOrTighterThanItsKind() {
+    forAll(cases: 30) { (number: U32) in
+        let seed = Seed(U64(number))
+        let land = hills(seed, 2 + seed.unit(1) * 40)
+        let lowest = land.range.minimum + (land.range.maximum - land.range.minimum) * seed.unit(2) * 0.3
+        let water = Field(land.grid) { at in (lowest - land.sample(at)).maximum(0) }
+        let places = (0..<5).map { RoutePlace(Vector2(seed.unit($0 * 2 + 10), seed.unit($0 * 2 + 11)) * 1600, size: 1 + seed.unit($0 + 30) * 50) }.toArray()
+        let kinds: RouteKind[] = [.Highway, .Main, .Minor, .Track, .Trail, .Railway, .PowerLine]
+        let links = (0..<6).map { RouteLink(from: seed.index(below: 5, $0 * 3 + 40), to: seed.index(below: 5, $0 * 3 + 41), kinds[seed.index(below: 7, $0 * 3 + 42)]) }.toArray()
+        let wrong = problems(try! RouteNetwork(RouteLand(land, water: water), places, links), links, RouteSettings())
+        expect(wrong.isEmpty, "\(number): \(wrong.prefix(3).toArray())")
+    }
+}
+
+// A map with its roads on it: the more important, the wider and darker.
+fn map(_ land: Field, _ network: RouteNetwork) -> GroundPicture {
+    let picture = GroundPicture(shading: land, scale: 1.5)
+    var image = picture.image
+    let spacing = land.grid.spacing
+    for route in network.routes.sorted(by: { $0.kind == .Trail && $1.kind != .Trail }) {
+        let (wide, shade) = match route.kind {
+            case .Highway => (1.6 as F32, 0 as U8)
+            case .Railway => (1.2, 60)
+            case .Main    => (1.2, 0)
+            case .Trail   => (0.4, 40)
+            case _        => (0.8, 20)
+        }
+
+        let line = route.line
+        var along: F32 = 0
+        while along < line.length {
+            let at = (line.point(at: along) - land.grid.origin) * (1 / spacing)
+            // Railways are dashed.
+            if route.kind != .Railway || Int(along / (spacing * 6)) % 2 == 0 {
+                for z in Int(at.y - wide).max(0)..<(Int(at.y + wide) + 2).min(image.height) {
+                    for x in Int(at.x - wide).max(0)..<(Int(at.x + wide) + 2).min(image.width) where (Vector2(F32(x), F32(z)) - at).length <= wide {
+                        image[x, z] = L8(shade)
+                    }
+                }
+            }
+
+            along += spacing * 0.4
+        }
+    }
+
+    return GroundPicture(image)
+}
+
+@test(tags: ["nightly"])
+fn roadsOverHillsLookLikeRoads() throws {
+    let land = try GroundShapes.smokyMountains()
+    let size = land.grid.size
+    let seed = Seed(5)
+    // Down in the valleys, as towns are.
+    var places: RoutePlace[] = []
+    for number in 0..<200 where places.count < 9 {
+        let at = land.grid.origin + Vector2(size.x * (0.05 + 0.9 * seed.unit(number, 1)), size.y * (0.05 + 0.9 * seed.unit(number, 2)))
+        if land.sample(at) < land.range.minimum + (land.range.maximum - land.range.minimum) * 0.4 && places.allSatisfy({ ($0.position - at).length > size.x * 0.15 }) {
+            places.append(RoutePlace(at, size: 1 + 30 * seed.unit(number, 3) * seed.unit(number, 4)))
+        }
+    }
+
+    var links = try RouteLink.between(places)
+    links.append(RouteLink(from: 0, to: 1, .Railway))
+    let settings = RouteSettings(step: (size.x / 300).maximum(20))
+    let network = try RouteNetwork(RouteLand(land), places, links, settings)
+    // Highways do not go over such mountains; all others find a way or say so.
+    expect(network.missing.allSatisfy { $0.reason == .NoWay } && network.routes.count > 8)
+    expect(problems(network, links, settings).isEmpty, "\(problems(network, links, settings).prefix(5).toArray())")
+    map(land, network).expectLooksLike(named: "routes")
+}

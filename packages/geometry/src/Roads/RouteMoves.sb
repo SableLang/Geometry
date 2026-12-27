@@ -1,0 +1,181 @@
+module Geometry.Roads
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+// What a route can do next at a place of the lattice, for each of sixteen headings: go
+// straight on, or turn to another heading by an arc. A turn goes `m` times along its first
+// heading and `n` times along its last, which are both whole steps of the lattice, so it ends
+// on it whatever its radius is; and the arc that fits into the corner is at least as wide as
+// is asked. So every chain of moves keeps to the radius.
+struct RouteMoves {
+    struct Leg {
+        var x: Int
+        var z: Int
+        var heading: Int
+
+        // In meters.
+        var long: F32
+
+        // How much more it costs, for how tight it is.
+        var factor: F32
+
+        // Where it goes through, from its start, which is not among them, to its end.
+        var points: Vector2[]
+
+        // How far it strays from its start.
+        var low: Vector2 = .zero
+        var high: Vector2 = .zero
+
+        // The same in cells, those that all of it lies between, and for each point how far on
+        // in the cells' order the nearest is, and which share of the way it is at.
+        var from: (x: Int, z: Int) = (x: 0, z: 0)
+        var to: (x: Int, z: Int) = (x: 0, z: 0)
+        var passed: (cell: Int, share: F32)[] = []
+
+        // The cells its points lie between.
+        var corners: Int[] = []
+
+        // The whole of it from a place.
+        fn line(_ start: Vector2) -> Vector2[] {
+            var made = [start]
+            made.append(contentsOf: points.map { start + $0 })
+            return made
+        }
+    }
+
+    static let ways: (x: Int, z: Int)[] = [(x: 1, z: 0), (x: 2, z: 1), (x: 1, z: 1), (x: 1, z: 2), (x: 0, z: 1), (x: -1, z: 2), (x: -1, z: 1), (x: -2, z: 1), (x: -1, z: 0), (x: -2, z: -1), (x: -1, z: -1), (x: -1, z: -2), (x: 0, z: -1), (x: 1, z: -2), (x: 1, z: -1), (x: 2, z: -1)]
+
+    // For each heading, the one straight on first.
+    let moves: Leg[][]
+
+    // How far a step along each heading is, in meters.
+    let longs: F32[]
+
+    init(_ rules: RouteRules, _ step: F32, _ width: Int) {
+        longs = RouteMoves.ways.map { Vector2(F32($0.x), F32($0.z)).length * step }.toArray()
+        var moves: Leg[][] = []
+        for from in 0..<16 {
+            let way = RouteMoves.ways[from]
+            let half = Vector2(F32(way.x), F32(way.z)) * step
+            var own = [Leg(x: way.x, z: way.z, heading: from, long: half.length, factor: 1, points: [half * 0.5, half])]
+            for turn in 1..<7 {
+                for side in [turn, 16 - turn] {
+                    let to = (from + side) % 16
+                    if let leg = RouteMoves.turned(from, to, rules.radius, step, rules.radius > 0 ? 1.02 : 2) {
+                        own.append(leg)
+                    }
+
+                    if rules.hairpin < rules.radius, let leg = RouteMoves.turned(from, to, rules.hairpin, step, 2), !own.contains(where: { $0.x == leg.x && $0.z == leg.z && $0.heading == to }) {
+                        own.append(leg)
+                    }
+                }
+            }
+
+            // Hairpins: out, half a circle and back, as long as a steep slope needs.
+            if rules.hairpin > 0 {
+                let across = Int((2 * rules.hairpin * 1.001 / half.length).rounded(.Up)).max(1)
+                for side in [1, -1] {
+                    for legs in [1, 2, 3, 5, 8] where rules.radius < 100 || legs < 3 {
+                        own.append(RouteMoves.back(from, across * side, legs, step))
+                    }
+                }
+            }
+
+            for at in 0..<own.count {
+                for point in own[at].points {
+                    own[at].low = own[at].low.min(point)
+                    own[at].high = own[at].high.max(point)
+                    let (x, z) = (point.x / step, point.y / step)
+                    own[at].passed.append((cell: Int(z.rounded()) * width + Int(x.rounded()), share: F32(own[at].passed.count + 1) / F32(own[at].points.count)))
+                    for toZ in [Int(z.rounded(.Down)), Int(z.rounded(.Up))] {
+                        for toX in [Int(x.rounded(.Down)), Int(x.rounded(.Up))] where !own[at].corners.contains(toZ * width + toX) {
+                            own[at].corners.append(toZ * width + toX)
+                        }
+                    }
+                }
+
+                let (low, high) = (own[at].low * (1 / step), own[at].high * (1 / step))
+                own[at].from = (x: Int(low.x.rounded(.Down)), z: Int(low.y.rounded(.Down)))
+                own[at].to = (x: Int(high.x.rounded(.Up)), z: Int(high.y.rounded(.Up)))
+            }
+
+            moves.append(own)
+        }
+
+        self.moves = moves
+    }
+
+    private static fn turned(_ from: Int, _ to: Int, _ radius: F32, _ step: F32, _ factor: F32) -> Leg? {
+        let (a, b) = (ways[from], ways[to])
+        let (one, two) = (Vector2(F32(a.x), F32(a.z)) * step, Vector2(F32(b.x), F32(b.z)) * step)
+        let (first, last) = (one * (1 / one.length), two * (1 / two.length))
+        let cross = first.x * last.y - first.y * last.x
+        let angle = PortableMath.atan2(y: cross, x: first.dot(last))
+        let share = PortableMath.tan(angle.abs() * 0.5)
+        // How much of each heading the arc takes; a little more, for how it is rounded.
+        let room = radius * share * 1.001
+        let (m, n) = (Int((room / one.length).rounded(.Up)).max(1), Int((room / two.length).rounded(.Up)).max(1))
+        // Wide turns by much are made of several by less.
+        if m > 40 || n > 40 || (m > 6 || n > 6) && angle.abs() > 0.6 {
+            return none
+        }
+
+        let corner = one * F32(m)
+        let end = corner + two * F32(n)
+        if radius == 0 {
+            return Leg(x: a.x * m + b.x * n, z: a.z * m + b.z * n, heading: to, long: corner.length + (end - corner).length, factor: factor, points: [corner * 0.5, corner, (corner + end) * 0.5, end])
+        }
+
+        let taken = corner.length.minimum((end - corner).length)
+        let wide = taken / share
+        let (start, stop) = (corner - first * taken, corner + last * taken)
+        var points: Vector2[] = []
+        RouteMoves.line(.zero, start, step, &points)
+        // On a circle about a middle to the side of the turn.
+        let side = Vector2(-first.y, first.x) * (cross > 0 ? 1 as F32 : -1)
+        let middle = start + side * wide
+        let pieces = Int((angle.abs() / (0.5 * step / wide).minimum(0.15)).rounded(.Up)).max(2)
+        for piece in 1..<pieces {
+            let turn = PortableMath.sinCos(angle.abs() * F32(piece) / F32(pieces))
+            points.append(middle - side * (wide * turn.cos) + first * (wide * turn.sin))
+        }
+
+        points.append(stop)
+        RouteMoves.line(stop, end, step, &points)
+        let long = start.length + wide * angle.abs() + (end - stop).length
+        return Leg(x: a.x * m + b.x * n, z: a.z * m + b.z * n, heading: to, long: long, factor: factor, points: points)
+    }
+
+    private static fn back(_ from: Int, _ across: Int, _ legs: Int, _ step: F32) -> Leg {
+        let way = ways[from]
+        let one = Vector2(F32(way.x), F32(way.z)) * step
+        let (first, side) = (one * (1 / one.length), Vector2(-one.y, one.x) * F32(across))
+        let (far, wide) = (one * F32(legs), side.length * 0.5)
+        var points: Vector2[] = []
+        RouteMoves.line(.zero, far, step, &points)
+        let pieces = Int((F32.pi / (0.5 * step / wide).minimum(0.15)).rounded(.Up))
+        for piece in 1..<pieces {
+            let turn = PortableMath.sinCos(F32.pi * F32(piece) / F32(pieces))
+            points.append(far + side * (0.5 - 0.5 * turn.cos) + first * (wide * turn.sin))
+        }
+
+        points.append(far + side)
+        RouteMoves.line(far + side, side, step, &points)
+        return Leg(x: -way.z * across, z: way.x * across, heading: (from + 8) % 16, long: far.length * 2 + wide * F32.pi, factor: 1.5, points: points)
+    }
+
+    // The places on a line after its start, if it is one.
+    private static fn line(_ from: Vector2, _ to: Vector2, _ step: F32, _ points: inout Vector2[]) {
+        let long = (to - from).length
+        if long < step * 1e-3 {
+            return
+        }
+
+        let pieces = Int((long / step).rounded(.Up)).max(1)
+        for piece in 1..<pieces + 1 {
+            points.append(from + (to - from) * (F32(piece) / F32(pieces)))
+        }
+    }
+}
