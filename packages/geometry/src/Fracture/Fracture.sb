@@ -1,0 +1,405 @@
+module Geometry.Fracture
+
+import Geometry
+import Geometry.Fields
+import Geometry.Planar
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A solid cut into pieces that fill it, and which of them touch.
+///
+/// Both sides of a cut lie in one plane, so two pieces fit each other but for the rounding
+/// of their corners.
+///
+/// ```sable
+/// let box = MeshShapes.create(.Box)
+/// let points = try! Fracture.sites(in: box, count: 12, seed: Seed(1))
+/// let broken = try! Fracture(box, sites: points)
+/// assert(broken.pieces.count == 12 && !broken.bonds.isEmpty)
+/// assert((broken.pieces.reduce(0.0) { $0 + $1.volume } - 8).abs() < 1e-4)
+/// ```
+public struct Fracture {
+    /// The group of the faces that cuts have made: that of `MeshBoolean`'s caps.
+    public static let innerGroup: Int = MeshBoolean.capGroup
+
+    /// The pieces, by their cells, and those of one cell by where in it they are first met.
+    public let pieces: FracturePiece[]
+
+    /// Which of them touch, by the pieces.
+    public let bonds: FractureBond[]
+
+    /// Cuts a closed solid into the cells round points: each place goes to the point it is
+    /// nearest to (Voronoi). A cell of a solid with bays and holes may fall apart in several
+    /// pieces. Points twice in one place are there once, and one that is no place not at all;
+    /// a cell that has none of the solid has no piece. One point leaves the solid whole.
+    ///
+    /// Throws `NotClosed` for a mesh that is not, `InvalidSetting` if no point is a place, and
+    /// `Canceled`. A mesh without faces has no pieces.
+    public init(_ mesh: EditMesh, sites: Vector3[], threads: Int = 0, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FractureError) {
+        let solid = try SolidFaces.checked(mesh)
+        let points = sites.filter { $0.isFinite }.toArray()
+        if points.isEmpty {
+            throw .InvalidSetting(name: "sites", reason: "must be one place or more")
+        }
+
+        if solid.loops.isEmpty {
+            (pieces, bonds) = ([], [])
+            return
+        }
+
+        let work = WorkProgress(progress, total: points.count, cancel: cancel)
+        // Cutting costs by the faces there are, so each cell should start with few. How far each
+        // reaches is found from a box round the solid; and then the solid is cut in halves
+        // of cells, and those in halves, each to a box round all its cells. The box's own
+        // faces lie beyond the cells, so that nothing of them is left.
+        let block = SolidFaces.box(solid.bounds)
+        let reaches = (0..<points.count).parallel.withDegree(threads).map { work.isCanceled ? BoundingBox(.zero, .zero) : block.cell(points, $0).bounds }.toArray()
+        var parts = [FracturePart(solid: solid, cells: (0..<points.count).filter { reaches[$0].minimum.x <= reaches[$0].maximum.x }.toArray())]
+        while parts.contains(where: { $0.cells.count > 4 }) && !work.isCanceled {
+            let whole = parts
+            parts = (0..<whole.count).parallel.withDegree(threads).map { whole[$0].halves(points, reaches) }.toArray().flatMap { $0 }.toArray()
+        }
+
+        let last = parts
+        let found = (0..<last.count).parallel.withDegree(threads).map { number in
+            var made: (cell: Int, faces: SolidFaces)[] = []
+            for cell in last[number].cells where !work.isCanceled {
+                made.append((cell: cell, faces: last[number].solid.cell(points, cell)))
+                work.finish()
+            }
+
+            return made
+        }
+
+        var cells = SolidFaces[](repeating: SolidFaces(), count: points.count)
+        for part in found {
+            for (cell, faces) in part {
+                cells[cell] = faces
+            }
+        }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        self = Fracture(cells)
+        work.done()
+    }
+
+    /// Cuts a closed solid by others: what is in the first cutter, of the rest what is in the
+    /// second, and so on, and last what is in none. A piece's `cell` is its cutter's number,
+    /// the count of them for the last.
+    ///
+    /// Throws `NotClosed` for the solid or a cutter that is not closed.
+    ///
+    /// ```sable
+    /// let rough = try! Noise(NoiseSettings(feature: 0.4), seed: Seed(1))
+    /// let wall = Fracture.wall(through: Plane(Vector3(1, 0, 0), 0), at: .zero, size: 4, noise: rough, amount: 0.1)
+    /// let halves = try! Fracture(MeshShapes.create(.Box), cutters: [wall])
+    /// assert(halves.pieces.count == 2 && halves.bonds.count == 1)
+    /// ```
+    public init(_ mesh: EditMesh, cutters: EditMesh[]) throws(FractureError) {
+        var rest = try SolidFaces.checked(mesh)
+        for cutter in cutters {
+            _ = try SolidFaces.checked(cutter)
+        }
+
+        var cells: SolidFaces[] = []
+        for number in 0..<cutters.count {
+            if rest.loops.isEmpty {
+                cells.append(SolidFaces())
+                continue
+            }
+
+            // The cutter's faces are told by a group no face of the solid has.
+            let knife = EditMesh(copying: cutters[number])
+            for face in 0..<knife.faceCount {
+                knife.setGroup(face, SolidFaces.cutBase + number)
+                knife.setSmoothing(face, 0)
+            }
+
+            let whole = rest.mesh()
+            cells.append(SolidFaces(MeshBoolean.apply(whole, knife, .Intersection), like: rest))
+            rest = SolidFaces(MeshBoolean.apply(whole, knife, .Difference), like: rest)
+        }
+
+        cells.append(rest)
+        self = Fracture(cells)
+    }
+
+    private init(_ cells: SolidFaces[]) {
+        var pieces: FracturePiece[] = []
+        for cell in 0..<cells.count {
+            pieces.append(contentsOf: cells[cell].pieces(cell))
+        }
+
+        self.pieces = pieces
+        bonds = Fracture.touching(pieces)
+    }
+
+    // The bonds: each face of a cut with the piece beyond it whose face it lies on.
+    private static fn touching(_ pieces: FracturePiece[]) -> FractureBond[] {
+        var inner: (piece: Int, face: Int, middle: Vector3, normal: Vector3, area: F32)[] = []
+        for piece in 0..<pieces.count {
+            let one = pieces[piece]
+            for face in 0..<one.mesh.faceCount where one.cuts[face] >= 0 {
+                let loop = one.mesh.corners(of: face)
+                // The middle of its largest triangle, which is on it whatever its shape.
+                var (most, middle) = (-1 as F32, Vector3.zero)
+                let normal = one.mesh.normal(face)
+                for corner in 1..<loop.count - 1 {
+                    let (a, b, c) = (one.mesh.positions[loop[0]], one.mesh.positions[loop[corner]], one.mesh.positions[loop[corner + 1]])
+                    let size = (b - a).cross(c - a).dot(normal)
+                    if size > most {
+                        (most, middle) = (size, (a + b + c) / 3)
+                    }
+                }
+
+                inner.append((piece: piece, face: face, middle: middle, normal: normal, area: one.mesh.area(face)))
+            }
+        }
+
+        if inner.isEmpty {
+            return []
+        }
+
+        // All faces of cuts in one tree of triangles, with what each is of.
+        var (positions, indices, owners): (Vector3[], Int[], Int[]) = ([], [], [])
+        for number in 0..<inner.count {
+            let (piece, face, _, _, _) = inner[number]
+            let mesh = pieces[piece].mesh
+            let loop = mesh.corners(of: face)
+            let first = positions.count
+            for corner in loop {
+                positions.append(mesh.positions[corner])
+            }
+
+            for corner in 1..<loop.count - 1 {
+                indices.append(contentsOf: [first, first + corner, first + corner + 1])
+                owners.append(number)
+            }
+        }
+
+        let tree = TriangleTree(vertices: positions, indices: indices)
+        var (sums, middles): ([Int2: F32], [Int2: Vector3]) = ([:], [:])
+        var order: Int2[] = []
+        for number in 0..<inner.count {
+            let (piece, _, middle, normal, area) = inner[number]
+            // The nearest face to its middle that looks at it.
+            let reach = (area.squareRoot() * 0.05).maximum(1e-5 * (1 + middle.length))
+            var (best, far) = (-1, F32.infinity)
+            _ = tree.visit(overlapping: BoundingBox(middle - Vector3(repeating: reach), middle + Vector3(repeating: reach))) { triangle in
+                let other = inner[owners[triangle]]
+                if other.piece != piece && other.normal.dot(normal) < -0.9 {
+                    let (a, b, c) = tree.triangle(triangle)
+                    let away = Fracture.distance(middle, a, b, c)
+                    if away < far || away == far && other.piece < best {
+                        (best, far) = (other.piece, away)
+                    }
+                }
+
+                return true
+            }
+
+            // Asked from the side of the first of the two, so that it is counted once.
+            if best <= piece || far > reach {
+                continue
+            }
+
+            let key = Int2(I32(piece), I32(best))
+            if sums[key] == none {
+                order.append(key)
+            }
+
+            sums[key, default: 0] += area
+            middles[key, default: .zero] = (middles[key] ?? .zero) + middle * area
+        }
+
+        return order.sorted { $0.x != $1.x ? $0.x < $1.x : $0.y < $1.y }.map { key in
+            let area = sums[key]!
+            return FractureBond(one: Int(key.x), other: Int(key.y), area: area, center: area > 0 ? middles[key]! / area : middles[key]!)
+        }.toArray()
+    }
+
+    // How far a place is from a triangle.
+    private static fn distance(_ at: Vector3, _ a: Vector3, _ b: Vector3, _ c: Vector3) -> F32 {
+        let tree = TriangleTree(vertices: [a, b, c], indices: [0, 1, 2])
+        return tree.closestPoint(to: at).map { $0.distanceSquared.squareRoot() } ?? .infinity
+    }
+
+    // MARK: What to cut by
+
+    /// Points in a solid, by chance and evenly: for `Fracture(_:sites:)`. With a `hit` more
+    /// of them are near it, within `radius` meters about, and pieces are small there.
+    ///
+    /// There may be fewer than asked where the solid fills less than a thousandth of its box.
+    /// Throws `NotClosed`, and `InvalidSetting` for fewer than 0 points, a hit that is no place
+    /// or a radius that is not more than 0.
+    public static fn sites(in mesh: EditMesh, count: Int, hit: Vector3? = none, radius: F32 = 1, seed: Seed) throws(FractureError) -> Vector3[] {
+        let solid = try SolidFaces.checked(mesh)
+        if count < 0 || !(radius > 0) || !radius.isFinite || hit.map({ !$0.isFinite }) == true {
+            throw .InvalidSetting(name: "count", reason: "must be 0 or more, the hit a place and the radius more than 0")
+        }
+
+        if solid.loops.isEmpty || count == 0 {
+            return []
+        }
+
+        let tree = TriangleTree(vertices: solid.positions, indices: mesh.triangulate())
+        let (low, size) = (mesh.bounds.minimum, mesh.bounds.size)
+        var found: Vector3[] = []
+        for round in 0..<1000 where found.count < count {
+            // Whether a place is inside is asked of every triangle, so all of a round's at once.
+            let tries = (0..<count * 6).parallel.map { number in
+                let (step, way) = (round * count + number / 6, number % 6)
+                let at = low + size * Vector3(seed.unit(step, way, 0), seed.unit(step, way, 1), seed.unit(step, way, 2))
+                return (at: at, isInside: tree.contains(at))
+            }.toArray()
+
+            for step in 0..<count where found.count < count {
+                // Of some places the one farthest from those there are, so that they are
+                // even; and near a hit nearer ones count as farther.
+                var (best, most) = (Vector3.zero, -1 as F32)
+                for (at, isInside) in tries[step * 6..<step * 6 + 6] where isInside {
+                    let near = found.reduce(F32.infinity) { $0.minimum(($1 - at).length) }.minimum(1e30)
+                    let weight = hit.map { 1 / (1 + ($0 - at).lengthSquared / (radius * radius)) } ?? 1
+                    if near * weight > most {
+                        (best, most) = (at, near * weight)
+                    }
+                }
+
+                if most >= 0 {
+                    found.append(best)
+                }
+            }
+        }
+
+        return found
+    }
+
+    /// A closed block whose one side is a rough wall through a plane: to cut a solid by with
+    /// `Fracture(_:cutters:)`. It is a square of `size` meters about the place of the plane
+    /// nearest to `at`, and as deep behind the plane; the wall is moved out by the noise times
+    /// `amount`, and has 32 squares along a side. The solid should lie within it, or an edge
+    /// of the block cuts it too.
+    public static fn wall(through plane: Plane, at: Vector3, size: F32, noise: Noise, amount: F32) -> EditMesh {
+        let normal = ScaleSafe.unit(plane.normal)
+        let long = plane.normal.length
+        let mesh = EditMesh()
+        if normal == .zero || !(size > 0) || !size.isFinite || !at.isFinite || !amount.isFinite || !plane.d.isFinite {
+            return mesh
+        }
+
+        let middle = at - normal * (normal.dot(at) + plane.d / long)
+        let turn = Quaternion(from: .unitY, to: normal)
+        let (right, down) = (turn.transform(.unitX), turn.transform(.unitZ))
+        let count = 32
+        for z in 0..<count + 1 {
+            for x in 0..<count + 1 {
+                let flat = middle + right * ((F32(x) / F32(count) - 0.5) * size) + down * ((F32(z) / F32(count) - 0.5) * size)
+                _ = mesh.addPosition(flat + normal * (noise.value(flat) * amount))
+            }
+        }
+
+        let first = mesh.positions.count
+        for (x, z) in [(-0.5 as F32, -0.5 as F32), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)] {
+            _ = mesh.addPosition(middle + right * (x * size) + down * (z * size) - normal * (size + amount.abs()))
+        }
+
+        fn place(_ x: Int, _ z: Int) -> Int => z * (count + 1) + x
+        for z in 0..<count {
+            for x in 0..<count {
+                _ = try! mesh.addFace([place(x, z), place(x, z + 1), place(x + 1, z + 1)])
+                _ = try! mesh.addFace([place(x, z), place(x + 1, z + 1), place(x + 1, z)])
+            }
+        }
+
+        // The four sides, each with all the corners of the wall's edge, and the back.
+        let edge = (0..<count + 1).toArray()
+        for (rim, one, two) in [(edge.map { place($0, 0) }.toArray(), 1, 0), (edge.map { place(count, $0) }.toArray(), 2, 1), (edge.map { place(count - $0, count) }.toArray(), 3, 2), (edge.map { place(0, count - $0) }.toArray(), 0, 3)] {
+            for at in 0..<count {
+                _ = try! mesh.addFace([rim[at], rim[at + 1], first + two])
+            }
+
+            _ = try! mesh.addFace([rim[count], first + one, first + two])
+        }
+
+        _ = try! mesh.addFace([first, first + 1, first + 2, first + 3])
+        return mesh
+    }
+
+    /// Lines on a mesh's surface where planes go through it: cracks that do not cut it. Each
+    /// is a straight line over one triangle, in order of the planes, and for each plane of
+    /// the triangles.
+    public static fn cracks(on mesh: EditMesh, by planes: Plane[]) -> (plane: Int, from: Vector3, to: Vector3)[] {
+        let indices = mesh.triangulate()
+        var found: (plane: Int, from: Vector3, to: Vector3)[] = []
+        for number in 0..<planes.count where planes[number].normal.isFinite && planes[number].d.isFinite {
+            for triangle in 0..<indices.count / 3 {
+                var ends: Vector3[] = []
+                for side in 0..<3 {
+                    // From the lower corner, so that two triangles have the same end.
+                    let (i, j) = (indices[triangle * 3 + side], indices[triangle * 3 + (side + 1) % 3])
+                    let (a, b) = (mesh.positions[i.min(j)], mesh.positions[i.max(j)])
+                    let (one, two) = (planes[number].normal.dot(a) + planes[number].d, planes[number].normal.dot(b) + planes[number].d)
+                    if (one < 0) != (two < 0) {
+                        ends.append(a + (b - a) * (one / (one - two)))
+                    }
+                }
+
+                if ends.count == 2 && ends[0] != ends[1] {
+                    found.append((plane: number, from: ends[0], to: ends[1]))
+                }
+            }
+        }
+
+        return found
+    }
+
+    // MARK: Groups
+
+    /// The pieces in about so many groups that hang together, as a number for each: larger
+    /// lumps that break off first and break up after. Pieces that touch nothing between them
+    /// are never in one group, so there are as many groups as there are such heaps at the
+    /// least. The first pieces of the groups are as far from each other as may be, by the way
+    /// from middle to middle over what touches.
+    ///
+    /// Throws `InvalidSetting` for fewer than one.
+    public fn groups(_ count: Int) throws(FractureError) -> Int[] {
+        if count < 1 {
+            throw .InvalidSetting(name: "count", reason: "must be 1 or more")
+        }
+
+        let links = bonds.map { (from: $0.one, to: $0.other, cost: (pieces[$0.one].center - pieces[$0.other].center).length) }.toArray()
+        var firsts: Int[] = []
+        while firsts.count < pieces.count {
+            let far = try! ShortestPaths(pieces.count, links: links, isBothWays: true, from: firsts)
+            var best = 0
+            for at in 1..<pieces.count where far.costs[at] > far.costs[best] {
+                best = at
+            }
+
+            // Once there are enough, only for heaps that have none.
+            if firsts.count >= count && far.costs[best] < .infinity {
+                break
+            }
+
+            if firsts.contains(best) {
+                break
+            }
+
+            firsts.append(best)
+        }
+
+        let ways = try! ShortestPaths(pieces.count, links: links, isBothWays: true, from: firsts)
+        return (0..<pieces.count).map { at in
+            let way = ways.path(to: at)
+            for number in 0..<firsts.count where !way.isEmpty && firsts[number] == way[0] {
+                return number
+            }
+
+            return 0
+        }.toArray()
+    }
+}

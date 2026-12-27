@@ -1,0 +1,200 @@
+module FractureTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Fracture
+import Geometry.Testing
+import Geometry.Volumes
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn corpus() throws -> (String, EditMesh)[] {
+    let rock = Solid.sphere(radius: 1).displaced(by: try Noise(NoiseSettings(feature: 0.7, octaves: 3), seed: Seed(5)), amount: 0.3)
+    return [
+        ("box", MeshShapes.create(.Box)), ("stairs", MeshShapes.create(.Stairs)),
+        ("torus", (try Volume(.torus(radius: 1, tube: 0.35), VolumeSettings(spacing: 0.12))).mesh()),
+        ("rock", (try Volume(rock, VolumeSettings(spacing: 0.12))).mesh()),
+        ("shell", (try Volume(Solid.sphere(radius: 1).hollowed(0.25), VolumeSettings(spacing: 0.12))).mesh()),
+    ]
+}
+
+fn isClosed(_ mesh: EditMesh) -> Bool => !mesh.isEmpty && mesh.validate().boundary.isEmpty
+
+fn whole(_ mesh: EditMesh) -> F64 {
+    var sum = 0.0
+    let indices = mesh.triangulate()
+    for at in 0..<indices.count / 3 {
+        sum += Vector3D(mesh.positions[indices[at * 3]]).dot(Vector3D(mesh.positions[indices[at * 3 + 1]]).cross(Vector3D(mesh.positions[indices[at * 3 + 2]])))
+    }
+
+    return sum / 6
+}
+
+@test
+fn piecesFillTheSolidAndAreClosed() throws {
+    for (name, mesh) in try corpus() {
+        for count in [2, 25] {
+            let sites = try Fracture.sites(in: mesh, count: count, seed: Seed(7))
+            let made = try Fracture(mesh, sites: sites)
+            let sum = made.pieces.reduce(0.0) { $0 + $1.volume }
+            expect((sum / whole(mesh) - 1).abs() < 1e-4, "\(name) \(count): \(sum) of \(whole(mesh))")
+            expect(made.pieces.count >= count, "\(name) \(count): \(made.pieces.count)")
+            for piece in made.pieces {
+                expect(isClosed(piece.mesh) && piece.volume > 0, "\(name) \(count) cell \(piece.cell): \(piece.mesh.validate().describe() ?? "")")
+                // Every corner is nearest to its own point, so no two cells overlap.
+                for at in piece.mesh.positions {
+                    let own = (at - sites[piece.cell]).length
+                    expect(sites.allSatisfy { (at - $0).length > own - 1e-4 })
+                }
+            }
+        }
+    }
+}
+
+@test
+fn facesAreToldApart() throws {
+    let box = MeshShapes.create(.Box)
+    let made = try Fracture(box, sites: try Fracture.sites(in: box, count: 9, seed: Seed(2)))
+    var outer: F32 = 0
+    for piece in made.pieces {
+        expect(piece.cuts.count == piece.mesh.faceCount)
+        for face in 0..<piece.mesh.faceCount {
+            expect((piece.cuts[face] >= 0) == (piece.mesh.faces[face].group == Fracture.innerGroup))
+            outer += piece.cuts[face] < 0 ? piece.mesh.area(face) : 0
+        }
+
+        let hull = piece.hull()!
+        expect((hull.volume / piece.volume - 1).abs() < 1e-3 && hull.contains(piece.center))
+    }
+
+    expect((outer - 24).abs() < 1e-3, "\(outer)")
+}
+
+@test
+fn bondsHaveTheAreaTheyTouchOver() throws {
+    let box = MeshShapes.create(.Box)
+    let (low, size) = (box.bounds.minimum, box.bounds.size)
+    let eight = (0..<8).map { low + size * Vector3(F32($0 % 2) * 0.5 + 0.25, F32($0 / 2 % 2) * 0.5 + 0.25, F32($0 / 4) * 0.5 + 0.25) }.toArray()
+    let made = try Fracture(box, sites: eight)
+    expect(made.pieces.count == 8 && made.bonds.count == 12, "\(made.bonds.count)")
+    expect(made.bonds.allSatisfy { ($0.area - 1).abs() < 1e-5 && $0.one < $0.other })
+    // For any points: what a piece has of inner faces is what its bonds have.
+    for (name, mesh) in try corpus() {
+        let broken = try Fracture(mesh, sites: try Fracture.sites(in: mesh, count: 20, seed: Seed(3)))
+        var inner: F32 = 0
+        for piece in broken.pieces {
+            for face in 0..<piece.mesh.faceCount where piece.cuts[face] >= 0 {
+                inner += piece.mesh.area(face)
+            }
+        }
+
+        let bound = broken.bonds.reduce(0 as F32) { $0 + $1.area } * 2
+        expect((bound / inner - 1).abs() < 0.02, "\(name): \(bound) of \(inner)")
+    }
+}
+
+@test
+fn solidsAreCutBySolids() throws {
+    let box = MeshShapes.create(.Box)
+    let rough = try Noise(NoiseSettings(feature: 0.4, octaves: 2), seed: Seed(1))
+    let walls = [
+        Fracture.wall(through: Plane(Vector3(1, 0.2, 0), 0), at: .zero, size: 4, noise: rough, amount: 0.1),
+        Fracture.wall(through: Plane(Vector3(0, 0.1, 1), 0), at: .zero, size: 4, noise: rough, amount: 0.1),
+    ]
+    expect(walls.allSatisfy { isClosed($0) && whole($0) > 0 })
+    let made = try Fracture(box, cutters: walls)
+    expect(made.pieces.count >= 3 && made.pieces.allSatisfy { isClosed($0.mesh) && $0.volume > 0 })
+    expect((made.pieces.reduce(0.0) { $0 + $1.volume } - 8).abs() < 1e-3)
+    expect(made.bonds.count >= 2 && made.pieces.contains { $0.cell == 2 })
+    let missed = try Fracture(box, cutters: [Fracture.wall(through: Plane(.unitX, 50), at: .zero, size: 4, noise: rough, amount: 0.1)])
+    expect(missed.pieces.count == 1 && missed.pieces[0].cell == 1 && missed.bonds.isEmpty)
+}
+
+@test
+fn aHitMakesSmallPiecesNear() throws {
+    let box = MeshShapes.create(.Box)
+    let hit = box.bounds.maximum
+    let near = try Fracture.sites(in: box, count: 60, hit: hit, radius: 0.15, seed: Seed(4))
+    let even = try Fracture.sites(in: box, count: 60, seed: Seed(4))
+    fn close(_ sites: Vector3[]) -> Int => sites.count(where: { ($0 - hit).length < 0.5 })
+    expect(near.count == 60 && even.count == 60 && close(near) > close(even) * 2, "\(close(near)) \(close(even))")
+}
+
+@test
+fn cracksLieOnTheSurface() {
+    let box = MeshShapes.create(.Box)
+    let middle = (box.bounds.minimum + box.bounds.maximum) * 0.5
+    let lines = Fracture.cracks(on: box, by: [Plane(.unitX, -middle.x - 0.1), Plane(.unitX, 9), Plane(Vector3(.nan, 0, 0), 0)])
+    let long = lines.reduce(0 as F32) { $0 + ($1.to - $1.from).length }
+    expect((long - 8).abs() < 1e-4 && lines.allSatisfy { $0.plane == 0 && ($0.from.x - middle.x - 0.1).abs() < 1e-5 }, "\(long)")
+}
+
+@test
+fn groupsHangTogether() throws {
+    let box = MeshShapes.create(.Box)
+    let made = try Fracture(box, sites: try Fracture.sites(in: box, count: 40, seed: Seed(6)))
+    let groups = try made.groups(5)
+    expect(groups.count == made.pieces.count && Set(groups).count == 5)
+    for group in 0..<5 {
+        // From its first piece all others are reached inside the group.
+        var reached = Set<Int>()
+        reached.insert(groups.firstIndex(of: group)!)
+        for _ in 0..<groups.count {
+            for bond in made.bonds where groups[bond.one] == group && groups[bond.other] == group && (reached.contains(bond.one) || reached.contains(bond.other)) {
+                reached.insert(bond.one)
+                reached.insert(bond.other)
+            }
+        }
+
+        expect(reached.count == groups.count(where: { $0 == group }))
+    }
+
+    expect(Set(try made.groups(1)).count == 1 && Set(try made.groups(999)).count == made.pieces.count && (try? made.groups(0)) == none)
+}
+
+@test
+fn piecesArePiecesAgain() throws {
+    let box = MeshShapes.create(.Box)
+    let made = try Fracture(box, sites: try Fracture.sites(in: box, count: 4, seed: Seed(1)))
+    for piece in made.pieces {
+        let again = try Fracture(piece.mesh, sites: try Fracture.sites(in: piece.mesh, count: 5, seed: Seed(1)))
+        expect(again.pieces.count == 5 && (again.pieces.reduce(0.0) { $0 + $1.volume } / piece.volume - 1).abs() < 1e-4)
+    }
+}
+
+@test
+fn itKeepsAGeneratorsPromises() throws {
+    let box = MeshShapes.create(.Stairs)
+    let sites = try Fracture.sites(in: box, count: 30, seed: Seed(1))
+    fn numbers(_ threads: Int) throws -> F32[] => (try Fracture(box, sites: sites, threads: threads)).pieces.flatMap { $0.mesh.positions.flatMap { [$0.x, $0.y, $0.z] }.toArray() }.toArray()
+    GeneratorChecks.expectSameOnAnyThreads { try numbers($0) }
+    GeneratorChecks.expectSameOnEverySystem(try numbers(0), named: "fracture")
+    GeneratorChecks.expectReportsAndStops { progress, cancel in _ = try Fracture(MeshShapes.create(.Stairs), sites: sites, progress: progress, cancel: cancel) }
+}
+
+@test
+fn badInputIsHandled() throws {
+    let box = MeshShapes.create(.Box)
+    let open = EditMesh(copying: box)
+    MeshOperations.delete(open, faces: [0])
+    var isNamed = false
+    do {
+        _ = try Fracture(open, sites: [.zero])
+    } catch let error {
+        isNamed = error == .NotClosed(edges: 4)
+    }
+
+    expect(isNamed && (try? Fracture(open, cutters: [])) == none && (try? Fracture(box, cutters: [open])) == none && (try? Fracture.sites(in: open, count: 1, seed: Seed(1))) == none)
+    expect((try? Fracture(box, sites: [])) == none && (try? Fracture(box, sites: [Vector3(.nan, 0, 0)])) == none)
+    expect((try? Fracture.sites(in: box, count: -1, seed: Seed(1))) == none && (try? Fracture.sites(in: box, count: 1, hit: Vector3(.nan, 0, 0), seed: Seed(1))) == none)
+    expect((try Fracture(EditMesh(), sites: [.zero])).pieces.isEmpty && (try Fracture(EditMesh(), cutters: [box])).pieces.isEmpty)
+    // Twice the same point, one far off and one that is no place.
+    let middle = (box.bounds.minimum + box.bounds.maximum) * 0.5
+    let odd = try Fracture(box, sites: [middle, middle, Vector3(1000, 0, 0), Vector3(.infinity, 0, 0)])
+    expect(odd.pieces.count == 1 && odd.bonds.isEmpty && (odd.pieces[0].volume - 8).abs() < 1e-5)
+    for error in [FractureError.InvalidSetting(name: "a", reason: "b"), .NotClosed(edges: 3), .Canceled] {
+        expect(!error.description().isEmpty)
+    }
+}

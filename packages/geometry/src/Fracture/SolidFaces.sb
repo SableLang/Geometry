@@ -1,0 +1,348 @@
+module Geometry.Fracture
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+// A solid as plain arrays, which threads may share where a mesh is one thread's. Groups are
+// numbers of its own: up from `ownBase` for those of the solid, up from `cutBase` for cuts.
+struct SolidFaces: Sendable {
+    static let cutBase: Int = 1 << 40
+
+    // The first of the solid's own, so that none is that of a cap.
+    static let ownBase: Int = MeshBoolean.capGroup + 1
+
+    var positions: Vector3[] = []
+    var loops: Int[][] = []
+    var smoothing: Int[] = []
+    var groups: Int[] = []
+
+    // What each number of a group is in the solid.
+    var names: Int[] = []
+
+    init() { }
+
+    // What a cut left of a solid, whose groups it has.
+    init(_ mesh: EditMesh?, like solid: SolidFaces) {
+        if let mesh {
+            read(mesh)
+            groups = mesh.faces.map { $0.group }.toArray()
+            names = solid.names
+        }
+    }
+
+    // A mesh, if it is closed.
+    static fn checked(_ mesh: EditMesh) throws(FractureError) -> SolidFaces {
+        let open = mesh.isEmpty ? 0 : mesh.validate().boundary.count
+        if open > 0 {
+            throw .NotClosed(edges: open)
+        }
+
+        var made = SolidFaces()
+        made.read(mesh)
+        var known: [Int: Int] = [:]
+        var (loops, smoothing): (Int[][], Int[]) = ([], [])
+        for number in 0..<mesh.faceCount {
+            let face = mesh.faces[number]
+            let loop = made.loops[number]
+            // A face that is not flat has no one plane to be cut in: as triangles it has.
+            let parts = SolidFaces.isFlat(mesh, loop) ? [loop] : SolidFaces.triangles(mesh, number)
+            if known[face.group] == none {
+                known[face.group] = SolidFaces.ownBase + made.names.count
+                made.names.append(face.group)
+            }
+
+            for part in parts {
+                loops.append(part)
+                smoothing.append(face.smoothing)
+                made.groups.append(known[face.group]!)
+            }
+        }
+
+        made.loops = loops
+        made.smoothing = smoothing
+        return made
+    }
+
+    private static fn isFlat(_ mesh: EditMesh, _ loop: Int[]) -> Bool {
+        if loop.count == 3 {
+            return true
+        }
+
+        let first = mesh.positions[loop[0]]
+        let (one, two) = (mesh.positions[loop[1]] - first, mesh.positions[loop[2]] - first)
+        let normal = ScaleSafe.unit(one.cross(two))
+        return normal != .zero && loop.allSatisfy { (mesh.positions[$0] - first).dot(normal).abs() <= 1e-6 * one.length.maximum(two.length) }
+    }
+
+    private static fn triangles(_ mesh: EditMesh, _ face: Int) -> Int[][] {
+        let alone = EditMesh()
+        let loop = mesh.corners(of: face).toArray()
+        for corner in loop {
+            _ = alone.addPosition(mesh.positions[corner])
+        }
+
+        _ = try! alone.addFace((0..<loop.count).toArray())
+        let indices = alone.triangulate()
+        return (0..<indices.count / 3).map { [loop[indices[$0 * 3]], loop[indices[$0 * 3 + 1]], loop[indices[$0 * 3 + 2]]] }.toArray()
+    }
+
+    // The box round some places, a little larger than they need.
+    static fn box(_ bounds: BoundingBox) -> SolidFaces {
+        let room = Vector3(repeating: bounds.size.length * 0.01 + 1e-6)
+        let (low, high) = (bounds.minimum - room, bounds.maximum + room)
+        var made = SolidFaces()
+        made.positions = (0..<8).map { Vector3($0 % 2 == 0 ? low.x : high.x, $0 / 2 % 2 == 0 ? low.y : high.y, $0 / 4 == 0 ? low.z : high.z) }.toArray()
+        made.loops = [[0, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]]
+        made.smoothing = Int[](repeating: 0, count: 6)
+        made.groups = Int[](repeating: ownBase, count: 6)
+        made.names = [0]
+        return made
+    }
+
+    private fn name(_ group: Int) -> Int => names[(group - SolidFaces.ownBase).max(0).min(names.count - 1)]
+
+    var bounds: BoundingBox {
+        get {
+            var (low, high) = (Vector3(repeating: .infinity), Vector3(repeating: -F32.infinity))
+            for at in positions {
+                (low, high) = (low.min(at), high.max(at))
+            }
+
+            return BoundingBox(low, high)
+        }
+    }
+
+    // What of the solid is in a box, or a little more. Only for what is cut again within it:
+    // the faces the box makes are not told from others.
+    fn within(_ box: BoundingBox) -> SolidFaces {
+        var made = self
+        for axis in 0..<3 {
+            for isLow in [true, false] {
+                if made.loops.isEmpty {
+                    return made
+                }
+
+                let own = made.bounds
+                let room = own.size[axis] * 0.05
+                let way = Vector3(axis == 0 ? 1 : 0, axis == 1 ? 1 : 0, axis == 2 ? 1 : 0)
+                // Where it takes off little it is not worth it.
+                if isLow ? box.minimum[axis] - room <= own.minimum[axis] : box.maximum[axis] + room >= own.maximum[axis] {
+                    continue
+                }
+
+                made = made.cut(Plane(way, -(isLow ? box.minimum[axis] : box.maximum[axis])), keepFront: isLow, cap: MeshBoolean.capGroup)
+            }
+        }
+
+        return made
+    }
+
+    private mutating fn read(_ mesh: EditMesh) {
+        positions = mesh.positions.toArray()
+        loops = (0..<mesh.faceCount).map { mesh.corners(of: $0).toArray() }.toArray()
+        smoothing = mesh.faces.map { $0.smoothing }.toArray()
+    }
+
+    fn mesh() -> EditMesh {
+        let made = EditMesh()
+        made.groupSource = .Assigned
+        for position in positions {
+            _ = made.addPosition(position)
+        }
+
+        for face in 0..<loops.count {
+            _ = try! made.addFace(loops[face], group: groups[face], smoothing: smoothing[face])
+        }
+
+        return made
+    }
+
+    // What is on one side of a plane, closed again by faces in it, whose group is `cap`.
+    //
+    // `MeshBoolean.planeCut` does the cutting, but only for the faces the plane touches: the
+    // others stay or go whole.
+    fn cut(_ plane: Plane, keepFront: Bool, cap: Int) -> SolidFaces {
+        let side = keepFront ? 1 as F32 : -1
+        var size: F32 = 0
+        let far = positions.map { at in
+            let value = plane.normal.dot(at) + plane.d
+            size = size.maximum(value.abs())
+            return value * side
+        }.toArray()
+
+        let near = size * 1e-4
+        var (kept, touched): (Int[], Int[]) = ([], [])
+        for face in 0..<loops.count {
+            let loop = loops[face]
+            var (inside, outside) = (true, true)
+            for corner in loop {
+                inside = inside && far[corner] > near
+                outside = outside && far[corner] < -near
+            }
+
+            if inside {
+                kept.append(face)
+            } else if !outside {
+                touched.append(face)
+            }
+        }
+
+        if kept.count == loops.count {
+            return self
+        }
+
+        var made = SolidFaces()
+        made.names = names
+        var places = Int[](repeating: -1, count: positions.count)
+        // The corners of the touched faces that may come back, by where they are.
+        var known: [Vector3: Int] = [:]
+        for face in kept {
+            var loop: Int[] = []
+            for corner in loops[face] {
+                if places[corner] < 0 {
+                    places[corner] = made.positions.count
+                    made.positions.append(positions[corner])
+                }
+
+                loop.append(places[corner])
+            }
+
+            made.loops.append(loop)
+            made.smoothing.append(smoothing[face])
+            made.groups.append(groups[face])
+        }
+
+        if touched.isEmpty {
+            return made
+        }
+
+        let part = EditMesh()
+        part.groupSource = .Assigned
+        var own = Int[](repeating: -1, count: positions.count)
+        for face in touched {
+            var loop: Int[] = []
+            for corner in loops[face] {
+                if own[corner] < 0 {
+                    own[corner] = part.addPosition(positions[corner])
+                    if places[corner] >= 0 {
+                        known[positions[corner]] = places[corner]
+                    }
+                }
+
+                loop.append(own[corner])
+            }
+
+            _ = try! part.addFace(loop, group: groups[face], smoothing: smoothing[face])
+        }
+
+        guard let left = MeshBoolean.planeCut(part, plane: plane, keepFront: keepFront) else {
+            return made
+        }
+
+        let names = left.positions.map { at in
+            if let place = known[at] {
+                return place
+            }
+
+            made.positions.append(at)
+            return made.positions.count - 1
+        }.toArray()
+
+        for face in 0..<left.faceCount {
+            made.loops.append(left.corners(of: face).map { names[$0] }.toArray())
+            made.smoothing.append(left.faces[face].smoothing)
+            made.groups.append(left.faces[face].group == MeshBoolean.capGroup ? cap : left.faces[face].group)
+        }
+
+        return made
+    }
+
+    // The part of the solid that is nearest to one of some points.
+    fn cell(_ points: Vector3[], _ own: Int) -> SolidFaces {
+        let at = points[own]
+        let far = points.map { ($0 - at).lengthSquared }.toArray()
+        let order = (0..<points.count).toArray().sorted { far[$0] < far[$1] || far[$0] == far[$1] && $0 < $1 }
+        var made = self
+        var reach = F32.infinity
+        for other in order where other != own {
+            if far[other] == 0 {
+                // Of points in one place the first has the cell.
+                if other < own {
+                    return SolidFaces()
+                }
+
+                continue
+            }
+
+            // The rest is farther than twice the farthest corner: it cuts nothing off.
+            if far[other] > reach * reach * 4.0001 {
+                break
+            }
+
+            // The same plane for both sides, seen from the lower.
+            let (low, high) = (points[own.min(other)], points[own.max(other)])
+            let normal = ScaleSafe.unit(high - low)
+            made = made.cut(Plane(normal, -normal.dot((low + high) * 0.5)), keepFront: own > other, cap: SolidFaces.cutBase + other)
+            if made.loops.isEmpty {
+                return SolidFaces()
+            }
+
+            reach = made.positions.reduce(0 as F32) { $0.maximum(($1 - at).length) }
+        }
+
+        return made
+    }
+
+    // Its pieces that hang together, with their groups as they were.
+    fn pieces(_ cell: Int) -> FracturePiece[] {
+        if loops.isEmpty {
+            return []
+        }
+
+        let whole = mesh()
+        let (shells, count) = MeshCollision.shells(whole)
+        var parts = (0..<count).map { _ in (mesh: EditMesh(), cuts: Int[]()) }.toArray()
+        var known: [Int2: Int] = [:]
+        for face in 0..<loops.count {
+            let shell = shells[face]
+            let isCut = groups[face] >= SolidFaces.cutBase
+            let loop = loops[face].map { corner in
+                let key = Int2(I32(shell), I32(corner))
+                if let place = known[key] {
+                    return place
+                }
+
+                let made = parts[shell].mesh.addPosition(positions[corner])
+                known[key] = made
+                return made
+            }.toArray()
+
+            _ = try! parts[shell].mesh.addFace(loop, group: isCut ? Fracture.innerGroup : name(groups[face]), smoothing: isCut ? 0 : smoothing[face])
+            parts[shell].cuts.append(isCut ? groups[face] - SolidFaces.cutBase : -1)
+        }
+
+        // A hollow belongs to what is round it: with one the cell stays whole.
+        let made = parts.map { FracturePiece($0.mesh, $0.cuts, cell) }.toArray()
+        if made.allSatisfy({ $0.volume > 0 }) {
+            return made
+        }
+
+        if count == 1 {
+            return []
+        }
+
+        let joined = EditMesh()
+        joined.groupSource = .Assigned
+        for position in positions {
+            _ = joined.addPosition(position)
+        }
+
+        for face in 0..<loops.count {
+            let isCut = groups[face] >= SolidFaces.cutBase
+            _ = try! joined.addFace(loops[face], group: isCut ? Fracture.innerGroup : name(groups[face]), smoothing: isCut ? 0 : smoothing[face])
+        }
+
+        return [FracturePiece(joined, groups.map { $0 >= SolidFaces.cutBase ? $0 - SolidFaces.cutBase : -1 }.toArray(), cell)]
+    }
+}
