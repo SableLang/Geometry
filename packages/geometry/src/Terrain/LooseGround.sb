@@ -1,0 +1,442 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Loose material on firm ground, that slides until it rests at its angle: sand and soil
+/// smoothly, broken rock in pieces.
+///
+/// It can be poured, dug and undercut between calls, so a game can keep one for a slope
+/// and settle it a few steps a frame. Rows where nothing moves cost next to nothing.
+///
+/// None is ever lost: at the border of the ground there is a wall. A pile poured at one
+/// place is a cone whose radius is the same in every direction to a sixteenth, as each
+/// sample gives to sixteen about it.
+///
+/// ```sable
+/// let floor = Field(FieldGrid(width: 41, depth: 41))
+/// var ground = LooseGround(floor)
+/// ground.pour(60, at: Vector2(20, 20))
+/// assert(ground.settle() && (ground.volume - 60).abs() < 0.01)
+/// assert(ground.surface[20, 20] < 6 && ground.surface[23, 20] > 0)
+/// ```
+public struct LooseGround: Sendable {
+    /// The ground that does not move, in meters.
+    public private(set) var firm: Field
+
+    /// How steep the material rests, in meters for each meter. Changing it lets what is
+    /// there slide at the next `settle`.
+    public var rest: F32 {
+        didSet {
+            wake()
+        }
+    }
+
+    /// How large the pieces are that slide, in meters of height of a sample; 0 for sand
+    /// and soil. Rock in pieces rests a little steeper, by up to sixteen pieces from one
+    /// sample to the next.
+    public var piece: F32
+
+    // The loose material in planes of rows, two samples more at the ends of each and eight
+    // at the least, and two rows more at the top and bottom.
+    private var depths: F32[]
+    private var next: F32[] = []
+    private var surfaces: F32[] = []
+    private var shares: F32[] = []
+    private let stride: Int
+    private var isAwake: Bool[]
+
+    // Where each sample gives, and how far that is.
+    private static let ways: (x: Int, z: Int, far: F32)[] = [(x: 1, z: 0, far: 1), (x: 0, z: 1, far: 1), (x: -1, z: 0, far: 1), (x: 0, z: -1, far: 1), (x: 1, z: 1, far: 1.4142135), (x: -1, z: 1, far: 1.4142135), (x: -1, z: -1, far: 1.4142135), (x: 1, z: -1, far: 1.4142135), (x: 2, z: 1, far: 2.236068), (x: 1, z: 2, far: 2.236068), (x: -1, z: 2, far: 2.236068), (x: -2, z: 1, far: 2.236068), (x: -2, z: -1, far: 2.236068), (x: -1, z: -2, far: 2.236068), (x: 1, z: -2, far: 2.236068), (x: 2, z: -1, far: 2.236068)]
+
+    // What of the difference goes to each: less than a seventeenth, so that all sixteen
+    // together never turn a slope round.
+    private static let share: F32 = 0.058
+
+    /// Firm ground with so many meters of loose material on it, none if there is no field
+    /// for it. Loose material of another grid is resampled; what is less than 0 or no
+    /// number is none. Where the firm ground is no number, nothing can go.
+    ///
+    /// `rest` is how steep it rests, 0 if it is less or no number; `piece` as the property.
+    public init(_ firm: Field, loose: Field? = none, rest: F32 = 0.7, piece: F32 = 0) {
+        self.firm = firm
+        self.rest = rest >= 0 ? rest : 0
+        self.piece = piece > 0 && piece.isFinite ? piece : 0
+        let grid = firm.grid
+        stride = (grid.width + 7) / 8 * 8 + 16
+        depths = F32[](repeating: 0, count: stride * (grid.depth + 4))
+        isAwake = Bool[](repeating: true, count: grid.depth + 4)
+        if let loose = loose?.cropped(to: grid) {
+            for z in 0..<grid.depth {
+                for x in 0..<grid.width {
+                    let value = loose[x, z]
+                    depths[place(x, z)] = value.isFinite && firm[x, z].isFinite ? value.maximum(0) : 0
+                }
+            }
+        }
+    }
+
+    /// Where the samples are.
+    public var grid: FieldGrid => firm.grid
+
+    /// How deep the loose material is, in meters.
+    public var loose: Field {
+        get {
+            let (depths, stride) = (self.depths, self.stride)
+            return .byRows(grid) { z, row in
+                for x in 0..<row.count {
+                    row[x] = depths[(z + 2) * stride + x + 8]
+                }
+            }
+        }
+    }
+
+    /// The height of the ground with the loose material on it.
+    public var surface: Field {
+        get {
+            let (firm, depths, stride) = (self.firm, self.depths, self.stride)
+            return .byRows(grid) { z, row in
+                for x in 0..<row.count {
+                    row[x] = firm[x, z] + depths[(z + 2) * stride + x + 8]
+                }
+            }
+        }
+    }
+
+    /// How many cubic meters of loose material there are.
+    public var volume: F64 {
+        get {
+            return depths.reduce(0.0) { $0 + F64($1) } * F64(grid.spacing) * F64(grid.spacing)
+        }
+    }
+
+    /// Adds so many cubic meters at the sample nearest a place, or takes them away if it is
+    /// less than 0, down to the firm ground. Outside the ground, or by an amount that is no
+    /// number, nothing is done.
+    public mutating fn pour(_ amount: F32, at: Vector2) {
+        let cell = grid.cell(at + Vector2(grid.spacing, grid.spacing) * 0.5)
+        if !amount.isFinite || !at.isFinite || !grid.contains(cell.x, cell.z) || !firm[cell.x, cell.z].isFinite {
+            return
+        }
+
+        let here = place(cell.x, cell.z)
+        depths[here] = (depths[here] + amount / (grid.spacing * grid.spacing)).maximum(0).minimum(.greatestFiniteMagnitude)
+        wake(cell.z, cell.z)
+    }
+
+    /// Lowers or raises firm ground and what lies on it with it: ground that is dug away,
+    /// blown up or undercut. The change is in meters, less than 0 to lower, and read off
+    /// at the samples of the ground; where it is no number nothing is done.
+    public mutating fn shift(by change: Field) {
+        let part = grid.intersection(change.grid)
+        for z in 0..<part.depth {
+            let row = part.z - grid.z + z
+            var isChanged = false
+            for x in 0..<part.width {
+                let column = part.x - grid.x + x
+                let value = change[part.x - change.grid.x + x, part.z - change.grid.z + z]
+                if value.isFinite && value != 0 {
+                    firm[column, row] += value
+                    isChanged = true
+                }
+            }
+
+            if isChanged {
+                wake(row, row)
+            }
+        }
+    }
+
+    /// Turns firm ground into loose material where it lies, so many meters of it: the
+    /// height stays as it is. What is less than 0 or no number is none.
+    public mutating fn loosen(by amount: Field) {
+        let part = grid.intersection(amount.grid)
+        for z in 0..<part.depth {
+            for x in 0..<part.width {
+                let (column, row) = (part.x - grid.x + x, part.z - grid.z + z)
+                let value = amount[part.x - amount.grid.x + x, part.z - amount.grid.z + z]
+                if value > 0 && value.isFinite && firm[column, row].isFinite {
+                    firm[column, row] -= value
+                    depths[place(column, row)] += value
+                    wake(row, row)
+                }
+            }
+        }
+    }
+
+    /// Lets the material slide for so many steps at the most, and says whether all of it
+    /// rests: from no sample to any of the sixteen about it does it fall by more than
+    /// `rest`, and a hundredth of that, or a ten-thousandth of the spacing, for each meter.
+    ///
+    /// A pile a few samples high rests in some tens of steps; one a hundred samples across
+    /// takes thousands.
+    public mutating fn settle(steps: Int = 20_000, threads: Int = 0) -> Bool {
+        for _ in 0..<steps {
+            if !step(threads) {
+                return true
+            }
+        }
+
+        return !isAwake.contains(true)
+    }
+
+    /// Lets rock break up for so many years: firm ground becomes loose where it lies, and
+    /// slides at the next `settle`. A long time at once breaks up as much as many short
+    /// ones over the same slopes. `hardness` is how many times slower each place is; 1
+    /// where there is none or it is no number.
+    ///
+    /// Throws `InvalidSetting`, for the years too if they are less than 0 or no number.
+    public mutating fn weather(years: F32, _ settings: WeatheringSettings = WeatheringSettings(), hardness: Field? = none) throws(FieldError) {
+        try settings.validate()
+        if !(years >= 0) || !years.isFinite {
+            throw .InvalidSetting(name: "years", reason: "must be 0 or more")
+        }
+
+        let (steep, loose) = (surface.gradients().lengths(), self.loose)
+        let hard = hardness?.cropped(to: grid)
+        loosen(by: .byRows(grid) { z, row in
+            for x in 0..<row.count {
+                let rate = settings.level + settings.steep * steep[x, z]
+                let slower = hard?[x, z] ?? 1
+                // What the rate, falling with what is loosened, adds up to.
+                let bare = rate * years / (settings.cover * (slower.isFinite ? slower.maximum(1e-3) : 1))
+                row[x] = settings.cover * PortableMath.log(1 + bare * PortableMath.exp(-loose[x, z] / settings.cover))
+            }
+        })
+    }
+
+    /// Lets a mass slip off, and leaves the scar where it was and a tongue where it comes to
+    /// rest. It goes down the slope there is over its own size, takes loose and firm ground
+    /// alike, and all of it lies as loose material in the end. Gives how many cubic meters
+    /// it is.
+    ///
+    /// The mass runs for `steps` at the most, each less than two samples; then it stops
+    /// where it is. What was loose before stays as it was: `settle` lets it follow.
+    ///
+    /// Throws `InvalidSetting`.
+    public mutating fn slide(_ slide: Landslide, steps: Int = 5000, threads: Int = 0) throws(FieldError) -> F64 {
+        try slide.validate()
+        let before = surface
+        // The way down over the size of the slide, by the heights at its ends.
+        let reach = (slide.length.maximum(slide.width) * 0.5).maximum(grid.spacing)
+        let fall = Vector2(before.sample(slide.at - Vector2(reach, 0)) - before.sample(slide.at + Vector2(reach, 0)), before.sample(slide.at - Vector2(0, reach)) - before.sample(slide.at + Vector2(0, reach)))
+        let long = fall.length
+        let down = long > 0 && long.isFinite ? fall / long : Vector2(1, 0)
+        let (firm, old) = (self.firm, loose)
+        // A bowl, deepest in the middle.
+        let bowl = Field(grid, threads: threads) { at in
+            let off = at - slide.at
+            let (along, across) = (off.dot(down) * 2 / slide.length, (off.x * down.y - off.y * down.x) * 2 / slide.width)
+            return slide.depth * (1 - along * along - across * across).maximum(0)
+        }
+
+        let mass = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                row[x] = firm[x, z].isFinite ? bowl[x, z] : 0
+            }
+        }
+
+        // Over the scar, and over the loose material that stays.
+        let scarred = try before.combined(with: mass, threads: threads) { $0 - $1 }
+        var moving = LooseGround(scarred, loose: mass, rest: slide.rest, piece: slide.piece)
+        let volume = moving.volume
+        _ = moving.settle(steps: steps, threads: threads)
+        let ended = moving.loose
+        for z in 0..<grid.depth {
+            for x in 0..<grid.width {
+                let taken = mass[x, z]
+                let fromLoose = taken.minimum(old[x, z])
+                if taken > fromLoose {
+                    self.firm[x, z] -= taken - fromLoose
+                }
+
+                depths[place(x, z)] = old[x, z] - fromLoose + ended[x, z]
+            }
+        }
+
+        wake()
+        return volume
+    }
+
+    private fn place(_ x: Int, _ z: Int) -> Int => (z + 2) * stride + x + 8
+
+    private mutating fn wake() {
+        isAwake = Bool[](repeating: true, count: grid.depth + 4)
+    }
+
+    // Rows of the ground whose material may move, with those that reach them.
+    private mutating fn wake(_ from: Int, _ to: Int) {
+        for z in (from - 2).max(0)...(to + 2).min(grid.depth - 1) {
+            isAwake[z + 2] = true
+        }
+    }
+
+    // Whether anything moved.
+    private mutating fn step(_ threads: Int) -> Bool {
+        let (stride, width, rows) = (self.stride, grid.width, grid.depth)
+        if width == 0 || rows == 0 {
+            return false
+        }
+
+        let isRowAwake = isAwake
+        // What a row that is awake reads: two rows on either side for its share, and those
+        // two on again.
+        fn isNear(_ row: Int, _ reach: Int) -> Bool {
+            for other in (row - reach).max(0)...(row + reach).min(isRowAwake.count - 1) where isRowAwake[other] {
+                return true
+            }
+
+            return false
+        }
+
+        let (firm, old) = (self.firm.values[0...], depths[0...])
+        LooseGround.fill(&surfaces, stride, rows + 4, threads) { line, row in
+            if !isNear(line, 4) {
+                return false
+            }
+
+            let z = line - 2
+            for x in 0..<stride {
+                // A wall all round.
+                row[x] = .infinity
+            }
+
+            if z >= 0 && z < rows {
+                for x in 0..<width {
+                    let height = firm[z * width + x]
+                    row[x + 8] = height.isFinite ? height + old[line * stride + x + 8] : .infinity
+                }
+            }
+
+            return true
+        }
+
+        let level = surfaces[0...]
+        let angle = rest * grid.spacing
+        // What may be too much without sliding.
+        let slack = (angle * 0.01).maximum(grid.spacing * 1e-4)
+        let piece = self.piece
+        LooseGround.fill(&shares, stride, rows + 4, threads) { line, row in
+            if !isNear(line, 2) {
+                return false
+            }
+
+            let isInside = line >= 2 && line < rows + 2
+            for x in 0..<stride where !isInside || x < 8 || x >= width + 8 {
+                row[x] = 0
+            }
+
+            var x = 8
+            while isInside && x < width + 8 {
+                let own = lanes(level, line * stride + x)
+                var total = Lanes(repeating: 0)
+                for (dx, dz, far) in LooseGround.ways {
+                    total = total + LooseGround.sliding(own - lanes(level, (line + dz) * stride + x + dx), angle * far, slack * far, piece)
+                }
+
+                let there = lanes(old, line * stride + x)
+                row.store((there / total.maximum(Lanes(repeating: 1e-20))).minimum(Lanes(repeating: 1)), at: x)
+                x += 8
+            }
+
+            for x in width + 8..<stride {
+                row[x] = 0
+            }
+
+            return true
+        }
+
+        let share = shares[0...]
+        var isMoving = Bool[](repeating: false, count: rows + 4)
+        // Which rows moved is told by what they hold: a wall's sample is never read.
+        LooseGround.fill(&next, stride, rows + 4, threads) { line, row in
+            let isInside = line >= 2 && line < rows + 2
+            if !isInside || !isNear(line, 2) {
+                for x in 0..<stride {
+                    row[x] = old[line * stride + x]
+                }
+
+                return true
+            }
+
+            for x in 0..<stride {
+                row[x] = 0
+            }
+
+            var x = 8
+            while x < width + 8 {
+                let own = lanes(level, line * stride + x)
+                let part = lanes(share, line * stride + x)
+                var change = Lanes(repeating: 0)
+                for (dx, dz, far) in LooseGround.ways {
+                    let other = lanes(level, (line + dz) * stride + x + dx)
+                    let theirs = lanes(share, (line + dz) * stride + x + dx)
+                    change = change + LooseGround.sliding(other - own, angle * far, slack * far, piece) * theirs - LooseGround.sliding(own - other, angle * far, slack * far, piece) * part
+                }
+
+                row.store((lanes(old, line * stride + x) + change).maximum(Lanes(repeating: 0)), at: x)
+                x += 8
+            }
+
+            for x in width + 8..<stride {
+                row[x] = 0
+            }
+
+            return true
+        }
+
+        for line in 2..<rows + 2 where isNear(line, 2) {
+            var column = 8
+            while column < width + 8 && !isMoving[line] {
+                isMoving[line] = lanes(next[0...], line * stride + column) != lanes(old, line * stride + column)
+                column += 8
+            }
+        }
+
+        let before = depths
+        depths = next
+        next = before
+        isAwake = (0..<rows + 4).map { line in
+            for other in (line - 2).max(0)...(line + 2).min(rows + 3) where isMoving[other] {
+                return true
+            }
+
+            return false
+        }.toArray()
+
+        return isMoving.contains(true)
+    }
+
+    // What of a difference of height slides over: none until it is too much, and then
+    // whole pieces, if there are any.
+    @inline(always)
+    private static fn sliding(_ fall: Lanes, _ angle: F32, _ slack: F32, _ piece: F32) -> Lanes {
+        // To a wall the fall is less than anything, and from one more: neither slides.
+        let excess = fall - angle
+        let isSliding = excess.lanesGreater(than: Lanes(repeating: slack))
+        let amount = Lanes.select(excess.lanesLess(than: Lanes(repeating: 1e30)), excess, Lanes(repeating: 0)) * share
+        let whole = piece > 0 ? (amount * (1 / piece)).floor() * piece : amount
+        return .select(isSliding, whole, Lanes(repeating: 0))
+    }
+
+    // Rows made in parallel, each kept as it is where the body says it has not made it.
+    private static fn fill(_ all: inout F32[], _ stride: Int, _ rows: Int, _ threads: Int, _ body: @Sendable (Int, inout F32[]) -> Bool) {
+        if all.count != rows * stride {
+            all = F32[](repeating: 0, count: rows * stride)
+        }
+
+        all.parallelModifyChunks(of: stride * (8192 / stride).max(1), degree: threads) { chunk in
+            var row = F32[](repeating: 0, count: stride)
+            for each in 0..<chunk.count / stride {
+                if body(chunk.startIndex / stride + each, &row) {
+                    for at in 0..<stride {
+                        chunk[each * stride + at] = row[at]
+                    }
+                }
+            }
+        }
+    }
+}

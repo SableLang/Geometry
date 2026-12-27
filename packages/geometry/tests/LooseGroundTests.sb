@@ -1,0 +1,196 @@
+module LooseGroundTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Terrain
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// How much steeper than its angle loose material lies anywhere, as a share of the angle.
+fn steepest(_ ground: LooseGround) -> F32 {
+    let (surface, loose, grid) = (ground.surface, ground.loose, ground.grid)
+    var worst: F32 = 0
+    for z in 0..<grid.depth {
+        for x in 0..<grid.width where loose[x, z] > 1e-4 {
+            for (dx, dz) in Drainage.directions where grid.contains(x + dx, z + dz) && surface[x + dx, z + dz].isFinite {
+                let far = Vector2(F32(dx), F32(dz)).length * grid.spacing
+                worst = worst.maximum((surface[x, z] - surface[x + dx, z + dz]) / far / ground.rest - 1)
+            }
+        }
+    }
+
+    return worst
+}
+
+@test(arguments: [0.3 as F32, 0.7, 1.4])
+fn aPileIsARoundConeAtItsAngle(_ rest: F32) {
+    var ground = LooseGround(Field(FieldGrid(width: 51, depth: 51)), rest: rest)
+    // As much as a cone of 15 m has.
+    let amount = F32.pi * 15 * 15 * 15 * rest / 3
+    for _ in 0..<10 {
+        ground.pour(amount / 10, at: Vector2(25, 25))
+        expect(ground.settle())
+    }
+
+    GroundChecks.expectConserved(F64(amount), ground.volume, within: 1e-4)
+    expect(steepest(ground) < 0.011, "\(steepest(ground)) steeper")
+    // How far out it is half as high as in the middle, in every direction.
+    let surface = ground.surface
+    let half = surface[25, 25] / 2
+    var (least, most) = (F32.infinity, 0 as F32)
+    for turn in 0..<72 {
+        let (sin, cos) = PortableMath.sinCos(F32(turn) * F32.tau / 72)
+        var far: F32 = 0
+        while surface.sample(Vector2(25 + cos * far, 25 + sin * far)) > half {
+            far += 0.02
+        }
+
+        least = least.minimum(far)
+        most = most.maximum(far)
+    }
+
+    expect(most / least < 1.0625 && (most * 2 / 15 - 1).abs() < 0.08, "\(least) to \(most)")
+}
+
+@test
+fn screeGathersAtTheFootOfACliff() throws {
+    let cliff = Field(FieldGrid(width: 81, depth: 21, spacing: 1)) { at in at.x < 30 ? 30 : 0 }
+    var ground = LooseGround(cliff, rest: 0.7)
+    let before = cliff.values.reduce(0.0) { $0 + F64($1) }
+    for _ in 0..<10 {
+        try ground.weather(years: 500)
+        expect(ground.settle())
+    }
+
+    expect(ground.loose[32, 10] > 1 && ground.loose[10, 10] < ground.loose[32, 10] && ground.loose[75, 10] < 0.6)
+    expect(steepest(ground) < 0.011)
+    // Rock and what it became, together what there was.
+    GroundChecks.expectConserved(before, ground.surface.values.reduce(0.0) { $0 + F64($1) }, within: 1e-5)
+}
+
+@test
+fn aLongTimeWeathersAsManyShortOnes() throws {
+    let plane = GroundShapes.plane()
+    let settings = WeatheringSettings(cover: 0.3)
+    var (once, often) = (LooseGround(plane), LooseGround(plane))
+    try once.weather(years: 10_000, settings)
+    for _ in 0..<20 {
+        try often.weather(years: 500, settings)
+    }
+
+    expect((once.loose[30, 30] - often.loose[30, 30]).abs() < 1e-3 * once.loose[30, 30])
+    var hard = LooseGround(plane)
+    try hard.weather(years: 500, hardness: Field(plane.grid, repeating: 4))
+    var soft = LooseGround(plane)
+    try soft.weather(years: 500)
+    expect(hard.loose[30, 30] < soft.loose[30, 30] * 0.4)
+    expectThrows(FieldError.InvalidSetting(name: "years", reason: "must be 0 or more")) { try soft.weather(years: .nan) }
+    for bad in [WeatheringSettings(level: -1), WeatheringSettings(steep: .nan), WeatheringSettings(cover: 0)] {
+        expect((try? soft.weather(years: 1, bad)) == none)
+    }
+}
+
+@test
+fn aSlopeThatIsUndercutSlides() {
+    // Soil 3 m deep at just its angle, and a road cut into its foot.
+    let slope = Field(FieldGrid(width: 64, depth: 64)) { at in at.x * 0.6 }
+    var ground = LooseGround(slope, loose: Field(slope.grid, repeating: 3), rest: 0.62)
+    expect(ground.settle())
+    let still = ground.surface
+    ground.shift(by: Field(slope.grid) { at in at.x > 20 && at.x < 26 && at.y > 20 && at.y < 40 ? -4 : 0 })
+    expect(ground.settle())
+    expect(steepest(ground) < 0.011 && ground.surface[30, 30] < still[30, 30] - 0.3 && ground.surface[30, 5] == still[30, 5])
+}
+
+@test
+fn aSlideLeavesAScarAndATongue() throws {
+    // A hillside over a plain.
+    let hill = Field(FieldGrid(width: 129, depth: 97, spacing: 2)) { at in (at.x - 100).maximum(0) * 0.45 }
+    var ground = LooseGround(hill, loose: Field(hill.grid, repeating: 1))
+    let slide = Landslide(at: Vector2(170, 96), length: 50, width: 36, depth: 6)
+    let total = ground.volume
+    let volume = try ground.slide(slide)
+    // Half an ellipse by its depth.
+    expect((volume / F64(F32.pi * 25 * 18 * 6 / 2) - 1).abs() < 0.02)
+    let change = try ground.surface.combined(with: hill) { $0 - $1 - 1 }
+    expect(change[85, 48] < -4, "\(change[85, 48])")
+    // The tongue is down the slope, on the plain, and nowhere above.
+    var (below, above) = (0 as F32, 0 as F32)
+    for z in 0..<97 {
+        for x in 0..<129 {
+            if x < 72 {
+                below += change[x, z].maximum(0)
+            } else if x > 100 {
+                above += change[x, z].abs()
+            }
+        }
+    }
+
+    expect(F64(below) * 4 > volume * 0.5 && above < 0.01, "\(below * 4) of \(volume)")
+    let rock = hill.values.reduce(0.0) { $0 + F64($1) } - ground.firm.values.reduce(0.0) { $0 + F64($1) }
+    GroundChecks.expectConserved(total + rock * 4, ground.volume, within: 1e-4)
+}
+
+@test
+fn rockInPiecesRestsRougher() {
+    var (sand, rock) = (LooseGround(Field(FieldGrid(width: 61, depth: 61))), LooseGround(Field(FieldGrid(width: 61, depth: 61)), piece: 0.05))
+    for _ in 0..<4 {
+        sand.pour(500, at: Vector2(30, 30))
+        rock.pour(500, at: Vector2(30, 30))
+        expect(sand.settle() && rock.settle())
+    }
+
+    GroundChecks.expectConserved(sand.volume, rock.volume, within: 1e-4)
+    expect(steepest(rock) > steepest(sand) && rock.surface[30, 30] > sand.surface[30, 30])
+}
+
+@test
+fn itIsTheSameEveryTimeAndOnEverySystem() {
+    fn settled(_ threads: Int) -> F32[] {
+        var ground = LooseGround(Hills.on(Hills.uneven), loose: Field(Hills.uneven, repeating: 2), rest: 0.3)
+        _ = ground.settle(steps: 200, threads: threads)
+        return ground.surface.values
+    }
+
+    GeneratorChecks.expectSameOnAnyThreads { settled($0) }
+    GeneratorChecks.expectSameOnEverySystem(settled(0), named: "loose")
+}
+
+@test
+fn brokenGroundIsSettledAllTheSame() throws {
+    for broken in GroundShapes.broken() {
+        for (firm, loose) in [(broken, Field(broken.grid, repeating: 1)), (Field(broken.grid), broken)] {
+            var ground = LooseGround(firm, loose: loose, rest: 0.5)
+            _ = ground.settle(steps: 50)
+            ground.pour(.nan, at: .zero)
+            ground.pour(5, at: Vector2(.nan, 1))
+            ground.pour(-5, at: .zero)
+            ground.shift(by: broken)
+            ground.loosen(by: broken)
+            try ground.weather(years: 10, hardness: broken)
+            _ = try ground.slide(Landslide(at: .zero), steps: 5)
+            expect(ground.loose.values.allSatisfy { $0 >= 0 })
+        }
+    }
+
+    var plain = LooseGround(GroundShapes.plane(), rest: .nan, piece: .infinity)
+    expect(plain.rest == 0 && plain.piece == 0)
+    for bad in [Landslide(at: Vector2(.nan, 0)), Landslide(at: .zero, length: 0), Landslide(at: .zero, width: -1), Landslide(at: .zero, depth: .nan), Landslide(at: .zero, rest: -1), Landslide(at: .zero, piece: .infinity)] {
+        expect((try? plain.slide(bad)) == none)
+    }
+}
+
+@test
+fn aPictureOfScreeAndASlide() throws {
+    let hill = Field(FieldGrid(width: 161, depth: 161, spacing: 2)) { at in (at.x - 100).maximum(0) * 0.45 + (at.y > 200 && at.x > 160 ? 50 : 0) }
+    var ground = LooseGround(hill, rest: 0.7, piece: 0.1)
+    for _ in 0..<5 {
+        try ground.weather(years: 2000)
+        _ = ground.settle()
+    }
+
+    _ = try ground.slide(Landslide(at: Vector2(200, 90), length: 80, width: 60, depth: 9))
+    GroundPicture.sheet([GroundPicture(shading: hill), GroundPicture(shading: ground.surface), GroundPicture(values: ground.loose, from: 0, to: 10)], columns: 3).expectLooksLike(named: "slides")
+}
