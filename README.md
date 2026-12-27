@@ -59,6 +59,13 @@ Sable, every result is the same bits on every run, in every mode and at every
 thread count of one platform. Between platforms the last bits may differ where
 a sine or a cosine is taken, since those are the platform's own.
 
+The remesher is compared a stage at a time, each stage given what the C# made of
+the stage before it, so that a difference belongs to one stage and does not grow
+through the rest (#54). Whole remeshes are held to what must be true of one, not to
+the C#'s quads. The real meshes Vixen was tried on (`Trellis/*.glb`) are not in
+either repository: they stay on the machines that have them, and what needs them
+skips, with the reason, where they are not.
+
 ## Building
 
 The toolchain version is pinned in `sable-toolchain`.

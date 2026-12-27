@@ -17,6 +17,11 @@ meshes are in `Geometry.Testing`'s `OracleData`, which `OracleData.read`
 reads, and more than half of the folders have a format of their own. The
 table says which, and `src/Testing/Testing.sb` names the reader of each.
 
+The tolerances take neither side to fuse `a * b + c` into one rounding. Sable does
+not on its own (its `docs/06-runtime-and-stdlib.md` says so, and a benchmark built
+for x64 has no such instruction in it), nor does .NET's compiler; where a kernel asks
+for one by name, both sides must.
+
 | Files | What | Read by |
 |---|---|---|
 | `shapes/{kind}.txt` | Every `ShapeKind` at `ShapeParameters.Default`: the shape (`mesh shape`: positions, faces, groups, `Triangulate()`, `Validate()`), its triangulation as a soup with the weld's remap (`soup triangles`), and the mesh `FromTriangles` welds from it (`mesh welded`) | `EditMeshTests` (#14); #16 |
