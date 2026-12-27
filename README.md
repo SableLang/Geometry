@@ -79,6 +79,7 @@ try! quads.setTexCoords(uvs)
 | make noise and patterns, on the ground or in space | `Noise`, `FieldPattern` | `Geometry.Fields` |
 | find ridges, valleys, sun, shelter and distances | `Field.forms`, `sunlight`, `distances` | `Geometry.Fields` |
 | raise mountains that rivers cut into | `Uplift` | `Geometry.Terrain` |
+| wear ground down with rain: gullies, fans and valley floors | `Erosion` | `Geometry.Terrain` |
 | find where water runs, rivers and lakes, whole or in tiles | `Drainage`, `DrainageMap`, `RiverNetwork` | `Geometry.Terrain` |
 | bake a navmesh, whole or in tiles | `NavMeshBaker.bake`, `bakeTiles` | `Geometry.Navigation` |
 

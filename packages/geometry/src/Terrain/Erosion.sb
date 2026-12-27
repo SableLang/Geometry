@@ -1,0 +1,200 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+
+/// Wears ground down by rain that runs over it, picks up what it can carry and drops it
+/// where it slows: gullies and channels, fans and filled hollows, at the size that is
+/// asked for.
+///
+/// It goes from a coarse grid to the ground's own, so that ground at half the spacing has
+/// the same channels with more in them. Banks steeper than they can stand slide.
+///
+/// Material is only moved. What is worn off is laid down, still carried, or leaves over the border, to a
+/// hundred-thousandth for one pass; between passes, where what is laid down is spread
+/// over a finer grid, to a hundredth.
+///
+/// ```sable
+/// let hill = Field(FieldGrid(width: 65, depth: 65, spacing: 10)) { at in at.x * 0.3 }
+/// let land = try! Erosion.wear(ErosionGround(hill), ErosionSettings(steps: 20))
+/// assert(land.wear.range.maximum > 0 && land.height.grid == hill.grid)
+/// ```
+public enum Erosion {
+    /// The ground once it is worn. Throws `InvalidSetting`, `GridsDiffer` if a mask is of
+    /// another grid than the height, `TooLarge` if it needs more memory than `limits`
+    /// allows, and `Canceled` if `cancel` is.
+    public static fn wear(_ ground: ErosionGround, _ settings: ErosionSettings = ErosionSettings(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> ErodedLand {
+        return try worn(ground, settings, limits, progress, cancel).land
+    }
+
+    /// The same for ground larger than memory, tile by tile: `use` is given each tile's
+    /// number and its land, from any thread and in any order, and may be given several at
+    /// once. Every tile is the whole's part, to the bit, so none shows a seam.
+    ///
+    /// `source` gives any window of the ground, and is asked for each tile twice, the
+    /// second time with `border(_:)` samples about it. All passes but the last are over the
+    /// whole map at once: a quarter of its samples or fewer are held.
+    ///
+    /// Throws as `wear`.
+    public static fn wear(_ tiling: FieldTiling, _ settings: ErosionSettings = ErosionSettings(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never, _ source: @escaping @Sendable (FieldGrid) -> ErosionGround, use: @escaping @Sendable (Int, ErodedLand) -> Void) throws(FieldError) {
+        try settings.validate()
+        let grid = tiling.grid
+        let grids = passes(grid, settings)
+        if grids.count == 1 || tiling.count <= 1 {
+            // Nothing to begin a tile from but the whole.
+            let land = try wear(source(grid), settings, limits: limits, progress: progress, cancel: cancel)
+            for tile in 0..<tiling.count {
+                let inner = tiling.inner(tile)
+                use(tile, land.map { $0.cropped(to: inner, threads: 1) })
+            }
+
+            return
+        }
+
+        let threads = limits.threads > 0 ? limits.threads : Thread.availableParallelism
+        let border = border(settings)
+        let side = tiling.size + 2 * border
+        let bytes = grids[1].count * bytesASample + threads.min(tiling.count) * side * side * bytesASample
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        // The coarser ground, a tile's part of it at a time.
+        let coarseTiling = FieldTiling(grids[1], size: (tiling.size / 2).max(1))
+        let parts = (0..<coarseTiling.count).parallel.withDegree(limits.threads).map { tile in
+            let part = coarseTiling.inner(tile)
+            // Two samples more all round are all that a coarser one is made of.
+            let window = grid.window(x: part.x * 2 - 2, z: part.z * 2 - 2, width: part.width * 2 + 4, depth: part.depth * 2 + 4).intersection(grid)
+            return source(window).map { $0.resampled(to: part, threads: 1) }
+        }
+
+        let coarse = try ErosionGround.joined(parts, coarseTiling)
+        // Half the time or so: as many samples again are in the borders.
+        let last = try passed(coarse, settings, grids, 1, limits.threads, cancel) { progress($0 * 0.4) }
+        let work = WorkProgress({ progress(0.4 + $0 * 0.6) }, total: tiling.count, cancel: cancel)
+        (0..<tiling.count).parallel.withDegree(limits.threads).forEach { tile in
+            if work.isCanceled {
+                return
+            }
+
+            let inner = tiling.inner(tile)
+            let window = grid.window(x: inner.x - grid.x - border, z: inner.z - grid.z - border, width: inner.width + 2 * border, depth: inner.depth + 2 * border).intersection(grid)
+            var pass = started(source(window), settings, grids, 0, 1)
+            pass.start(from: last)
+            for step in 0..<settings.steps where !work.isCanceled {
+                pass.step(force: force(step, settings))
+            }
+
+            if work.isCanceled {
+                return
+            }
+
+            use(tile, pass.land(inner))
+            work.finish()
+        }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
+    }
+
+    /// How many samples about a tile have a part in it: four for each step of a pass.
+    ///
+    /// ```sable
+    /// assert(Erosion.border(ErosionSettings(steps: 40)) == 161)
+    /// ```
+    public static fn border(_ settings: ErosionSettings) -> Int => settings.steps * ErosionPass.reach + 1
+
+    // As `wear`, and how many cubic meters left over the border in the last pass.
+    package static fn worn(_ ground: ErosionGround, _ settings: ErosionSettings, _ limits: GeneratorLimits, _ progress: @escaping @Sendable (F32) -> Void, _ cancel: CancellationToken) throws(FieldError) -> (land: ErodedLand, left: F64) {
+        try settings.validate()
+        let grid = ground.height.grid
+        for mask in ground.masks {
+            if let mask, mask.grid != grid {
+                throw .GridsDiffer
+            }
+        }
+
+        let bytes = grid.count * bytesASample
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        if grid.isEmpty {
+            return (land: ErodedLand(height: ground.height, sediment: Field(grid), debris: Field(grid), wear: Field(grid), water: Field(grid), carried: Field(grid), flow: VectorField(grid)), left: 0)
+        }
+
+        let pass = try passed(ground, settings, passes(grid, settings), 0, limits.threads, cancel, progress)
+        progress(1)
+        return (land: pass.land(grid), left: pass.left)
+    }
+
+    // The last pass ends as a storm does: over its last quarter water carries less and
+    // less, so that what it has is laid down along the way.
+    private static fn force(_ step: Int, _ settings: ErosionSettings) -> F32 {
+        return (F32(settings.steps - 1 - step) * 4 / F32(settings.steps)).minimum(1)
+    }
+
+    // All the passes down to one of the grids, whose ground is given.
+    private static fn passed(_ ground: ErosionGround, _ settings: ErosionSettings, _ grids: FieldGrid[], _ last: Int, _ threads: Int, _ cancel: CancellationToken, _ progress: (F32) -> Void) throws(FieldError) -> ErosionPass {
+        // Each has four times the samples of the one before it.
+        let total = grids[last...].reduce(0.0) { $0 + F64($1.count) }
+        // Each coarser ground is made of the one before it, so that a map that starts from a
+        // coarser one has the same.
+        var grounds = [ground]
+        for level in last + 1..<grids.count.max(last + 1) {
+            grounds.append(grounds[grounds.count - 1].map { $0.resampled(to: grids[level], threads: threads) })
+        }
+
+        var before = 0.0
+        var pass: ErosionPass? = none
+        for back in 0..<grids.count - last {
+            let level = grids.count - 1 - back
+            var next = started(grounds[level - last], settings, grids, level, threads)
+            if let pass {
+                next.start(from: pass)
+            } else {
+                try next.fill(cancel: cancel)
+            }
+
+            let (done, share) = (before, F64(grids[level].count) / total)
+            for step in 0..<settings.steps {
+                if cancel.isCancellationRequested {
+                    throw .Canceled
+                }
+
+                next.step(force: level == 0 ? force(step, settings) : 1)
+                progress(F32(done + share * F64(step + 1) / F64(settings.steps)))
+            }
+
+            before += share
+            pass = next
+        }
+
+        return pass!
+    }
+
+    // The planes of a pass, twice while a step makes the next, and those between.
+    private static let bytesASample = 260
+
+    // What is smaller is worn less deep, so that all the passes together come to the same
+    // however many there are.
+    private static fn started(_ ground: ErosionGround, _ settings: ErosionSettings, _ grids: FieldGrid[], _ level: Int, _ threads: Int) -> ErosionPass {
+        return ErosionPass(ground, settings, share: grids[level].spacing / grids[grids.count - 1].spacing, threads: threads)
+    }
+
+    // The grids of the passes, the ground's own first.
+    private static fn passes(_ grid: FieldGrid, _ settings: ErosionSettings) -> FieldGrid[] {
+        var grids = [grid]
+        while grids[grids.count - 1].spacing * 8 <= settings.feature && grids[grids.count - 1].width.min(grids[grids.count - 1].depth) >= 32 {
+            let last = grids[grids.count - 1]
+            grids.append(FieldGrid(width: (last.width + 1) / 2, depth: (last.depth + 1) / 2, spacing: last.spacing * 2, origin: grid.position(0, 0)))
+        }
+
+        return grids
+    }
+}

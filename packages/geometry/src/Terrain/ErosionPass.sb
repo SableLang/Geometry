@@ -1,0 +1,628 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+
+// One pass of erosion over a grid: shallow water in pipes between each sample and its
+// eight neighbors (Mei and others, 2007), what it carries moved with it in the same
+// shares, so that none is lost, and banks that slide.
+//
+// Values are kept in planes, row by row: a row of one plane, then of the next. Each row
+// has eight columns more before it and after it, and there is a row more at either end,
+// so that eight samples and all their neighbors are read at once.
+struct ErosionPass: Sendable {
+    // How far a sample reads at each step: the water beside it, its flow, the slope that
+    // is carried over, and what slides there.
+    static let reach = 4
+
+    // The planes of the state.
+    private static let cut = 0
+    private static let sediment = 1
+    private static let debris = 2
+    private static let water = 3
+    private static let load = 4
+    private static let states = 5
+
+    // The planes of what does not change.
+    private static let base = 0
+    private static let ease = 1
+    private static let gain = 2
+    private static let bank = 3
+    private static let strength = 4
+    private static let open = 5
+    private static let fixed = 6
+
+    // Water deeper than this runs no faster for it, which bounds the speed of waves and
+    // with it the length of a step.
+    private static let runningDepth: F32 = 2
+    private static let gravity: F32 = 9.81
+
+    // How fast the ground slows water a meter deep, a second; thinner water is slowed more,
+    // by the square root of its depth, so that slopes stay wet.
+    private static let friction: F32 = 0.3
+
+    // Up to how many cubic meters a second for each meter across water runs in rills.
+    private static let rills: F32 = 0.03
+
+    // An eighth of the way round a sample, of its spacing.
+    private static let side: F32 = 0.41421356
+
+    let grid: FieldGrid
+    let settings: ErosionSettings
+    let threads: Int
+    private let stride: Int
+    private let rows: Int
+    private let seconds: F32
+    private let height: Field
+    private let kept: F32[]
+    private let holes: Int[]
+    private var state: F32[]
+    private var pipes: F32[]
+
+    // What each step fills again: the state and the pipes it makes, and what is between.
+    private var nextState: F32[] = []
+    private var nextPipes: F32[] = []
+    private var surface: F32[] = []
+    private var thickness: F32[] = []
+    private var moved: F32[] = []
+    private var leaving: F32[] = []
+
+    // How many cubic meters have left over the border and by holes.
+    var left: F64 = 0
+
+    // Ground that nothing has worn yet. `share` is how much of the settings' strength
+    // this pass has.
+    init(_ ground: ErosionGround, _ settings: ErosionSettings, share: F32, threads: Int) {
+        grid = ground.height.grid
+        self.settings = settings
+        self.threads = threads
+        height = ground.height
+        stride = (grid.width + 7) / 8 * 8 + 16
+        rows = grid.depth + 2
+        seconds = 0.1 * grid.spacing
+        state = F32[](repeating: 0, count: rows * stride * ErosionPass.states)
+        pipes = F32[](repeating: 0, count: rows * stride * 8)
+        holes = (0..<grid.count).filter { !ground.height.values[$0].isFinite }.toArray()
+        let (all, masks, grid, stride) = (ground.height, ground.masks, self.grid, self.stride)
+        fn mask(_ which: Int, _ at: Int) -> F32 {
+            if let field = masks[which] {
+                let value = field.values[at]
+                return value.isFinite ? value.maximum(0).minimum(1e6) : 1
+            }
+
+            return 1
+        }
+
+        let perHour: F32 = 1 / 3_600_000
+        kept = ErosionPass.made(rows, stride, ErosionPass.fixed, threads) { z, row in
+            let line = (z - 1).max(0).min(grid.depth - 1)
+            for x in 0..<grid.width {
+                let at = grid.index(x, line)
+                let value = all.values[at]
+                var low = F32.infinity
+                if !value.isFinite {
+                    // A hole is as low as the lowest beside it.
+                    for (dx, dz) in Drainage.directions where grid.contains(x + dx, line + dz) && all[x + dx, line + dz].isFinite {
+                        low = low.minimum(all[x + dx, line + dz])
+                    }
+                }
+
+                let to = x + 8
+                // Higher than anything on a planet is held, so that no sum is infinite.
+                row[ErosionPass.base * stride + to] = (value.isFinite ? value : (low < .infinity ? low : 0)).maximum(-1e5).minimum(1e5)
+                row[ErosionPass.ease * stride + to] = 1 / mask(0, at).maximum(1e-3)
+                row[ErosionPass.gain * stride + to] = (settings.rain * mask(1, at) - settings.evaporation) * perHour
+                row[ErosionPass.bank * stride + to] = settings.steepest * mask(2, at) * grid.spacing
+                row[ErosionPass.strength * stride + to] = value.isFinite ? (settings.strength * mask(3, at) * share).minimum(10) : 0
+                row[ErosionPass.open * stride + to] = value.isFinite ? 1 : 0
+            }
+
+            ErosionPass.hold(&row, ErosionPass.fixed, stride, grid.width)
+        }
+    }
+
+    // Rivers as they run when rain has fallen for long, so that no step is spent on
+    // filling them: from the drainage of the whole map.
+    mutating fn fill(cancel: CancellationToken) throws(FieldError) {
+        let drainage = try Drainage(height, threads: threads, cancel: cancel)
+        let order = Drainage.upstream(drainage.ways, grid)
+        let one = grid.spacing * grid.spacing
+        var amounts = (0..<grid.count).map { kept[place(kept: ErosionPass.gain, $0)] * one }.toArray()
+        for back in 0..<order.count {
+            let at = order[order.count - 1 - back]
+            amounts[at] = amounts[at].maximum(0)
+            let way = Int(drainage.ways[at])
+            if way < 8 {
+                amounts[at + Drainage.directions[way].z * grid.width + Drainage.directions[way].x] += amounts[at]
+            }
+        }
+
+        for at in 0..<grid.count where height.values[at].isFinite {
+            let way = Int(drainage.ways[at])
+            let across = amounts[at] / grid.spacing
+            let lake = (drainage.level.values[at] - height.values[at]).maximum(0).minimum(1e4)
+            // As deep as makes it run that much down its slope.
+            var slope: F32 = 0.01
+            if way < 8 {
+                let to = at + Drainage.directions[way].z * grid.width + Drainage.directions[way].x
+                slope = slope.maximum((drainage.level.values[at] - drainage.level.values[to]) * ErosionPass.near(way) / grid.spacing)
+            }
+
+            let deep = PortableMath.pow(across * ErosionPass.friction / (ErosionPass.gravity * slope), 2.0 / 3.0)
+            state[place(ErosionPass.water, at)] = lake + (deep.isFinite ? deep.minimum(100) : 0)
+            if way < 8 {
+                pipes[(at / grid.width + 1) * stride * 8 + way * stride + at % grid.width + 8] = amounts[at]
+            }
+        }
+    }
+
+    // Goes on from a coarser pass over the same ground.
+    mutating fn start(from coarse: ErosionPass) {
+        let halves = coarse.fields()
+        let share = grid.spacing / coarse.grid.spacing
+        let (grid, stride) = (self.grid, self.stride)
+        state = ErosionPass.made(rows, stride, ErosionPass.states, threads) { z, row in
+            if z == 0 || z > grid.depth {
+                return
+            }
+
+            for x in 0..<grid.width {
+                let at = grid.position(x, z - 1)
+                for plane in 0..<ErosionPass.states {
+                    row[plane * stride + x + 8] = halves[plane].sample(at)
+                }
+            }
+        }
+
+        pipes = ErosionPass.made(rows, stride, 8, threads) { z, row in
+            if z == 0 || z > grid.depth {
+                return
+            }
+
+            for x in 0..<grid.width {
+                let at = grid.position(x, z - 1)
+                for plane in 0..<8 {
+                    // As much for each meter across.
+                    row[plane * stride + x + 8] = halves[ErosionPass.states + plane].sample(at) * share
+                }
+            }
+        }
+    }
+
+    // The state and the pipes as fields.
+    private fn fields() -> Field[] {
+        return (0..<ErosionPass.states + 8).map { plane in plane < ErosionPass.states ? field(state, ErosionPass.states, plane) : field(pipes, 8, plane - ErosionPass.states) }.toArray()
+    }
+
+    private fn field(_ all: F32[], _ planes: Int, _ plane: Int) -> Field {
+        return .byRows(grid, threads: threads) { z, row in
+            let from = ((z + 1) * planes + plane) * stride + 8
+            for x in 0..<row.count {
+                row[x] = all[from + x]
+            }
+        }
+    }
+
+    private fn place(_ plane: Int, _ at: Int) -> Int => ((at / grid.width + 1) * ErosionPass.states + plane) * stride + at % grid.width + 8
+
+    private fn place(kept plane: Int, _ at: Int) -> Int => ((at / grid.width + 1) * ErosionPass.fixed + plane) * stride + at % grid.width + 8
+
+    // The height of the ground, and that of the water on it, with the border going on
+    // outside and no water there.
+    private mutating fn level() {
+        let (state, kept, stride, width, depth) = (self.state[0...], self.kept[0...], self.stride, grid.width, grid.depth)
+        ErosionPass.fill(&surface, rows, stride, 2, threads) { z, row in
+            let line = z.max(1).min(depth)
+            let from = line * ErosionPass.states * stride
+            let base = line * ErosionPass.fixed * stride
+            let isOutside: F32 = z == line ? 1 : 0
+            var x = 8
+            while x < 8 + width {
+                let ground = lanes(kept, base + x) - lanes(state, from + x) + lanes(state, from + stride + x) + lanes(state, from + 2 * stride + x)
+                row.store(ground, at: x)
+                row.store(ground + lanes(state, from + 3 * stride + x) * isOutside, at: stride + x)
+                x += 8
+            }
+
+            ErosionPass.hold(&row, 1, stride, width)
+            for x in 0..<stride where x < 8 || x >= 8 + width {
+                row[stride + x] = row[x]
+            }
+        }
+    }
+
+    // One step. Of what water can carry it has a share of `force`, by which a storm ends.
+    mutating fn step(force: F32 = 1) {
+        run()
+        carry()
+        left += lost()
+        wear(force)
+        slide()
+    }
+
+    // How much runs through each pipe, in cubic meters a second.
+    private mutating fn run() {
+        level()
+        let (level, old, state, stride, width, depth) = (surface[0...], pipes[0...], self.state[0...], self.stride, grid.width, grid.depth)
+        let one = grid.spacing * grid.spacing
+        let seconds = self.seconds
+        // No more than levels a ninth of the difference: the eight together never turn a
+        // slope round, whatever the settings.
+        let most = one / (9 * seconds)
+        ErosionPass.fill(&nextPipes, rows, stride, 8, threads) { z, row in
+            if z == 0 || z > depth {
+                return
+            }
+
+            let here = (z * 2 + 1) * stride
+            let wet = (z * ErosionPass.states + ErosionPass.water) * stride
+            var x = 8
+            while x < 8 + width {
+                let own = lanes(level, here + x)
+                let water = lanes(state, wet + x)
+                let push = water.minimum(Lanes(repeating: ErosionPass.runningDepth)) * (seconds * ErosionPass.gravity * ErosionPass.side)
+                let slowed = Lanes(repeating: 1) / (Lanes(repeating: 1) + Lanes(repeating: ErosionPass.friction * seconds) / water.maximum(Lanes(repeating: 1e-6)).squareRoot())
+                var total = Lanes(repeating: 0)
+                for way in 0..<8 {
+                    let (dx, dz) = Drainage.directions[way]
+                    let fall = own - lanes(level, here + dz * 2 * stride + x + dx)
+                    let running = (lanes(old, (z * 8 + way) * stride + x) + push * fall * ErosionPass.near(way)) * slowed
+                    let held = running.minimum(fall * most).maximum(Lanes(repeating: 0))
+                    row.store(held, at: way * stride + x)
+                    total = total + held
+                }
+
+                // And no more than there is.
+                let share = (water * (one / seconds) / total.maximum(Lanes(repeating: 1e-12))).minimum(Lanes(repeating: 1))
+                for way in 0..<8 {
+                    row.store(lanes(row[0...], way * stride + x) * share, at: way * stride + x)
+                }
+
+                x += 8
+            }
+
+            ErosionPass.clear(&row, 8, stride, width)
+        }
+
+        let before = pipes
+        pipes = nextPipes
+        nextPipes = before
+    }
+
+    // The water, what it carries and how much runs for each meter across, once all has
+    // moved on.
+    private mutating fn carry() {
+        let (state, kept, pipes, stride, width, depth) = (self.state[0...], self.kept[0...], self.pipes[0...], self.stride, grid.width, grid.depth)
+        let (seconds, spacing) = (self.seconds, grid.spacing)
+        let share = seconds / (spacing * spacing)
+        // How thick the load is in the water that leaves.
+        ErosionPass.fill(&thickness, rows, stride, 1, threads) { z, row in
+            let from = z * ErosionPass.states * stride
+            var x = 8
+            while x < 8 + width {
+                let water = lanes(state, from + ErosionPass.water * stride + x)
+                let load = lanes(state, from + ErosionPass.load * stride + x)
+                row.store(Lanes.select(water.lanesGreater(than: Lanes(repeating: 1e-9)), load / water.maximum(Lanes(repeating: 1e-9)), Lanes(repeating: 0)), at: x)
+                x += 8
+            }
+
+            ErosionPass.clear(&row, 1, stride, width)
+        }
+
+        let thick = thickness[0...]
+        ErosionPass.fill(&moved, rows, stride, 3, threads) { z, row in
+            if z == 0 || z > depth {
+                return
+            }
+
+            let from = z * ErosionPass.states * stride
+            var x = 8
+            while x < 8 + width {
+                let own = lanes(thick, z * stride + x)
+                var (water, load) = (Lanes(repeating: 0), Lanes(repeating: 0))
+                var (east, south) = (Lanes(repeating: 0), Lanes(repeating: 0))
+                for way in 0..<8 {
+                    let (dx, dz) = Drainage.directions[way]
+                    let away = lanes(pipes, (z * 8 + way) * stride + x)
+                    // What comes runs the other way: across the sample, two on in the order
+                    // of its four.
+                    let back = way < 4 ? (way + 2) % 4 : 4 + (way - 2) % 4
+                    let near = lanes(pipes, ((z + dz) * 8 + back) * stride + x + dx)
+                    water = water + near - away
+                    load = load + near * lanes(thick, (z + dz) * stride + x + dx) - away * own
+                    let net = (away - near) * ErosionPass.near(way)
+                    east = east + net * F32(dx)
+                    south = south + net * F32(dz)
+                }
+
+                let gain = lanes(kept, (z * ErosionPass.fixed + ErosionPass.gain) * stride + x) * seconds
+                row.store((lanes(state, from + ErosionPass.water * stride + x) + water * share + gain).maximum(Lanes(repeating: 0)), at: x)
+                row.store((lanes(state, from + ErosionPass.load * stride + x) + load * share).maximum(Lanes(repeating: 0)), at: stride + x)
+                // Half of what comes and what goes, over how wide the pipes are together.
+                row.store((east * east + south * south).squareRoot() * (0.5 / (2 * ErosionPass.side * spacing)), at: 2 * stride + x)
+                x += 8
+            }
+
+            ErosionPass.clear(&row, 3, stride, width)
+        }
+    }
+
+    // What has gone over the border and into holes, in cubic meters.
+    private fn lost() -> F64 {
+        var sum = 0.0
+        let share = F64(seconds)
+        fn over(_ x: Int, _ z: Int) {
+            let at = grid.index(x, z)
+            let water = state[place(ErosionPass.water, at)]
+            if !(water > 1e-9) {
+                return
+            }
+
+            let thick = F64(state[place(ErosionPass.load, at)] / water)
+            for way in 0..<8 where !grid.contains(x + Drainage.directions[way].x, z + Drainage.directions[way].z) {
+                sum += thick * F64(pipes[((z + 1) * 8 + way) * stride + x + 8]) * share
+            }
+        }
+
+        for z in 0..<grid.depth {
+            if z == 0 || z == grid.depth - 1 {
+                for x in 0..<grid.width {
+                    over(x, z)
+                }
+            } else {
+                over(0, z)
+                if grid.width > 1 {
+                    over(grid.width - 1, z)
+                }
+            }
+        }
+
+        for hole in holes {
+            sum += F64(moved[((hole / grid.width + 1) * 3 + 1) * stride + hole % grid.width + 8]) * F64(grid.spacing * grid.spacing)
+        }
+
+        return sum
+    }
+
+    // Water picks up what it can carry more and drops what it cannot.
+    private mutating fn wear(_ force: F32) {
+        level()
+        let (ground, flow, old, kept, stride, width, depth) = (surface[0...], moved[0...], state[0...], self.kept[0...], self.stride, grid.width, grid.depth)
+        let settings = self.settings
+        let spacing = grid.spacing
+        let zero = Lanes(repeating: 0)
+        ErosionPass.fill(&nextState, rows, stride, ErosionPass.states, threads) { z, row in
+            if z == 0 || z > depth {
+                return
+            }
+
+            let from = z * ErosionPass.states * stride
+            let base = z * ErosionPass.fixed * stride
+            var x = 8
+            while x < 8 + width {
+                let own = lanes(ground, z * 2 * stride + x)
+                var (steep, lowest, highest) = (zero, own, own)
+                for way in 0..<8 {
+                    let (dx, dz) = Drainage.directions[way]
+                    let near = lanes(ground, (z + dz) * 2 * stride + x + dx)
+                    steep = steep.maximum((own - near) * (ErosionPass.near(way) / spacing))
+                    lowest = lowest.minimum(near)
+                    highest = highest.maximum(near)
+                }
+
+                let water = lanes(flow, z * 3 * stride + x) * lanes(kept, base + ErosionPass.open * stride + x)
+                let load = lanes(flow, (z * 3 + 1) * stride + x) * lanes(kept, base + ErosionPass.open * stride + x)
+                let running = lanes(flow, (z * 3 + 2) * stride + x)
+                let strength = lanes(kept, base + ErosionPass.strength * stride + x)
+                // By the square root of how much runs, as rivers are, but on slopes, where
+                // little does, by how much: two rills that join carry more than both did,
+                // and so water gathers in channels.
+                let gathered = running.squareRoot() * (running * (1 / ErosionPass.rills)).squareRoot().minimum(Lanes(repeating: 1))
+                let room = steep.minimum(Lanes(repeating: 1)) * gathered * strength * (settings.carrying * 100 * force)
+                // Picked up from what lies on top first, and never below what is beside it.
+                let want = ((room - load).maximum(zero) * settings.pickup)
+                let deep = (own - lowest) * 0.4
+                let sediment = lanes(old, from + stride + x)
+                let debris = lanes(old, from + 2 * stride + x)
+                let fromSediment = (want / settings.sedimentHardness).minimum(sediment).minimum(deep).minimum(room)
+                let rest = (want - fromSediment * settings.sedimentHardness).maximum(zero)
+                let fromDebris = (rest / settings.debrisHardness).minimum(debris).minimum(deep - fromSediment).minimum((room - load - fromSediment).maximum(zero))
+                let last = (rest - fromDebris * settings.debrisHardness).maximum(zero)
+                let fromRock = (last * lanes(kept, base + ErosionPass.ease * stride + x)).minimum(deep - fromSediment - fromDebris).minimum((room - load - fromSediment - fromDebris).maximum(zero))
+                // Dropped no higher than the highest beside it, but for a little.
+                let dropped = ((load - room).maximum(zero) * settings.settling).minimum(highest - own + 0.01 * spacing)
+                row.store(lanes(old, from + x) + fromRock, at: x)
+                row.store(sediment - fromSediment + dropped, at: stride + x)
+                row.store(debris - fromDebris, at: 2 * stride + x)
+                row.store(water, at: 3 * stride + x)
+                row.store(load + fromSediment + fromDebris + fromRock - dropped, at: 4 * stride + x)
+                x += 8
+            }
+
+            ErosionPass.clear(&row, ErosionPass.states, stride, width)
+        }
+
+        let before = state
+        state = nextState
+        nextState = before
+    }
+
+    // What is steeper than a bank can be slides, as debris but for the sediment in it.
+    private mutating fn slide() {
+        level()
+        let (ground, old, kept, stride, width, depth) = (surface[0...], state[0...], self.kept[0...], self.stride, grid.width, grid.depth)
+        let zero = Lanes(repeating: 0)
+        // How much leaves each, what share of it is sediment, and no slide into a hole.
+        // A sixteenth of what is too much to each neighbor: the eight together never turn a
+        // slope round.
+        ErosionPass.fill(&leaving, rows, stride, 2, threads) { z, row in
+            if z == 0 || z > depth {
+                return
+            }
+
+            var x = 8
+            while x < 8 + width {
+                let own = lanes(ground, z * 2 * stride + x)
+                let bank = lanes(kept, (z * ErosionPass.fixed + ErosionPass.bank) * stride + x)
+                var total = zero
+                for way in 0..<8 {
+                    let (dx, dz) = Drainage.directions[way]
+                    let near = lanes(ground, (z + dz) * 2 * stride + x + dx)
+                    let open = lanes(kept, ((z + dz) * ErosionPass.fixed + ErosionPass.open) * stride + x + dx)
+                    total = total + (own - near - bank * ErosionPass.far(way)).maximum(zero) * open
+                }
+
+                let gone = total * 0.0625 * ErosionPass.slides(kept, z, stride, x)
+                let sediment = lanes(old, (z * ErosionPass.states + ErosionPass.sediment) * stride + x)
+                row.store(gone, at: x)
+                row.store((sediment / gone.maximum(Lanes(repeating: 1e-12))).minimum(Lanes(repeating: 1)), at: stride + x)
+                x += 8
+            }
+
+            ErosionPass.clear(&row, 2, stride, width)
+        }
+
+        let gones = leaving[0...]
+        ErosionPass.fill(&nextState, rows, stride, ErosionPass.states, threads) { z, row in
+            if z == 0 || z > depth {
+                return
+            }
+
+            let from = z * ErosionPass.states * stride
+            var x = 8
+            while x < 8 + width {
+                let own = lanes(ground, z * 2 * stride + x)
+                let open = lanes(kept, (z * ErosionPass.fixed + ErosionPass.open) * stride + x)
+                var (fine, coarse) = (zero, zero)
+                for way in 0..<8 {
+                    let (dx, dz) = Drainage.directions[way]
+                    let near = lanes(ground, (z + dz) * 2 * stride + x + dx)
+                    let bank = lanes(kept, ((z + dz) * ErosionPass.fixed + ErosionPass.bank) * stride + x + dx)
+                    let coming = (near - own - bank * ErosionPass.far(way)).maximum(zero) * open * 0.0625 * ErosionPass.slides(kept, z + dz, stride, x + dx)
+                    let part = lanes(gones, ((z + dz) * 2 + 1) * stride + x + dx)
+                    fine = fine + coming * part
+                    coarse = coarse + coming * (Lanes(repeating: 1) - part)
+                }
+
+                let gone = lanes(gones, z * 2 * stride + x)
+                let part = lanes(gones, (z * 2 + 1) * stride + x)
+                let debris = lanes(old, from + 2 * stride + x)
+                let loose = gone * (Lanes(repeating: 1) - part)
+                let fromDebris = loose.minimum(debris)
+                row.store(lanes(old, from + x) + (loose - fromDebris), at: x)
+                row.store((lanes(old, from + stride + x) - gone * part + fine).maximum(zero), at: stride + x)
+                row.store(debris - fromDebris + coarse, at: 2 * stride + x)
+                row.store(lanes(old, from + 3 * stride + x), at: 3 * stride + x)
+                row.store(lanes(old, from + 4 * stride + x), at: 4 * stride + x)
+                x += 8
+            }
+
+            ErosionPass.clear(&row, ErosionPass.states, stride, width)
+        }
+
+        let before = state
+        state = nextState
+        nextState = before
+    }
+
+    // How far a neighbor is, of the spacing, and one over it.
+    @inline(always)
+    private static fn far(_ way: Int) -> F32 => way < 4 ? 1 : 1.4142135
+
+    @inline(always)
+    private static fn near(_ way: Int) -> F32 => way < 4 ? 1 : 0.70710677
+
+    // Where nothing is done nothing slides either.
+    @inline(always)
+    private static fn slides(_ kept: F32[:], _ z: Int, _ stride: Int, _ x: Int) -> Lanes {
+        return lanes(kept, (z * ErosionPass.fixed + ErosionPass.strength) * stride + x).minimum(Lanes(repeating: 1))
+    }
+
+    // The result for a part of the grid.
+    fn land(_ window: FieldGrid) -> ErodedLand {
+        let all = fields()
+        fn part(_ field: Field) -> Field => field.cropped(to: window, threads: threads)
+        let (cut, sediment, debris) = (part(all[ErosionPass.cut]), part(all[ErosionPass.sediment]), part(all[ErosionPass.debris]))
+        let ground = part(height)
+        let top = Field.byRows(window, threads: threads) { z, row in
+            for x in 0..<row.count {
+                row[x] = ground[x, z] - cut[x, z] + sediment[x, z] + debris[x, z]
+            }
+        }
+
+        fn flow(_ isAcross: Bool) -> Field {
+            var sum = F32[](repeating: 0, count: grid.count)
+            for way in 0..<8 {
+                let share = F32(isAcross ? Drainage.directions[way].x : Drainage.directions[way].z) * ErosionPass.near(way) / (2 * ErosionPass.side * grid.spacing)
+                for at in 0..<grid.count {
+                    sum[at] += all[ErosionPass.states + way].values[at] * share
+                }
+            }
+
+            return part(Field(made: sum, grid))
+        }
+
+        return ErodedLand(height: top, sediment: sediment, debris: debris, wear: cut, water: part(all[ErosionPass.water]), carried: part(all[ErosionPass.load]), flow: VectorField(madeOf: flow(true), flow(false)))
+    }
+
+    // Planes made row by row, in parallel.
+    private static fn made(_ rows: Int, _ stride: Int, _ planes: Int, _ threads: Int, _ body: @Sendable (Int, inout F32[]) -> Void) -> F32[] {
+        var all: F32[] = []
+        fill(&all, rows, stride, planes, threads, body)
+        return all
+    }
+
+    // The same in an array that is there already, if it is of the size.
+    private static fn fill(_ all: inout F32[], _ rows: Int, _ stride: Int, _ planes: Int, _ threads: Int, _ body: @Sendable (Int, inout F32[]) -> Void) {
+        let size = stride * planes
+        if all.count != rows * size {
+            all = F32[](repeating: 0, count: rows * size)
+        }
+
+        let together = (16384 / size).max(1)
+        all.parallelModifyChunks(of: size * together, degree: threads) { chunk in
+            var row = F32[](repeating: 0, count: size)
+            for each in 0..<chunk.count / size {
+                // A row outside the grid may be left alone by the body, and is nothing; the
+                // others are written from end to end.
+                let line = chunk.startIndex / size + each
+                if line == 0 || line == rows - 1 {
+                    for at in 0..<size {
+                        row[at] = 0
+                    }
+                }
+
+                body(line, &row)
+                for at in 0..<size {
+                    chunk[each * size + at] = row[at]
+                }
+            }
+        }
+    }
+
+    // Nothing outside the grid.
+    private static fn clear(_ row: inout F32[], _ planes: Int, _ stride: Int, _ width: Int) {
+        for plane in 0..<planes {
+            for x in 8 + width..<stride {
+                row[plane * stride + x] = 0
+            }
+        }
+    }
+
+    // The border goes on outside the grid.
+    private static fn hold(_ row: inout F32[], _ planes: Int, _ stride: Int, _ width: Int) {
+        for plane in 0..<planes {
+            row[plane * stride + 7] = row[plane * stride + 8]
+            for x in 8 + width..<stride {
+                row[plane * stride + x] = row[plane * stride + 7 + width]
+            }
+        }
+    }
+}
+
+private alias Lanes = SIMD<F32, 8>
+
+@inline(always)
+private fn lanes(_ values: F32[:], _ at: Int) -> Lanes => .load(from: values, at: at)
