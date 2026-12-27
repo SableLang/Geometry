@@ -37,7 +37,12 @@ public struct RockLayers: Sendable {
     /// How uneven the beds lie, in meters: noise that makes the edge of a ledge vary.
     public let unevenness: F32
 
-    /// What the unevenness is made of.
+    /// How much a bed's hardness varies along it, 0 to 1: at 1 by up to eight times either
+    /// way from place to place, some tens of beds' thickness apart, so that its ledge comes
+    /// and goes. Its height does not change.
+    public let patchiness: F32
+
+    /// What the unevenness and the patches are made of.
     public let seed: Seed
 
     // The bottoms of the beds above that of the first, and the top of the last.
@@ -45,18 +50,20 @@ public struct RockLayers: Sendable {
 
     /// Beds of rock. Throws `FieldError.InvalidSetting` if there is no bed, or for the
     /// first that is out of its range.
-    public init(_ beds: RockBed[], base: F32 = 0, tilt: Vector2 = .zero, folds: RockFold[] = [], faults: RockFault[] = [], unevenness: F32 = 0, seed: Seed = Seed()) throws(FieldError) {
+    public init(_ beds: RockBed[], base: F32 = 0, tilt: Vector2 = .zero, folds: RockFold[] = [], faults: RockFault[] = [], unevenness: F32 = 0, patchiness: F32 = 0, seed: Seed = Seed()) throws(FieldError) {
         try RockLayers.require(!beds.isEmpty && beds.allSatisfy { $0.thickness > 0 && $0.hardness > 0 && $0.thickness.isFinite && $0.hardness.isFinite }, "beds", "must be one or more, each with a thickness and a hardness more than 0")
         try RockLayers.require(base.isFinite && tilt.isFinite, "base", "and tilt must be numbers")
         try RockLayers.require(folds.allSatisfy { $0.length > 0 && $0.length.isFinite && $0.height.isFinite && $0.direction.isFinite && $0.shift.isFinite }, "folds", "must have a length more than 0")
         try RockLayers.require(faults.allSatisfy { $0.at.isFinite && $0.direction.isFinite && $0.rise.isFinite }, "faults", "must be numbers")
         try RockLayers.require(unevenness >= 0 && unevenness.isFinite, "unevenness", "must be 0 or more")
+        try RockLayers.require(patchiness >= 0 && patchiness <= 1, "patchiness", "must be 0 to 1")
         self.beds = beds
         self.base = base
         self.tilt = tilt
         self.folds = folds
         self.faults = faults
         self.unevenness = unevenness
+        self.patchiness = patchiness
         self.seed = seed
         var bottoms = [0 as F32]
         for bed in beds {
@@ -64,6 +71,41 @@ public struct RockLayers: Sendable {
         }
 
         self.bottoms = bottoms
+    }
+
+    /// Beds from a seed, one over the other until they are `height` meters in all: each as
+    /// thick as `thickness` allows, thin ones more often, and as hard as `hardness` allows,
+    /// few of them near the most. No two are alike, so within that height nothing repeats.
+    ///
+    /// Throws `InvalidSetting` if a range has an end that is not more than 0, or if there
+    /// would be more than 100000 beds.
+    ///
+    /// ```sable
+    /// let beds = try! RockLayers.sequence(height: 2000, thickness: 8...90, hardness: 0.5...6, seed: Seed(3))
+    /// assert(beds.count > 25 && beds.count < 250 && beds.allSatisfy { $0.thickness >= 8 && $0.hardness <= 6 })
+    /// ```
+    public static fn sequence(height: F32, thickness: ClosedRange<F32>, hardness: ClosedRange<F32>, seed: Seed) throws(FieldError) -> RockBed[] {
+        for (name, range) in [("thickness", thickness), ("hardness", hardness)] {
+            try require(range.lowerBound > 0 && range.upperBound.isFinite, name, "must be more than 0")
+        }
+
+        try require(height > 0 && height / thickness.lowerBound < 100_000, "height", "must be more than 0, and less than 100000 of the thinnest beds")
+        // By equal shares of the logarithm, and that share squared, so that most are low.
+        fn pick(_ range: ClosedRange<F32>, _ share: F32) -> F32 {
+            return (range.lowerBound * PortableMath.pow(range.upperBound / range.lowerBound, share * share)).maximum(range.lowerBound).minimum(range.upperBound)
+        }
+
+        var beds: RockBed[] = []
+        var sum: F32 = 0
+        while sum < height {
+            let number = beds.count
+            let gray = 0.25 + 0.35 * seed.unit(number, 2)
+            let bed = RockBed(thickness: pick(thickness, seed.unit(number, 0)), hardness: pick(hardness, seed.unit(number, 1)), color: Vector3(gray * 1.05, gray, gray * 0.92))
+            beds.append(bed)
+            sum += bed.thickness
+        }
+
+        return beds
     }
 
     /// How far beds are moved up at a place, x and z, from where they would lie flat.
@@ -103,7 +145,7 @@ public struct RockLayers: Sendable {
     }
 
     /// How hard the rock is at a place.
-    public fn hardness(at: Vector3) -> F32 => beds[bed(at: at)].hardness
+    public fn hardness(at: Vector3) -> F32 => hardness(of: bed(at: at), Vector2(at.x, at.z), patches())
 
     /// The bed that is at the surface at every sample of a field of heights, as a number:
     /// what a material is chosen by.
@@ -113,11 +155,14 @@ public struct RockLayers: Sendable {
     /// let slope = Field(FieldGrid(width: 5, depth: 1)) { at in at.x }
     /// assert(rock.beds(on: slope).values == [0, 0, 1, 1, 0])
     /// ```
-    public fn beds(on height: Field, threads: Int = 0) -> Field => read(height, threads) { F32($0) }
+    public fn beds(on height: Field, threads: Int = 0) -> Field => read(height, threads) { bed, _ in F32(bed) }
 
     /// How hard the rock at the surface is: a mask for `Uplift` and `Erosion`. As ground is
     /// worn other beds come to the surface; `ErosionGround.rock` follows that.
-    public fn hardness(on height: Field, threads: Int = 0) -> Field => read(height, threads) { beds[$0].hardness }
+    public fn hardness(on height: Field, threads: Int = 0) -> Field {
+        let patches = patches()
+        return read(height, threads) { bed, at in hardness(of: bed, at, patches) }
+    }
 
     /// The heights drawn into terraces: steep over hard beds and gentle over soft ones, as
     /// if soft rock had been worn back. What is at the bottom of the first bed stays, and
@@ -148,6 +193,8 @@ public struct RockLayers: Sendable {
         }
 
         let ends = made
+        // Where the rock is patchy there are places with next to no ledge.
+        let patches = patches()
         let lifts = self.lifts(height.grid, threads: threads)
         return .byRows(height.grid, threads: threads) { z, row in
             for x in 0..<row.count {
@@ -162,7 +209,8 @@ public struct RockLayers: Sendable {
                 let within = above - turn * whole
                 let bed = self.bed(above: above)
                 let share = ((within - bottoms[bed]) / beds[bed].thickness).maximum(0).minimum(1)
-                row[x] = own + (ends[bed] + (ends[bed + 1] - ends[bed]) * share - within)
+                let shown = patches.map { 1 - patchiness * ($0.value(height.grid.position(x, z)) + 0.5).maximum(0).minimum(1) } ?? 1
+                row[x] = own + (ends[bed] + (ends[bed + 1] - ends[bed]) * share - within) * shown
             }
         }
     }
@@ -213,13 +261,35 @@ public struct RockLayers: Sendable {
         return beds.count - 1
     }
 
+    // A bed's hardness at a place, x and z.
+    @inline(always)
+    fn hardness(of bed: Int, _ at: Vector2, _ patches: Noise?) -> F32 {
+        guard let patches else {
+            return beds[bed].hardness
+        }
+
+        // Each bed's patches are its own: the same noise a long way off.
+        let own = Vector2(F32(bed % 97) * 7919, F32(bed / 97) * 7919)
+        return beds[bed].hardness * PortableMath.pow(2, patches.value(at + own) * 3 * patchiness)
+    }
+
+    // What makes the patches, if there are any.
+    fn patches() -> Noise? {
+        if patchiness == 0 {
+            return none
+        }
+
+        let mean = bottoms[beds.count] / F32(beds.count)
+        return try! Noise(NoiseSettings(feature: (mean * 12).maximum(1e-3).minimum(1e6), octaves: 3), seed: seed.branch(1))
+    }
+
     private fn uneven() -> Noise => try! Noise(NoiseSettings(feature: (bottoms[beds.count] * 4).maximum(1e-3).minimum(1e6), octaves: 4), seed: seed)
 
-    private fn read(_ height: Field, _ threads: Int, _ value: @Sendable (Int) -> F32) -> Field {
+    private fn read(_ height: Field, _ threads: Int, _ value: @Sendable (Int, Vector2) -> F32) -> Field {
         let lifts = self.lifts(height.grid, threads: threads)
         return .byRows(height.grid, threads: threads) { z, row in
             for x in 0..<row.count {
-                row[x] = value(bed(above: height[x, z] - lifts[x, z]))
+                row[x] = value(bed(above: height[x, z] - lifts[x, z]), height.grid.position(x, z))
             }
         }
     }
