@@ -31,9 +31,9 @@ import Sable.Math.Geometry
 /// triangles"`, `"the rim could not be pinned to the reference polygon"` (a
 /// side's counts are not its quads, or a chain leaves the patch), `"the
 /// patch is not a triangulated disc"`, `"the solved map is not an
-/// embedding"` (a triangle turned over or left on a line with a free corner
-/// in it — a triangle of three pinned corners on one side has no area by
-/// construction and is let be), and `"the pinned rim disagrees with the
+/// embedding"` (more than `flat` of the polygon turned over; Vixen refused any
+/// triangle turned over or left on a line with a free corner in it, and
+/// `refusesMerged` still does), and `"the pinned rim disagrees with the
 /// grid's"` (the polygon's rim, walked along the pinned chain, is more
 /// than `rimAgreement` of the patch's diagonal off an output sample). The
 /// caller falls back to the blend.
@@ -92,6 +92,15 @@ package enum PatchParameterization {
     /// The free vertices of the largest patch those two solve, to about 2e-5
     /// of its side: 32 across.
     package static let small: Int = 1024
+
+    /// The most sweeps a patch gets that `effort`'s did not solve.
+    package static let mostSweeps: Int = 8192
+
+    /// How much of the polygon may be turned over in a map that is taken for an
+    /// embedding. An edge of the mesh from one place on a side to another leaves what is
+    /// behind it on the side, with no area, and rounding turns some of that over: up to
+    /// 1e-7 of the polygon. Vixen refused such a patch for the blend.
+    package static let flat: F64 = 1e-6
 
     /// The sweeps and the factor for a patch of this many free vertices. A
     /// larger one than `small` needs both to follow its width, of which the
@@ -247,8 +256,18 @@ package enum PatchParameterization {
             return (embedding: none, refused: "the patch is not a triangulated disc")
         }
 
-        let uv = PatchParameterization.solve(positions, triangles, pinned, isPinned)
-        let sign = PatchParameterization.embeddedSign(triangles, uv, isPinned)
+        let free = isPinned.count { !$0 }
+        let slack: F64 = refusesMerged ? 0 : PatchParameterization.flat
+        var uv = PatchParameterization.solve(positions, triangles, pinned, isPinned, PatchParameterization.effort(free: free))
+        var sign = PatchParameterization.embeddedSign(triangles, uv, isPinned, slack: slack)
+
+        // The weights are not the same both ways, so on a rough surface over-relaxation
+        // can grow without end. Without it the sweeps always settle, but slowly.
+        if sign == 0 && !refusesMerged && free > 0 {
+            uv = PatchParameterization.solve(positions, triangles, pinned, isPinned, (sweeps: (4 * free).max(PatchParameterization.sweeps).min(PatchParameterization.mostSweeps), relaxation: 1))
+            sign = PatchParameterization.embeddedSign(triangles, uv, isPinned, slack: slack)
+        }
+
         if sign == 0 {
             return (embedding: none, refused: "the solved map is not an embedding")
         }
@@ -412,7 +431,7 @@ package enum PatchParameterization {
     // either side of it, accumulated a triangle at a time; rows sorted by
     // neighbor; 'effort' over-relaxed sweeps from (½, ½)
     // ('PatchParameterization.cs:623').
-    private static fn solve(_ positions: Vector3[:], _ triangles: Int[:], _ pinned: Vector2[:], _ isPinned: Bool[:]) -> Vector2[] {
+    private static fn solve(_ positions: Vector3[:], _ triangles: Int[:], _ pinned: Vector2[:], _ isPinned: Bool[:], _ effort: (sweeps: Int, relaxation: F32)) -> Vector2[] {
         let count = positions.count
         // Each corner has two weights to give, by the vertex they are of.
         // Handed on in that order, every row's neighbors ascend.
@@ -468,8 +487,7 @@ package enum PatchParameterization {
             uv[vertex] = isPinned[vertex] ? pinned[vertex] : Vector2(0.5, 0.5)
         }
 
-        let free = (0..<count).count { !isPinned[$0] && lasts[$0] > starts[$0] }
-        let (sweeps, relaxation) = PatchParameterization.effort(free: free)
+        let (sweeps, relaxation) = effort
         for _ in 0..<sweeps {
             for vertex in 0..<count {
                 if isPinned[vertex] || lasts[vertex] == starts[vertex] {
@@ -506,39 +524,32 @@ package enum PatchParameterization {
         return denominator > 0 ? a.cross(b).length / denominator : 0
     }
 
-    // The sign of the solved map's triangles if it is an embedding — every
-    // area finite and of one sign, a zero only with all three corners
-    // pinned — else 0 ('PatchParameterization.cs:751').
-    private static fn embeddedSign(_ triangles: Int[:], _ uv: Vector2[:], _ isPinned: Bool[:]) -> F32 {
-        var sign: F32 = 0
-        var at = 0
-        while at < triangles.count {
-            let one = triangles[at]
-            let two = triangles[at + 1]
-            let three = triangles[at + 2]
-            at += 3
+    // The sign of the solved map's triangles if it is an embedding, else 0
+    // ('PatchParameterization.cs:751'): every area finite, and what is turned over no
+    // more than `slack` of the whole. With no slack, as in Vixen, a triangle of no area
+    // has all three corners pinned too.
+    private static fn embeddedSign(_ triangles: Int[:], _ uv: Vector2[:], _ isPinned: Bool[:], slack: F64) -> F32 {
+        var up: F64 = 0
+        var down: F64 = 0
+        for at in stride(from: 0, to: triangles.count, by: 3) {
+            let (one, two, three) = (triangles[at], triangles[at + 1], triangles[at + 2])
             let area = PatchParameterization.signedArea(uv[one], uv[two], uv[three])
-            if !area.isFinite {
+            if !area.isFinite || (slack == 0 && area == 0 && !(isPinned[one] && isPinned[two] && isPinned[three])) {
                 return 0
             }
 
-            if area == 0 {
-                if !isPinned[one] || !isPinned[two] || !isPinned[three] {
-                    return 0
-                }
-
-                continue
-            }
-
-            let here: F32 = area > 0 ? 1 : -1
-            if sign == 0 {
-                sign = here
-            } else if sign != here {
-                return 0
+            if area > 0 {
+                up += area
+            } else {
+                down -= area
             }
         }
 
-        return sign
+        if up == 0 && down == 0 {
+            return 0
+        }
+
+        return down <= up * slack ? 1 : up <= down * slack ? -1 : 0
     }
 
     // Twice a parameter triangle's signed area, about its first corner: the

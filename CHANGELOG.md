@@ -203,8 +203,12 @@ user of Vixen's output would notice.
 - **A patch's corners are put where it is square** (#381), and never where it bends
   inwards; where that leaves a hole or a folded quad, the remesh is made with
   Vixen's choice of corners too, and the better of the two is given. Of 192 remeshes
-  46 have a folded quad, not 73. A quad can be a little further off the surface for
+  27 have a folded quad, not 73 (with the two changes beside this one). A quad can be a little further off the surface for
   it: 1.2% of the diagonal on a sphere of 200 quads, where Vixen's was 1.0%.
+- **A patch is filled through the map of its own triangles wherever there is one**
+  (#381). Vixen gave the map up for a rounding error, or for a blend of the sides that
+  folded less, and a blend can lie outside its patch. The map of a large rough patch,
+  whose sweeps grew without end, is now solved.
 - **A mirrored remesh has no positions that nothing uses**: those of a quad flat in
   the plane, which is left out, were kept.
 
