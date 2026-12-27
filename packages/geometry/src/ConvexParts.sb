@@ -1,0 +1,371 @@
+module Geometry
+
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A solid as a few convex ones that cover it and stand out over it by little: what physics
+/// asks for, with doorways and handles open.
+///
+/// It is cut by planes, each time where that leaves the least air under the hulls of the
+/// two halves, until no hull stands out by more than is allowed; then parts whose common
+/// hull does not either are joined again. A solid that is convex already is one part, and
+/// takes no more than its hull.
+///
+/// ```sable
+/// // An L is two boxes.
+/// let mesh = MeshBoolean.apply(MeshShapes.create(ShapeParameters(kind: .Box, size: Vector3(4, 1, 1))), MeshShapes.create(ShapeParameters(kind: .Box, size: Vector3(1, 3, 1))), .Union, transform: Matrix4x4(translation: Vector3(1.5, 0, 0)))!
+/// assert(try! ConvexParts(mesh).hulls.count == 2)
+/// ```
+public struct ConvexParts: Sendable {
+    /// The parts. They cover the solid, and may overlap.
+    public let hulls: ConvexHull[]
+
+    /// How far out over the solid the farthest place on a part is, in meters, as measured at
+    /// places over it half the error allowed apart, or at 65 along a side if that is fewer, and
+    /// for a solid with a hollow at some thousands within; more than that error only where the parts ran
+    /// out.
+    public let excess: F32
+
+    /// Splits a closed mesh. Several solids in one mesh are split each by itself, and one
+    /// inside another that faces inward is its hollow.
+    ///
+    /// Throws `ConvexError`. A mesh without volume has no part.
+    public init(_ mesh: EditMesh, _ settings: ConvexSettings = ConvexSettings()) throws(ConvexError) {
+        try settings.validate()
+        if mesh.isEmpty {
+            (hulls, excess) = ([], 0)
+            return
+        }
+
+        let open = mesh.validate().boundary.count
+        if open > 0 {
+            throw .NotClosed(edges: open)
+        }
+
+        var done: ConvexPiece[] = []
+        let waiting = PriorityQueue<ConvexStep>()
+        var pieces: ConvexPiece[] = []
+        fn take(_ part: EditMesh) {
+            for solid in ConvexParts.solids(part) {
+                if let piece = ConvexPiece.of(solid, settings) {
+                    waiting.push(ConvexStep(excess: piece.excess, at: pieces.count))
+                    pieces.append(piece)
+                }
+            }
+        }
+
+        take(mesh)
+        var held = pieces.count
+        while let step = waiting.pop() {
+            let piece = pieces[step.at]
+            if piece.excess <= settings.error || held >= settings.parts {
+                done.append(piece)
+                continue
+            }
+
+            guard let (front, back) = ConvexParts.cut(piece) else {
+                done.append(piece)
+                continue
+            }
+
+            let before = pieces.count
+            take(front)
+            take(back)
+            held += pieces.count - before - 1
+        }
+
+        let joined = ConvexParts.joined(done, settings)
+        hulls = joined.map { $0.hull }.toArray()
+        excess = joined.reduce(0 as F32) { $0.maximum($1.excess) }
+    }
+
+    // The solids of a mesh that hang together; as one where one of them is a hollow, as that
+    // belongs to what is round it.
+    private static fn solids(_ mesh: EditMesh) -> EditMesh[] {
+        let (shells, count) = MeshCollision.shells(mesh)
+        if count < 2 {
+            return [mesh]
+        }
+
+        let parts = (0..<count).map { _ in EditMesh() }.toArray()
+        var places = [Int: Int][](repeating: [:], count: count)
+        for face in 0..<mesh.faceCount {
+            let shell = shells[face]
+            var loop: Int[] = []
+            for corner in mesh.corners(of: face) {
+                if let known = places[shell][corner] {
+                    loop.append(known)
+                } else {
+                    let made = parts[shell].addPosition(mesh.positions[corner])
+                    places[shell][corner] = made
+                    loop.append(made)
+                }
+            }
+
+            _ = try? parts[shell].addFace(loop)
+        }
+
+        return parts.contains(where: { volume($0) < 0 }) ? [mesh] : parts
+    }
+
+    static fn volume(_ mesh: EditMesh) -> F64 {
+        if mesh.positions.isEmpty {
+            return 0
+        }
+
+        let first = Vector3D(mesh.positions[0])
+        var sum = 0.0
+        for face in 0..<mesh.faceCount {
+            let loop = mesh.corners(of: face)
+            let a = Vector3D(mesh.positions[loop[0]]) - first
+            for corner in 1..<loop.count - 1 {
+                sum += a.dot((Vector3D(mesh.positions[loop[corner]]) - first).cross(Vector3D(mesh.positions[loop[corner + 1]]) - first))
+            }
+        }
+
+        return sum / 6
+    }
+
+    // The two halves of a piece by the plane that leaves the least air under their hulls.
+    private static fn cut(_ piece: ConvexPiece) -> (EditMesh, EditMesh)? {
+        let planes = candidates(piece.mesh)
+        // Air by volume, and of planes that leave as much the one nearer the middle, so that
+        // a ring is halved and not sliced.
+        let middle = (piece.mesh.bounds.minimum + piece.mesh.bounds.maximum) * 0.5
+        let whole = piece.hull.volume
+        let size = piece.mesh.bounds.size.length
+        // A mesh is one thread's: each task builds its own of the same arrays.
+        let (positions, loops) = (piece.mesh.positions.toArray(), (0..<piece.mesh.faceCount).map { piece.mesh.corners(of: $0).toArray() }.toArray())
+        let found = (0..<planes.count).parallel.map { at in
+            let plane = planes[at]
+            let own = EditMesh()
+            for position in positions {
+                _ = own.addPosition(position)
+            }
+
+            for loop in loops {
+                _ = try? own.addFace(loop)
+            }
+
+            guard let front = MeshBoolean.planeCut(own, plane: plane, keepFront: true), let back = MeshBoolean.planeCut(own, plane: plane) else {
+                return F64.infinity
+            }
+
+            guard let one = ConvexHull.of(front.positions.toArray()), let two = ConvexHull.of(back.positions.toArray()) else {
+                return .infinity
+            }
+
+            // What a cut cannot close is not taken: its halves would be open.
+            if !front.validate().boundary.isEmpty || !back.validate().boundary.isEmpty {
+                return .infinity
+            }
+
+            return (one.volume + two.volume) / whole + F64((plane.normal.dot(middle) + plane.d).abs() / size) * 0.05
+        }
+
+        var best = -1
+        for at in 0..<found.count where found[at] < .infinity && (best < 0 || found[at] < found[best]) {
+            best = at
+        }
+
+        if best < 0 {
+            return none
+        }
+
+        return (MeshBoolean.planeCut(piece.mesh, plane: planes[best], keepFront: true)!, MeshBoolean.planeCut(piece.mesh, plane: planes[best])!)
+    }
+
+    // The planes that could part a piece: through its hollow edges, along each of their
+    // faces and halfway between, and across its box in eighths.
+    private static fn candidates(_ mesh: EditMesh) -> Plane[] {
+        var planes: Plane[] = []
+        var known = Set<Int4>()
+        let bounds = mesh.bounds
+        let size = bounds.size.length
+        fn add(_ normal: Vector3, _ at: Vector3) {
+            let unit = ScaleSafe.unit(normal)
+            if unit == .zero {
+                return
+            }
+
+            // Of planes that are the same but for rounding, one: facing the way its first
+            // part that is not nothing does.
+            let isTurned = unit.x < -1e-4 || unit.x < 1e-4 && (unit.y < -1e-4 || unit.y < 1e-4 && unit.z < 0)
+            let way = isTurned ? unit * -1 : unit
+            let d = -way.dot(at)
+            let place = (d + way.dot(bounds.minimum)) / size
+            if known.insert(Int4(I32((way.x * 200).rounded()), I32((way.y * 200).rounded()), I32((way.z * 200).rounded()), I32((place * 2000).rounded()))) {
+                planes.append(Plane(way, d))
+            }
+        }
+
+        // The deepest hollow edges first, by how long they are and how far they bend in.
+        var hollows: (weight: F32, one: Vector3, other: Vector3, at: Vector3)[] = []
+        for edge in 0..<mesh.edges.count {
+            let faces = mesh.faces(of: edge)
+            if faces.count != 2 {
+                continue
+            }
+
+            let (a, b) = (mesh.positions[mesh.edges[edge].a], mesh.positions[mesh.edges[edge].b])
+            let (one, other) = (mesh.normal(faces[0]), mesh.normal(faces[1]))
+            // Hollow where the other face's middle is before this one.
+            let loop = mesh.corners(of: faces[1])
+            var middle = Vector3.zero
+            for corner in loop {
+                middle = middle + mesh.positions[corner]
+            }
+
+            if (middle / F32(loop.count) - a).dot(one) > size * 1e-5 {
+                hollows.append((weight: (b - a).length * (1 - one.dot(other)), one: one, other: other, at: a))
+            }
+        }
+
+        hollows.sort { $0.weight > $1.weight }
+        for hollow in hollows.prefix(24) {
+            add(hollow.one, hollow.at)
+            add(hollow.other, hollow.at)
+            add(hollow.one - hollow.other, hollow.at)
+        }
+
+        for step in 1..<8 {
+            let at = bounds.minimum + bounds.size * (F32(step) / 8)
+            for way in [Vector3.unitX, .unitY, .unitZ] {
+                add(way, at)
+            }
+        }
+
+        return planes
+    }
+
+    // Parts joined two by two, those that add the least air first, while their hull stands
+    // out no farther than is allowed.
+    private static fn joined(_ pieces: ConvexPiece[], _ settings: ConvexSettings) -> ConvexPiece[] {
+        var parts = pieces
+        var tried = Set<Int2>()
+        // Each has a name of its own, so that a pair is asked once.
+        var names = (0..<pieces.count).toArray()
+        var nextName = pieces.count
+        while true {
+            var pairs: (air: F64, one: Int, two: Int)[] = []
+            for one in 0..<parts.count {
+                for two in one + 1..<parts.count.max(one + 1) {
+                    let slack = Vector3(repeating: settings.error)
+                    let (a, b) = (parts[one].bounds, parts[two].bounds)
+                    if tried.contains(Int2(I32(names[one]), I32(names[two]))) || a.minimum.x - slack.x > b.maximum.x || b.minimum.x - slack.x > a.maximum.x || a.minimum.y - slack.y > b.maximum.y || b.minimum.y - slack.y > a.maximum.y || a.minimum.z - slack.z > b.maximum.z || b.minimum.z - slack.z > a.maximum.z {
+                        continue
+                    }
+
+                    if let hull = ConvexHull.of([parts[one].hull.positions, parts[two].hull.positions].flatMap { $0 }.toArray()) {
+                        pairs.append((air: hull.volume - parts[one].hull.volume - parts[two].hull.volume, one: one, two: two))
+                    }
+                }
+            }
+
+            pairs.sort { $0.air < $1.air || $0.air == $1.air && ($0.one < $1.one || $0.one == $1.one && $0.two < $1.two) }
+            var isJoined = false
+            for (_, one, two) in pairs {
+                tried.insert(Int2(I32(names[one]), I32(names[two])))
+                let both = EditMesh(copying: parts[one].mesh)
+                MeshOperations.append(both, parts[two].mesh)
+                if let made = ConvexPiece.of(both, settings), made.excess <= settings.error {
+                    parts.remove(at: two)
+                    names.remove(at: two)
+                    parts[one] = made
+                    names[one] = nextName
+                    nextName += 1
+                    isJoined = true
+                    break
+                }
+            }
+
+            if !isJoined {
+                return parts
+            }
+        }
+    }
+}
+
+// A solid and its hull, and how far that stands out over it.
+private struct ConvexPiece {
+    let mesh: EditMesh
+    let hull: ConvexHull
+    let excess: F32
+    var bounds: BoundingBox => mesh.bounds
+
+    // None for one without volume.
+    static fn of(_ mesh: EditMesh, _ settings: ConvexSettings) -> ConvexPiece? {
+        guard let hull = ConvexHull.of(mesh.positions.toArray(), limit: settings.corners) else {
+            return none
+        }
+
+        // As large as its hull it is convex, and nothing need be measured.
+        if hull.excess == 0 && ConvexParts.volume(mesh) >= hull.volume * 0.999999 {
+            return ConvexPiece(mesh: mesh, hull: hull, excess: 0)
+        }
+
+        let tree = TriangleTree(vertices: mesh.positions.toArray(), indices: mesh.triangulate())
+        let apart = settings.error * 0.5
+        let faces = hull.indices.count / 3
+        let farthest = (0..<faces).parallel.map { face in
+            let (a, b, c) = (hull.positions[hull.indices[face * 3]], hull.positions[hull.indices[face * 3 + 1]], hull.positions[hull.indices[face * 3 + 2]])
+            // As many places along a side as it is long, up to some thousands in all.
+            let long = (b - a).length.maximum((c - a).length).maximum((c - b).length)
+            let count = Int((long / apart).rounded(.Up).minimum(64)).max(1)
+            var most: F32 = 0
+            for one in 0..<count + 1 {
+                for two in 0..<count + 1 - one {
+                    let at = a + (b - a) * (F32(one) / F32(count)) + (c - a) * (F32(two) / F32(count))
+                    if let near = tree.closestPoint(to: at) {
+                        most = most.maximum(near.distanceSquared)
+                    }
+                }
+            }
+
+            return most.squareRoot()
+        }
+
+        var most = farthest.reduce(hull.excess) { $0.maximum($1) }
+        // A hollow inside shows nowhere on the hull: the air in it is measured at places
+        // through the whole.
+        if hasHollow(mesh) {
+            let (low, size) = (mesh.bounds.minimum, mesh.bounds.size)
+            let within = (0..<17 * 17 * 17).parallel.map { at in
+                let place = low + size * Vector3((F32(at % 17) + 0.5) / 17, (F32(at / 17 % 17) + 0.5) / 17, (F32(at / 289) + 0.5) / 17)
+                return !hull.contains(place) || tree.contains(place) ? 0 : (tree.closestPoint(to: place).map { $0.distanceSquared.squareRoot() } ?? 0)
+            }
+
+            most = within.reduce(most) { $0.maximum($1) }
+        }
+
+        return ConvexPiece(mesh: mesh, hull: hull, excess: most)
+    }
+
+    // Whether some of it that hangs together faces inward.
+    private static fn hasHollow(_ mesh: EditMesh) -> Bool {
+        let (shells, count) = MeshCollision.shells(mesh)
+        var volumes = F64[](repeating: 0, count: count)
+        let first = Vector3D(mesh.positions[0])
+        for face in 0..<mesh.faceCount {
+            let loop = mesh.corners(of: face)
+            let a = Vector3D(mesh.positions[loop[0]]) - first
+            for corner in 1..<loop.count - 1 {
+                volumes[shells[face]] += a.dot((Vector3D(mesh.positions[loop[corner]]) - first).cross(Vector3D(mesh.positions[loop[corner + 1]]) - first))
+            }
+        }
+
+        return volumes.contains { $0 < 0 }
+    }
+}
+
+// The piece that stands out the farthest first.
+private struct ConvexStep: Comparable {
+    let excess: F32
+    let at: Int
+
+    static operator < (lhs: ConvexStep, rhs: ConvexStep) -> Bool => lhs.excess > rhs.excess || lhs.excess == rhs.excess && lhs.at < rhs.at
+
+    static operator == (lhs: ConvexStep, rhs: ConvexStep) -> Bool => lhs.excess == rhs.excess && lhs.at == rhs.at
+}

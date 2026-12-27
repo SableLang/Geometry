@@ -81,6 +81,7 @@ try! quads.setTexCoords(uvs)
 | let loose ground slide, rock break up and slopes fail | `LooseGround`, `Landslide` | `Geometry.Terrain` |
 | lay rock in beds with folds, faults and cracks | `RockLayers`, `RockCracks` | `Geometry.Terrain` |
 | draw land: ridges, coasts, rivers from their mouths, stamps | `LandSketch`, `RiverGrowth`, `TerrainStamp` | `Geometry.Terrain` |
+| make convex hulls, and split a solid into convex parts for physics | `ConvexHull`, `ConvexParts` | `Geometry` |
 | join, cut and widen polygons, and lines into areas | `PlanarShape`, `PlanarArrangement` | `Geometry.Planar` |
 | work on lines in the plane, and find the cheapest way | `Polyline`, `ShortestPaths` | `Geometry.Planar` |
 | scatter points on ground, meshes, in space and along lines | `Scatter`, `PointSet` | `Geometry.Points` |

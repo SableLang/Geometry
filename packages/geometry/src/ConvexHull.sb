@@ -1,0 +1,384 @@
+module Geometry
+
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The smallest convex solid round points, as triangles; and the smallest convex polygon
+/// round points in a plane.
+///
+/// Which side of a face a point is on is told exactly, so points that are the same, in line
+/// or in one plane are no trouble: without a limit every point is in the hull or on it, and
+/// no corner is on the outside of any face, to the bit.
+///
+/// ```sable
+/// // A box's corners, its middle and the middle of a side.
+/// let box = MeshShapes.create(.Box).positions.toArray()
+/// let points = [box, [Vector3(0, 1, 0), Vector3(1, 1, 0)]].flatMap { $0 }.toArray()
+/// let hull = ConvexHull.of(points)!
+/// assert(hull.positions.count == 8 && hull.indices.count == 36 && hull.contains(Vector3(1, 1, 0)))
+/// ```
+@derive(Equatable, Debug, Serializable)
+public struct ConvexHull: Sendable {
+    /// Its corners, each one of the points given.
+    public let positions: Vector3[]
+
+    /// Three corners for each triangle, counterclockwise as seen from outside.
+    public let indices: Int[]
+
+    /// Where each corner is in the points given; of several in one place the first.
+    public let sources: Int[]
+
+    /// How far outside it the farthest point given is, in meters: 0 but where a limit left
+    /// some out.
+    public let excess: F32
+
+    /// The hull of points; `none` if they are fewer than four or all in one plane, and have
+    /// none. A point that is no place is left out.
+    ///
+    /// With a `limit`, 4 or more, it has no more corners than that: those that stood out the
+    /// farthest as it was built, so it is smaller than the whole, by `excess` at the most.
+    public static fn of(_ points: Vector3[], limit: Int = .max) -> ConvexHull? {
+        guard var builder = HullBuilder.started(points) else {
+            return none
+        }
+
+        builder.build(limit.max(4))
+        var places: [Int: Int] = [:]
+        var (positions, sources, indices): (Vector3[], Int[], Int[]) = ([], [], [])
+        for face in builder.faces where face.isAlive {
+            for corner in [face.a, face.b, face.c] {
+                if let known = places[corner] {
+                    indices.append(known)
+                } else {
+                    places[corner] = positions.count
+                    indices.append(positions.count)
+                    positions.append(points[corner])
+                    sources.append(corner)
+                }
+            }
+        }
+
+        return ConvexHull(positions: positions, indices: indices, sources: sources, excess: F32(builder.excess))
+    }
+
+    private init(positions: Vector3[], indices: Int[], sources: Int[], excess: F32) {
+        self.positions = positions
+        self.indices = indices
+        self.sources = sources
+        self.excess = excess
+    }
+
+    /// Whether a place is in it or on it, told exactly.
+    public fn contains(_ at: Vector3) -> Bool {
+        if !at.isFinite {
+            return false
+        }
+
+        for face in 0..<indices.count / 3 {
+            if HullBuilder.side(positions[indices[face * 3]], positions[indices[face * 3 + 1]], positions[indices[face * 3 + 2]], at) > 0 {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    /// How large it is, in cubic meters.
+    public var volume: F64 {
+        get {
+            var sum = 0.0
+            let first = Vector3D(positions[0])
+            for face in 0..<indices.count / 3 {
+                let (a, b, c) = (Vector3D(positions[indices[face * 3]]) - first, Vector3D(positions[indices[face * 3 + 1]]) - first, Vector3D(positions[indices[face * 3 + 2]]) - first)
+                sum += a.dot(b.cross(c))
+            }
+
+            return sum / 6
+        }
+    }
+
+    /// It as a mesh, a face to each triangle.
+    public fn mesh() -> EditMesh {
+        let mesh = EditMesh()
+        for position in positions {
+            _ = mesh.addPosition(position)
+        }
+
+        for face in 0..<indices.count / 3 {
+            _ = try! mesh.addFace([indices[face * 3], indices[face * 3 + 1], indices[face * 3 + 2]])
+        }
+
+        return mesh
+    }
+
+    /// The corners of the convex polygon round points in a plane, as places in them,
+    /// counterclockwise with y up from the lowest x; none that lies on a side. Two for points
+    /// in line, one for points in one place. A point that is no place is left out.
+    ///
+    /// ```sable
+    /// let points = [Vector2(0, 0), Vector2(1, 0), Vector2(2, 0), Vector2(2, 2), Vector2(1, 1), Vector2(0, 2)]
+    /// assert(ConvexHull.flat(points) == [0, 2, 3, 5])
+    /// ```
+    public static fn flat(_ points: Vector2[]) -> Int[] {
+        let order = (0..<points.count).filter { points[$0].isFinite }.toArray().sorted { one, two in
+            let (a, b) = (points[one], points[two])
+            return a.x != b.x ? a.x < b.x : (a.y != b.y ? a.y < b.y : one < two)
+        }
+
+        var sorted: Int[] = []
+        for at in order where sorted.isEmpty || points[sorted[sorted.count - 1]] != points[at] {
+            sorted.append(at)
+        }
+
+        if sorted.count < 3 {
+            return sorted
+        }
+
+        // Below from left to right and above back (Andrew, 1979).
+        fn half(_ way: Int[]) -> Int[] {
+            var chain: Int[] = []
+            for at in way {
+                while chain.count > 1 && turn(points[chain[chain.count - 2]], points[chain[chain.count - 1]], points[at]) <= 0 {
+                    chain.removeLast()
+                }
+
+                chain.append(at)
+            }
+
+            chain.removeLast()
+            return chain
+        }
+
+        return [half(sorted), half(sorted.reversed().toArray())].flatMap { $0 }.toArray()
+    }
+
+    private static fn turn(_ a: Vector2, _ b: Vector2, _ c: Vector2) -> F64 => orient2D((F64(a.x), F64(a.y)), (F64(b.x), F64(b.y)), (F64(c.x), F64(c.y)))
+}
+
+// A face as it is built, with the points outside it.
+private struct HullFace {
+    let a: Int
+    let b: Int
+    let c: Int
+
+    // The faces over ab, bc and ca.
+    var beside: (Int, Int, Int)
+    var outside: Int[] = []
+    var isAlive = true
+
+    fn corner(_ at: Int) -> Int => at == 0 ? a : (at == 1 ? b : c)
+
+    fn near(_ at: Int) -> Int => at == 0 ? beside.0 : (at == 1 ? beside.1 : beside.2)
+}
+
+// Quickhull (Barber and others, 1996), with every question of a side answered exactly. A
+// face is seen by a point only if that is strictly outside its plane, so no new triangle
+// has its corners in line.
+private struct HullBuilder {
+    let points: Vector3[]
+    var faces: HullFace[]
+    var excess: F64 = 0
+
+    // More than 0 where the last is outside the plane of the first three, which run
+    // counterclockwise as seen from outside.
+    @inline(always)
+    static fn side(_ a: Vector3, _ b: Vector3, _ c: Vector3, _ at: Vector3) -> F64 => -HullBuilder.sign * orient3D(Vector3D(a), Vector3D(b), Vector3D(c), Vector3D(at))
+
+    // Which way round `orient3D` has it, asked of it once.
+    private static let sign: F64 = orient3D(Vector3D(0, 0, 0), Vector3D(1, 0, 0), Vector3D(0, 1, 0), Vector3D(0, 0, 1)) > 0 ? -1 : 1
+
+    // The first four corners, or none for points in one plane.
+    static fn started(_ points: Vector3[]) -> HullBuilder? {
+        let real = (0..<points.count).filter { points[$0].isFinite }.toArray()
+        if real.count < 4 {
+            return none
+        }
+
+        // Far apart, so that few are left outside: along the longest side of their box, then
+        // off that line, then off that plane.
+        var (low, high) = (real[0], real[0])
+        for axis in 0..<3 {
+            let least = real.reduce(real[0]) { points[$1][axis] < points[$0][axis] ? $1 : $0 }
+            let most = real.reduce(real[0]) { points[$1][axis] > points[$0][axis] ? $1 : $0 }
+            if (Vector3D(points[most]) - Vector3D(points[least])).length > (Vector3D(points[high]) - Vector3D(points[low])).length {
+                (low, high) = (least, most)
+            }
+        }
+
+        let (a, b) = (Vector3D(points[low]), Vector3D(points[high]))
+        var (third, far) = (-1, 0.0)
+        for at in real {
+            let away = (b - a).cross(Vector3D(points[at]) - a).length
+            if away > far {
+                (third, far) = (at, away)
+            }
+        }
+
+        if third < 0 {
+            return none
+        }
+
+        var fourth = -1
+        far = -1
+        for at in real {
+            let side = HullBuilder.side(points[low], points[high], points[third], points[at]).abs()
+            if side > 0 && side > far {
+                (fourth, far) = (at, side)
+            }
+        }
+
+        if fourth < 0 {
+            return none
+        }
+
+        // Wound so that the fourth is behind the first three.
+        let isBehind = HullBuilder.side(points[low], points[high], points[third], points[fourth]) < 0
+        let (p, q, r, s) = isBehind ? (low, high, third, fourth) : (high, low, third, fourth)
+        var made = HullBuilder(points: points, faces: [
+            HullFace(a: p, b: q, c: r, beside: (1, 2, 3)),
+            HullFace(a: q, b: p, c: s, beside: (0, 3, 2)),
+            HullFace(a: r, b: q, c: s, beside: (0, 1, 3)),
+            HullFace(a: p, b: r, c: s, beside: (0, 2, 1)),
+        ])
+        made.share(real, 0..<4)
+        return made
+    }
+
+    private init(points: Vector3[], faces: HullFace[]) {
+        self.points = points
+        self.faces = faces
+    }
+
+    // Gives each point to the first of some faces it is outside.
+    private mutating fn share(_ those: Int[], _ among: Range<Int>) {
+        for at in those {
+            for face in among {
+                if side(face, at) > 0 {
+                    faces[face].outside.append(at)
+                    break
+                }
+            }
+        }
+    }
+
+    private fn side(_ face: Int, _ at: Int) -> F64 => HullBuilder.side(points[faces[face].a], points[faces[face].b], points[faces[face].c], points[at])
+
+    // How far a point is from a face's plane, as nearly as numbers tell.
+    private fn away(_ face: Int, _ at: Int) -> F64 {
+        let (a, b, c) = (Vector3D(points[faces[face].a]), Vector3D(points[faces[face].b]), Vector3D(points[faces[face].c]))
+        let normal = (b - a).cross(c - a)
+        let long = normal.length
+        return long > 0 ? (Vector3D(points[at]) - a).dot(normal) / long : 0
+    }
+
+    // The point farthest outside a face, the first of those as far.
+    private fn farthest(_ face: Int) -> (at: Int, away: F64) {
+        var (best, most) = (faces[face].outside[0], -F64.infinity)
+        for at in faces[face].outside {
+            let far = away(face, at)
+            if far > most {
+                (best, most) = (at, far)
+            }
+        }
+
+        return (at: best, away: most)
+    }
+
+    mutating fn build(_ limit: Int) {
+        let waiting = PriorityQueue<HullStep>()
+        for face in 0..<faces.count where !faces[face].outside.isEmpty {
+            let (at, far) = farthest(face)
+            waiting.push(HullStep(away: far, face: face, at: at))
+        }
+
+        var corners = 4
+        while let step = waiting.pop() {
+            if !faces[step.face].isAlive {
+                continue
+            }
+
+            if corners >= limit {
+                // The rest stays outside; the first of them is the farthest of all.
+                excess = excess.maximum(step.away)
+                continue
+            }
+
+            let first = faces.count
+            add(step.at, step.face)
+            corners += 1
+            for face in first..<faces.count where !faces[face].outside.isEmpty {
+                let (at, far) = farthest(face)
+                waiting.push(HullStep(away: far, face: face, at: at))
+            }
+        }
+    }
+
+    private mutating fn add(_ at: Int, _ start: Int) {
+        // All the faces that see it hang together, and their edge is one ring.
+        var seen = [start]
+        faces[start].isAlive = false
+        var ring: (from: Int, to: Int, face: Int)[] = []
+        var place = 0
+        while place < seen.count {
+            let face = seen[place]
+            place += 1
+            for edge in 0..<3 {
+                let other = faces[face].near(edge)
+                if !faces[other].isAlive {
+                    continue
+                }
+
+                if side(other, at) > 0 {
+                    faces[other].isAlive = false
+                    seen.append(other)
+                } else {
+                    ring.append((from: faces[face].corner(edge), to: faces[face].corner((edge + 1) % 3), face: other))
+                }
+            }
+        }
+
+        // A triangle from each edge of the ring to the point, each beside the next.
+        let first = faces.count
+        var starts: [Int: Int] = [:]
+        for number in 0..<ring.count {
+            starts[ring[number].from] = first + number
+        }
+
+        var ends: [Int: Int] = [:]
+        for number in 0..<ring.count {
+            ends[ring[number].to] = first + number
+        }
+
+        for number in 0..<ring.count {
+            let (from, to, face) = ring[number]
+            faces.append(HullFace(a: from, b: to, c: at, beside: (face, starts[to]!, ends[from]!)))
+            // And the face over the edge has it beside it now.
+            for edge in 0..<3 where faces[face].corner(edge) == to && faces[face].corner((edge + 1) % 3) == from {
+                match edge {
+                    case 0 => { faces[face].beside.0 = first + number }
+                    case 1 => { faces[face].beside.1 = first + number }
+                    case _ => { faces[face].beside.2 = first + number }
+                }
+            }
+        }
+
+        let loose = seen.flatMap { faces[$0].outside }.filter { $0 != at }.toArray()
+        for face in seen {
+            faces[face].outside = []
+        }
+
+        share(loose, first..<faces.count)
+    }
+}
+
+// The farthest point first, and of those as far the one of the earlier face.
+private struct HullStep: Comparable {
+    let away: F64
+    let face: Int
+    let at: Int
+
+    static operator < (lhs: HullStep, rhs: HullStep) -> Bool => lhs.away > rhs.away || lhs.away == rhs.away && lhs.face < rhs.face
+
+    static operator == (lhs: HullStep, rhs: HullStep) -> Bool => lhs.away == rhs.away && lhs.face == rhs.face
+}

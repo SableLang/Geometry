@@ -1,0 +1,126 @@
+module ConvexPartsTests
+
+import Geometry
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn box(_ size: Vector3, _ at: Vector3 = .zero) -> EditMesh {
+    let made = EditMesh()
+    MeshOperations.append(made, MeshShapes.create(ShapeParameters(kind: .Box, size: size)), transform: Matrix4x4(translation: at))
+    return made
+}
+
+// A wall of 4 by 3 m with a doorway of 1 by 2.
+fn doorway() -> EditMesh => MeshBoolean.apply(box(Vector3(4, 3, 0.3)), box(Vector3(1, 2, 1), Vector3(0, -0.01, 0)), .Difference)!
+
+// How far places on the parts are from the solid at most, and whether every place of the
+// solid is in a part, to a hair.
+fn measured(_ mesh: EditMesh, _ parts: ConvexParts, _ hair: F32) -> (far: F32, isCovered: Bool) {
+    let tree = TriangleTree(vertices: mesh.positions.toArray(), indices: mesh.triangulate())
+    var most: F32 = 0
+    for hull in parts.hulls {
+        for face in 0..<hull.indices.count / 3 {
+            let (a, b, c) = (hull.positions[hull.indices[face * 3]], hull.positions[hull.indices[face * 3 + 1]], hull.positions[hull.indices[face * 3 + 2]])
+            for step in 0..<30 {
+                var (one, two) = (Seed(1).unit(face, step, 0), Seed(1).unit(face, step, 1))
+                if one + two > 1 {
+                    (one, two) = (1 - one, 1 - two)
+                }
+
+                let at = a + (b - a) * one + (c - a) * two
+                if !tree.contains(at) {
+                    most = most.maximum(tree.closestPoint(to: at)!.distanceSquared)
+                }
+            }
+        }
+    }
+
+    // Places on its surface, drawn in by a hair towards a part's middle.
+    var isCovered = true
+    let indices = mesh.triangulate()
+    for triangle in 0..<indices.count / 3 {
+        let (a, b, c) = (mesh.positions[indices[triangle * 3]], mesh.positions[indices[triangle * 3 + 1]], mesh.positions[indices[triangle * 3 + 2]])
+        for step in 0..<10 {
+            let (one, two) = (Seed(2).unit(triangle, step, 0), Seed(2).unit(triangle, step, 1) * 0.999)
+            let at = a + (b - a) * (one * (1 - two)) + (c - a) * two
+            isCovered = isCovered && parts.hulls.contains { hull in
+                let middle = hull.positions.reduce(Vector3.zero) { $0 + $1 } / F32(hull.positions.count)
+                return hull.contains(at + ScaleSafe.unit(middle - at) * hair)
+            }
+        }
+    }
+
+    return (far: most.squareRoot(), isCovered: isCovered)
+}
+
+@test
+fn whatIsConvexIsOnePart() throws {
+    for kind in [ShapeKind.Box, .Sphere, .Cylinder, .Cone] {
+        let parts = try ConvexParts(MeshShapes.create(kind), ConvexSettings(corners: 4096))
+        expect(parts.hulls.count == 1 && parts.excess == 0, "\(kind)")
+    }
+
+    expect(try ConvexParts(EditMesh()).hulls.isEmpty)
+}
+
+@test
+fn aDoorwayStaysOpen() throws {
+    let wall = doorway()
+    let parts = try ConvexParts(wall)
+    // Two sides and a lintel.
+    expect(parts.hulls.count == 3 && parts.excess <= 0.05, "\(parts.hulls.count)")
+    for step in 0..<200 {
+        let at = Vector3(Seed(1).unit(step, 0) * 0.9 - 0.45, Seed(1).unit(step, 1) * 1.9, Seed(1).unit(step, 2) * 0.3 - 0.15)
+        expect(!parts.hulls.contains { $0.contains(at) }, "\(at)")
+    }
+
+    let (far, isCovered) = measured(wall, parts, 1e-4)
+    expect(far <= 0.05 && isCovered, "\(far)")
+}
+
+@test
+fn aRingKeepsItsEye() throws {
+    let ring = MeshShapes.create(.Torus)
+    let settings = ConvexSettings(error: 0.04)
+    let parts = try ConvexParts(ring, settings)
+    let (far, isCovered) = measured(ring, parts, 0.01)
+    expect(parts.hulls.count > 4 && parts.hulls.count < 40 && far <= 0.045 && isCovered, "\(parts.hulls.count) parts, \(far), \(isCovered)")
+    let middle = (ring.bounds.minimum + ring.bounds.maximum) * 0.5
+    expect(!parts.hulls.contains { $0.contains(middle) })
+    // A coarser error takes fewer, and too few parts say how far off they are.
+    let coarse = try ConvexParts(ring, ConvexSettings(error: 0.12))
+    let few = try ConvexParts(ring, ConvexSettings(error: 0.01, parts: 3))
+    expect(coarse.hulls.count <= parts.hulls.count && few.hulls.count <= 3 && few.excess > 0.01)
+}
+
+@test
+fn solidsApartAndHollowsAreSplitEachByItself() throws {
+    let two = box(Vector3(1, 1, 1))
+    MeshOperations.append(two, box(Vector3(1, 1, 1), Vector3(5, 0, 0)))
+    expect(try ConvexParts(two).hulls.count == 2)
+    // A box with a hollow: walls all round it, and its middle in none of them.
+    let shell = MeshBoolean.apply(box(Vector3(4, 4, 4)), box(Vector3(3, 3, 3), Vector3(0, 0.5, 0)), .Difference)!
+    let parts = try ConvexParts(shell)
+    expect(parts.excess <= 0.05 && parts.hulls.count >= 6 && !parts.hulls.contains { $0.contains(Vector3(0, 2, 0)) }, "\(parts.hulls.count)")
+}
+
+@test
+fn badInputIsRefused() throws {
+    let wall = box(Vector3(1, 1, 1))
+    for bad in [ConvexSettings(error: 0), ConvexSettings(error: .nan), ConvexSettings(parts: 0), ConvexSettings(corners: 3)] {
+        expect((try? ConvexParts(wall, bad)) == none)
+    }
+
+    MeshOperations.delete(wall, faces: [0])
+    expectThrows(ConvexError.NotClosed(edges: 4)) { _ = try ConvexParts(wall) }
+    expect(!ConvexError.NotClosed(edges: 4).description().isEmpty && !ConvexError.InvalidSetting(name: "a", reason: "b").description().isEmpty)
+}
+
+@test
+fn itIsTheSameEveryTime() throws {
+    let one = try ConvexParts(MeshShapes.create(.Torus), ConvexSettings(error: 0.08))
+    expect(one.hulls == (try ConvexParts(MeshShapes.create(.Torus), ConvexSettings(error: 0.08))).hulls)
+    GeneratorChecks.expectSameOnEverySystem(one.hulls.flatMap { $0.positions.flatMap { [$0.x, $0.y, $0.z] } }.toArray(), named: "parts")
+}
