@@ -1,0 +1,187 @@
+module Geometry.Plants
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A clump of grass, ferns, reeds or flowers: a small mesh to be placed many times. Every seed
+/// gives another form of the same kind.
+///
+/// Blades are strips one triangle thick, for a material seen from both sides. Each has the
+/// whole of its picture, the foot at the bottom.
+///
+/// ```sable
+/// let grass = try! Clump(.Grass, height: 0.4).mesh(seed: Seed(1))
+/// assert(grass.bounds.maximum.y < 0.6 && grass.texCoords.count == grass.corners.count)
+/// ```
+@derive(Equatable, Hashable, Debug, Serializable)
+public struct Clump: Sendable {
+    /// The group of blades and fronds in its mesh.
+    public static let bladeGroup: Int = 0
+
+    /// The group of stalks.
+    public static let stalkGroup: Int = 1
+
+    /// The group of petals and heads.
+    public static let headGroup: Int = 2
+
+    /// What it is of.
+    public var kind: ClumpKind
+
+    /// How high it stands, in meters, or a little less: more than 0.
+    public var height: F32
+
+    /// How far from its middle its blades start, in meters: 0 or more.
+    public var radius: F32
+
+    /// How many blades or fronds it has: 1 to 10000.
+    public var blades: Int
+
+    /// How many stalks it has with a head or petals: 0 to 1000. Grass and ferns have none.
+    public var stalks: Int
+
+    /// How far blades bend over, 0 straight to 1, their ends back at the ground.
+    public var bend: F32
+
+    /// A clump of a kind, as is usual for it but for what is said.
+    public init(_ kind: ClumpKind, height: F32, radius: F32? = none, blades: Int? = none, stalks: Int? = none, bend: F32? = none) {
+        let (wide, many, tall, over) = match kind {
+            case .Grass  => (0.25 as F32, 28, 0, 0.45 as F32)
+            case .Fern   => (0.06 as F32, 13, 0, 0.65 as F32)
+            case .Reed   => (0.12 as F32, 16, 5, 0.15 as F32)
+            case .Flower => (0.15 as F32, 12, 6, 0.4 as F32)
+        }
+
+        self.kind = kind
+        self.height = height
+        self.radius = radius ?? height * wide
+        self.blades = blades ?? many
+        self.stalks = stalks ?? tall
+        self.bend = bend ?? over
+    }
+
+    /// Throws `PlantError.InvalidSetting` for the first that is out of its range.
+    public fn validate() throws(PlantError) {
+        if !(height > 0) || !height.isFinite || !(radius >= 0) || !radius.isFinite {
+            throw .InvalidSetting(name: "height", reason: "must be more than 0, and radius 0 or more")
+        }
+
+        if blades < 1 || blades > 10_000 || stalks < 0 || stalks > 1000 || !(bend >= 0 && bend <= 1) {
+            throw .InvalidSetting(name: "blades", reason: "must be 1 to 10000, stalks 0 to 1000 and bend 0 to 1")
+        }
+    }
+
+    /// Its mesh. Each `level` of detail, 0 to 8, has half of the blades, wider by as much, of
+    /// fewer pieces.
+    public fn mesh(level: Int = 0, seed: Seed) throws(PlantError) -> EditMesh {
+        try validate()
+        if level < 0 || level > 8 {
+            throw .InvalidSetting(name: "level", reason: "must be 0 to 8")
+        }
+
+        let made = EditMesh()
+        made.groupSource = .Assigned
+        var coordinates: Vector2[] = []
+        let pieces = ((kind == .Fern ? 6 : 4) >> level).max(kind == .Fern ? 2 : 1)
+        let count = (blades >> level).max(blades.min(5))
+        let wider = F32(blades) / F32(count)
+        let width = height * (match kind {
+            case .Grass  => 0.022
+            case .Fern   => 0.24
+            case .Reed   => 0.02
+            case .Flower => 0.05
+        } as F32)
+
+        for blade in 0..<count {
+            let about = F32(blade) * 2.3999631 + seed.unit(blade, 0) * 0.8
+            let turn = PortableMath.sinCos(about)
+            let away = radius * ((F32(blade) + 0.5) / F32(count)).squareRoot()
+            let long = height * (0.65 + 0.35 * seed.unit(blade, 1)) * (1 + bend * 0.25)
+            strip(made, Vector3(turn.cos * away, 0, turn.sin * away), about + (seed.unit(blade, 2) - 0.5) * 1.2, long, width * wider, bend * (0.6 + 0.8 * seed.unit(blade, 3)), pieces, &coordinates)
+        }
+
+        let tall = (stalks >> level).max(stalks.min(1))
+        for stalk in 0..<tall {
+            let own = seed.branch(1)
+            let about = F32(stalk) * 2.3999631 + own.unit(stalk, 0)
+            let turn = PortableMath.sinCos(about)
+            let away = radius * 0.8 * own.unit(stalk, 1).squareRoot()
+            let foot = Vector3(turn.cos * away, 0, turn.sin * away)
+            let top = foot + Vector3(turn.cos * height * 0.12, height * (0.8 + 0.2 * own.unit(stalk, 2)), turn.sin * height * 0.12)
+            spindle(made, foot, top, height * 0.004 * (1 + F32(level)), Clump.stalkGroup, &coordinates)
+            if kind == .Reed {
+                let way = ScaleSafe.unit(top - foot)
+                spindle(made, top - way * (height * 0.13), top, height * 0.014, Clump.headGroup, &coordinates)
+            } else {
+                petals(made, top, height * 0.09, (own.index(below: 3, stalk, 3) + 5).min(8 >> level).max(3), about, &coordinates)
+            }
+        }
+
+        try! made.setTexCoords(coordinates)
+        return made
+    }
+
+    // A strip from a foot, that leans out by more and more, and ends in a point but for a
+    // fern, which is widest in its middle.
+    private fn strip(_ made: EditMesh, _ foot: Vector3, _ about: F32, _ long: F32, _ width: F32, _ bend: F32, _ pieces: Int, _ coordinates: inout Vector2[]) {
+        let turn = PortableMath.sinCos(about)
+        let (ahead, side) = (Vector3(turn.cos, 0, turn.sin), Vector3(-turn.sin, 0, turn.cos))
+        var at = foot
+        var rows: (Int, Int)[] = []
+        for row in 0..<pieces {
+            let share = F32(row) / F32(pieces)
+            let wide = width * (kind == .Fern ? 0.15 + 3.4 * share * (1 - share) : 1 - share * share) * 0.5
+            let left = made.addPosition(at - side * wide)
+            rows.append((left, made.addPosition(at + side * wide)))
+            // From upright to bent over, by its middle.
+            let lean = PortableMath.sinCos((0.12 + bend * 2.4 * (share + 0.5 / F32(pieces))).minimum(2.6))
+            at += (ahead * lean.sin + Vector3(0, lean.cos, 0)) * (long / F32(pieces))
+        }
+
+        let tip = made.addPosition(at.max(Vector3(-F32.infinity, 0, -F32.infinity)))
+        for row in 0..<pieces - 1 {
+            let (low, high) = (F32(row) / F32(pieces), F32(row + 1) / F32(pieces))
+            _ = try! made.addFace([rows[row].0, rows[row].1, rows[row + 1].1, rows[row + 1].0], group: Clump.bladeGroup, smoothing: 1)
+            coordinates.append(contentsOf: [Vector2(0, low), Vector2(1, low), Vector2(1, high), Vector2(0, high)])
+        }
+
+        _ = try! made.addFace([rows[pieces - 1].0, rows[pieces - 1].1, tip], group: Clump.bladeGroup, smoothing: 1)
+        coordinates.append(contentsOf: [Vector2(0, F32(pieces - 1) / F32(pieces)), Vector2(1, F32(pieces - 1) / F32(pieces)), Vector2(0.5, 1)])
+    }
+
+    // Three-sided, thickest in the middle and closed.
+    private fn spindle(_ made: EditMesh, _ from: Vector3, _ to: Vector3, _ radius: F32, _ group: Int, _ coordinates: inout Vector2[]) {
+        let way = ScaleSafe.unit(to - from)
+        let right = ScaleSafe.unit(way.cross(.unitX))
+        let up = way.cross(right)
+        let first = made.positions.count
+        for side in 0..<3 {
+            let turn = PortableMath.sinCos(F32(side) * 2.0943951)
+            _ = made.addPosition((from + to) * 0.5 + (right * turn.cos + up * turn.sin) * radius)
+        }
+
+        _ = made.addPosition(from)
+        _ = made.addPosition(to)
+        for side in 0..<3 {
+            let next = (side + 1) % 3
+            _ = try! made.addFace([first + 3, first + next, first + side], group: group, smoothing: 1)
+            _ = try! made.addFace([first + side, first + next, first + 4], group: group, smoothing: 1)
+            let (a, b) = (F32(side) / 3, F32(side + 1) / 3)
+            coordinates.append(contentsOf: [Vector2(a, 0), Vector2(b, 0.5), Vector2(a, 0.5), Vector2(a, 0.5), Vector2(b, 0.5), Vector2(a, 1)])
+        }
+    }
+
+    private fn petals(_ made: EditMesh, _ at: Vector3, _ long: F32, _ count: Int, _ about: F32, _ coordinates: inout Vector2[]) {
+        for petal in 0..<count {
+            let turn = PortableMath.sinCos(about + F32(petal) * 6.2831855 / F32(count))
+            let (ahead, side) = (Vector3(turn.cos, 0.45, turn.sin), Vector3(-turn.sin, 0, turn.cos) * (1.9 / F32(count)))
+            let first = made.positions.count
+            for place in [at, at + (ahead * 0.65 + side) * long, at + ahead * long, at + (ahead * 0.65 - side) * long] {
+                _ = made.addPosition(place)
+            }
+
+            _ = try! made.addFace([first, first + 3, first + 2, first + 1], group: Clump.headGroup)
+            coordinates.append(contentsOf: [Vector2(0.5, 0), Vector2(0, 0.65), Vector2(0.5, 1), Vector2(1, 0.65)])
+        }
+    }
+}

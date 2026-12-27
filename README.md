@@ -87,6 +87,7 @@ try! quads.setTexCoords(uvs)
 | make cliffs with ledges and cracks, boulders, and scree to lay them on | `Cliffs`, `Rock`, `Scree` | `Geometry.Terrain` |
 | grow trees that make room for walls, rocks and each other | `TreeSkeleton`, `TreePreset` | `Geometry.Plants` |
 | give a tree bark, twigs, wind data, hulls and levels of detail | `TreeMesh`, `TwigSettings` | `Geometry.Plants` |
+| make grass, ferns, reeds, flowers, ivy, roots, stumps and logs | `Clump`, `Creeper`, `DeadWood` | `Geometry.Plants` |
 | join, cut and widen polygons, and lines into areas | `PlanarShape`, `PlanarArrangement` | `Geometry.Planar` |
 | work on lines in the plane, and find the cheapest way | `Polyline`, `ShortestPaths` | `Geometry.Planar` |
 | scatter points on ground, meshes, in space and along lines | `Scatter`, `PointSet` | `Geometry.Points` |

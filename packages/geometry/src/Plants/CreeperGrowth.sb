@@ -1,0 +1,194 @@
+module Geometry.Plants
+
+import Geometry
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+// Shoots that go along a surface a step at a time, all in turn.
+struct CreeperGrowth {
+    private struct Tip {
+        var node: Int
+        var way: Vector3
+
+        // How far it has hung.
+        var hung: F32
+        var isOn: Bool
+    }
+
+    let tree: TriangleTree
+    let settings: CreeperSettings
+    let seed: Seed
+    var positions: Vector3[]
+    var normals: Vector3[] = [.zero]
+    var parents: Int[] = [-1]
+    var orders: Int[] = [0]
+    var isOn: Bool[] = [false]
+
+    // What is in each cube of a step, so that shoots keep off each other.
+    var cells: [Int3: Int[]] = [:]
+
+    init(_ tree: TriangleTree, _ settings: CreeperSettings, _ seed: Seed, _ foot: Vector3) {
+        self.tree = tree
+        self.settings = settings
+        self.seed = seed
+        positions = [foot]
+    }
+
+    private fn cell(_ at: Vector3) -> Int3 {
+        fn whole(_ value: F32) -> I32 => I32((value / settings.step).rounded(.Down).maximum(-1e9).minimum(1e9))
+        return Int3(whole(at.x), whole(at.y), whole(at.z))
+    }
+
+    private mutating fn add(_ at: Vector3, _ normal: Vector3, _ parent: Int, _ order: Int, _ on: Bool) -> Int {
+        positions.append(at)
+        normals.append(normal)
+        parents.append(parent)
+        orders.append(order)
+        isOn.append(on)
+        cells[cell(at), default: []].append(positions.count - 1)
+        return positions.count - 1
+    }
+
+    // Whether another shoot is there.
+    private fn isTaken(_ at: Vector3, _ own: Int) -> Bool {
+        let place = cell(at)
+        for z in (-1 as I32)..<2 {
+            for y in (-1 as I32)..<2 {
+                for x in (-1 as I32)..<2 {
+                    for other in cells[Int3(place.x + x, place.y + y, place.z + z)] ?? [] where other != own && parents[own] != other {
+                        if (positions[other] - at).length < settings.step * 0.7 {
+                            return true
+                        }
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    // Whether nothing is between two places.
+    private fn isClear(_ from: Vector3, _ to: Vector3) -> Bool {
+        let long = (to - from).length
+        return !(long > 0) || !tree.intersects(Ray(from, (to - from) / long), within: long * 1.0001)
+    }
+
+    // The place off the surface by the clearance over a place on it, on the side of `near`.
+    private fn over(_ triangle: Int, _ at: Vector3, _ near: Vector3) -> (at: Vector3, normal: Vector3) {
+        let (a, b, c) = tree.triangle(triangle)
+        var normal = ScaleSafe.unit((b - a).cross(c - a))
+        if (near - a).dot(normal) < 0 {
+            normal = -normal
+        }
+
+        return (at: at + normal * settings.clearance, normal: normal)
+    }
+
+    mutating fn grow(_ ways: Vector3[]) {
+        guard let start = tree.closestPoint(to: positions[0], within: settings.step * 10) else {
+            return
+        }
+
+        let foot = over(start.triangle, start.point, positions[0])
+        if !isClear(positions[0], foot.at) {
+            return
+        }
+
+        var tips: Tip[] = []
+        let wanted = ways.filter { $0.isFinite && $0 != .zero }.toArray()
+        let first = add(foot.at, foot.normal, 0, 0, true)
+        for number in 0..<wanted.count.max(1) {
+            tips.append(Tip(node: first, way: wanted.isEmpty ? .unitY : ScaleSafe.unit(wanted[number]), hung: 0, isOn: number == 0))
+        }
+
+        var left = settings.length
+        while !tips.isEmpty && left > 0 {
+            var next: Tip[] = []
+            for tip in tips where left > 0 {
+                guard let moved = step(tip) else {
+                    continue
+                }
+
+                left -= (positions[moved.node] - positions[tip.node]).length
+                next.append(moved)
+                // A side shoot, to one side or the other along the surface.
+                if seed.unit(moved.node, 1) < settings.branching && normals[moved.node] != .zero {
+                    let aside = normals[moved.node].cross(moved.way) * (seed.unit(moved.node, 2) < 0.5 ? 1 as F32 : -1)
+                    next.append(Tip(node: moved.node, way: ScaleSafe.unit(moved.way * 0.6 + aside), hung: 0, isOn: false))
+                }
+            }
+
+            tips = next
+        }
+    }
+
+    // Lets a shoot grow by a step, or none where it is done.
+    private mutating fn step(_ tip: Tip) -> Tip? {
+        let (at, normal) = (positions[tip.node], normals[tip.node])
+        let order = tip.isOn ? orders[tip.node] : orders[tip.node] + 1
+        let long = settings.step
+        let isHanging = normal == .zero
+        for attempt in 0..<6 {
+            let wild = Vector3(seed.unit(tip.node, attempt, 3) - 0.5, seed.unit(tip.node, attempt, 4) - 0.5, seed.unit(tip.node, attempt, 5) - 0.5) * (settings.wander + F32(attempt) * 0.6)
+            var way = tip.way + wild + Vector3(0, isHanging ? -0.5 : settings.climb, 0)
+            way = ScaleSafe.unit(isHanging ? way : way - normal * way.dot(normal))
+            if way == .zero {
+                continue
+            }
+
+            // Onto what is in the way, or along what it is on, over an edge if need be.
+            var found: (at: Vector3, normal: Vector3)? = none
+            if let hit = tree.raycast(Ray(at, way), within: long + settings.clearance) {
+                found = over(hit.triangle, at + way * hit.distance, at)
+            } else if let near = tree.closestPoint(to: at + way * long, within: long * (isHanging ? 0.3 : 0.75)) {
+                // Where the surface ends short of it, half of them let go.
+                let isPast = (at + way * long - near.point).dot(way) > long * 0.3
+                if !isPast || isHanging || settings.hanging < long || seed.unit(tip.node, 6) < 0.5 {
+                    // Away from the nearest place, which at an edge is between its faces.
+                    let away = ScaleSafe.unit(at + way * long - near.point)
+                    found = away == .zero ? over(near.triangle, near.point, at) : (at: near.point + away * settings.clearance, normal: away)
+                }
+            }
+
+            if let place = found {
+                // Along the new surface as it went along the old.
+                let bent = ScaleSafe.unit(place.at - at + way * (long * 0.5))
+                let on = ScaleSafe.unit(bent - place.normal * bent.dot(place.normal))
+                if (place.at - at).length > long * 0.2 && isClear(at, place.at) && !isTaken(place.at, tip.node) {
+                    // In a corner another face may be nearer: that is still on the surface.
+                    let node = add(place.at, place.normal, tip.node, order, tip.isOn)
+                    return Tip(node: node, way: on == .zero ? way : on, hung: 0, isOn: true)
+                }
+
+                continue
+            }
+
+            if tip.hung + long <= settings.hanging {
+                // Off the edge: out a little and then down.
+                let fall = ScaleSafe.unit(way * (isHanging ? 0.6 : 1 as F32) + Vector3(0, -0.4, 0))
+                let to = at + fall * long
+                if isClear(at, to) && !isTaken(to, tip.node) {
+                    let node = add(to, .zero, tip.node, order, tip.isOn)
+                    return Tip(node: node, way: fall, hung: tip.hung + long, isOn: true)
+                }
+            }
+        }
+
+        return none
+    }
+
+    fn result() -> (TreeSkeleton, Vector3[]) {
+        let count = positions.count
+        let one = PortableMath.pow(settings.tip, settings.forking)
+        var sums = F32[](repeating: one, count: count)
+        var ages = Int[](repeating: 0, count: count)
+        for node in (1..<count.max(1)).reversed() {
+            sums[parents[node]] += sums[node]
+            ages[parents[node]] = ages[parents[node]].max(ages[node] + 1)
+        }
+
+        let (made, order) = TreeSkeleton.ordered(positions: positions, parents: parents, radii: sums.map { PortableMath.pow($0, 1 / settings.forking) }.toArray(), ages: ages, orders: orders, isOn: isOn)
+        return (made, order.map { normals[$0] }.toArray())
+    }
+}

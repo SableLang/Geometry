@@ -1,0 +1,283 @@
+module UndergrowthTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Plants
+import Geometry.Terrain
+import Geometry.Testing
+import Geometry.Volumes
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// Adds a mesh at a place; what is seen from both sides twice.
+fn put(_ made: EditMesh, _ mesh: EditMesh, at place: Vector3, turned: Quaternion = .identity, scale: F32 = 1, isThin: Bool = false) {
+    let first = made.positions.count
+    for at in mesh.positions {
+        _ = made.addPosition(place + turned.transform(at * scale))
+    }
+
+    for face in 0..<mesh.faceCount {
+        let loop = mesh.corners(of: face).map { $0 + first }.toArray()
+        _ = try! made.addFace(loop)
+        if isThin {
+            _ = try! made.addFace(loop.reversed().toArray())
+        }
+    }
+}
+
+fn thin(_ mesh: EditMesh) -> EditMesh {
+    let made = EditMesh()
+    put(made, mesh, at: .zero, isThin: true)
+    return made
+}
+
+// A wall with a doorway, 5 m by 3 m and 0.4 m thick, on the ground.
+fn wall() -> EditMesh {
+    let solid = Solid.box(Vector3(5, 3, 0.4)).moved(by: Vector3(0, 1.5, 0)).difference(Solid.box(Vector3(1.2, 4.2, 2)).moved(by: Vector3(0.6, 0, 0)))
+    return try! Volume(solid, VolumeSettings(spacing: 0.1)).mesh(isFilled: true)
+}
+
+// That its places are where they should be, and that no line goes through the surface.
+fn check(_ creeper: Creeper, _ mesh: EditMesh, _ settings: CreeperSettings, _ name: String) {
+    let tree = TriangleTree(vertices: mesh.positions.toArray(), indices: mesh.triangulate().toArray())
+    let made = creeper.skeleton
+    var (farthest, through, hanging) = (0 as F32, 0, 0)
+    for node in 1..<made.positions.count {
+        let (from, to) = (made.positions[made.parents[node]], made.positions[node])
+        let long = (to - from).length
+        if tree.intersects(Ray(from, (to - from) / long), within: long) {
+            through += 1
+        }
+
+        if creeper.normals[node] == .zero {
+            hanging += 1
+        } else {
+            farthest = farthest.maximum(tree.closestPoint(to: to)!.distanceSquared.squareRoot())
+        }
+    }
+
+    expect(through == 0, "\(name): \(through) of \(made.positions.count) pieces go through it")
+    expect(farthest <= settings.clearance * 1.01, "\(name): \(farthest) from it")
+    expect(made.positions.count > 50, "\(name): \(made.positions.count) places, \(hanging) hanging")
+}
+
+@test
+fn creepersStayOnTheSurface() throws {
+    let wall = wall()
+    let ball = MeshShapes.create(ShapeParameters(kind: .Sphere, size: Vector3(3, 3, 3), sides: 24, steps: 12))
+    let box = MeshShapes.create(ShapeParameters(kind: .Box, size: Vector3(4, 2, 1)))
+    let stone = try Rock.mesh(.Boulder, size: 2, seed: Seed(3))
+    for seed in 1 as U64..<5 {
+        for (name, mesh, foot) in [("wall", wall, Vector3(-1.5, 0.1, 0.25)), ("ball", ball, Vector3(0, 1.5, 1.55)), ("box", box, Vector3(0, 0.1, 0.55)), ("stone", stone, Vector3(stone.bounds.center.x, stone.bounds.center.y, stone.bounds.maximum.z + 0.1))] {
+            for settings in [CreeperSettings(length: 30), .roots, CreeperSettings(step: 0.03, length: 15, wander: 1.5, clearance: 0.015)] {
+                check(try Creeper(on: mesh, from: foot, settings, seed: Seed(seed)), mesh, settings, "\(name) \(seed) \(settings.step)")
+            }
+        }
+    }
+}
+
+@test
+fn creepersHangWhereItEnds() throws {
+    // A shelf in the air: they grow over its edge and down.
+    let shelf = MeshShapes.create(ShapeParameters(kind: .Box, size: Vector3(2, 0.1, 2)))
+    let settings = CreeperSettings(length: 40, climb: 0, hanging: 1)
+    let ivy = try Creeper(on: shelf, from: Vector3(0, 0.15, 0), ways: [Vector3(1, 0, 0), Vector3(-1, 0, 0), Vector3(0, 0, 1)], settings, seed: Seed(2))
+
+    let lowest = ivy.skeleton.positions.reduce(0 as F32) { $0.minimum($1.y) }
+    expect(ivy.normals.contains(where: { $0 == .zero }) && lowest < -0.3 && lowest > -1.3, "\(lowest)")
+}
+
+@test
+fn leavesLieOnTheSurface() throws {
+    let ivy = try Creeper(on: wall(), from: Vector3(-1.5, 0.1, 0.25), CreeperSettings(length: 30), seed: Seed(1))
+    let leaves = ivy.leaves(spacing: 0.1, size: 1, seed: Seed(1))
+    // About as many as there are meters for, facing out with the tip down.
+    expect(leaves.count > 200 && leaves.count < 400, "\(leaves.count)")
+    for leaf in leaves {
+        expect((leaf.rotation.length - 1).abs() < 1e-3)
+        // On its shoot, no farther from the wall than that, or hanging free.
+        expect(leaf.scale > 0 && leaf.branch < ivy.skeleton.branches.count)
+    }
+
+    // Not those on the wall's top or its rounded edges.
+    for leaf in leaves where leaf.rotation.transform(.unitZ).y < 0.1 {
+        expect(leaf.rotation.transform(.unitY).y < 0)
+    }
+}
+
+@test
+fn clumpsHaveTheirSizeAndLevels() throws {
+    for kind in [ClumpKind.Grass, .Fern, .Reed, .Flower] {
+        var last = Int.max
+        for level in 0..<4 {
+            let mesh = try Clump(kind, height: 0.8).mesh(level: level, seed: Seed(1))
+            let report = mesh.validate()
+            expect(report.nonFinite == 0 && report.degenerate.isEmpty && report.orphans == 0, "\(kind) \(level)")
+            expect((mesh.faceCount < last || level == 3 && mesh.faceCount == last) && mesh.bounds.minimum.y >= 0 && mesh.bounds.maximum.y < 1.1, "\(kind) \(level): \(mesh.faceCount) \(mesh.bounds)")
+            last = mesh.faceCount
+        }
+
+        // Several forms from one setting.
+        let (one, other) = (try Clump(kind, height: 0.8).mesh(seed: Seed(1)), try Clump(kind, height: 0.8).mesh(seed: Seed(2)))
+        expect(one.positions.toArray() != other.positions.toArray())
+    }
+}
+
+@test
+fn hedgesFillTheirShape() throws {
+    let size = Vector3(3, 1.4, 0.8)
+    let room = Solid.box(size).moved(by: Vector3(0, 0.7, 0))
+    let hedge = try TreeSkeleton(TreePreset.Bush.species, age: 12, seed: Seed(1), place: TreePlace(crown: room))
+    let far = hedge.positions.map { room.distance($0) }.reduce(-1 as F32) { $0.maximum($1) }
+    expect(far <= 0.001, "\(far) outside")
+}
+
+@test
+fn deadWoodIsClosed() throws {
+    for seed in 1 as U64..<4 {
+        for hollow in [0 as F32, 0.7] {
+            for (name, mesh, less) in [
+                ("log", try DeadWood.log(length: 3, radius: 0.25, hollow: hollow, seed: Seed(seed)), try DeadWood.log(length: 3, radius: 0.25, hollow: hollow, detail: 8, seed: Seed(seed))),
+                ("stump", try DeadWood.stump(height: 0.5, radius: 0.3, hollow: hollow, isSawn: seed != 2, seed: Seed(seed)), try DeadWood.stump(height: 0.5, radius: 0.3, hollow: hollow, isSawn: seed != 2, detail: 8, seed: Seed(seed))),
+            ] {
+                let report = mesh.validate()
+                expect(report.isManifold && report.boundary.isEmpty && !mesh.isEmpty, "\(name) \(seed) \(hollow): \(report.describe() ?? "")")
+                expect(less.faceCount * 2 < mesh.faceCount && less.validate().boundary.isEmpty, "\(name): \(less.faceCount) of \(mesh.faceCount)")
+            }
+        }
+    }
+}
+
+@test
+fn fallenTreesLieOnTheGround() throws {
+    let ground = Field(FieldGrid(width: 61, depth: 61, spacing: 1)) { at in PortableMath.sin(at.x * 0.3) + at.y * 0.1 }
+    let tree = try TreeSkeleton(TreePreset.Birch.species, age: 15, seed: Seed(1))
+    let laid = tree.fallen(on: ground, at: Vector2(30, 30), toward: 0.5)
+    expect(laid.parents == tree.parents)
+    for node in 0..<laid.positions.count {
+        let at = laid.positions[node]
+        expect(at.y >= ground.sample(Vector2(at.x, at.z)) + laid.radii[node] - 1e-3)
+    }
+
+    expect(tree.fallen(on: ground, at: Vector2(.nan, 0), toward: 0).positions == tree.positions)
+}
+
+@test
+fn sheetsLookLikeWhatTheyAre() throws {
+    // To be looked at: each kind, and its third level of detail beside it.
+    var clumps: GroundPicture[] = []
+    for kind in [ClumpKind.Grass, .Fern, .Reed, .Flower] {
+        for (level, seed) in [(0, 1 as U64), (0, 2 as U64), (2, 1 as U64)] {
+            clumps.append(GroundPicture(mesh: thin(try Clump(kind, height: 1).mesh(level: level, seed: Seed(seed))), size: 240))
+        }
+    }
+
+    GroundPicture.sheet(clumps, columns: 6).expectLooksLike(named: "clumps")
+    var wood: GroundPicture[] = []
+    for detail in [20, 8] {
+        for mesh in [try DeadWood.log(length: 2, radius: 0.25, detail: detail, seed: Seed(1)), try DeadWood.log(length: 1.6, radius: 0.3, hollow: 0.7, detail: detail, seed: Seed(2)), try DeadWood.stump(height: 0.5, radius: 0.3, detail: detail, seed: Seed(1)), try DeadWood.stump(height: 0.7, radius: 0.3, hollow: 0.6, isSawn: false, detail: detail, seed: Seed(2))] {
+            wood.append(GroundPicture(mesh: mesh, size: 300))
+        }
+    }
+
+    GroundPicture.sheet(wood, columns: 4).expectLooksLike(named: "dead wood")
+}
+
+@test
+fn bushesAndCreepersLookLikeThem() throws {
+    var pictures: GroundPicture[] = []
+    let shape = Solid.box(Vector3(2.8, 1.3, 0.8)).moved(by: Vector3(0, 0.65, 0))
+    let twig = TreePreset.Bush.twig
+    // One alone, and a hedge of five in one shape.
+    for (count, level) in [(1, 0), (5, 0), (5, 2)] {
+        let all = EditMesh()
+        for number in 0..<count {
+            let foot = Vector3((F32(number) - F32(count - 1) * 0.5) * 0.55, 0, 0)
+            let place = count == 1 ? TreePlace() : TreePlace(crown: shape.moved(by: -foot))
+            let tree = try TreeSkeleton(TreePreset.Bush.species, age: 9, seed: Seed(1).branch(number), place: place)
+            let made = try TreeMesh(tree, twig: twig, TreeMeshSettings(level: level, side: 0.01, thinnest: 0.003, flare: 0.1), seed: Seed(1))
+            put(all, made.bark, at: foot)
+            let leaves = try twig.mesh(level: level, seed: Seed(1))
+            for at in made.twigs {
+                put(all, leaves, at: foot + at.position, turned: at.rotation, scale: at.scale, isThin: true)
+            }
+        }
+
+        pictures.append(GroundPicture(mesh: all, size: 400))
+    }
+
+    let leaf = EditMesh()
+    for at in [Vector3(0, 0, 0), Vector3(-0.05, 0.05, 0), Vector3(0, 0.11, 0), Vector3(0.05, 0.05, 0)] {
+        _ = leaf.addPosition(at)
+    }
+
+    _ = try leaf.addFace([0, 1, 2, 3])
+    let stone = try Rock.mesh(.Boulder, size: 2, seed: Seed(3))
+    let top = Vector3(stone.bounds.center.x, stone.bounds.maximum.y + 0.1, stone.bounds.center.z)
+    for (mesh, foot, ways, settings, level) in [
+        (wall(), Vector3(-1.5, 0.1, 0.25), [Vector3(0, 1, 0), Vector3(1, 1, 0), Vector3(-1, 1, 0)], CreeperSettings(length: 90), 0),
+        (wall(), Vector3(-1.5, 0.1, 0.25), [Vector3(0, 1, 0), Vector3(1, 1, 0), Vector3(-1, 1, 0)], CreeperSettings(length: 90), 2),
+        (stone, top, [Vector3(1, 0, 0), Vector3(0, 0, 1), Vector3(-1, 0, 0), Vector3(0, 0, -1)], CreeperSettings.roots, 0),
+    ] {
+        let larger: F32 = level > 0 ? 4 : 1
+        let creeper = try Creeper(on: mesh, from: foot, ways: ways, settings, seed: Seed(1))
+        let all = EditMesh(copying: mesh)
+        put(all, try TreeMesh(creeper.skeleton, twig: TwigSettings(leaves: 0), TreeMeshSettings(level: level, side: 0.004, thinnest: 0.001, flare: 0, knots: 0), seed: Seed(1)).bark, at: .zero)
+        if settings.climb > 0 {
+            for at in creeper.leaves(spacing: 0.06 * larger, size: 1.2 * larger.squareRoot(), seed: Seed(1)) {
+                put(all, leaf, at: at.position, turned: at.rotation, scale: at.scale, isThin: true)
+            }
+        }
+
+        pictures.append(GroundPicture(mesh: all, size: 400))
+    }
+
+    GroundPicture.sheet(pictures, columns: 3).expectLooksLike(named: "bushes and creepers")
+}
+
+@test
+fn itKeepsAGeneratorsPromises() throws {
+    fn numbers(_ all: Vector3[]) -> F32[] => all.flatMap { [$0.x, $0.y, $0.z] }.toArray()
+    let ball = MeshShapes.create(ShapeParameters(kind: .Sphere, size: Vector3(3, 3, 3), sides: 24, steps: 12))
+    fn ivy(_ seed: Seed) throws -> F32[] => numbers(try Creeper(on: ball, from: Vector3(0, 1.5, 1.55), CreeperSettings(length: 20), seed: seed).skeleton.positions)
+    GeneratorChecks.expectSeedMatters(ivy)
+    GeneratorChecks.expectSeedMatters { seed in numbers(try DeadWood.log(length: 2, radius: 0.2, detail: 8, seed: seed).positions.toArray()) }
+    GeneratorChecks.expectSameOnEverySystem(try ivy(Seed(1)), named: "ivy")
+    GeneratorChecks.expectSameOnEverySystem(numbers(try Clump(.Flower, height: 0.5).mesh(seed: Seed(1)).positions.toArray()), named: "flowers")
+    GeneratorChecks.expectSameOnEverySystem(numbers(try DeadWood.stump(height: 0.5, radius: 0.2, detail: 8, seed: Seed(1)).positions.toArray()), named: "stump")
+}
+
+@test
+fn badInputIsHandled() throws {
+    for bad in [Clump(.Grass, height: 0), Clump(.Grass, height: .nan), Clump(.Fern, height: 1, radius: -1), Clump(.Reed, height: 1, blades: 0), Clump(.Reed, height: 1, stalks: -1), Clump(.Grass, height: 1, bend: 2)] {
+        expect((try? bad.mesh(seed: Seed(1))) == none)
+    }
+
+    expect((try? Clump(.Grass, height: 1).mesh(level: 9, seed: Seed(1))) == none)
+    let box = MeshShapes.create(.Box)
+    for bad in [CreeperSettings(step: 0), CreeperSettings(length: -1), CreeperSettings(wander: .nan), CreeperSettings(branching: 2), CreeperSettings(clearance: 0.05), CreeperSettings(forking: 0)] {
+        expect((try? Creeper(on: box, from: .zero, bad, seed: Seed(1))) == none)
+    }
+
+    expect((try? Creeper(on: box, from: Vector3(.nan, 0, 0), seed: Seed(1))) == none)
+    // Nothing to grow on, or none near.
+    for creeper in [try Creeper(on: EditMesh(), from: .zero, seed: Seed(1)), try Creeper(on: box, from: Vector3(50, 0, 0), seed: Seed(1))] {
+        expect(creeper.skeleton.positions.count == 1 && creeper.normals.count == 1 && creeper.leaves(spacing: 1, size: 1, seed: Seed(1)).isEmpty)
+    }
+
+    // A triangle that is none, and one at no place.
+    let bad = EditMesh()
+    for at in [.zero, .zero, .unitX, Vector3(.nan, 0, 0)] {
+        _ = bad.addPosition(at)
+    }
+
+    _ = try bad.addFace([0, 1, 2])
+    _ = try bad.addFace([0, 2, 3])
+    expect((try Creeper(on: bad, from: .zero, seed: Seed(1))).skeleton.positions.count == 1)
+    let bads: (F32, F32, F32, Int)[] = [(0, 1, 0, 16), (1, 0, 0, 16), (1, 1, 1, 16), (1, 1, 0, 5), (.infinity, 1, 0, 16), (2000, 1, 0, 16)]
+    for (length, radius, hollow, detail) in bads {
+        expect((try? DeadWood.log(length: length, radius: radius, hollow: hollow, detail: detail, seed: Seed(1))) == none)
+        expect((try? DeadWood.stump(height: length, radius: radius, hollow: hollow, detail: detail, seed: Seed(1))) == none)
+    }
+}
