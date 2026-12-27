@@ -1,0 +1,294 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Unfolds the quads that the relaxation leaves folded over themselves (#381).
+///
+/// The relaxation moves a position toward the middle of its neighbors and refuses
+/// what folds one more quad; a quad that is folded already stays so where the middle
+/// is no better. Here each position round a bad quad is tried at places about it, on
+/// the surface or along its line, and goes where a penalty on the corners of its
+/// faces is least. The penalty starts at a corner of a sine of `wanted`, before it is
+/// bad, so that the faces about one make room for it, and theirs in turn. No move
+/// folds a quad that was not or makes the quads about it much longer, and a mesh with no bad quad is left as it is.
+///
+/// A corner is judged by the surface's side it is seen from, so a quad turned over
+/// whole is as bad as can be, where its own normal would call it square.
+package struct QuadRepair {
+    // The sine under which a corner is penalized, and the one under which a quad is
+    // looked at for itself.
+    private static let wanted: F32 = 0.35
+    private static let bad: F32 = 0.05
+
+    // How far under zero a flat corner's sine is by rounding.
+    private static let flat: F32 = 1e-5
+
+    // What a move has to leave of the penalty at most, for the last hairs not to be split.
+    private static let gain: F32 = 0.98
+
+    // How much further from the corners about it than it was at first a position may be.
+    private static let stretch: F32 = 1.25
+    private static let rounds = 60
+    private static let directions = 8
+
+    private let corners: Int[:]
+    private let starts: Int[:]
+    private let faces: Int[:]
+    private let faceStarts: Int[:]
+    private let faceEnds: Int[:]
+    private var sides: Vector3[]
+
+    /// Over the quads whose corners start where `starts` says, and the faces at each
+    /// position, from where `faceStarts` says to where `faceEnds` does.
+    package init(corners: Int[:], starts: Int[:], faces: Int[:], faceStarts: Int[:], faceEnds: Int[:]) {
+        self.corners = corners
+        self.starts = starts
+        self.faces = faces
+        self.faceStarts = faceStarts
+        self.faceEnds = faceEnds
+        sides = Vector3[](repeating: .zero, count: starts.count - 1)
+    }
+
+    /// Repairs what is bad in `positions`. `place` is given a position, where it is
+    /// and where it is wanted, and says where it may be, or that it may not move at all;
+    /// `isFree` says of which it is the whole surface. How many moves were made.
+    package mutating fn repair(_ positions: inout Vector3[], _ surface: SurfaceProjector, isFree: (Int) -> Bool, _ place: (Int, Vector3, Vector3) -> Vector3?) -> Int {
+        var active = Bool[](repeating: false, count: starts.count - 1)
+        var list: Int[] = []
+        for face in 0..<active.count {
+            let own = self.normal(positions, face)
+            if self.worst(positions, face, own) < QuadRepair.bad || own.dot(surface.normal(at: self.center(positions, face))) < 0 {
+                active[face] = true
+                list.append(face)
+            }
+        }
+
+        if list.isEmpty {
+            return 0
+        }
+
+        for face in list {
+            sides[face] = surface.normal(at: self.center(positions, face))
+        }
+
+        // When a position was last tried and last moved: one is tried again only once
+        // something about it has moved since.
+        var clock = 0
+        var triedAt = Int[](repeating: -1, count: positions.count)
+        var movedAt = Int[](repeating: 0, count: positions.count)
+        let before = positions
+        var moves = 0
+        for _ in 0..<QuadRepair.rounds {
+            var tried: Int[] = []
+            var made = 0
+            for face in list {
+                for at in starts[face]..<starts[face + 1] {
+                    let vertex = corners[at]
+                    if !self.isStale(vertex, triedAt[vertex], movedAt) {
+                        continue
+                    }
+
+                    clock += 1
+                    triedAt[vertex] = clock
+                    tried.append(vertex)
+                    for other in faces[faceStarts[vertex]..<faceEnds[vertex]] where !active[other] && sides[other] == .zero {
+                        sides[other] = surface.normal(at: self.center(positions, other))
+                    }
+
+                    if let better = self.better(positions, before, vertex, isFree: isFree, place) {
+                        positions[vertex] = better
+                        clock += 1
+                        movedAt[vertex] = clock
+                        made += 1
+                    }
+                }
+            }
+
+            // The faces that have come under pressure are looked at next.
+            for vertex in tried {
+                for face in faces[faceStarts[vertex]..<faceEnds[vertex]] where !active[face] && self.worst(positions, face, sides[face]) < QuadRepair.wanted {
+                    active[face] = true
+                    list.append(face)
+                }
+            }
+
+            moves += made
+            if made == 0 {
+                break
+            }
+        }
+
+        return moves
+    }
+
+    // Whether anything on the faces at a position has moved since it was tried.
+    private fn isStale(_ vertex: Int, _ tried: Int, _ movedAt: Int[]) -> Bool {
+        for face in faces[faceStarts[vertex]..<faceEnds[vertex]] {
+            for at in starts[face]..<starts[face + 1] where movedAt[corners[at]] > tried {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // Where a position is best put of the places about it, or none where it is best
+    // as it is: rings of eight round it, a half, a quarter, an eighth and a
+    // sixteenth of its longest edge off, the first ring with a better place.
+    private fn better(_ positions: Vector3[], _ before: Vector3[], _ vertex: Int, isFree: (Int) -> Bool, _ place: (Int, Vector3, Vector3) -> Vector3?) -> Vector3? {
+        let here = positions[vertex]
+        let around = faces[faceStarts[vertex]..<faceEnds[vertex]]
+        let now = self.penalty(positions, around, vertex, here)
+        if now.penalty <= 0 {
+            return none
+        }
+
+        var side = Vector3.zero
+        let reach = self.reach(positions, around, here)
+        let most = self.reach(before, around, before[vertex]) * QuadRepair.stretch
+        for face in around {
+            side += sides[face]
+        }
+
+        let normal = ScaleSafe.unit(side)
+        if normal.lengthSquared <= 0 || !(reach > 0) {
+            return none
+        }
+
+        let tangent = ScaleSafe.unit(normal.cross(normal.x.abs() < 0.7 ? .unitX : .unitY))
+        let bitangent = normal.cross(tangent)
+        var step = reach * 0.5
+        for _ in 0..<5 {
+            var best: Vector3? = none
+            var least = now
+            for turn in 0..<QuadRepair.directions {
+                let angle = 2 * F32.pi * F32(turn) / F32(QuadRepair.directions)
+                let wanted = here + (tangent * F32.cos(angle) + bitangent * F32.sin(angle)) * step
+                // The surface is asked only about a place that would do where it is.
+                if isFree(vertex) {
+                    let flat = self.penalty(positions, around, vertex, wanted, limit: least.penalty)
+                    if flat.folded > now.folded || flat.penalty >= least.penalty {
+                        continue
+                    }
+                }
+
+                guard let candidate = place(vertex, here, wanted) else {
+                    return none
+                }
+
+                // A long quad cuts off what is curved under it.
+                if self.reach(positions, around, candidate) > most {
+                    continue
+                }
+
+                let then = self.penalty(positions, around, vertex, candidate, limit: least.penalty)
+                if then.folded <= now.folded && then.penalty < (best == none ? now.penalty * QuadRepair.gain : least.penalty) {
+                    least = then
+                    best = candidate
+                }
+            }
+
+            if best != none {
+                return best
+            }
+
+            step *= 0.5
+        }
+
+        return none
+    }
+
+    // How far a place is from the furthest corner of some faces.
+    private fn reach(_ positions: Vector3[], _ around: Int[:], _ place: Vector3) -> F32 {
+        var reach: F32 = 0
+        for face in around {
+            for at in starts[face]..<starts[face + 1] {
+                reach = reach.maximum(positions[corners[at]].distance(to: place))
+            }
+        }
+
+        return reach
+    }
+
+    // What is wrong with the faces at a position with it at a place: how many are
+    // folded, and the squares of what each corner lacks of `wanted`. Once that is past
+    // the limit the rest of the faces are not looked at.
+    private fn penalty(_ positions: Vector3[], _ around: Int[:], _ vertex: Int, _ place: Vector3, limit: F32 = .infinity) -> (folded: Int, penalty: F32) {
+        var folded = 0
+        var penalty: F32 = 0
+        for face in around {
+            let first = starts[face]
+            let count = starts[face + 1] - first
+            var normal = Vector3.zero
+            for at in 0..<count {
+                normal += PatchExtractor.newell(QuadRepair.at(positions, corners[first + at], vertex, place), QuadRepair.at(positions, corners[first + (at + 1) % count], vertex, place))
+            }
+
+            normal = ScaleSafe.unit(normal)
+            let isOver = normal.dot(sides[face]) < 0
+            var isFolded = isOver || normal.lengthSquared <= 0
+            for at in 0..<count {
+                let here = QuadRepair.at(positions, corners[first + at], vertex, place)
+                let ahead = ScaleSafe.unit(QuadRepair.at(positions, corners[first + (at + 1) % count], vertex, place) - here)
+                let behind = ScaleSafe.unit(QuadRepair.at(positions, corners[first + (at + count - 1) % count], vertex, place) - here)
+                let sine = ahead.cross(behind).dot(normal)
+                let seen = isOver ? -sine.abs() : sine
+                isFolded = isFolded || seen < -QuadRepair.flat || ahead.lengthSquared <= 0 || behind.lengthSquared <= 0
+                let lacking = (QuadRepair.wanted - seen).max(0)
+                penalty += lacking * lacking * (seen < -QuadRepair.flat ? 20 : 1)
+            }
+
+            folded += isFolded ? 1 : 0
+            if penalty >= limit {
+                break
+            }
+        }
+
+        return (folded: folded, penalty: penalty)
+    }
+
+    private static fn at(_ positions: Vector3[], _ corner: Int, _ vertex: Int, _ place: Vector3) -> Vector3 => corner == vertex ? place : positions[corner]
+
+    // The sine of a face's worst corner about a side.
+    private fn worst(_ positions: Vector3[], _ face: Int, _ side: Vector3) -> F32 {
+        let own = self.normal(positions, face)
+        if own.lengthSquared <= 0 || own.dot(side) < 0 {
+            return -1
+        }
+
+        let first = starts[face]
+        let count = starts[face + 1] - first
+        var worst: F32 = 1
+        for at in 0..<count {
+            let here = positions[corners[first + at]]
+            let ahead = ScaleSafe.unit(positions[corners[first + (at + 1) % count]] - here)
+            let behind = ScaleSafe.unit(positions[corners[first + (at + count - 1) % count]] - here)
+            worst = worst.minimum(ahead.cross(behind).dot(own))
+        }
+
+        return worst
+    }
+
+    private fn normal(_ positions: Vector3[], _ face: Int) -> Vector3 {
+        var normal = Vector3.zero
+        let first = starts[face]
+        let count = starts[face + 1] - first
+        for at in 0..<count {
+            normal += PatchExtractor.newell(positions[corners[first + at]], positions[corners[first + (at + 1) % count]])
+        }
+
+        return ScaleSafe.unit(normal)
+    }
+
+    private fn center(_ positions: Vector3[], _ face: Int) -> Vector3 {
+        var sum = Vector3.zero
+        for at in starts[face]..<starts[face + 1] {
+            sum += positions[corners[at]]
+        }
+
+        return sum * (1 / F32(starts[face + 1] - starts[face]))
+    }
+}

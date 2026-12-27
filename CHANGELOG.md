@@ -209,6 +209,10 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the extraction
 
+- **Folded quads are unfolded** (#381): after the relaxation, positions round a
+  quad that is folded or lies upside down are moved to where its corners are open.
+  Of the seven fixtures' the sphere's go from 21 to 5 and the cylinder's from 32 to
+  10, most of which `minScaledJacobian` does not show, as it goes by a quad's own side.
 - **Fewer folded quads** (#377, #405, #315, #316): a patch with a corner merged by
   a side that came to no quad is laid out like any other, where Vixen fell back to
   a blend that folds. With the features and the layout below, six test shapes with creases at eight
