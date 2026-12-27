@@ -1,0 +1,151 @@
+module Geometry.Fields
+
+import Sable.Math
+import Sable.Math.Geometry
+
+extension Field {
+    /// The same ground on another grid.
+    ///
+    /// Where the new samples are nearer each other than the old, each is read off the
+    /// smooth surface (`sampleSmooth`). Where they are farther apart, each is the mean of
+    /// the square of its own size about it, so that a narrow ridge counts for what it is
+    /// and is not hit or missed.
+    ///
+    /// **The mean stays.** Over the ground both grids have, the mean of the new is that of
+    /// the old within a hundredth of the old's range, for a grid of 32 samples or more a
+    /// side; what is lost is at the border, where a square reaches outside. Outside the
+    /// old grid the border goes on.
+    ///
+    /// ```sable
+    /// let hill = Field(FieldGrid(width: 65, depth: 65)) { at in at.x * 0.5 }
+    /// let coarse = hill.resampled(to: FieldGrid(width: 17, depth: 17, spacing: 4))
+    /// assert((coarse[8, 8] - 16).abs() < 1e-4)
+    /// ```
+    public fn resampled(to target: FieldGrid, threads: Int = 0) -> Field {
+        if target == grid || grid.isEmpty {
+            return target == grid ? self : Field(target)
+        }
+
+        if target.isOfTheLattice(of: grid) {
+            return cropped(to: target, threads: threads)
+        }
+
+        if target.spacing <= grid.spacing {
+            return .byRows(target, threads: threads) { z, row in
+                for x in 0..<row.count {
+                    row[x] = sampleSmooth(target.position(x, z))
+                }
+            }
+        }
+
+        // The weight of each old column in a new one: how much of the new one's width the
+        // old one's covers. The two axes are apart, so rows first and then columns.
+        let columns = target.columnSpans(of: grid)
+        let rows = target.rowSpans(of: grid)
+        let across = FieldGrid(width: target.width, depth: depth, spacing: target.spacing)
+        let narrow = Field.byRows(across, threads: threads) { z, row in
+            for x in 0..<row.count {
+                row[x] = columns[x].mean { self.clamped($0, z) }
+            }
+        }
+
+        return .byRows(target, threads: threads) { z, row in
+            for x in 0..<row.count {
+                row[x] = rows[z].mean { narrow.clamped(x, $0) }
+            }
+        }
+    }
+
+    /// The same ground at another spacing, from the same first sample to the last that
+    /// fits. A spacing that is not a positive number gives the field itself.
+    ///
+    /// ```sable
+    /// let field = Field(FieldGrid(width: 9, depth: 5, spacing: 2))
+    /// assert(field.resampled(spacing: 1).width == 17 && field.resampled(spacing: 4).depth == 3)
+    /// ```
+    public fn resampled(spacing: F32, threads: Int = 0) -> Field {
+        if !(spacing > 0) || !spacing.isFinite || grid.isEmpty {
+            return self
+        }
+
+        // Of a last sample a hair short of the end, too.
+        let width = Int((F64(grid.width - 1) * F64(grid.spacing) / F64(spacing) + 1e-4).minimum(1e9)) + 1
+        let depth = Int((F64(grid.depth - 1) * F64(grid.spacing) / F64(spacing) + 1e-4).minimum(1e9)) + 1
+        return resampled(to: FieldGrid(width: width, depth: depth, spacing: spacing, origin: grid.position(0, 0)), threads: threads)
+    }
+
+    /// The part of the field a window of its lattice has. Where the window reaches
+    /// outside, the border goes on. For a grid of another lattice it is `resampled`.
+    ///
+    /// ```sable
+    /// let field = Field(FieldGrid(width: 4, depth: 4)) { at in at.x + at.y * 10 }
+    /// let part = field.cropped(to: field.grid.window(x: 1, z: 2, width: 2, depth: 1))
+    /// assert(part.values == [21, 22])
+    /// ```
+    public fn cropped(to window: FieldGrid, threads: Int = 0) -> Field {
+        if !window.isOfTheLattice(of: grid) {
+            return resampled(to: window, threads: threads)
+        }
+
+        if grid.isEmpty {
+            return Field(window)
+        }
+
+        let (offX, offZ) = (window.x - grid.x, window.z - grid.z)
+        return .byRows(window, threads: threads) { z, row in
+            for x in 0..<row.count {
+                row[x] = clamped(offX + x, offZ + z)
+            }
+        }
+    }
+}
+
+// The old samples that make a new one along an axis, and the share of each.
+private struct FieldSpan: Sendable {
+    let first: Int
+    let shares: F32[]
+
+    @inline(always)
+    fn mean(_ value: (Int) -> F32) -> F32 {
+        var sum: F32 = 0
+        for at in 0..<shares.count {
+            sum += value(first + at) * shares[at]
+        }
+
+        return sum
+    }
+
+    // Of the new sample whose middle is at `middle` and reaches `half` to each side, in
+    // old samples.
+    init(middle: F64, half: F64) {
+        let from = middle - half
+        let to = middle + half
+        first = Int((from + 0.5).rounded(.Down))
+        let last = Int((to + 0.5).rounded(.Up)) - 1
+        var shares: F32[] = []
+        for at in first...last.max(first) {
+            let covered = to.minimum(F64(at) + 0.5) - from.maximum(F64(at) - 0.5)
+            shares.append(F32(covered.maximum(0) / (to - from)))
+        }
+
+        self.shares = shares
+    }
+}
+
+extension FieldGrid {
+    fn columnSpans(of old: FieldGrid) -> FieldSpan[] {
+        return spans(width, x, origin.x, old, old.x, old.origin.x)
+    }
+
+    fn rowSpans(of old: FieldGrid) -> FieldSpan[] {
+        return spans(depth, z, origin.y, old, old.z, old.origin.y)
+    }
+
+    private fn spans(_ count: Int, _ first: Int, _ start: F32, _ old: FieldGrid, _ oldFirst: Int, _ oldStart: F32) -> FieldSpan[] {
+        let half = F64(spacing) / F64(old.spacing) * 0.5
+        return (0..<count).map { at in
+            let place = F64(start) + F64(first + at) * F64(spacing)
+            return FieldSpan(middle: ((place - F64(oldStart)) / F64(old.spacing) - F64(oldFirst)).maximum(-1e12).minimum(1e12), half: half)
+        }.toArray()
+    }
+}

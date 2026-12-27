@@ -1,0 +1,182 @@
+module FieldTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+@test
+fn aGridHoldsWhatItCannotUse() {
+    let grid = FieldGrid(width: -3, depth: 4, spacing: .nan)
+    expect(grid.isEmpty && grid.width == 0 && grid.spacing == 1 && grid.count == 0)
+    expect(FieldGrid(width: 1, depth: 1, spacing: .infinity).spacing == 1)
+}
+
+@test
+fn aWindowIsAtTheSamePlaces() {
+    let window = Hills.uneven.window(x: 40, z: 9, width: 30, depth: 20)
+    for z in 0..<20 {
+        for x in 0..<30 {
+            expect(window.position(x, z) == Hills.uneven.position(40 + x, 9 + z))
+        }
+    }
+
+    expect(Hills.uneven.intersection(Hills.uneven.window(x: 120, z: -5, width: 50, depth: 8)) == Hills.uneven.window(x: 120, z: 0, width: 11, depth: 3))
+    expect(Hills.uneven.intersection(Hills.uneven.window(x: 500, z: 0, width: 5, depth: 5)).isEmpty)
+    expect(Hills.uneven.intersection(FieldGrid(width: 131, depth: 77)).isEmpty)
+}
+
+@test
+fn valuesMustBeAsManyAsTheSamples() {
+    expectThrows(FieldError.WrongCount(count: 3, expected: 4)) { _ = try Field(FieldGrid(width: 2, depth: 2), values: [1, 2, 3]) }
+}
+
+@test
+fn everyOperationIsTheSameOnAnyThreads() {
+    let field = Hills.on(Hills.uneven)
+    let offsets = field.gradients()
+    GeneratorChecks.expectSameOnAnyThreads { threads in
+        [
+            Hills.on(Hills.uneven).values,
+            field.blurred(radius: 2.5, threads: threads).values,
+            field.gradients(threads: threads).x.values,
+            field.resampled(spacing: 2.2, threads: threads).values,
+            field.resampled(spacing: 0.5, threads: threads).values,
+            field.coarser(threads: threads).values,
+            try field.warped(by: offsets, amount: 3, threads: threads).values,
+            field.triangles(within: 0.2, threads: threads).positions.map { $0.y }.toArray(),
+            Field(heightsOf: field.mesh(), on: Hills.uneven, threads: threads).values,
+        ].flatMap { $0 }.toArray()
+    }
+}
+
+@test
+fn theBitsAreTheSameOnEverySystem() {
+    let field = Hills.on(Hills.uneven)
+    GeneratorChecks.expectSameOnEverySystem([field.blurred(radius: 2.5), field.resampled(spacing: 2.2), field.resampled(spacing: 0.5)].flatMap { $0.values }.toArray(), named: "bits")
+}
+
+@test
+fn samplingGoesThroughTheSamples() {
+    let field = Hills.on(FieldGrid(width: 20, depth: 20, spacing: 2, origin: Vector2(4, 6)))
+    for (x, z) in [(0, 0), (7, 3), (19, 19)] {
+        let at = field.grid.position(x, z)
+        expect(field.sample(at) == field[x, z] && field.sampleSmooth(at) == field[x, z])
+    }
+
+    expect(field.sample(Vector2(-1000, -1000)) == field[0, 0] && field.sampleSmooth(Vector2(.infinity, .infinity)) == field[19, 19])
+    expect(field.sample(Vector2(.nan, 6)) == field[0, 0])
+    expect(Field(FieldGrid(width: 0, depth: 5)).sample(.zero) == 0 && Field(FieldGrid(width: 0, depth: 5)).sampleSmooth(.zero) == 0)
+}
+
+@test
+fn aSlopeIsReadExactly() {
+    let field = Field(FieldGrid(width: 9, depth: 9, spacing: 0.5)) { at in 2 * at.x - 3 * at.y }
+    for z in 0..<9 {
+        for x in 0..<9 {
+            expect(field.gradient(x, z) == Vector2(2, -3) && field.gradients()[x, z] == Vector2(2, -3))
+        }
+    }
+
+    expect((field.normal(4, 4) - Vector3(-2, 1, 3).normalized()).length < 1e-6)
+    expect(Field(FieldGrid(width: 1, depth: 1)).gradient(0, 0) == .zero)
+    expect(field.gradients().lengths()[3, 3] == F32(13).squareRoot())
+}
+
+@test(arguments: [0.3, 0.75, 1, 1.7, 3, 6.5])
+fn resamplingKeepsTheMean(_ spacing: F32) {
+    // Whole numbers of cells of both, so that the two are over the same ground.
+    let field = Hills.on(FieldGrid(width: 391, depth: 391, spacing: 1))
+    let other = field.resampled(spacing: spacing)
+    let (low, high) = field.range
+    // A hundredth of the range, as `resampled` says.
+    expect((other.mean - field.mean).abs() < (high - low) * 0.01, "\(other.mean) for \(field.mean)")
+}
+
+@test
+fn resamplingCoarserMissesNothing() {
+    // One sample of 100 in a square of 5 by 5 is 4 in the mean, wherever it is in it.
+    for x in 8..<13 {
+        var spike = Field(FieldGrid(width: 21, depth: 21))
+        spike[x, 10] = 100
+        let coarse = spike.resampled(to: FieldGrid(width: 5, depth: 5, spacing: 5))
+        expect((coarse[2, 2] - 4).abs() < 1e-5)
+    }
+
+    expect(Hills.on(Hills.uneven).resampled(to: Hills.uneven) == Hills.on(Hills.uneven))
+    expect(Field(FieldGrid(width: 0, depth: 0)).resampled(to: FieldGrid(width: 2, depth: 2)).values == [0, 0, 0, 0])
+    expect(Hills.on(Hills.uneven).resampled(spacing: 0) == Hills.on(Hills.uneven))
+}
+
+@test
+fn aBlurKeepsWhatIsFlatAndWhatThereIs() {
+    let flat = Field(Hills.uneven, repeating: 5).blurred(radius: 3)
+    expect(flat.values.allSatisfy { ($0 - 5).abs() < 1e-5 })
+    var spike = Field(FieldGrid(width: 41, depth: 41))
+    spike[20, 20] = 1
+    let soft = spike.blurred(radius: 2)
+    expect((soft.total - 1).abs() < 1e-5)
+    // The same whichever way it is looked at.
+    expect(soft[17, 20] == soft[23, 20] && (soft[17, 20] - soft[20, 17]).abs() < 1e-8)
+    for radius in [0, -1, .nan, .infinity] as F32[] {
+        expect(spike.blurred(radius: radius) == spike)
+    }
+
+    // Narrower than the bell and than eight lanes.
+    let narrow = Field(FieldGrid(width: 3, depth: 2), repeating: 2).blurred(radius: 9)
+    expect(narrow.values.allSatisfy { ($0 - 2).abs() < 1e-5 })
+}
+
+@test
+fn combiningNeedsOneGrid() {
+    let (one, other) = (Field(FieldGrid(width: 2, depth: 2)), Field(FieldGrid(width: 2, depth: 2, spacing: 2)))
+    expectThrows(FieldError.GridsDiffer) { _ = try one.combined(with: other) { $0 + $1 } }
+    expectThrows(FieldError.GridsDiffer) { _ = try one.blended(with: one, mask: other) }
+    expectThrows(FieldError.GridsDiffer) { _ = try one.warped(by: VectorField(other.grid)) }
+    expectThrows(FieldError.GridsDiffer) { _ = try VectorField(x: one, z: other) }
+}
+
+@test
+fn aMaskIsHeldToZeroAndOne() throws {
+    let grid = FieldGrid(width: 5, depth: 1)
+    let mask = try Field(grid, values: [-3, 0.25, 7, .nan, 1])
+    let mixed = try Field(grid, repeating: 4).blended(with: Field(grid, repeating: 8), mask: mask)
+    expect(mixed.values == [4, 5, 8, 4, 8])
+}
+
+@test
+fn statisticsLeaveOutWhatIsNoNumber() throws {
+    let field = try Field(FieldGrid(width: 5, depth: 1), values: [.nan, 3, -2, .nan, 1])
+    expect(field.range.minimum == -2 && field.range.maximum == 3)
+    expect(field.histogram(bins: 5, from: -2, to: 3) == [1, 0, 0, 1, 1])
+    expect(field.histogram(bins: 0, from: 1, to: 1) == [1])
+    expect(Field(FieldGrid(width: 0, depth: 3)).range == (minimum: 0, maximum: 0) && Field(FieldGrid(width: 0, depth: 3)).mean == 0)
+    expect(Field(Hills.uneven, repeating: 9).normalized(from: 2, to: 5).values.allSatisfy { $0 == 2 })
+    let even = Hills.on(Hills.uneven).normalized(from: -1, to: 1).range
+    expect(even.minimum == -1 && (even.maximum - 1).abs() < 1e-6)
+}
+
+@test
+fn aPyramidKeepsItsPlaces() {
+    let levels = Hills.on(FieldGrid(width: 129, depth: 65)).pyramid(smallest: 9)
+    expect(levels.map { $0.depth }.toArray() == [65, 33, 17, 9])
+    for level in levels {
+        expect(level.grid.size == Vector2(128, 64) && level.grid.position(0, 0) == .zero)
+    }
+
+    // A part that begins at an even sample gives the same as the whole.
+    let whole = levels[0]
+    let part = whole.cropped(to: whole.grid.window(x: 32, z: 16, width: 33, depth: 33)).coarser()
+    let same = levels[1].cropped(to: part.grid)
+    expect(part.grid.x == 16 && part[5, 5] == same[5, 5] && part[12, 9] == same[12, 9])
+    expect(Field(FieldGrid(width: 5, depth: 5, x: 3)).coarser().grid.position(0, 0) == Vector2(3, 0))
+}
+
+@test
+fn warpingByNothingChangesNothing() throws {
+    let field = Hills.on(Hills.uneven)
+    expect(try field.warped(by: VectorField(Hills.uneven)) == field)
+    expect(field.warped { _ in Vector2(1.5, 0) }[10, 10] == field[12, 10])
+}

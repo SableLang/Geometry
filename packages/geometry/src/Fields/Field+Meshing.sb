@@ -1,0 +1,230 @@
+module Geometry.Fields
+
+import Geometry
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+extension Field {
+    /// A field of heights as a mesh, every sample a position and every four a quad that
+    /// faces up. A field without two samples each way gives an empty mesh.
+    ///
+    /// ```sable
+    /// let mesh = Field(FieldGrid(width: 4, depth: 3)) { at in at.x }.mesh()
+    /// assert(mesh.positionCount == 12 && mesh.faceCount == 6 && mesh.normal(0).y > 0)
+    /// ```
+    public fn mesh() -> EditMesh {
+        let mesh = EditMesh()
+        if width < 2 || depth < 2 {
+            return mesh
+        }
+
+        for z in 0..<depth {
+            for x in 0..<width {
+                _ = mesh.addPosition(point(x, z))
+            }
+        }
+
+        for z in 0..<depth - 1 {
+            for x in 0..<width - 1 {
+                let at = grid.index(x, z)
+                _ = try! mesh.addFace([at, at + width, at + width + 1, at + 1])
+            }
+        }
+
+        return mesh
+    }
+
+    /// A field of heights as triangles that face up, large where the ground is even and
+    /// small where it is not: no sample is farther than `error` meters, straight up or
+    /// down, from the triangle over it. There are no cracks, as a triangle is halved only
+    /// together with the one across the edge.
+    ///
+    /// An error of 0 or less, or a NaN, leaves out only what is exactly even. Heights that
+    /// are no number are kept as they are, in the smallest triangles.
+    ///
+    /// ```sable
+    /// let flat = Field(FieldGrid(width: 65, depth: 65), repeating: 3)
+    /// assert(flat.triangles(within: 0.1).indices.count == 6)
+    /// let cone = Field(FieldGrid(width: 65, depth: 65)) { at in -(at - Vector2(32, 32)).length }
+    /// assert(cone.triangles(within: 0.5).indices.count < 65 * 65)
+    /// ```
+    public fn triangles(within error: F32, threads: Int = 0) -> (positions: Vector3[], indices: Int[]) {
+        if width < 2 || depth < 2 {
+            return (positions: [], indices: [])
+        }
+
+        return FieldHalving(self, threads: threads).triangles(within: error > 0 ? error : 0)
+    }
+
+    package fn point(_ x: Int, _ z: Int) -> Vector3 {
+        let at = grid.position(x, z)
+        return Vector3(at.x, self[x, z], at.y)
+    }
+}
+
+// A right triangle of samples: its long side from a to b, and its right angle at c.
+private struct FieldTriangle: Sendable {
+    let ax: Int
+    let az: Int
+    let bx: Int
+    let bz: Int
+    let cx: Int
+    let cz: Int
+
+    // The middle of the long side, which is a sample unless the triangle is a smallest.
+    var middle: (x: Int, z: Int) => (x: (ax + bx) / 2, z: (az + bz) / 2)
+
+    fn half(_ second: Bool) -> FieldTriangle {
+        let (x, z) = middle
+        return second ? FieldTriangle(ax: bx, az: bz, bx: cx, bz: cz, cx: x, cz: z) : FieldTriangle(ax: cx, az: cz, bx: ax, bz: az, cx: x, cz: z)
+    }
+}
+
+// The ground as squares of 2ᵏ cells in a row along its longer side, each halved into
+// right triangles again and again, and for the middle of each long side the larger error
+// of the two triangles that share it.
+//
+// A square's triangles have numbers: its halves 2 and 3, and those of n are 2n and 2n + 1.
+private struct FieldHalving {
+    let field: Field
+    let side: Int
+    let squares: Int
+    var errors: F32[]
+
+    init(_ field: Field, threads: Int) {
+        let (across, along) = (field.width - 1, field.depth - 1)
+        var side = 1
+        while side < across.min(along) {
+            side *= 2
+        }
+
+        let size = side
+        let squares = (across.max(along) + side - 1) / side
+        let isWide = across >= along
+        var errors = F32[](repeating: 0, count: field.values.count)
+        // From the smallest triangles that have a middle up, a level at a time: the error
+        // of a middle is at least that of the middles in both its triangles, so whatever
+        // halves a triangle halves the one it is in, and there are no cracks.
+        var level = side * side
+        while level >= 2 {
+            let known = errors
+            let count = level
+            let found = (0..<squares * count).parallel.withDegree(threads).map { at in
+                let triangle = FieldHalving.triangle(at / count, count + at % count, size, isWide)
+                let within = [triangle.half(false).middle, triangle.half(true).middle]
+                // The halves of the smallest that have a middle have none.
+                return FieldHalving.error(of: triangle, field, count == size * size ? [] : within, known)
+            }
+
+            for at in 0..<found.count {
+                let (x, z) = FieldHalving.triangle(at / level, level + at % level, side, isWide).middle
+                if field.grid.contains(x, z) {
+                    let place = field.grid.index(x, z)
+                    errors[place] = errors[place].maximum(found[at])
+                }
+            }
+
+            level /= 2
+        }
+
+        self.field = field
+        self.side = side
+        self.squares = squares
+        self.errors = errors
+    }
+
+    static fn triangle(_ square: Int, _ number: Int, _ side: Int, _ isWide: Bool) -> FieldTriangle {
+        var top = 0
+        while number >> (top + 1) > 0 {
+            top += 1
+        }
+
+        let (x, z) = isWide ? (square * side, 0) : (0, square * side)
+        var triangle = ((number >> (top - 1)) & 1) == 0 ? FieldTriangle(ax: x, az: z, bx: x + side, bz: z + side, cx: x + side, cz: z) : FieldTriangle(ax: x + side, az: z + side, bx: x, bz: z, cx: x, cz: z + side)
+        var step = top - 2
+        while step >= 0 {
+            triangle = triangle.half(((number >> step) & 1) == 1)
+            step -= 1
+        }
+
+        return triangle
+    }
+
+    // Whether a triangle's box is outside the field, or only partly in it.
+    static fn place(_ t: FieldTriangle, _ field: Field) -> (isOutside: Bool, isAcross: Bool) {
+        let (across, along) = (field.width - 1, field.depth - 1)
+        return (isOutside: t.ax.min(t.bx).min(t.cx) >= across || t.az.min(t.bz).min(t.cz) >= along, isAcross: t.ax.max(t.bx).max(t.cx) > across || t.az.max(t.bz).max(t.cz) > along)
+    }
+
+    // The farthest any sample under a triangle is from it, or the error of a middle in
+    // it if that is more. One that reaches over the border has to be halved.
+    static fn error(of t: FieldTriangle, _ field: Field, _ middles: (x: Int, z: Int)[], _ known: F32[]) -> F32 {
+        let (isOutside, isAcross) = place(t, field)
+        if isOutside || isAcross {
+            return isOutside ? 0 : .infinity
+        }
+
+        var worst: F32 = 0
+        for (x, z) in middles {
+            worst = worst.maximum(known[field.grid.index(x, z)])
+        }
+
+        // A triangle's share of each corner at a sample is a whole number of its area.
+        let area = (t.bz - t.az) * (t.cx - t.ax) - (t.bx - t.ax) * (t.cz - t.az)
+        let (a, b, c) = (F64(field[t.ax, t.az]), F64(field[t.bx, t.bz]), F64(field[t.cx, t.cz]))
+        for z in t.az.min(t.bz).min(t.cz)...t.az.max(t.bz).max(t.cz) {
+            for x in t.ax.min(t.bx).min(t.cx)...t.ax.max(t.bx).max(t.cx) {
+                let ofB = (z - t.az) * (t.cx - t.ax) - (x - t.ax) * (t.cz - t.az)
+                let ofC = (t.bz - t.az) * (x - t.ax) - (t.bx - t.ax) * (z - t.az)
+                let ofA = area - ofB - ofC
+                if ofA < 0 || ofB < 0 || ofC < 0 {
+                    continue
+                }
+
+                let flat = (a * F64(ofA) + b * F64(ofB) + c * F64(ofC)) / F64(area)
+                let off = F32((flat - F64(field[x, z])).abs())
+                // A NaN is as far off as can be.
+                worst = off <= worst ? worst : (off == off ? off : .infinity)
+            }
+        }
+
+        return worst
+    }
+
+    fn triangles(within error: F32) -> (positions: Vector3[], indices: Int[]) {
+        var positions: Vector3[] = []
+        var indices: Int[] = []
+        var numbers = Int[](repeating: -1, count: field.values.count)
+        let isWide = field.width >= field.depth
+        for square in 0..<squares {
+            // Those still to do, with whether they have a middle: the second half first.
+            var waiting = [3, 2].map { (FieldHalving.triangle(square, $0, side, isWide), side * side / 2) }.toArray()
+            while let (triangle, cells) = waiting.popLast() {
+                let (isOutside, isAcross) = FieldHalving.place(triangle, field)
+                if isOutside {
+                    continue
+                }
+
+                let (x, z) = triangle.middle
+                if cells > 0 && (isAcross || errors[field.grid.index(x, z)] > error) {
+                    waiting.append((triangle.half(true), cells / 2))
+                    waiting.append((triangle.half(false), cells / 2))
+                    continue
+                }
+
+                for (x, z) in [(triangle.ax, triangle.az), (triangle.bx, triangle.bz), (triangle.cx, triangle.cz)] {
+                    let place = field.grid.index(x, z)
+                    if numbers[place] < 0 {
+                        numbers[place] = positions.count
+                        positions.append(field.point(x, z))
+                    }
+
+                    indices.append(numbers[place])
+                }
+            }
+        }
+
+        return (positions: positions, indices: indices)
+    }
+}

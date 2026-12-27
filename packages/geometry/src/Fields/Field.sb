@@ -1,0 +1,127 @@
+module Geometry.Fields
+
+import Geometry
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A value for every sample of a grid over the ground: a height, a depth of sediment, a
+/// mask from 0 to 1.
+///
+/// Between samples a field is what its sampling makes of it, and outside its grid it
+/// goes on as its border is. A value may be a NaN or an infinity; an operation reads it
+/// as any other number, so it spreads to what is worked out from it and no further.
+///
+/// ```sable
+/// let hill = Field(FieldGrid(width: 65, depth: 65)) { at in 20 - (at - Vector2(32, 32)).length }
+/// assert(hill[32, 32] == 20 && hill[0, 32] == -12)
+/// assert(hill.range.maximum == 20)
+/// ```
+@derive(Equatable, Serializable)
+public struct Field: Sendable {
+    /// Where the samples are.
+    public let grid: FieldGrid
+
+    /// The values, row by row: `grid.count` of them.
+    public private(set) var values: F32[]
+
+    /// A field of one value.
+    public init(_ grid: FieldGrid, repeating value: F32 = 0) {
+        self.grid = grid
+        values = F32[](repeating: value, count: grid.count)
+    }
+
+    /// A field of values, row by row. Throws `WrongCount` if they are not as many as the
+    /// samples.
+    public init(_ grid: FieldGrid, values: F32[]) throws(FieldError) {
+        if values.count != grid.count {
+            throw .WrongCount(count: values.count, expected: grid.count)
+        }
+
+        self.grid = grid
+        self.values = values
+    }
+
+    /// A field of a function of the place, x and z in meters, asked for once at every
+    /// sample from any thread.
+    public init(_ grid: FieldGrid, threads: Int = 0, _ value: @Sendable (Vector2) -> F32) {
+        self = .byRows(grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                row[x] = value(grid.position(x, z))
+            }
+        }
+    }
+
+    // For what has made the right number itself.
+    package init(made values: F32[], _ grid: FieldGrid) {
+        self.grid = grid
+        self.values = values
+    }
+
+    /// How many samples there are along x.
+    public var width: Int => grid.width
+
+    /// How many samples there are along z.
+    public var depth: Int => grid.depth
+
+    /// The value of a sample, which must be in the grid.
+    public subscript(x: Int, z: Int) -> F32 {
+        get => values[grid.index(x, z)]
+        set {
+            values[grid.index(x, z)] = newValue
+        }
+    }
+
+    /// The value of the nearest sample that is in the grid. The grid must have one.
+    public fn clamped(_ x: Int, _ z: Int) -> F32 => values[grid.index(x.max(0).min(width - 1), z.max(0).min(depth - 1))]
+
+    /// The same place and grid with every value changed by a function, from any thread.
+    public fn map(threads: Int = 0, _ change: @Sendable (F32) -> F32) -> Field {
+        let old = values
+        let width = self.width
+        return .byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                row[x] = change(old[z * width + x])
+            }
+        }
+    }
+
+    // Changes the values where they are, a run of them at a time from any thread.
+    package mutating fn modify(_ body: (inout F32[]) -> Void) {
+        body(&values)
+        assert(values.count == grid.count)
+    }
+
+    /// How many samples a thread takes at a time.
+    package static let samplesAPiece: Int = 16384
+
+    // A field made row by row: `body` fills a row given its number, each row on its own,
+    // so how the rows are shared out changes nothing.
+    package static fn byRows(_ grid: FieldGrid, threads: Int = 0, work: WorkProgress? = none, _ body: @Sendable (Int, inout F32[]) -> Void) -> Field {
+        var values = F32[](repeating: 0, count: grid.count)
+        if grid.isEmpty {
+            return Field(made: values, grid)
+        }
+
+        let width = grid.width
+        let rows = (samplesAPiece / width).max(1)
+        values.parallelModifyChunks(of: rows * width, degree: threads) { chunk in
+            if work?.isCanceled == true {
+                return
+            }
+
+            var row = F32[](repeating: 0, count: width)
+            let first = chunk.startIndex / width
+            for each in 0..<chunk.count / width {
+                body(first + each, &row)
+                for x in 0..<width {
+                    chunk[each * width + x] = row[x]
+                }
+            }
+
+            work?.finish(chunk.count / width)
+        }
+
+        return Field(made: values, grid)
+    }
+}

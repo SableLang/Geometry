@@ -75,13 +75,14 @@ try! quads.setTexCoords(uvs)
 | carry UVs, colors and weights across | `AttributeTransfer.transfer` | `Geometry.Baking` |
 | build cluster levels of detail | `MeshletBuilder.build` | `Geometry.Clusters` |
 | bake a signed distance field | `MeshDistanceFieldBaker.bake` | `Geometry.DistanceFields` |
+| work on heights and masks over the ground, whole or in tiles | `Field`, `FieldTiling` | `Geometry.Fields` |
 | bake a navmesh, whole or in tiles | `NavMeshBaker.bake`, `bakeTiles` | `Geometry.Navigation` |
 
 Every public type has a doc comment, most with an example that the tests run. You
 import only the modules you use: `Geometry.Clusters`, `Geometry.DistanceFields`,
-`Geometry.Navigation`, `Geometry.Uv` and `Geometry.Baking` need only `Geometry`, and
-`Geometry.Remeshing` needs the last two as well. `Geometry.Testing` holds test meshes
-and comparisons, for tests of your own.
+`Geometry.Fields`, `Geometry.Navigation`, `Geometry.Uv` and `Geometry.Baking` need
+only `Geometry`, and `Geometry.Remeshing` needs the last two as well.
+`Geometry.Testing` holds test meshes and comparisons, for tests of your own.
 
 ## What you can rely on
 

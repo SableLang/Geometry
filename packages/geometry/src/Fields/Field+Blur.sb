@@ -1,0 +1,107 @@
+module Geometry.Fields
+
+import Geometry
+import Sable.Math
+
+extension Field {
+    /// The field with each value the mean of those about it, weighed by a bell whose
+    /// deviation is `radius` meters. The border goes on outside, so a flat field stays as
+    /// it is and a slope stays one but for the border.
+    ///
+    /// The bell ends at three deviations. A radius of 0 or less, or one that is no
+    /// number, changes nothing.
+    ///
+    /// A tile gives what the whole gives if its border is at least
+    /// `Field.blurReach(radius:spacing:)` samples wide.
+    ///
+    /// ```sable
+    /// var spike = Field(FieldGrid(width: 21, depth: 21))
+    /// spike[10, 10] = 1
+    /// let soft = spike.blurred(radius: 2)
+    /// assert(soft[10, 10] < 0.05 && (soft.total - 1).abs() < 1e-5)
+    /// ```
+    public fn blurred(radius: F32, threads: Int = 0) -> Field {
+        let reach = Field.blurReach(radius: radius, spacing: grid.spacing)
+        if reach == 0 || grid.isEmpty {
+            return self
+        }
+
+        // Half the bell, its middle first, its whole adding up to one.
+        let deviation = F64(radius) / F64(grid.spacing)
+        let raw = (0...reach).map { at in PortableMath.exp(-0.5 * F64(at) * F64(at) / (deviation * deviation)) }.toArray()
+        let total = raw[1...].reduce(raw[0]) { $0 + 2 * $1 }
+        let shares = raw.map { F32($0 / total) }.toArray()
+        let bell = shares[0...]
+
+        let old = values
+        let (width, depth) = (self.width, self.depth)
+        let across = Field.byRows(grid, threads: threads) { z, row in
+            // The row with its ends going on, so that no sample asks where it is.
+            let start = z * width
+            var long = F32[](repeating: 0, count: width + 2 * reach + 8)
+            for x in 0..<long.count {
+                long[x] = old[start + (x - reach).max(0).min(width - 1)]
+            }
+
+            let line = long[0...]
+            var x = 0
+            while x < width {
+                var sum = SIMD<F32, 8>.load(from: line, at: x + reach) * bell[0]
+                for at in 1...reach {
+                    sum = sum + (SIMD.load(from: line, at: x + reach - at) + SIMD.load(from: line, at: x + reach + at)) * bell[at]
+                }
+
+                Field.put(sum, &row, x)
+                x += 8
+            }
+        }
+
+        let middle = across.values[0...]
+        return .byRows(grid, threads: threads) { z, row in
+            var x = 0
+            while x + 8 <= width {
+                var sum = SIMD<F32, 8>.load(from: middle, at: z * width + x) * bell[0]
+                for at in 1...reach {
+                    let before = (z - at).max(0) * width + x
+                    let after = (z + at).min(depth - 1) * width + x
+                    sum = sum + (SIMD.load(from: middle, at: before) + SIMD.load(from: middle, at: after)) * bell[at]
+                }
+
+                row.store(sum, at: x)
+                x += 8
+            }
+
+            while x < width {
+                var sum = middle[z * width + x] * bell[0]
+                for at in 1...reach {
+                    sum = sum + (middle[(z - at).max(0) * width + x] + middle[(z + at).min(depth - 1) * width + x]) * bell[at]
+                }
+
+                row[x] = sum
+                x += 1
+            }
+        }
+    }
+
+    /// How many samples away a blur of this radius reads.
+    public static fn blurReach(radius: F32, spacing: F32) -> Int {
+        if !(radius > 0) || !radius.isFinite || !(spacing > 0) {
+            return 0
+        }
+
+        return Int((radius / spacing * 3).rounded(.Up).minimum(1e6))
+    }
+
+    // As many of eight values as the row has room for.
+    @inline(always)
+    package static fn put(_ lanes: SIMD<F32, 8>, _ row: inout F32[], _ at: Int) {
+        if at + 8 <= row.count {
+            row.store(lanes, at: at)
+            return
+        }
+
+        for lane in 0..<row.count - at {
+            row[at + lane] = lanes[lane]
+        }
+    }
+}

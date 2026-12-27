@@ -1,0 +1,162 @@
+module Geometry.Fields
+
+import Geometry
+import Sable.Concurrency
+
+/// A grid cut into tiles of `size` samples a side, each with a border of `border`
+/// samples of its neighbors, for work that reads what is about a sample.
+///
+/// The last column and row of tiles may be smaller. At the edge of the grid a tile has
+/// no border, so an operation goes on there as it does in the whole.
+///
+/// ```sable
+/// let grid = FieldGrid(width: 100, depth: 60)
+/// let tiling = FieldTiling(grid, size: 32, border: 4)
+/// assert(tiling.columns == 4 && tiling.rows == 2 && tiling.count == 8)
+/// let whole = Field(grid) { at in at.x * at.y }
+/// // In tiles, and the same bits.
+/// let soft = try! tiling.map(whole) { $0.blurred(radius: 1.2) }
+/// assert(soft == whole.blurred(radius: 1.2))
+/// ```
+@derive(Equatable, Hashable, Debug, Serializable)
+public struct FieldTiling: Sendable {
+    /// The whole.
+    public let grid: FieldGrid
+
+    /// How many samples a side a tile has without its border; 1 or more.
+    public let size: Int
+
+    /// How many samples of its neighbors a tile has on each side; 0 or more.
+    public let border: Int
+
+    /// The grid in tiles. A size below 1 is 1, and a border below 0 is 0.
+    public init(_ grid: FieldGrid, size: Int, border: Int = 0) {
+        self.grid = grid
+        self.size = size.max(1)
+        self.border = border.max(0)
+    }
+
+    /// How many tiles there are along x.
+    public var columns: Int => (grid.width + size - 1) / size
+
+    /// How many tiles there are along z.
+    public var rows: Int => (grid.depth + size - 1) / size
+
+    /// How many tiles there are.
+    public var count: Int => columns * rows
+
+    /// The samples that are this tile's alone, the tiles row by row: each of the grid's
+    /// is in one.
+    public fn inner(_ tile: Int) -> FieldGrid {
+        let x = tile % columns * size
+        let z = tile / columns * size
+        return grid.window(x: x, z: z, width: size.min(grid.width - x), depth: size.min(grid.depth - z))
+    }
+
+    /// The samples of a tile with its border.
+    public fn outer(_ tile: Int) -> FieldGrid {
+        let inner = inner(tile)
+        return FieldGrid(width: inner.width + 2 * border, depth: inner.depth + 2 * border, spacing: grid.spacing, origin: grid.origin, x: inner.x - border, z: inner.z - border).intersection(grid)
+    }
+
+    /// The tiles of a field, each with its border.
+    public fn split(_ field: Field) throws(FieldError) -> Field[] {
+        if field.grid != grid {
+            throw .GridsDiffer
+        }
+
+        return (0..<count).map { field.cropped(to: outer($0), threads: 1) }.toArray()
+    }
+
+    /// The whole again from its tiles, of which only what is inside the border is read.
+    /// Throws `TilesMissing` if they are too few or do not have what is theirs.
+    public fn join(_ tiles: Field[]) throws(FieldError) -> Field {
+        var values = F32[](repeating: 0, count: grid.count)
+        var missing = grid.count
+        for tile in 0..<tiles.count.min(count) {
+            let part = inner(tile)
+            if tiles[tile].grid.intersection(part) != part {
+                continue
+            }
+
+            missing -= part.count
+            FieldTiling.put(tiles[tile], part, &values, grid)
+        }
+
+        if missing > 0 {
+            throw .TilesMissing(samples: missing)
+        }
+
+        return Field(made: values, grid)
+    }
+
+    /// What a function makes of a field, worked out tile by tile: it is given each tile
+    /// with its border, and may give a tile of the same grid or of what is inside the
+    /// border. The result is the same as the whole's if the function reads no farther
+    /// than the border.
+    public fn map(_ field: Field, threads: Int = 0, _ change: @Sendable (Field) -> Field) throws(FieldError) -> Field {
+        let tiling = self
+        if field.grid != grid {
+            throw .GridsDiffer
+        }
+
+        return try tiling.join((0..<count).parallel.withDegree(threads).map { tile in
+            let made = change(field.cropped(to: tiling.outer(tile), threads: 1))
+            return made.cropped(to: tiling.inner(tile), threads: 1)
+        })
+    }
+
+    /// Works through a map larger than memory: `source` makes or reads a tile with its
+    /// border, `change` works on it, and `sink` takes what is inside the border, all
+    /// from any thread and in any order. No more tiles are held at once than there are
+    /// threads.
+    ///
+    /// `progress` rises to one, and once `cancel` is canceled no tile more is begun and
+    /// it throws `Canceled`. Throws `TooLarge` before it starts if the tiles held at once
+    /// are more bytes than `limits` allows: a tile on each thread as given, and one more
+    /// as changed.
+    ///
+    /// ```sable
+    /// let tiling = FieldTiling(FieldGrid(width: 64, depth: 64), size: 16, border: 2)
+    /// let sum = Mutex(0.0)
+    /// try! tiling.forEachTile(from: { grid in Field(grid) { at in at.x } }, change: { $0.blurred(radius: 0.5) }) { tile, field in
+    ///     sum.withLock { (all: inout F64) in all += field.total }
+    /// }
+    /// assert((sum.withLock { (all: inout F64) in all } / 4096 - 31.5).abs() < 0.01)
+    /// ```
+    public fn forEachTile(from source: @Sendable (FieldGrid) -> Field, change: @Sendable (Field) -> Field = { $0 }, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never, _ sink: @Sendable (Int, Field) -> Void) throws(FieldError) {
+        let threads = limits.threads > 0 ? limits.threads : Thread.availableParallelism
+        let side = size + 2 * border
+        let bytes = threads.min(count) * 2 * side * side * 4
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        let work = WorkProgress(progress, total: count, cancel: cancel)
+        parallelFor(0..<count, degree: limits.threads) { tile in
+            if work.isCanceled {
+                return
+            }
+
+            sink(tile, change(source(outer(tile))).cropped(to: inner(tile), threads: 1))
+            work.finish()
+        }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
+    }
+
+    private static fn put(_ tile: Field, _ part: FieldGrid, _ values: inout F32[], _ grid: FieldGrid) {
+        let from = tile.values
+        for z in 0..<part.depth {
+            let source = (part.z - tile.grid.z + z) * tile.width + part.x - tile.grid.x
+            let target = (part.z - grid.z + z) * grid.width + part.x - grid.x
+            for x in 0..<part.width {
+                values[target + x] = from[source + x]
+            }
+        }
+    }
+}

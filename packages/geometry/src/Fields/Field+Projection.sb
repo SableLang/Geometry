@@ -1,0 +1,121 @@
+module Geometry.Fields
+
+import Geometry
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+extension Field {
+    /// How high a mesh is above every sample, looking straight down on it: its highest
+    /// surface there, whichever way it faces, and `empty` where there is none. A sample
+    /// on an edge or a corner is on the mesh.
+    ///
+    /// A triangle that stands straight up, or has a corner that is no number, is left out,
+    /// as is one whose corner is not a position there is.
+    ///
+    /// ```sable
+    /// let positions = [Vector3(0, 1, 0), Vector3(0, 1, 4), Vector3(4, 5, 0)]
+    /// let seen = Field(heightsOf: positions, [0, 1, 2], on: FieldGrid(width: 5, depth: 5), empty: -1)
+    /// assert(seen[2, 1] == 3 && seen[4, 4] == -1)
+    /// ```
+    public init(heightsOf positions: Vector3[:], _ indices: Int[:], on grid: FieldGrid, empty: F32 = 0, threads: Int = 0) {
+        // Which triangles reach each band of rows, so that a band looks at no other.
+        let bandDepth = 32
+        var bands = Int[][](repeating: [], count: (grid.depth + bandDepth - 1) / bandDepth)
+        for first in stride(from: 0, to: indices.count - 2, by: 3) {
+            var (low, high) = (F32.infinity, -F32.infinity)
+            var isGood = true
+            for corner in 0..<3 {
+                let index = indices[first + corner]
+                if index < 0 || index >= positions.count || !positions[index].isFinite {
+                    isGood = false
+                    break
+                }
+
+                low = low.minimum(positions[index].z)
+                high = high.maximum(positions[index].z)
+            }
+
+            if !isGood || grid.isEmpty {
+                continue
+            }
+
+            let from = grid.cell(Vector2(grid.origin.x, low)).z.max(0)
+            let to = (grid.cell(Vector2(grid.origin.x, high)).z + 1).min(grid.depth - 1)
+            if from <= to {
+                for band in from / bandDepth...to / bandDepth {
+                    bands[band].append(first)
+                }
+            }
+        }
+
+        var values = F32[](repeating: empty, count: grid.count)
+        if grid.isEmpty {
+            self.init(made: values, grid)
+            return
+        }
+
+        let width = grid.width
+        let reached = bands
+        values.parallelModifyChunks(of: bandDepth * width, degree: threads) { chunk in
+            let top = chunk.startIndex / width
+            let rows = chunk.count / width
+            var isSeen = Bool[](repeating: false, count: chunk.count)
+            for first in reached[top / bandDepth] {
+                let (a, b, c) = (positions[indices[first]], positions[indices[first + 1]], positions[indices[first + 2]])
+                // In F64 from the samples' own places, so that two triangles find the same
+                // for the edge they share and leave no sample between them.
+                let area = Field.cross(a, b, F64(c.x), F64(c.z))
+                if area == 0 {
+                    continue
+                }
+
+                let left = grid.cell(Vector2(a.x.minimum(b.x).minimum(c.x), 0)).x.max(0)
+                let right = (grid.cell(Vector2(a.x.maximum(b.x).maximum(c.x), 0)).x + 1).min(width - 1)
+                let from = grid.cell(Vector2(0, a.z.minimum(b.z).minimum(c.z))).z.max(top)
+                let to = (grid.cell(Vector2(0, a.z.maximum(b.z).maximum(c.z))).z + 1).min(top + rows - 1)
+                var z = from
+                while z <= to {
+                    var x = left
+                    while x <= right {
+                        let at = grid.position(x, z)
+                        let ofA = Field.cross(b, c, F64(at.x), F64(at.y))
+                        let ofB = Field.cross(c, a, F64(at.x), F64(at.y))
+                        let ofC = Field.cross(a, b, F64(at.x), F64(at.y))
+                        if area > 0 ? ofA >= 0 && ofB >= 0 && ofC >= 0 : ofA <= 0 && ofB <= 0 && ofC <= 0 {
+                            let height = F32((F64(a.y) * ofA + F64(b.y) * ofB + F64(c.y) * ofC) / (ofA + ofB + ofC))
+                            let place = (z - top) * width + x
+                            if !isSeen[place] || height > chunk[place] {
+                                isSeen[place] = true
+                                chunk[place] = height
+                            }
+                        }
+
+                        x += 1
+                    }
+
+                    z += 1
+                }
+            }
+        }
+
+        self.init(made: values, grid)
+    }
+
+    /// How high a mesh is above every sample, its faces triangulated.
+    ///
+    /// ```sable
+    /// let hill = Field(FieldGrid(width: 9, depth: 9)) { at in at.x * at.y }
+    /// assert(Field(heightsOf: hill.mesh(), on: hill.grid) == hill)
+    /// ```
+    public init(heightsOf mesh: EditMesh, on grid: FieldGrid, empty: F32 = 0, threads: Int = 0) {
+        self.init(heightsOf: mesh.positions, mesh.triangulate(), on: grid, empty: empty, threads: threads)
+    }
+
+    // Twice the area of a triangle on the ground, by which way round it goes.
+    @inline(always)
+    private static fn cross(_ a: Vector3, _ b: Vector3, _ x: F64, _ z: F64) -> F64 {
+        let (ax, az) = (F64(a.x), F64(a.z))
+        return (F64(b.x) - ax) * (z - az) - (F64(b.z) - az) * (x - ax)
+    }
+}
