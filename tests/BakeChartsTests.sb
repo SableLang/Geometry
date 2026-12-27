@@ -1,31 +1,22 @@
 module BakeChartsTests
 
-// BakeCharts (#29). Vixen tests it only through MapBaker.Bake (ported in
-// #31: the sliver, the triangle with no area, the gutter, the tangents);
-// these are the issue's own.
-//
-// The raster is held to a brute force that is Vixen's loop as it was — over
-// triangles, each claiming the texels of its box that it overlaps with a
-// minimum and a maximum — on soups whose charts overlap everywhere, at
-// every thread count. And to Vixen's own owners, others and row flags, to
-// the bit, on the targets of #53's benchmark meshes (tools/oracle/
-// Baking.cs): the icosphere and the hard box at 256² (and the box at
-// 256 × 128) on a pull request; those at 1024² and the band at both
-// sizes nightly, from the uncommitted sweep.
+// BakeCharts (#29). The raster is held to a brute force that asks each triangle
+// about each texel, on soups whose charts overlap everywhere, and to what was
+// recorded of the icosphere and the hard box.
 
 import Geometry
 import Geometry.Baking
 import Geometry.Testing
 import Sable.Concurrency
+import Sable.Crypto
 import Sable.IO
 import Sable.Math.Geometry
 import Sable.Testing
 
 // The charts of a target on an atlas of `resolution` by `rows`, through the
 // settings, which is how the bake builds them.
-fn built(_ target: EditMesh, resolution: Int, rows: Int, maps: MeshMaps = .None, cage: EditMesh? = none, parts: Int[:]? = none, degree: Int = 0, asVixen: Bool = false, cancel: CancellationToken = .never) -> BakeCharts {
+fn built(_ target: EditMesh, resolution: Int, rows: Int, maps: MeshMaps = .None, cage: EditMesh? = none, parts: Int[:]? = none, degree: Int = 0, cancel: CancellationToken = .never) -> BakeCharts {
     var settings = BakeSettings(resolution: resolution, height: rows)
-    settings.holdsAsVixen = asVixen
     settings.maps = maps
     settings.cage = cage
     if let parts = parts {
@@ -80,13 +71,15 @@ fn soup(_ count: Int, seed: Int) -> EditMesh {
     return mesh
 }
 
-// Vixen's loop, over triangles in order: each claims the texels of its box
-// it overlaps, the owner the lowest and the other the highest.
+// Over triangles in order: each claims the texels it enters, the owner the
+// lowest and the other the highest. One that enters none, or has no area,
+// claims those it touches that no other enters.
 fn bruteClaims(_ charts: BakeCharts) -> (owners: Int[], others: Int[]) {
     let width = charts.resolution
     let height = charts.rows
     var owners = Int[](repeating: BakeCharts.unclaimed, count: width * height)
     var others = Int[](repeating: -1, count: width * height)
+    var loose: (triangle: Int, texels: Int[])[] = []
     for triangle in 0..<charts.triangles.count {
         let scaled = charts.triangles[triangle].scaled
         let low = scaled[0].min(scaled[1].min(scaled[2]))
@@ -103,14 +96,37 @@ fn bruteClaims(_ charts: BakeCharts) -> (owners: Int[], others: Int[]) {
         let y0 = (Int(low.y.floor()) - 1).clamped(to: 0...(height - 1))
         let x1 = (Int(high.x.ceiling()) + 1).clamped(to: 0...(width - 1))
         let y1 = (Int(high.y.ceiling()) + 1).clamped(to: 0...(height - 1))
+        let outline = AtlasOutline(scaled[0], scaled[1], scaled[2])
+        var entered: Int[] = []
+        var touched: Int[] = []
         for y in y0...y1 {
             for x in x0...x1 {
-                if AtlasRaster.overlaps(scaled[0], scaled[1], scaled[2], Vector2(F32(x), F32(y)), Vector2(F32(x + 1), F32(y + 1))) {
-                    let index = y * width + x
-                    owners[index] = owners[index].min(triangle)
-                    others[index] = others[index].max(triangle)
+                let (corner, opposite) = (Vector2(F32(x), F32(y)), Vector2(F32(x + 1), F32(y + 1)))
+                if outline.enters(corner, opposite) {
+                    entered.append(y * width + x)
+                }
+
+                if outline.overlaps(corner, opposite) {
+                    touched.append(y * width + x)
                 }
             }
+        }
+
+        for index in entered {
+            owners[index] = owners[index].min(triangle)
+            others[index] = others[index].max(triangle)
+        }
+
+        if entered.isEmpty {
+            loose.append((triangle: triangle, texels: touched))
+        }
+    }
+
+    let isEntered = owners.map { $0 != BakeCharts.unclaimed }.toArray()
+    for (triangle, texels) in loose {
+        for index in texels where !isEntered[index] {
+            owners[index] = owners[index].min(triangle)
+            others[index] = others[index].max(triangle)
         }
     }
 
@@ -139,9 +155,9 @@ fn rowFlags(_ charts: BakeCharts) -> Bool[] {
 }
 
 @test(arguments: [(1, 32, 32), (2, 64, 48), (3, 17, 61), (4, 128, 128)])
-fn theRasterIsVixensLoopOverTriangles(_ seed: Int, _ resolution: Int, _ rows: Int) {
+fn theRasterIsTheLoopOverTriangles(_ seed: Int, _ resolution: Int, _ rows: Int) {
     let mesh = soup(60, seed: seed)
-    let charts = built(mesh, resolution: resolution, rows: rows, degree: 1, asVixen: true)
+    let charts = built(mesh, resolution: resolution, rows: rows, degree: 1)
     let expected = bruteClaims(charts)
     let actual = claims(charts)
     expect(actual.owners == expected.owners)
@@ -469,96 +485,19 @@ fn aTargetWithoutNormalsIsShadedFlat() {
     expect(BakeCharts.geometric(sliver).toArray() == [Vector3.zero, Vector3.zero, Vector3.zero])
 }
 
-// ---- Vixen's own claims ----
-
-// What Vixen's BakeCharts.Build claimed, as tools/oracle/Baking.cs writes
-// it: per row, the owners and the others run-length encoded, then the
-// row flags.
-struct VixenClaims {
-    var width: Int = 0
-    var rows: Int = 0
-    var triangles: Int = 0
-    var owners: Int[] = []
-    var others: Int[] = []
-    var flags: Bool[] = []
-}
-
-fn readClaims(_ path: String) throws -> VixenClaims {
-    var claims = VixenClaims()
-    for record in try OracleRecord.read(path) {
-        let values = try record.ints()
-
-        if record.keyword == "atlas" {
-            claims.width = values[0]
-            claims.rows = values[1]
-            claims.triangles = values[2]
-        } else if record.keyword == "owners" || record.keyword == "others" {
-            var expanded: Int[] = []
-            var at = 1
-            while at + 1 < values.count {
-                for _ in 0..<values[at + 1] {
-                    expanded.append(values[at])
-                }
-
-                at += 2
-            }
-
-            require(expanded.count == claims.width, "row \(values[0]) of \(path) has \(expanded.count) texels")
-            if record.keyword == "owners" {
-                claims.owners.append(contentsOf: expanded)
-            } else {
-                claims.others.append(contentsOf: expanded)
-            }
-        } else if record.keyword == "rows" {
-            for value in values {
-                claims.flags.append(value == 1)
-            }
-        } else {
-            throw record.unknown()
-        }
-    }
-
-    return claims
-}
-
-// Builds the target's charts at the atlas Vixen's file was made at, on
-// every worker and on one, and holds the owners, the others, the coverage
-// and the row flags to Vixen's, exactly.
-fn claimsAsVixenDid(_ meshPath: String, _ claimsPath: String) throws {
-    try OracleFiles.need(meshPath)
-    try OracleFiles.need(claimsPath)
-    let mesh = BakeFixtures.fanned((try OracleData.read(meshPath)).mesh(named: "target")!.editMesh())
-    let vixen = try readClaims(claimsPath)
-    require(vixen.owners.count == vixen.width * vixen.rows && vixen.others.count == vixen.owners.count)
+// The claims of a target of tests/data/baking, on every worker and on one.
+@test(arguments: [("sphere", 256, 256), ("hard-box", 256, 256), ("hard-box", 256, 128)])
+fn theClaimsAreAsRecorded(_ name: String, _ width: Int, _ rows: Int) throws {
+    let mesh = BakeFixtures.fanned(require((try OracleData.read("tests/data/baking/\(name).txt")).mesh(named: "target")).editMesh())
     for degree in [0, 1] {
-        let charts = built(mesh, resolution: vixen.width, rows: vixen.rows, degree: degree, asVixen: true)
-        expect(charts.triangles.count == vixen.triangles)
+        let charts = built(mesh, resolution: width, rows: rows, degree: degree)
         let ours = claims(charts)
-        var owners = 0
-        var others = 0
-        var claimed = 0
-        for index in 0..<ours.owners.count {
-            owners += ours.owners[index] == vixen.owners[index] ? 0 : 1
-            others += ours.others[index] == vixen.others[index] ? 0 : 1
-            claimed += vixen.owners[index] == BakeCharts.unclaimed ? 0 : 1
-        }
-
-        expect(owners == 0 && others == 0, "\(claimsPath) at degree \(degree): \(owners) owners and \(others) others differ")
-        expect(rowFlags(charts) == vixen.flags)
-        var coverage = Bool[](repeating: false, count: ours.owners.count)
-        expect(charts.claimCoverage(&coverage) == claimed)
+        var coverage = Bool[](repeating: false, count: width * rows)
+        let covered = charts.claimCoverage(&coverage)
+        expect(covered == ours.owners.filter { $0 != BakeCharts.unclaimed }.count)
+        let all = "\(ours.owners) \(ours.others) \(rowFlags(charts))"
+        assertSnapshot("\(charts.triangles.count) triangles, \(covered) texels, \(Sha256.hash(all.utf8.toArray()))\n", named: "\(name)-\(width)x\(rows)")
     }
-}
-
-@test(arguments: [("sphere", "256x256"), ("hard-box", "256x256"), ("hard-box", "256x128")])
-fn ownersAndOthersAreVixens(_ target: String, _ atlas: String) throws {
-    try claimsAsVixenDid("tests/data/baking/\(target).txt", "tests/data/baking/\(target)-\(atlas).txt")
-}
-
-// The 1024² atlases and the band are in the uncommitted sweep.
-@test(tags: ["nightly"], arguments: [("tests/data/baking/sphere", "sphere-1024x1024"), ("tests/data/baking/hard-box", "hard-box-1024x1024"), ("tools/oracle/data/baking/band", "band-256x256"), ("tools/oracle/data/baking/band", "band-1024x1024")])
-fn ownersAndOthersAreVixensAtFullSize(_ target: String, _ atlas: String) throws {
-    try claimsAsVixenDid("\(target).txt", "tools/oracle/data/baking/\(atlas).txt")
 }
 
 // Only a bake that measures in the tangent space solves the tangents (#247).

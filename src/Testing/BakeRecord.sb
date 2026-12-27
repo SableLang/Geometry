@@ -1,0 +1,180 @@
+module Geometry.Testing
+
+import Geometry.Baking
+import Sable.IO
+import Sable.Math.Geometry
+
+/// A bake written down, and held to what was written: `sable test --bless`
+/// writes the file, and a test run compares with it.
+///
+/// A snapshot would want the same bits, and a mesh built from sines has not
+/// the same on every platform. So the counts, the coverage and the labels are
+/// held exactly, and the rest within a tolerance. The file is one `OracleBake`
+/// reads.
+///
+/// ```sable
+/// let maps = BakedMaps(resolution: 1, normals: [.unitZ], displacement: [0.5], coverage: [true], space: .Object, covered: 1, dilated: 0, missed: 0, displacementRange: 0.5)
+/// let kept = try! OracleBake.parse(BakeRecord.text(maps))
+/// assert(BakeRecord.differences(maps, kept) == [])
+/// var other = maps
+/// other.displacement = [0.6]
+/// assert(BakeRecord.differences(other, kept).count == 1)
+/// ```
+package enum BakeRecord {
+    /// What differs between the maps and the file at `path`, a line each;
+    /// none where the run writes snapshots, which writes the file.
+    ///
+    /// `rays` is how many a texel cast, 0 for none: a hundredth of the texels
+    /// of what counts rays may be two of them off. `strays` is how many texels
+    /// may have been struck on the other of two facets that meet where the ray
+    /// lands.
+    package static fn differences(_ maps: BakedMaps, at path: String, rays: Int = 0, strays: Int = 0) throws -> String[] {
+        if Environment.variable("SABLE_UPDATE_SNAPSHOTS") == "1" {
+            try File.write(path, OracleRecord.ended("# A bake of this package's own: 'sable test --bless' writes it.\n" + text(maps)))
+            return []
+        }
+
+        return differences(maps, try OracleBake.read(path), rays: rays, strays: strays)
+    }
+
+    /// The records of the maps: `bake` with the width, the rows, the texels
+    /// covered, dilated, diffused and missed, the warnings and the ranges of
+    /// the displacement and the curvature; the position's `box`; and each
+    /// channel there is, a row a line.
+    package static fn text(_ maps: BakedMaps) -> String {
+        let box = maps.positionBox
+        var text = "bake \(maps.resolution) \(maps.rows) \(maps.covered) \(maps.dilated) \(maps.diffused) \(maps.missed) \(maps.warnings.count) \(maps.displacementRange) \(maps.curvatureRange)\n"
+        text += "box \(box.minimum.x) \(box.minimum.y) \(box.minimum.z) \(box.maximum.x) \(box.maximum.y) \(box.maximum.z)\n"
+        for (name, values) in scalars(maps) {
+            let across = values.count / maps.rows
+            for row in 0..<maps.rows {
+                text += "f32 \(name) \(row) \(values[row * across..<(row + 1) * across].map { "\($0)" }.joined(separator: " "))\n"
+            }
+        }
+
+        for (name, values) in labels(maps) {
+            for row in 0..<maps.rows {
+                text += "i32 \(name) \(row) \(values[row * maps.resolution..<(row + 1) * maps.resolution].map { "\($0)" }.joined(separator: " "))\n"
+            }
+        }
+
+        return text
+    }
+
+    /// What differs between the maps and the ones kept, a line each.
+    package static fn differences(_ maps: BakedMaps, _ kept: OracleBake, rays: Int = 0, strays: Int = 0) -> String[] {
+        guard let now = try? OracleBake.parse(text(maps)), let header = now.header, let was = kept.header else {
+            return ["there is no bake to compare with"]
+        }
+
+        var found: String[] = []
+        let count = header.count
+        // The last two are ranges, and the rest whole numbers.
+        if was.count != count || (1..<count - 1).contains(where: { (try? header.int(at: $0)) != (try? was.int(at: $0)) }) {
+            return ["the counts are '\(header.text)', and were '\(was.text)'"]
+        }
+
+        for (at, tolerance) in [(count - 1, F32(1e-5)), (count, 1e-4)] {
+            let mine = (try? header.float(at: at)) ?? .nan
+            let theirs = (try? was.float(at: at)) ?? .nan
+            if !((mine - theirs).abs() <= tolerance * theirs.abs().maximum(1)) {
+                found.append("a range is \(mine), and was \(theirs)")
+            }
+        }
+
+        if off(now.box, kept.box, across: 1, by: 1e-5).count > 0 {
+            found.append("the position's box is \(now.box), and was \(kept.box)")
+        }
+
+        if now.scalars.count != kept.scalars.count || now.labels.count != kept.labels.count {
+            found.append("the channels are not the same")
+        }
+
+        let texels = maps.resolution * maps.rows
+        for (name, values) in scalars(maps) {
+            let theirs = kept.channel(name)
+            if theirs.count != values.count {
+                found.append("\(name) has \(values.count) values, and had \(theirs.count)")
+                continue
+            }
+
+            let across = values.count / texels
+            let counts = name == "occlusion" || name == "bent" || name == "thickness"
+            let tight = off(values, theirs, across: across, by: name == "curvature" ? 1e-4 : 1e-5)
+            let allowed = strays + (counts && rays > 0 ? texels / 100 : 0)
+            if tight.count > allowed {
+                found.append("\(name): \(tight.count) texels are off, by up to \(tight.worst)")
+            } else if counts && rays > 0 && strays == 0 && tight.worst > 2 / F32(rays) {
+                found.append("\(name): a texel is \(tight.worst) off")
+            }
+        }
+
+        for (name, values) in labels(maps) {
+            if (kept.labels[name] ?? []) != values {
+                found.append("\(name) is not the same")
+            }
+        }
+
+        return found
+    }
+
+    // How many texels of `across` values have one more than `tolerance` off, of
+    // the largest there is where that is over 1, and the most any is.
+    private static fn off(_ ours: F32[], _ theirs: F32[], across: Int, by tolerance: F32) -> (count: Int, worst: F32) {
+        if ours.count != theirs.count {
+            return (count: ours.count.max(theirs.count), worst: .infinity)
+        }
+
+        let limit = tolerance * theirs.reduce(F32(1)) { $0.maximum($1.abs()) }
+        var count = 0
+        var worst: F32 = 0
+        for texel in 0..<ours.count / across {
+            var most: F32 = 0
+            for at in texel * across..<(texel + 1) * across where ours[at].bits != theirs[at].bits {
+                let apart = (ours[at] - theirs[at]).abs()
+                most = apart.isNaN ? .infinity : most.maximum(apart)
+            }
+
+            count += most > limit ? 1 : 0
+            worst = worst.maximum(most)
+        }
+
+        return (count: count, worst: worst)
+    }
+
+    private static fn scalars(_ maps: BakedMaps) -> (name: String, values: F32[])[] {
+        var made = [(name: "normals", values: flat(maps.normals)), (name: "displacement", values: maps.displacement)]
+        for (name, values) in [("position", maps.position), ("world", maps.worldNormal), ("bent", maps.bentNormal), ("bounds", maps.bounds)] {
+            if let values = values {
+                made.append((name: name, values: flat(values)))
+            }
+        }
+
+        for (name, values) in [("occlusion", maps.ambientOcclusion), ("curvature", maps.curvature), ("thickness", maps.thickness), ("opacity", maps.opacity), ("edges", maps.edges), ("borders", maps.borders), ("density", maps.density)] {
+            if let values = values {
+                made.append((name: name, values: values))
+            }
+        }
+
+        if let color = maps.color {
+            made.append((name: "color", values: color.flatMap { [$0.x, $0.y, $0.z, $0.w] }.toArray()))
+        }
+
+        return made
+    }
+
+    private static fn labels(_ maps: BakedMaps) -> (name: String, values: Int[])[] {
+        var made = [(name: "coverage", values: maps.coverage.map { $0 ? 1 : 0 }.toArray())]
+        if let ids = maps.ids {
+            made.append((name: "ids", values: ids))
+        }
+
+        if let islands = maps.islands {
+            made.append((name: "islands", values: islands))
+        }
+
+        return made
+    }
+
+    private static fn flat(_ values: Vector3[]) -> F32[] => values.flatMap { [$0.x, $0.y, $0.z] }.toArray()
+}
