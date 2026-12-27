@@ -75,11 +75,7 @@ sable check
 ```
 
 ```bash
-sable test --filter '!tag:nightly'
-```
-
-```bash
-sable test --doc
+sable test --doc --filter '!tag:nightly'
 ```
 
 ```bash

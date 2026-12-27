@@ -82,8 +82,7 @@ commands; this file is what to hold to while changing things.
 
 ```bash
 sable check
-sable test --affected origin/master --filter '!tag:nightly'
-sable test --doc --affected origin/master
+sable test --doc --affected origin/master --filter '!tag:nightly'
 sable fmt --check
 ```
 
