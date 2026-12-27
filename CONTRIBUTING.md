@@ -4,15 +4,27 @@
 
 | Where | What |
 |---|---|
-| `package.sb` | the manifest: the modules and their tiers |
+| `workspace.sb` | the workspace: every directory of `packages/` |
 | `sable-toolchain` | the toolchain version this repository is built with |
-| `src/lib.sb` | the `Geometry` module's index: its comment, and no declarations |
-| `src/<Type>.sb` | one file per type of `Geometry` itself |
+| `packages/geometry/` | the package everything here is about; it depends on nothing |
+| `packages/geometry-gpu/` | the kernels that run on a graphics device (#451), once there are any |
+
+In a package:
+
+| Where | What |
+|---|---|
+| `package.sb` | the manifest: the modules and their tiers |
+| `src/lib.sb` | the root module's index: its comment, and no declarations |
+| `src/<Type>.sb` | one file per type of the root module |
 | `src/<Module>/<Module>.sb` | that module's index: its comment, and no declarations |
 | `src/<Module>/<Type>.sb` | one file per type, named after it |
 | `tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
 | `tests/data/` | recorded inputs and results the tests read (its `README.md` says what is in it) |
 | `benches/` | `@bench` programs and their targets, where `sable bench` finds them |
+
+`sable check` and `sable fmt` work on every package from the root. **Tests and
+benchmarks are run from their package's directory,** `packages/geometry`: they find
+their files from there.
 
 A module's directory name is the part of its name after `Geometry.`, dots and
 all: `Geometry.Uv` is `src/Uv/`, whose index file is `Uv.sb`.
@@ -96,7 +108,8 @@ inputs are built in code (`Geometry.Testing`'s `BenchMeshes`).
    module's comment and no declarations.
 2. Give each type its own file beside it, named after the type.
 3. Add the module to `modules:` in `package.sb` with its tier, `.core` or
-   `.extension`. A core module may not import an extension one.
+   `.extension`, and what it may import to the table in
+   `tests/PackageLayoutTests.sb`. A core module may not import an extension one.
 4. Add a `tests/<Type>Tests.sb` per type, and a row to the table in
    [README.md](README.md).
 

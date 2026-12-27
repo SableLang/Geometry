@@ -1,28 +1,39 @@
 # Working on Geometry: notes for coding agents
 
-Geometry is a Sable package of meshes and mesh operations, UV unwrapping and
-packing, remeshing and attribute transfer, and the baking kernels — mesh maps,
-AO, the cluster-LOD build, the distance-field bake and the navmesh bake — each
-taking meshes in and giving arrays out. It depends on nothing but the Sable
-toolchain. [README.md](README.md) is for its users;
-[CONTRIBUTING.md](CONTRIBUTING.md) has the layout and the commands; this file
-is what to hold to while changing things.
+Geometry is meshes and mesh operations, UV unwrapping and packing, remeshing,
+baking (mesh maps, AO, cluster LODs, distance fields, navmeshes), and the algorithms
+that make a world: fields, terrain, fracture, plants, roads and buildings (#416). Each
+takes arrays, meshes and settings in and gives arrays and meshes out. It is a workspace
+of two packages: `geometry`, which depends on nothing but the Sable toolchain, and
+`geometry-gpu` (#451), which runs some of the same kernels on a graphics device.
+[README.md](README.md) is for its users; [CONTRIBUTING.md](CONTRIBUTING.md) has the
+layout and the commands; this file is what to hold to while changing things. Paths below
+are in `packages/geometry` unless they say otherwise.
 
 ## Ground rules
 
 - **Nothing but the toolchain.** No packages, no C, no bindings: no Eigen,
   no xatlas, no Recast, no MikkTSpace's C. Where something is missing, it is
   written here or in Sable's standard library — never pulled in.
-- **No engine, no GPU, no editor, no assets.** Nothing here names an ECS, a
-  renderer, a texture, an asset database or a window. A bake takes meshes and
-  settings in and gives arrays out; encoding them as images, uploading them
+- **No engine, no editor, no assets.** Nothing here names an ECS, a renderer, an
+  asset database, a window, or a graph of generators. A generator takes settings and
+  arrays in and gives arrays out; encoding them as images, placing them in a world
   and showing them belong to the engine or the editor that uses it, and a
   dependency may point from those at this repository, never the other way.
+- **The GPU is `geometry-gpu`'s.** `geometry` never names a graphics device, and is
+  whole without the other package: whatever has a kernel has the CPU's version first.
+  `geometry-gpu` depends on `geometry` and Platform, and its shaders are Raven files
+  of its own, compiled before use: Engine depends on this repository, so nothing of
+  Engine's can be used here, and what both need is written small in each.
+- **Which module may import which** is the table in `tests/PackageLayoutTests.sb`.
 - **A result changes only by decision.** Numerical results are held to
   recorded ones (`tests/data`, `tests/__snapshots__`), to a tolerance the test
   states. A difference is a bug until it is shown to be an improvement: which
   it is is found out and written down beside the test, never loosened away,
   and a snapshot is blessed again only with the reason in the commit message.
+- **New algorithms are checked by what must be true,** as nothing says what their
+  result should be: what is conserved, invariants, cases with a known answer, and
+  reference pictures for a person to judge. `Geometry.Testing` has the checks (#456).
 - **Fast.** Hot loops use SIMD and allocate nothing they need not. A change to
   one is timed with `sable bench` before and after; the nightly compares every
   benchmark with the day before.
@@ -75,12 +86,14 @@ is what to hold to while changing things.
 ## Building and testing
 
 ```bash
-sable check
-sable test --doc --affected origin/master --filter '!tag:nightly'
 sable fmt --check
+sable check
+cd packages/geometry
+sable test --doc --affected origin/master --filter '!tag:nightly'
 ```
 
-- Run from the repository root: tests find their data from there.
+- Run the tests from `packages/geometry`: they find their data from there. The other
+  two cover every package from the root.
 - **Run only the tests your change reaches, never the whole suite.**
   `sable test --affected origin/master` selects the test modules of the
   units your branch changed (commits, staged and unstaged edits, new files)
