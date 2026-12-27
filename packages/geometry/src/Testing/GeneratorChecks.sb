@@ -1,0 +1,210 @@
+module Geometry.Testing
+
+import Geometry
+import Sable.Concurrency
+import Sable.Testing
+
+/// What every generator promises (AGENTS.md), each as a check a test calls in one line.
+///
+/// The values are whatever a generator makes, as numbers: a field's heights, a mesh's
+/// positions one after the other. A failure names the first that differs. Each
+/// `expect…` has beside it the function that gives its findings as words.
+///
+/// ```sable
+/// let seed = Seed(1)
+/// GeneratorChecks.expectSameOnAnyThreads { _ in (0..<100).map { seed.unit($0) }.toArray() }
+/// GeneratorChecks.expectSeedMatters { seed in (0..<100).map { seed.unit($0) }.toArray() }
+/// ```
+public enum GeneratorChecks {
+    /// The same bits on one thread, three and all of them.
+    public static fn expectSameOnAnyThreads(file: String = #file, line: Int = #line, _ make: (Int) throws -> F32[]) {
+        report(threadProblems(make), file, line)
+    }
+
+    /// What `expectSameOnAnyThreads` finds.
+    public static fn threadProblems(_ make: (Int) throws -> F32[]) -> String[] {
+        var found: String[] = []
+        do {
+            let one = try make(1)
+            for threads in [3, 0] {
+                if let difference = firstDifference(try make(threads), one, within: 0) {
+                    found.append("on \(threads == 0 ? "every thread" : "\(threads) threads") and on one: \(difference)")
+                }
+            }
+        } catch {
+            found.append("it threw \(error)")
+        }
+
+        return found
+    }
+
+    /// The same bits made whole and made in parts, put together again.
+    public static fn expectSameByParts(_ whole: F32[], _ parts: F32[], file: String = #file, line: Int = #line) {
+        report(partProblems(whole, parts), file, line)
+    }
+
+    /// What `expectSameByParts` finds.
+    public static fn partProblems(_ whole: F32[], _ parts: F32[]) -> String[] {
+        return firstDifference(parts, whole, within: 0).map { ["in parts and whole: \($0)"] } ?? []
+    }
+
+    /// The same bits from the same seed, and others from another.
+    public static fn expectSeedMatters(file: String = #file, line: Int = #line, _ make: (Seed) throws -> F32[]) {
+        report(seedProblems(make), file, line)
+    }
+
+    /// What `expectSeedMatters` finds.
+    public static fn seedProblems(_ make: (Seed) throws -> F32[]) -> String[] {
+        var found: String[] = []
+        do {
+            let first = try make(Seed(1))
+            if let difference = firstDifference(try make(Seed(1)), first, within: 0) {
+                found.append("twice from one seed: \(difference)")
+            }
+
+            if firstDifference(try make(Seed(2)), first, within: 0) == none {
+                found.append("two seeds gave the same")
+            }
+        } catch {
+            found.append("it threw \(error)")
+        }
+
+        return found
+    }
+
+    /// The same bits on every system: a snapshot of their checksum, `named` in the test.
+    /// Blessed on one system, it holds the others to it.
+    public static fn expectSameOnEverySystem(_ values: F32[], named: String, file: String = #file, line: Int = #line) {
+        assertSnapshot("\(values.count) values, checksum \(checksum(values))", named: named, file: file, line: line)
+    }
+
+    /// A device's answer within its kernel's stated tolerance of the CPU's.
+    public static fn expectAgrees(_ device: F32[], with reference: F32[], within tolerance: F32, file: String = #file, line: Int = #line) {
+        report(agreementProblems(device, with: reference, within: tolerance), file, line)
+    }
+
+    /// What `expectAgrees` finds.
+    public static fn agreementProblems(_ device: F32[], with reference: F32[], within tolerance: F32) -> String[] {
+        return firstDifference(device, reference, within: tolerance).map { ["the device and the CPU: \($0)"] } ?? []
+    }
+
+    /// A measure that does not hang on the grid: at each spacing in meters it is within
+    /// `tolerance`, a share of what it is at the finest, of what it is there.
+    public static fn expectSameAtAnySpacing(_ spacings: F32[], within tolerance: F32, file: String = #file, line: Int = #line, _ measure: (F32) throws -> F32) {
+        report(spacingProblems(spacings, within: tolerance, measure), file, line)
+    }
+
+    /// What `expectSameAtAnySpacing` finds.
+    public static fn spacingProblems(_ spacings: F32[], within tolerance: F32, _ measure: (F32) throws -> F32) -> String[] {
+        var found: String[] = []
+        do {
+            let finest = try measure(spacings.min() ?? 1)
+            for spacing in spacings {
+                let value = try measure(spacing)
+                if !((value - finest).abs() <= tolerance * finest.abs()) {
+                    found.append("at \(spacing) m it is \(value), and \(finest) at the finest")
+                }
+            }
+        } catch {
+            found.append("it threw \(error)")
+        }
+
+        return found
+    }
+
+    /// Progress that rises and ends at one, and a generator that throws once canceled.
+    public static fn expectReportsAndStops(file: String = #file, line: Int = #line, _ make: (@escaping @Sendable (F32) -> Void, CancellationToken) throws -> Void) {
+        report(stoppingProblems(make), file, line)
+    }
+
+    /// What `expectReportsAndStops` finds.
+    public static fn stoppingProblems(_ make: (@escaping @Sendable (F32) -> Void, CancellationToken) throws -> Void) -> String[] {
+        var found: String[] = []
+        let said = Mutex<F32[]>([])
+        do {
+            try make({ fraction in
+                said.withLock { (all: inout F32[]) in all.append(fraction) }
+            }, .never)
+        } catch {
+            found.append("it threw \(error)")
+        }
+
+        let all = said.withLock { (all: inout F32[]) in all }
+        if all.last != 1 {
+            found.append("its progress did not end at one")
+        }
+
+        for at in 1..<all.count.max(1) where all[at] < all[at - 1] {
+            found.append("its progress fell from \(all[at - 1]) to \(all[at])")
+        }
+
+        let source = CancellationTokenSource()
+        source.cancel()
+        do {
+            try make({ _ in }, source.token)
+            found.append("it went on once canceled")
+        } catch { }
+
+        return found
+    }
+
+    /// A generator that refuses a limit of one byte before it starts.
+    public static fn expectKeepsToMemory(file: String = #file, line: Int = #line, _ make: (GeneratorLimits) throws -> Void) {
+        report(memoryProblems(make), file, line)
+    }
+
+    /// What `expectKeepsToMemory` finds.
+    public static fn memoryProblems(_ make: (GeneratorLimits) throws -> Void) -> String[] {
+        var found: String[] = []
+        do {
+            try make(GeneratorLimits())
+        } catch {
+            found.append("it threw \(error) with no limit")
+        }
+
+        do {
+            try make(GeneratorLimits(memory: 1))
+            found.append("it did not refuse a limit of one byte")
+        } catch { }
+
+        return found
+    }
+
+    /// The first place where two results differ by more than `tolerance`, in words, or
+    /// `none`. At a tolerance of 0 the bits are compared. Two NaNs are the same.
+    public static fn firstDifference(_ actual: F32[], _ expected: F32[], within tolerance: F32) -> String? {
+        if actual.count != expected.count {
+            return "\(actual.count) values and not \(expected.count)"
+        }
+
+        for at in 0..<actual.count {
+            let one = actual[at]
+            let other = expected[at]
+            if one.bits == other.bits || one != one && other != other {
+                continue
+            }
+
+            if tolerance == 0 || !((one - other).abs() <= tolerance) {
+                return "value \(at) is \(one) and not \(other)"
+            }
+        }
+
+        return none
+    }
+
+    /// A checksum of the values' bits, in order.
+    public static fn checksum(_ values: F32[]) -> U64 {
+        var sum: U64 = 0xCBF29CE484222325
+        for value in values {
+            sum = (sum ^ (value.bits as U64)) &* 0x100000001B3
+        }
+
+        return sum
+    }
+
+    private static fn report(_ problems: String[], _ file: String, _ line: Int) {
+        for problem in problems {
+            recordFailure(problem, file: file, line: line)
+        }
+    }
+}

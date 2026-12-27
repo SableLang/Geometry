@@ -142,6 +142,26 @@ sable test --doc --affected origin/master --filter '!tag:nightly'
 - Each type has tests, doc comments with ```sable examples, and coverage of
   at least 85% of lines and 70% of branches.
 
+## Generators
+
+What makes a part of a world keeps these (#418). `GeneratorChecks` has a check of one
+line for each, and a generator's tests call them all.
+
+- **A seed.** Every generator with a random choice takes a `Seed`. A value is worked
+  out from the seed and the place it is for, never drawn from a stream, so a tile gives
+  alone what it gives beside others. Two uses of one seed each take a `branch`.
+- **The CPU is the reference,** the same bits on every system, at every thread count,
+  whole or by tiles. The elementary functions are `PortableMath`'s, and a sum over
+  threads is added up in a fixed order.
+- **A device agrees within a tolerance** that its kernel states, not to the bit. So what
+  machines share, or send each other, is made on the CPU or stored.
+- **Units** are meters, degrees in settings, and years where a process has a time. A
+  setting never counts samples: a result at half the spacing is the same land with more
+  detail, to what the generator's comment states.
+- **Large results** take `GeneratorLimits` (threads and memory), a `progress:` and a
+  `cancel:` as the bakes do, say what memory they need before they start, and throw
+  their module's `TooLarge` and `Canceled`.
+
 ## Settings and results
 
 - A settings type is a plain `Sendable` struct with a public `validate()` that
