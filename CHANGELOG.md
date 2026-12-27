@@ -197,6 +197,9 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the layout
 
+- **The corners of low steps stay sharp** (#381): a short crease between two others
+  was taken for noise before the layout, and flipped. Stairs, a plate with a hole and
+  a union of two boxes now come out on their surface to rounding at every budget.
 - **A patch's corners are put where it is square** (#381), and never where it bends
   inwards; where that leaves a hole or a folded quad, the remesh is made with
   Vixen's choice of corners too, and the better of the two is given. Of 192 remeshes
