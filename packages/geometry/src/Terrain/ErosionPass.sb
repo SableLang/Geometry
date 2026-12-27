@@ -46,6 +46,14 @@ struct ErosionPass: Sendable {
     // Up to how many cubic meters a second for each meter across water runs in rills.
     private static let rills: F32 = 0.03
 
+    // How much is dropped and picked up at a step at the most, as shares of the water's
+    // depth. What is carried is meters in some centimeters of water, as years pass in
+    // minutes; a stream that dropped what it could not carry at once dammed itself, and
+    // each dam was a rib across its bed (#462). Held to this it carries it on. Picking up
+    // cuts gullies and dams nothing, so it may be much faster.
+    private static let mostDropped: F32 = 0.05
+    private static let mostPicked: F32 = 5
+
     // An eighth of the way round a sample, of its spacing.
     private static let side: F32 = 0.41421356
 
@@ -128,7 +136,7 @@ struct ErosionPass: Sendable {
             }
 
             ErosionPass.hold(&row, ErosionPass.fixed, stride, grid.width)
-            // Nothing slides or rolls over the border: only water takes material there.
+            // Nothing slides over the border: only water takes material there.
             for x in 0..<stride where z != line + 1 || x < 8 || x >= 8 + grid.width {
                 row[ErosionPass.open * stride + x] = 0
             }
@@ -425,11 +433,13 @@ struct ErosionPass: Sendable {
             var x = 8
             while x < 8 + width {
                 let own = lanes(ground, z * 2 * stride + x)
-                var (steep, lowest, highest) = (zero, own, own)
+                let level = lanes(ground, (z * 2 + 1) * stride + x)
+                var (steep, falling, lowest, highest) = (zero, zero, own, own)
                 for way in 0..<8 {
                     let (dx, dz) = Drainage.directions[way]
                     let near = lanes(ground, (z + dz) * 2 * stride + x + dx)
                     steep = steep.maximum((own - near) * (ErosionPass.near(way) / spacing))
+                    falling = falling.maximum((level - lanes(ground, ((z + dz) * 2 + 1) * stride + x + dx)) * (ErosionPass.near(way) / spacing))
                     lowest = lowest.minimum(near)
                     highest = highest.maximum(near)
                 }
@@ -438,14 +448,16 @@ struct ErosionPass: Sendable {
                 let load = lanes(flow, (z * 3 + 1) * stride + x) * lanes(kept, base + ErosionPass.open * stride + x)
                 let running = lanes(flow, (z * 3 + 2) * stride + x)
                 let strength = lanes(kept, base + ErosionPass.strength * stride + x)
-                // By the square root of how much runs, as rivers are, but on slopes, where
+                // By how steep the ground is, or the water on it if that is less: a lake is
+                // level however steep its floor, and what comes into it is laid down there.
+                // And by the square root of how much runs, as rivers are, but on slopes, where
                 // little does, by how much: two rills that join carry more than both did,
                 // and so water gathers in channels.
                 let gathered = running.squareRoot() * (running * (1 / ErosionPass.rills)).squareRoot().minimum(Lanes(repeating: 1))
-                let room = steep.minimum(Lanes(repeating: 1)) * gathered * strength * (settings.carrying * 100 * force)
+                let room = steep.minimum(falling).minimum(Lanes(repeating: 1)) * gathered * strength * (settings.carrying * 100 * force)
                 // Picked up from what lies on top first, and never below what is beside it.
                 let want = ((room - load).maximum(zero) * settings.pickup)
-                let deep = (own - lowest) * 0.4
+                let deep = ((own - lowest) * 0.4).minimum(water * ErosionPass.mostPicked)
                 let sediment = lanes(old, from + stride + x)
                 let debris = lanes(old, from + 2 * stride + x)
                 let fromSediment = (want / settings.sedimentHardness).minimum(sediment).minimum(deep).minimum(room)
@@ -454,7 +466,7 @@ struct ErosionPass: Sendable {
                 let last = (rest - fromDebris * settings.debrisHardness).maximum(zero)
                 let fromRock = (last * lanes(kept, base + ErosionPass.ease * stride + x)).minimum(deep - fromSediment - fromDebris).minimum((room - load - fromSediment - fromDebris).maximum(zero))
                 // Dropped no higher than the highest beside it, but for a little.
-                let dropped = ((load - room).maximum(zero) * settings.settling).minimum(highest - own + 0.01 * spacing)
+                let dropped = ((load - room).maximum(zero) * settings.settling).minimum(highest - own + 0.01 * spacing).minimum(water * ErosionPass.mostDropped)
                 row.store(lanes(old, from + x) + fromRock, at: x)
                 row.store(sediment - fromSediment + dropped, at: stride + x)
                 row.store(debris - fromDebris, at: 2 * stride + x)
@@ -471,21 +483,15 @@ struct ErosionPass: Sendable {
         nextState = before
     }
 
-    // What is steeper than a bank can be slides, as debris but for the sediment in it. And
-    // sediment under running water rolls down what slope there is, so that a bed is smooth.
+    // What is steeper than a bank can be slides, as debris but for the sediment in it.
     private mutating fn slide() {
         level()
         let (ground, old, kept, stride, width, depth) = (surface[0...], state[0...], self.kept[0...], self.stride, grid.width, grid.depth)
-        let flow = moved[0...]
         let zero = Lanes(repeating: 0)
-        // No more of a slope than this counts, so that it evens a bed out and does not
-        // empty a steep one.
-        let steepest = grid.spacing * 0.03
-        let rolling = settings.rolling / 32
         // How much leaves each, what share of it is sediment, and no slide into a hole.
         // A sixteenth of what is too much to each neighbor: the eight together never turn a
         // slope round.
-        ErosionPass.fill(&leaving, rows, stride, 4, threads) { z, row in
+        ErosionPass.fill(&leaving, rows, stride, 2, threads) { z, row in
             if z == 0 || z > depth {
                 return
             }
@@ -494,30 +500,22 @@ struct ErosionPass: Sendable {
             while x < 8 + width {
                 let own = lanes(ground, z * 2 * stride + x)
                 let bank = lanes(kept, (z * ErosionPass.fixed + ErosionPass.bank) * stride + x)
-                var (total, rolled) = (zero, zero)
+                var total = zero
                 for way in 0..<8 {
                     let (dx, dz) = Drainage.directions[way]
                     let near = lanes(ground, (z + dz) * 2 * stride + x + dx)
                     let open = lanes(kept, ((z + dz) * ErosionPass.fixed + ErosionPass.open) * stride + x + dx)
                     total = total + (own - near - bank * ErosionPass.far(way)).maximum(zero) * open
-                    rolled = rolled + (own - near).maximum(zero).minimum(Lanes(repeating: steepest)) * open
                 }
 
                 let gone = total * 0.0625 * ErosionPass.slides(kept, z, stride, x)
                 let sediment = lanes(old, (z * ErosionPass.states + ErosionPass.sediment) * stride + x)
                 row.store(gone, at: x)
                 row.store((sediment / gone.maximum(Lanes(repeating: 1e-12))).minimum(Lanes(repeating: 1)), at: stride + x)
-                // Of what does not slide, by how much water runs, and never more than is there.
-                let running = lanes(flow, (z * 3 + 2) * stride + x)
-                let pace = running / (running + ErosionPass.rills) * rolling * ErosionPass.slides(kept, z, stride, x)
-                let left = (sediment - gone).maximum(zero)
-                let share = pace.minimum(left / rolled.maximum(Lanes(repeating: 1e-12)))
-                row.store(share, at: 2 * stride + x)
-                row.store(rolled * share, at: 3 * stride + x)
                 x += 8
             }
 
-            ErosionPass.clear(&row, 4, stride, width)
+            ErosionPass.clear(&row, 2, stride, width)
         }
 
         let gones = leaving[0...]
@@ -537,18 +535,18 @@ struct ErosionPass: Sendable {
                     let near = lanes(ground, (z + dz) * 2 * stride + x + dx)
                     let bank = lanes(kept, ((z + dz) * ErosionPass.fixed + ErosionPass.bank) * stride + x + dx)
                     let coming = (near - own - bank * ErosionPass.far(way)).maximum(zero) * open * 0.0625 * ErosionPass.slides(kept, z + dz, stride, x + dx)
-                    let part = lanes(gones, ((z + dz) * 4 + 1) * stride + x + dx)
-                    fine = fine + coming * part + (near - own).maximum(zero).minimum(Lanes(repeating: steepest)) * open * lanes(gones, ((z + dz) * 4 + 2) * stride + x + dx)
+                    let part = lanes(gones, ((z + dz) * 2 + 1) * stride + x + dx)
+                    fine = fine + coming * part
                     coarse = coarse + coming * (Lanes(repeating: 1) - part)
                 }
 
-                let gone = lanes(gones, z * 4 * stride + x)
-                let part = lanes(gones, (z * 4 + 1) * stride + x)
+                let gone = lanes(gones, z * 2 * stride + x)
+                let part = lanes(gones, (z * 2 + 1) * stride + x)
                 let debris = lanes(old, from + 2 * stride + x)
                 let loose = gone * (Lanes(repeating: 1) - part)
                 let fromDebris = loose.minimum(debris)
                 row.store(lanes(old, from + x) + (loose - fromDebris), at: x)
-                row.store((lanes(old, from + stride + x) - gone * part - lanes(gones, (z * 4 + 3) * stride + x) + fine).maximum(zero), at: stride + x)
+                row.store((lanes(old, from + stride + x) - gone * part + fine).maximum(zero), at: stride + x)
                 row.store(debris - fromDebris + coarse, at: 2 * stride + x)
                 row.store(lanes(old, from + 3 * stride + x), at: 3 * stride + x)
                 row.store(lanes(old, from + 4 * stride + x), at: 4 * stride + x)
