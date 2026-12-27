@@ -89,6 +89,7 @@ try! quads.setTexCoords(uvs)
 | give a tree bark, twigs, wind data, hulls and levels of detail | `TreeMesh`, `TwigSettings` | `Geometry.Plants` |
 | make grass, ferns, reeds, flowers, ivy, roots, stumps and logs | `Clump`, `Creeper`, `DeadWood` | `Geometry.Plants` |
 | find warmth, rain, moisture, soil and biomes of a map, and where a plant does well | `Climate`, `BiomeMap`, `PlantNeeds` | `Geometry.Climate` |
+| find the straight skeleton of a shape: roofs, strips along its sides, its middle line | `StraightSkeleton` | `Geometry.Planar` |
 | join, cut and widen polygons, and lines into areas | `PlanarShape`, `PlanarArrangement` | `Geometry.Planar` |
 | work on lines in the plane, and find the cheapest way | `Polyline`, `ShortestPaths` | `Geometry.Planar` |
 | scatter points on ground, meshes, in space and along lines | `Scatter`, `PointSet` | `Geometry.Points` |

@@ -1,0 +1,432 @@
+module Geometry.Planar
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+// The edges of a shape on their way inward, from one time something happens to the next.
+//
+// Everything within a tolerance of one place at one time is one event: all corners there end,
+// what edges come in and go out are paired anew by their angles, and lines that lie on each
+// other are closed. So any number of edges may meet at once. What comes of it is checked by
+// `StraightSkeleton`, which tries a coarser tolerance if it does not hold.
+struct SkeletonFront {
+    // A line that moves to its left.
+    private struct Side {
+        var x: F64
+        var y: F64
+        var offset: F64
+        var speed: F64
+    }
+
+    // A corner, and the piece of edge from it to the next.
+    private struct Corner {
+        var previous: Int
+        var next: Int
+        var before: Int
+        var after: Int
+        var node: Int
+        var time: F64
+        var x: F64
+        var y: F64
+        var speedX: F64
+        var speedY: F64
+        var isReflex: Bool
+        var isAlive: Bool = true
+
+        // When its piece is gone, and when it meets another one and which.
+        var gone: F64 = .infinity
+        var hit: F64 = .infinity
+        var target: Int = -1
+    }
+
+    private let near: F64
+    private var sides: Side[]
+    private var corners: Corner[] = []
+
+    // Those alive, and maybe some that no longer are.
+    private var living: Int[] = []
+    private var time: F64 = 0
+    private var changed: Int[] = []
+    private var waiting: (F64, F64)[] = []
+    private(set) var nodes: (x: F64, y: F64, time: F64)[] = []
+    private(set) var arcs: (from: Int, to: Int, before: Int, after: Int)[] = []
+
+    // Whether something came out that cannot be.
+    private(set) var isBroken: Bool = false
+
+    // Rings with their interior to the left, with how fast each edge moves.
+    init(_ rings: (x: F64, y: F64)[][], _ speeds: F64[], near: F64) {
+        self.near = near
+        sides = []
+        for ring in rings {
+            let first = sides.count
+            for at in 0..<ring.count {
+                let (a, b) = (ring[at], ring[(at + 1) % ring.count])
+                let (x, y) = (b.x - a.x, b.y - a.y)
+                let long = (x * x + y * y).squareRoot()
+                let way = long > 0 ? (x / long, y / long) : (1 as F64, 0 as F64)
+                sides.append(Side(x: way.0, y: way.1, offset: a.y * way.0 - a.x * way.1, speed: speeds[first + at]))
+                nodes.append((x: a.x, y: a.y, time: 0))
+            }
+
+            let start = corners.count
+            for at in 0..<ring.count {
+                _ = link(first + (at + ring.count - 1) % ring.count, first + at, first + at)
+            }
+
+            // Link made each of them alone; now in a ring.
+            let count = corners.count - start
+            for at in 0..<count {
+                corners[start + at].next = start + (at + 1) % count
+                corners[start + at].previous = start + (at + count - 1) % count
+            }
+        }
+    }
+
+    var facesOfSteps: (x: F64, y: F64)[] => sides.map { (x: $0.x, y: $0.y) }.toArray()
+
+    private fn place(_ corner: Int, _ time: F64) -> (x: F64, y: F64) {
+        let own = corners[corner]
+        return (x: own.x + own.speedX * (time - own.time), y: own.y + own.speedY * (time - own.time))
+    }
+
+    // The corner between two edges at a node: one, or two with a step between them where they
+    // are on one line and not as fast. Gives the first and the last.
+    private mutating fn link(_ before: Int, _ after: Int, _ node: Int) -> (Int, Int) {
+        let (a, b) = (sides[before], sides[after])
+        let cross = a.x * b.y - a.y * b.x
+        let dot = a.x * b.x + a.y * b.y
+        let at = nodes[node]
+        var corner = Corner(previous: -1, next: -1, before: before, after: after, node: node, time: at.time, x: at.x, y: at.y, speedX: 0, speedY: 0, isReflex: cross < -1e-12)
+        if cross.abs() > 1e-9 {
+            // Where n·v is the speed for both.
+            corner.speedX = (a.speed * b.x - b.speed * a.x) / cross
+            corner.speedY = (a.speed * b.y - b.speed * a.y) / cross
+        } else if dot > 0 && a.speed != b.speed {
+            let sign: F64 = b.speed > a.speed ? 1 : -1
+            let step = Side(x: -a.y * sign, y: a.x * sign, offset: at.y * -a.y * sign - at.x * a.x * sign, speed: 0)
+            sides.append(step)
+            let first = link(before, sides.count - 1, node).0
+            let last = link(sides.count - 1, after, node).0
+            corners[first].next = last
+            corners[last].previous = first
+            return (first, last)
+        } else if dot > 0 {
+            (corner.speedX, corner.speedY) = (-a.y * a.speed, a.x * a.speed)
+        }
+
+        corners.append(corner)
+        living.append(corners.count - 1)
+        changed.append(corners.count - 1)
+        return (corners.count - 1, corners.count - 1)
+    }
+
+    // When a corner meets the piece that starts at another, if it does.
+    private fn meeting(_ corner: Int, _ piece: Int) -> F64 {
+        let (own, other) = (corners[corner], corners[piece])
+        if piece == corner || other.next == corner {
+            return .infinity
+        }
+
+        let side = sides[other.after]
+        let at = place(corner, time)
+        let gap = at.y * side.x - at.x * side.y - side.offset - side.speed * time
+        let closing = side.speed - (own.speedY * side.x - own.speedX * side.y)
+        if gap < -near || !(closing > 1e-12) {
+            return .infinity
+        }
+
+        let when = time + gap.maximum(0) / closing
+        // It is there by then, if the point is between its ends.
+        let (there, from, to) = (place(corner, when), place(piece, when), place(other.next, when))
+        let along = there.x * side.x + there.y * side.y
+        let isOn = along >= from.x * side.x + from.y * side.y - near && along <= to.x * side.x + to.y * side.y + near
+        return isOn ? when : .infinity
+    }
+
+    // Works out again what the corners that are new can change.
+    private mutating fn refresh() {
+        living = living.filter { corners[$0].isAlive }.toArray()
+        var pieces: Int[] = []
+        var isChanged = Bool[](repeating: false, count: corners.count)
+        for corner in changed where corners[corner].isAlive {
+            for piece in [corner, corners[corner].previous] where !isChanged[piece] {
+                isChanged[piece] = true
+                pieces.append(piece)
+            }
+        }
+
+        for piece in pieces {
+            let (own, next) = (corners[piece], corners[corners[piece].next])
+            let side = sides[own.after]
+            let (a, b) = (place(piece, time), place(own.next, time))
+            let long = (b.x - a.x) * side.x + (b.y - a.y) * side.y
+            let shrinking = (own.speedX - next.speedX) * side.x + (own.speedY - next.speedY) * side.y
+            corners[piece].gone = long <= near * 0.5 && shrinking > -1e-12 ? time : shrinking > 1e-12 ? time + long / shrinking : .infinity
+        }
+
+        let isNew = changed.filter { corners[$0].isAlive }.toArray()
+        var isFresh = Bool[](repeating: false, count: corners.count)
+        for corner in isNew {
+            isFresh[corner] = true
+        }
+
+        for corner in living where corners[corner].isReflex {
+            let target = corners[corner].target
+            let isAll = isFresh[corner] || target >= 0 && (!corners[target].isAlive || isChanged[target])
+            if isAll {
+                corners[corner].hit = .infinity
+                corners[corner].target = -1
+            }
+
+            for piece in isAll ? living : pieces {
+                let when = meeting(corner, piece)
+                if when < corners[corner].hit {
+                    corners[corner].hit = when
+                    corners[corner].target = piece
+                }
+            }
+        }
+
+        changed = []
+    }
+
+    mutating fn run() {
+        // Corners that are in one place from the start.
+        let order = (0..<corners.count).toArray().sorted { corners[$0].x != corners[$1].x ? corners[$0].x < corners[$1].x : $0 < $1 }
+        for at in 0..<order.count {
+            var other = at + 1
+            while other < order.count && corners[order[other]].x - corners[order[at]].x <= near {
+                // Two of one node are the ends of a step that is about to grow.
+                if (corners[order[other]].y - corners[order[at]].y).abs() <= near && corners[order[other]].node != corners[order[at]].node {
+                    waiting.append((corners[order[at]].x, corners[order[at]].y))
+                }
+
+                other += 1
+            }
+        }
+
+        settle()
+        var left = corners.count * 12 + 100
+        while !isBroken {
+            refresh()
+            var when = F64.infinity
+            for corner in living {
+                when = when.minimum(corners[corner].gone).minimum(corners[corner].hit)
+            }
+
+            left -= 1
+            if when == .infinity || left < 0 {
+                break
+            }
+
+            time = time.maximum(when)
+            // All that happens now, by the edges, which stay when corners are made anew. Not what
+            // happens a little later, as a corner between edges that nearly face each other is
+            // far away then.
+            let gone = living.filter { corners[$0].gone <= time }.toArray()
+            let hits = living.filter { corners[$0].hit <= time }.map { (corner: $0, side: corners[corners[$0].target].after) }.toArray()
+            for piece in gone where corners[piece].isAlive {
+                let (a, b) = (place(piece, time), place(corners[piece].next, time))
+                meet((a.x + b.x) * 0.5, (a.y + b.y) * 0.5, [piece, corners[piece].next])
+            }
+
+            for (corner, side) in hits where corners[corner].isAlive {
+                let at = place(corner, time)
+                if divide(side, at.x, at.y) {
+                    meet(at.x, at.y, [corner])
+                }
+            }
+
+            settle()
+        }
+
+        isBroken = isBroken || living.contains(where: { corners[$0].isAlive })
+    }
+
+    private mutating fn settle() {
+        var left = corners.count * 4 + 100
+        while let (x, y) = waiting.popLast() {
+            meet(x, y, [])
+            left -= 1
+            if left < 0 {
+                isBroken = true
+                return
+            }
+        }
+    }
+
+    // Puts a corner on the piece of an edge that a place is on; or finds it has one there.
+    private mutating fn divide(_ side: Int, _ x: F64, _ y: F64) -> Bool {
+        let own = sides[side]
+        let along = x * own.x + y * own.y
+        for piece in living where corners[piece].isAlive && corners[piece].after == side {
+            let (a, b) = (place(piece, time), place(corners[piece].next, time))
+            let (from, to) = (a.x * own.x + a.y * own.y, b.x * own.x + b.y * own.y)
+            if along >= from - near && along <= to + near {
+                if along > from + near && along < to - near {
+                    insert(piece, x, y)
+                }
+
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private mutating fn insert(_ piece: Int, _ x: F64, _ y: F64) {
+        let (side, next) = (corners[piece].after, corners[piece].next)
+        corners.append(Corner(previous: piece, next: next, before: side, after: side, node: -1, time: time, x: x, y: y, speedX: 0, speedY: 0, isReflex: false))
+        living.append(corners.count - 1)
+        corners[piece].next = corners.count - 1
+        corners[next].previous = corners.count - 1
+    }
+
+    // The node a corner is at now, which is the one it started at if it has not moved.
+    private mutating fn node(_ x: F64, _ y: F64, _ corner: Int) -> Int {
+        let own = corners[corner].node
+        if own >= 0 && time - nodes[own].time <= near && (nodes[own].x - x).abs() <= near * 2 && (nodes[own].y - y).abs() <= near * 2 {
+            return own
+        }
+
+        nodes.append((x: x, y: y, time: time))
+        return nodes.count - 1
+    }
+
+    private mutating fn end(_ corner: Int, _ node: Int) {
+        let own = corners[corner]
+        if own.node >= 0 && own.node != node {
+            arcs.append((from: own.node, to: node, before: own.before, after: own.after))
+        }
+
+        corners[corner].isAlive = false
+    }
+
+    // Ends all corners at a place, and pairs what comes in with what goes out.
+    private mutating fn meet(_ x: F64, _ y: F64, _ sure: Int[]) {
+        var here = sure
+        for corner in living where corners[corner].isAlive && !sure.contains(corner) {
+            let at = place(corner, time)
+            if (at.x - x).abs() <= near && (at.y - y).abs() <= near {
+                here.append(corner)
+            }
+        }
+
+        if here.count < 2 {
+            return
+        }
+
+        var at = -1
+        for corner in here where at < 0 && corners[corner].node >= 0 {
+            let old = nodes.count
+            let found = node(x, y, corner)
+            if nodes.count > old {
+                nodes.popLast()
+            } else {
+                at = found
+            }
+        }
+
+        if at < 0 {
+            nodes.append((x: x, y: y, time: time))
+            at = nodes.count - 1
+        }
+
+        // What comes in and goes out, by the angle of its ray from here.
+        var rays: (angle: F64, isIn: Bool, side: Int, corner: Int)[] = []
+        for corner in here {
+            let own = corners[corner]
+            if !here.contains(own.previous) {
+                rays.append((angle: PortableMath.atan2(y: -sides[own.before].y, x: -sides[own.before].x), isIn: true, side: own.before, corner: own.previous))
+            }
+
+            if !here.contains(own.next) {
+                rays.append((angle: PortableMath.atan2(y: sides[own.after].y, x: sides[own.after].x), isIn: false, side: own.after, corner: own.next))
+            }
+        }
+
+        for corner in here {
+            end(corner, at)
+        }
+
+        if rays.isEmpty {
+            return
+        }
+
+        // From one that goes out counterclockwise to the next that comes in the shape is
+        // between them. One of each at one angle have nothing between them.
+        let tight = 1e-9
+        rays = rays.sorted { a, b in
+            if (a.angle - b.angle).abs() > tight {
+                return a.angle < b.angle
+            }
+
+            return a.isIn != b.isIn ? !a.isIn : a.corner < b.corner
+        }
+
+        // Where π and -π meet, too.
+        if let last = rays.last, last.angle - rays[0].angle > 6.283185307179586 - tight && last.isIn && !rays[0].isIn {
+            rays.insert(rays.popLast()!, at: 1)
+        }
+
+        var isPaired = Bool[](repeating: false, count: rays.count)
+        for _ in 0..<rays.count / 2 {
+            var found = false
+            for from in 0..<rays.count where !found && !isPaired[from] && !rays[from].isIn {
+                var to = (from + 1) % rays.count
+                while isPaired[to] {
+                    to = (to + 1) % rays.count
+                }
+
+                if rays[to].isIn {
+                    (isPaired[from], isPaired[to], found) = (true, true, true)
+                    join(rays[to].corner, rays[to].side, rays[from].side, rays[from].corner, at)
+                }
+            }
+
+            if !found {
+                isBroken = true
+                return
+            }
+        }
+    }
+
+    // Makes the corner between an edge that comes in and one that goes out.
+    private mutating fn join(_ previous: Int, _ before: Int, _ after: Int, _ next: Int, _ node: Int) {
+        let (first, last) = link(before, after, node)
+        corners[first].previous = previous
+        corners[last].next = next
+        corners[previous].next = first
+        corners[next].previous = last
+        if first != last {
+            return
+        }
+
+        if previous == next {
+            // Two edges on each other: a ridge.
+            let at = place(next, time)
+            let other = self.node(at.x, at.y, next)
+            end(next, other)
+            end(first, other)
+            return
+        }
+
+        let (a, b) = (sides[before], sides[after])
+        if (a.x * b.y - a.y * b.x).abs() > 1e-9 || a.x * b.x + a.y * b.y > 0 {
+            return
+        }
+
+        // They lie on each other as far as the shorter goes.
+        let (here, from, to) = (nodes[node], place(previous, time), place(next, time))
+        let long = ((from.x - here.x).abs() + (from.y - here.y).abs()) - ((to.x - here.x).abs() + (to.y - here.y).abs())
+        if long < -near {
+            insert(first, from.x, from.y)
+        } else if long > near {
+            insert(previous, to.x, to.y)
+        }
+
+        waiting.append(long < 0 ? (from.x, from.y) : (to.x, to.y))
+    }
+}

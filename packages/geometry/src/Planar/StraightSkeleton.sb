@@ -1,0 +1,246 @@
+module Geometry.Planar
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The straight skeleton of a shape: where the corners go as all of its edges move inward at
+/// one speed, or each at its own, until nothing is left.
+///
+/// Every edge sweeps a face. With height for time they are the planes of a roof over the shape;
+/// on the ground they are the strips along each side of a block. The faces cover the shape once
+/// and each has its own edge for its foot. Edges are numbered ring after ring.
+///
+/// ```sable
+/// // A house of 6 m by 10 m has a ridge of 4 m, 3 m above its walls.
+/// let roof = try! StraightSkeleton(PlanarShape(box: Vector2(0, 0), Vector2(6, 10)))
+/// assert(roof.faces.count == 4 && roof.heights.reduce(0 as F32) { $0.maximum($1) } == 3)
+/// assert(roof.ridges.count == 1 && try! roof.inset(by: 1).area == 32)
+/// ```
+@derive(Equatable, Debug, Serializable)
+public struct StraightSkeleton: Sendable {
+    /// The shape it is of: what was given, repaired if it had no weights.
+    public let shape: PlanarShape
+
+    /// Its places: the shape's corners first, ring after ring, and then where corners meet.
+    public let places: Vector2[]
+
+    /// When the edges are at each place: how far one of weight 1 has gone by then.
+    public let heights: F32[]
+
+    /// Its lines, each between two faces.
+    public let arcs: SkeletonArc[]
+
+    /// The face of each edge, by its places, counterclockwise from the edge's start and end;
+    /// empty for an edge without length. After those of the edges come upright steps, without
+    /// an area: one for each time that two edges on one line meet that differ in weight.
+    public let faces: Int[][]
+
+    private let ways: Vector2[]
+
+    /// The skeleton of a shape. `weights` are how fast each edge moves beside the others, ring
+    /// after ring: 0 for one that stays where it is, as a gable does. Then the shape is taken as
+    /// it is, and its rings have to be as the operations of `PlanarShape` give them.
+    ///
+    /// Work grows with the square of the number of corners. Throws `InvalidSetting` for weights
+    /// that are not 0 or more, are not one for each edge or are all 0; `NotSimple` for a shape
+    /// with weights whose rings cross; and what `PlanarShape.repaired` throws.
+    public init(_ given: PlanarShape, weights: F32[] = []) throws(PlanarError) {
+        let shape = weights.isEmpty ? try given.repaired() : given
+        self.shape = shape
+        let count = shape.rings.reduce(0) { $0 + $1.count }
+        if !weights.isEmpty && (weights.count != count || !weights.allSatisfy { $0 >= 0 && $0.isFinite } || weights.allSatisfy { $0 == 0 }) {
+            throw .InvalidSetting(name: "weights", reason: "must be one for each edge, 0 or more and not all 0")
+        }
+
+        if !shape.rings.allSatisfy({ $0.allSatisfy { $0.isFinite } }) {
+            throw .NotFinite
+        }
+
+        if count == 0 {
+            (places, heights, arcs, faces, ways) = ([], [], [], [], [])
+            return
+        }
+
+        // About the middle and about one across, in twice the digits.
+        var (low, high) = (shape.rings.first(where: { !$0.isEmpty })![0], shape.rings.first(where: { !$0.isEmpty })![0])
+        for ring in shape.rings {
+            for at in ring {
+                (low, high) = (low.min(at), high.max(at))
+            }
+        }
+
+        let middle = (x: (F64(low.x) + F64(high.x)) * 0.5, y: (F64(low.y) + F64(high.y)) * 0.5)
+        let size = (F64(high.x) - F64(low.x)).maximum(F64(high.y) - F64(low.y))
+        if !(size > 0) {
+            throw .NotSimple
+        }
+
+        let most = weights.isEmpty ? 1.0 : F64(weights.reduce(0 as F32) { $0.maximum($1) })
+        let rings = shape.rings.map { ring in
+            ring.map { (x: (F64($0.x) - middle.x) / size, y: (F64($0.y) - middle.y) / size) }.toArray()
+        }.toArray()
+
+        let speeds = weights.isEmpty ? F64[](repeating: 1, count: count) : weights.map { F64($0) / most }.toArray()
+        let area = shape.area / (size * size)
+        for near in [1e-10, 1e-9, 1e-8, 1e-7, 1e-6, 1e-5] {
+            var front = SkeletonFront(rings, speeds, near: near)
+            front.run()
+            if front.isBroken {
+                continue
+            }
+
+            let found = StraightSkeleton.faces(front, rings.map { $0.count }.toArray())
+            var sum = 0.0
+            var isWhole = true
+            for face in found {
+                let own = StraightSkeleton.area(face, front.nodes)
+                sum += own
+                isWhole = isWhole && own > -1e-7
+            }
+
+            if !isWhole || !((sum - area).abs() < 1e-6) {
+                continue
+            }
+
+            places = front.nodes.map { Vector2(F32($0.x * size + middle.x), F32($0.y * size + middle.y)) }.toArray()
+            heights = front.nodes.map { F32($0.time * size / most) }.toArray()
+            arcs = front.arcs.map { SkeletonArc(from: $0.from, to: $0.to, left: $0.before, right: $0.after) }.toArray()
+            faces = found
+            ways = front.facesOfSteps.map { Vector2(F32($0.x), F32($0.y)) }.toArray()
+            return
+        }
+
+        throw .NotSimple
+    }
+
+    private static fn area(_ face: Int[], _ nodes: (x: F64, y: F64, time: F64)[]) -> F64 {
+        var sum = 0.0
+        for at in 0..<face.count {
+            let (a, b) = (nodes[face[at]], nodes[face[(at + 1) % face.count]])
+            sum += a.x * b.y - a.y * b.x
+        }
+
+        return sum * 0.5
+    }
+
+    // Goes round every face along its lines.
+    private static fn faces(_ front: SkeletonFront, _ counts: Int[]) -> Int[][] {
+        let nodes = front.nodes
+        var lines = (from: Int, to: Int)[][](repeating: [], count: front.facesOfSteps.count)
+        for arc in front.arcs {
+            lines[arc.before].append((from: arc.from, to: arc.to))
+            lines[arc.after].append((from: arc.to, to: arc.from))
+        }
+
+        var faces: Int[][] = []
+        var (first, ring) = (0, 0)
+        for face in 0..<lines.count {
+            while ring < counts.count && face >= first + counts[ring] {
+                first += counts[ring]
+                ring += 1
+            }
+
+            var left = lines[face]
+            var walk: Int[] = []
+            if ring < counts.count {
+                walk = [face, first + (face - first + 1) % counts[ring]]
+            } else if let start = left.popLast() {
+                walk = [start.from, start.to]
+            }
+
+            while walk.count > 1 {
+                let at = walk[walk.count - 1]
+                // Where a face touches itself, to the right, so that it is one walk.
+                let (a, b) = (nodes[walk[walk.count - 2]], nodes[at])
+                var (best, least) = (-1, F64.infinity)
+                for line in 0..<left.count where left[line].from == at {
+                    let to = nodes[left[line].to]
+                    let (x, y) = (b.x - a.x, b.y - a.y)
+                    let turn = PortableMath.atan2(y: x * (to.y - b.y) - y * (to.x - b.x), x: x * (to.x - b.x) + y * (to.y - b.y))
+                    if turn < least {
+                        (best, least) = (line, turn)
+                    }
+                }
+
+                if best < 0 {
+                    break
+                }
+
+                walk.append(left[best].to)
+                left.remove(at: best)
+            }
+
+            // It ends where it began.
+            if walk.count > 2 && walk[0] == walk[walk.count - 1] {
+                walk.removeLast()
+            }
+
+            faces.append(walk.count > 2 ? walk : [])
+        }
+
+        return faces
+    }
+
+    /// The lines that start at no corner of the shape: the ridges of a roof, and the middle of
+    /// a street.
+    public var ridges: SkeletonArc[] {
+        get {
+            let count = shape.rings.reduce(0) { $0 + $1.count }
+            return arcs.filter { $0.from >= count && $0.to >= count && places[$0.from] != places[$0.to] }.toArray()
+        }
+    }
+
+    /// The corners of a face, in the plane.
+    public fn outline(of face: Int) -> Vector2[] => faces[face].map { places[$0] }.toArray()
+
+    /// The shape its edges bound when each has moved inward by so many meters for each of its
+    /// weight, with sharp corners. Parts that fall apart are rings of their own, and what is
+    /// gone is not there. Nothing is moved by less than 0, or by what is no number.
+    public fn inset(by distance: F32) throws(PlanarError) -> PlanarShape {
+        if !(distance > 0) {
+            return shape
+        }
+
+        // From one crossing of a line at that height to the next, face by face.
+        fn name(_ a: Int, _ b: Int) -> Int => a.min(b) * places.count + a.max(b)
+        var next: [Int: (to: Int, at: Vector2)] = [:]
+        var starts: Int[] = []
+        for face in 0..<faces.count {
+            let walk = faces[face]
+            var found: (along: F32, name: Int, at: Vector2)[] = []
+            for step in 0..<walk.count {
+                let (one, two) = (walk[step], walk[(step + 1) % walk.count])
+                if (heights[one] > distance) != (heights[two] > distance) {
+                    let (low, high) = heights[one] < heights[two] ? (one, two) : (two, one)
+                    let share = (distance - heights[low]) / (heights[high] - heights[low])
+                    let at = places[low] + (places[high] - places[low]) * share
+                    found.append((along: (at - places[walk[0]]).dot(ways[face]), name: name(one, two), at: at))
+                }
+            }
+
+            found = found.sorted { $0.along != $1.along ? $0.along < $1.along : $0.name < $1.name }
+            for pair in 0..<found.count / 2 {
+                starts.append(found[pair * 2].name)
+                next[found[pair * 2].name] = (to: found[pair * 2 + 1].name, at: found[pair * 2].at)
+            }
+        }
+
+        var rings: Vector2[][] = []
+        for start in starts {
+            var ring: Vector2[] = []
+            var at = start
+            while let own = next[at] {
+                next[at] = none
+                ring.append(own.at)
+                at = own.to
+            }
+
+            if ring.count > 2 {
+                rings.append(ring)
+            }
+        }
+
+        return try PlanarShape(rings).repaired()
+    }
+}
