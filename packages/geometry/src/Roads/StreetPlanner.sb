@@ -1,0 +1,532 @@
+module Geometry.Roads
+
+import Geometry
+import Geometry.Planar
+import Sable.Math
+import Sable.Math.Geometry
+
+// Lays streets: divides each area in two until none is larger than a block, along the guides
+// or straight, so that all are closed and hang together at every moment.
+struct StreetPlanner {
+    var graph: StreetGraph
+    private let settings: StreetSettings
+    private let islands: Seed
+    private let sizes: Seed
+    private let turns: Seed
+
+    init(_ graph: StreetGraph, _ settings: StreetSettings) {
+        self.graph = graph
+        self.settings = settings
+        islands = settings.seed.branch(1)
+        sizes = settings.seed.branch(2)
+        turns = settings.seed.branch(3)
+    }
+
+    // How densely it is built somewhere, 0 to 1.
+    static fn density(_ at: Vector2, _ settings: StreetSettings) -> F32 {
+        let part = (at - settings.center).length / settings.spread
+        return 1 / (1 + part * part)
+    }
+
+    // Joins what lies in areas without touching their edges, and roads that end inside.
+    mutating fn join() {
+        var face = 0
+        var left = graph.nodes.count * 2 + 16
+        while face < graph.faces.count && left > 0 {
+            left -= 1
+            if graph.faces[face].loops.count > 1 {
+                // From the island's farthest places on both sides, the first way that leads out.
+                let loop = graph.faces[face].loops[1]
+                if !bridge(face, loop) {
+                    face += 1
+                }
+
+                continue
+            }
+
+            let loop = graph.faces[face].loops[0]
+            if let tip = loop.first(where: { graph.links[$0].count == 1 }), let before = graph.links[tip].first {
+                let own = graph.nodes[tip] - graph.nodes[before]
+                if leave(face, tip, own * (1 / own.length.maximum(1e-6))) {
+                    continue
+                }
+            } else if open(face) {
+                continue
+            }
+
+            face += 1
+        }
+    }
+
+    // A face that touches itself, along a street that has it on both sides or in a crossing, is
+    // in two parts there: a street from one to the other leaves two that do not.
+    private mutating fn open(_ face: Int) -> Bool {
+        let loop = graph.faces[face].loops[0]
+        var seen: [Int: Int] = [:]
+        for at in 0..<loop.count {
+            guard let first = seen[loop[at]] else {
+                seen[loop[at]] = at
+                continue
+            }
+
+            // From the first time to this one, and all the others; the shorter first.
+            let own = graph.nodes[loop[at]]
+            let many = at - first
+            let isInner = many <= loop.count / 2
+            let part = (0..<(isInner ? many : loop.count - many)).map { ((isInner ? first : at) + $0) % loop.count }.toArray()
+            let round = part.filter { loop[$0] != loop[at] }.map { loop[$0] }.toArray().sorted { (graph.nodes[$0] - own).length > (graph.nodes[$1] - own).length }
+            for node in round {
+                let way = graph.nodes[node] - own
+                let ahead = way * (1 / way.length.maximum(1e-6))
+                for to in [ahead, Vector2(-ahead.y, ahead.x), Vector2(ahead.y, -ahead.x), ahead * -1] {
+                    if leave(face, node, to, { hit in ((hit >= first && hit < at) != isInner) }) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    private mutating fn bridge(_ face: Int, _ loop: Int[]) -> Bool {
+        let middle = loop.reduce(Vector2.zero) { $0 + graph.nodes[$1] } * (1 / F32(loop.count))
+        let way = StreetGuide.way(settings.guides, middle)
+        for (axis, sign) in [(way, 1 as F32), (Vector2(-way.y, way.x), 1), (way, -1), (Vector2(-way.y, way.x), -1)] {
+            let to = axis * sign
+            let far = loop.reduce(loop[0]) { (graph.nodes[$1] - graph.nodes[$0]).dot(to) > 0 ? $1 : $0 }
+            if leave(face, far, to) {
+                // And out on the other side, so that it is no loop about it.
+                let number = graph.faces.firstIndex(where: { $0.loops.contains(where: { $0.contains(far) }) }) ?? face
+                let other = loop.reduce(loop[0]) { (graph.nodes[$1] - graph.nodes[$0]).dot(to) < 0 ? $1 : $0 }
+                _ = leave(number, other, to * -1)
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // Straight on from a node to what is there, or turned a little.
+    private mutating fn leave(_ face: Int, _ node: Int, _ way: Vector2, _ isWanted: (Int) -> Bool = { _ in true }) -> Bool {
+        let far = settings.main * 1e3
+        for degrees in [0 as F32, 15, -15, 30, -30, 50, -50, 75, -75] {
+            let turn = PortableMath.sinCos(degrees * (F32.pi / 180))
+            let to = Vector2(way.x * turn.cos - way.y * turn.sin, way.x * turn.sin + way.y * turn.cos)
+            let from = graph.nodes[node]
+            guard graph.opens(face, node, from + to, 0.35), let hit = graph.hit(face, from, from + to * far, but: node), isWanted(hit.at) else {
+                continue
+            }
+
+            let end = graph.node(face, hit, settings.apart * 0.5)
+            if end == node || !isFree(face, node, [], end) {
+                continue
+            }
+
+            if !graph.lay(face, node, [], end, 1).isEmpty {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // Divides all areas until they are blocks.
+    mutating fn divide(_ cancel: () -> Bool) {
+        var face = 0
+        while face < graph.faces.count {
+            if cancel() {
+                return
+            }
+
+            // What is left of it is looked at again.
+            if graph.faces[face].loops.count > 1 || !divide(face) {
+                face += 1
+            }
+        }
+    }
+
+    // How long and how deep an area is, along the guides at its middle or its longest side.
+    private fn frame(_ face: Int) -> (middle: Vector2, way: Vector2, low: Vector2, high: Vector2) {
+        let outline = graph.outline(graph.faces[face].loops[0])
+        let middle = StreetPlanner.middle(outline)
+        var way: Vector2
+        if settings.rule == .Divided {
+            let small = StreetPlanner.simple(outline, settings.apart * 0.5)
+            var longest = Vector2(1, 0)
+            for at in 0..<small.count where (small[(at + 1) % small.count] - small[at]).length > longest.length {
+                longest = small[(at + 1) % small.count] - small[at]
+            }
+
+            way = longest * (1 / longest.length)
+        } else {
+            way = StreetGuide.way(settings.guides, middle)
+        }
+
+        var (low, high) = (Vector2(repeating: .infinity), Vector2(repeating: -F32.infinity))
+        for at in outline {
+            let own = Vector2((at - middle).dot(way), (at - middle).dot(Vector2(-way.y, way.x)))
+            (low, high) = (low.min(own), high.max(own))
+        }
+
+        return (middle: middle, way: way, low: low, high: high)
+    }
+
+    private static fn simple(_ ring: Vector2[], _ tolerance: F32) -> Vector2[] {
+        let line = Polyline(ring, isClosed: true).simplified(tolerance: tolerance).points
+        return line.count > 2 ? line : ring
+    }
+
+    static fn middle(_ ring: Vector2[]) -> Vector2 {
+        let first = ring[0]
+        var (sum, x, y) = (0 as F64, 0 as F64, 0 as F64)
+        for at in 1..<ring.count - 1 {
+            let (a, b) = (ring[at] - first, ring[at + 1] - first)
+            let cross = F64(a.x) * F64(b.y) - F64(a.y) * F64(b.x)
+            sum += cross
+            x += cross * F64(a.x + b.x)
+            y += cross * F64(a.y + b.y)
+        }
+
+        return sum.abs() > 0 ? first + Vector2(F32(x / (3 * sum)), F32(y / (3 * sum))) : first
+    }
+
+    private mutating fn divide(_ face: Int) -> Bool {
+        let number = graph.faces[face].number
+        let frame = frame(face)
+        let size = frame.high - frame.low
+        let scale = 1 + (settings.loosening - 1) * (1 - StreetPlanner.density(frame.middle, settings))
+        // A block's long side lies along the guides, if the area is not much longer across.
+        let isAlong = size.x * 1.5 >= size.y
+        let (length, depth) = (settings.length * scale, settings.depth * scale)
+        let isMain = size.x.maximum(size.y) > settings.main * 1.5
+        let wanted = isMain ? Vector2(settings.main, settings.main) : (isAlong ? Vector2(length, depth) : Vector2(depth, length))
+        let (partX, partY) = (size.x / wanted.x, size.y / wanted.y)
+        let least = length * depth * 0.3
+        if partX.maximum(partY) < 1.45 {
+            return false
+        }
+
+        let level = isMain ? 1 : 2
+        for isAcross in partX >= partY ? [true, false] : [false, true] {
+            let part = isAcross ? partX : partY
+            if part < 1.3 {
+                continue
+            }
+
+            let (low, wide) = isAcross ? (frame.low.x, size.x) : (frame.low.y, size.y)
+            // Of as many as fit the one in the middle is laid, and stray they do a little.
+            let many = part.rounded().maximum(2)
+            let stray = (sizes.unit(number, isAcross ? 1 : 2) - 0.5) * settings.variation / many
+            let share = (many * 0.5).rounded(.Down) / many + stray
+            for off in [0 as F32, 0.12, -0.12, 0.22, -0.22] {
+                let at = low + wide * (share + off).maximum(0.2).minimum(0.8)
+                let (own, across) = (frame.way, Vector2(-frame.way.y, frame.way.x))
+                let (to, start) = isAcross ? (across, frame.middle + own * at) : (own, frame.middle + across * at)
+                if lay(face, start, to, wide / many * 0.4, level, least, off != 0) {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    // Lays a street through a place, the way given or as the guides have it there.
+    private mutating fn lay(_ face: Int, _ through: Vector2, _ way: Vector2, _ room: F32, _ level: Int, _ least: F32, _ isStraight: Bool) -> Bool {
+        // The longest piece of the line through it that is inside.
+        let far = settings.main * 1e3
+        var cuts: F32[] = []
+        let ring = graph.outline(graph.faces[face].loops[0])
+        for at in 0..<ring.count {
+            let (a, b) = (ring[at] - through, ring[(at + 1) % ring.count] - through)
+            let (sideA, sideB) = (way.x * a.y - way.y * a.x, way.x * b.y - way.y * b.x)
+            if (sideA > 0) != (sideB > 0) {
+                cuts.append((a + (b - a) * (sideA / (sideA - sideB))).dot(way))
+            }
+        }
+
+        let sorted = cuts.sorted()
+        var (from, to): (F32, F32) = (0, 0)
+        for at in 0..<sorted.count / 2 where sorted[at * 2 + 1] - sorted[at * 2] > to - from {
+            (from, to) = (sorted[at * 2], sorted[at * 2 + 1])
+        }
+
+        if !(to - from > settings.apart) || !(to - from < far) {
+            return false
+        }
+
+        let middle = through + way * ((from + to) * 0.5)
+        // A street that ends at this area goes on, if there is one about there.
+        if settings.rule != .Divided {
+            for start in [through + way * from, through + way * to] {
+                if let node = arriving(face, start, way, room), let line = traced(face, graph.nodes[node], onward(node), node, isStraight), finish(face, node, line, level, least) {
+                    return true
+                }
+            }
+        }
+
+        guard let one = traced(face, middle, way, -1, isStraight), let two = traced(face, middle, way * -1, -1, isStraight) else {
+            return false
+        }
+
+        // Both halves at once: from one end to the other.
+        guard let start = end(face, two, -1) else {
+            return false
+        }
+
+        var line = start.line.reversed().toArray()
+        line.append(middle)
+        line.append(contentsOf: one)
+        return finish(face, start.node, line, level, least)
+    }
+
+    // The way a street that ends at a node would go on.
+    private fn onward(_ node: Int) -> Vector2 {
+        // The one that goes on least of three: what is left when the two that are most in a
+        // line are one street.
+        let links = graph.links[node]
+        let ways = links.map { link in
+            let way = graph.nodes[link] - graph.nodes[node]
+            return way * (1 / way.length.maximum(1e-6))
+        }.toArray()
+
+        var (best, least): (Int, F32) = (0, .infinity)
+        for at in 0..<ways.count {
+            let straight = ways[(at + 1) % ways.count].dot(ways[(at + 2) % ways.count])
+            if straight < least {
+                (best, least) = (at, straight)
+            }
+        }
+
+        return ways[best] * -1
+    }
+
+    // The nearest crossing of three on an area's edge that a street comes to from outside,
+    // more or less in a line with one that is wanted.
+    private fn arriving(_ face: Int, _ near: Vector2, _ way: Vector2, _ room: F32) -> Int? {
+        var (best, least): (Int?, F32) = (none, room)
+        for node in graph.faces[face].loops[0] where graph.links[node].count == 3 {
+            let far = (graph.nodes[node] - near).length
+            if far < least {
+                let on = onward(node)
+                if on.dot(way).abs() > 0.85 && graph.opens(face, node, graph.nodes[node] + on, 0.8) {
+                    (best, least) = (node, far)
+                }
+            }
+        }
+
+        return best
+    }
+
+    // The way along the guides from a place to the area's edge, without its start; the last is
+    // on the edge.
+    private fn traced(_ face: Int, _ from: Vector2, _ way: Vector2, _ node: Int, _ isStraight: Bool) -> Vector2[]? {
+        if isStraight || settings.rule == .Divided {
+            return graph.hit(face, from, from + way * (settings.main * 1e3), but: node).map { [$0.point] }
+        }
+
+        let step = settings.depth * 0.35
+        var (at, last, line): (Vector2, Vector2, Vector2[]) = (from, way, [])
+        // How much a grown street winds.
+        let wind = settings.rule == .Grown ? settings.variation : 0
+        for count in 0..<4000 {
+            let own = StreetGuide.way(settings.guides, at)
+            let other = Vector2(-own.y, own.x)
+            var next = own.dot(last).abs() >= other.dot(last).abs() ? own : other
+            if next.dot(last) < 0 {
+                next = next * -1
+            }
+
+            // A little at a time towards the guides.
+            next = last * 0.5 + next * 0.5
+            if wind > 0 {
+                let age = 1 - StreetPlanner.density(at, settings)
+                let turn = (turns.unit(graph.faces[face].number, count / 3) - 0.5) * wind * (1.2 - age)
+                next = next + Vector2(-next.y, next.x) * turn
+            }
+
+            next = next * (1 / next.length.maximum(1e-6))
+            if let hit = graph.hit(face, at, at + next * step, but: node) {
+                line.append(hit.point)
+                return line
+            }
+
+            at = at + next * step
+            line.append(at)
+            last = next
+        }
+
+        return none
+    }
+
+    // Puts the end of a line on the area's edge: into a crossing that is near, or square to
+    // the edge.
+    private mutating fn end(_ face: Int, _ line: Vector2[], _ but: Int) -> (node: Int, line: Vector2[])? {
+        var made = line
+        let last = made.removeLast()
+        let ring = graph.faces[face].loops[0]
+        var (best, least) = (-1, settings.apart)
+        for node in ring where graph.links[node].count > 2 && node != but {
+            let far = (graph.nodes[node] - last).length
+            if far < least {
+                (best, least) = (node, far)
+            }
+        }
+
+        if best >= 0 {
+            // The line's last places are not to be beside the crossing.
+            while let place = made.last, (place - graph.nodes[best]).length < settings.apart {
+                made.removeLast()
+            }
+
+            return (node: best, line: made)
+        }
+
+        // Turn towards the nearest place of the edge, if it is met too flatly.
+        while let place = made.last, (place - last).length < settings.apart * 0.7 {
+            made.removeLast()
+        }
+
+        var hit = graph.nearest(face, last).hit
+        if let place = made.last {
+            let near = graph.nearest(face, place)
+            if near.far < (place - last).length * 0.75 && near.far > settings.apart * 0.5 {
+                hit = near.hit
+            }
+        }
+
+        // Never so near to a crossing that there would be two.
+        for node in ring where graph.links[node].count > 2 && node != but && (graph.nodes[node] - hit.point).length < settings.apart {
+            return (node: node, line: made)
+        }
+
+        return (node: graph.node(face, hit, settings.apart * 0.1), line: made)
+    }
+
+    // Lays a line that someone drew through an area.
+    mutating fn lay(_ face: Int, _ line: Vector2[]) -> Bool {
+        let start = graph.node(face, graph.nearest(face, line[0]).hit, settings.apart * 0.1)
+        let end = graph.node(face, graph.nearest(face, line[line.count - 1]).hit, settings.apart * 0.1)
+        let through = line[1..<line.count - 1].toArray()
+        if start == end || !graph.opens(face, start, through.first ?? graph.nodes[end], 0.2) || !graph.opens(face, end, through.last ?? graph.nodes[start], 0.2) || !isFree(face, start, through, end) {
+            return false
+        }
+
+        // Nor over a street that ends in the block.
+        var all = [graph.nodes[start]]
+        all.append(contentsOf: through)
+        all.append(graph.nodes[end])
+        for own in graph.ends where (1..<all.count).contains(where: { graph.isMet(own, all[$0 - 1], all[$0]) }) {
+            return false
+        }
+
+        return !graph.lay(face, start, through, end, 2).isEmpty
+    }
+
+    // Lays a line from a node to the area's edge, if what is left on both sides are blocks.
+    private mutating fn finish(_ face: Int, _ from: Int, _ line: Vector2[], _ level: Int, _ least: F32) -> Bool {
+        guard let end = end(face, line, from), end.node != from else {
+            return false
+        }
+
+        // Fewer places where it is straight.
+        var all = [graph.nodes[from]]
+        all.append(contentsOf: end.line)
+        all.append(graph.nodes[end.node])
+        let slim = Polyline(all).simplified(tolerance: settings.apart * 0.02).points
+        let through = slim[1..<slim.count - 1].toArray()
+        let towards = through.first ?? graph.nodes[end.node]
+        if !graph.opens(face, from, towards, 0.6) || !graph.opens(face, end.node, through.last ?? graph.nodes[from], 0.6) || !isFree(face, from, through, end.node) {
+            return false
+        }
+
+        guard let split = graph.split(face, from, through, end.node), split.loops.count == 2 else {
+            return false
+        }
+
+        for loop in split.loops {
+            let ring = loop.map { $0 < graph.nodes.count ? graph.nodes[$0] : through[$0 - graph.nodes.count] }.toArray()
+            if !StreetPlanner.isBlock(ring, least) {
+                return false
+            }
+        }
+
+        return !graph.lay(face, from, through, end.node, level).isEmpty
+    }
+
+    // Whether an area is large enough, and no sliver.
+    static fn isBlock(_ ring: Vector2[], _ least: F32) -> Bool {
+        let area = F32(PlanarShape.area(ring))
+        var round: F32 = 0
+        for at in 0..<ring.count {
+            round += (ring[(at + 1) % ring.count] - ring[at]).length
+        }
+
+        return area >= least && 4 * F32.pi * area >= 0.33 * round * round
+    }
+
+    // Whether a line between two nodes stays off the area's edges, but near its ends.
+    private fn isFree(_ face: Int, _ from: Int, _ through: Vector2[], _ to: Int) -> Bool {
+        var line = [graph.nodes[from]]
+        line.append(contentsOf: through)
+        line.append(graph.nodes[to])
+        for at in 1..<line.count {
+            let (a, b) = (line[at - 1], line[at])
+            // Pieces that begin or end at the line's own ends are no hindrance.
+            let isFirst = at == 1
+            let isLast = at == line.count - 1
+            let skip = isFirst ? from : isLast ? to : -1
+            if let hit = graph.hit(face, a, b, but: skip) {
+                let loop = graph.faces[face].loops[hit.loop]
+                let (one, two) = (loop[hit.at], loop[(hit.at + 1) % loop.count])
+                if !(isLast && (one == to || two == to)) {
+                    return false
+                }
+            }
+
+            // Between, it keeps away.
+            let long = (b - a).length
+            let many = Int((long / settings.apart).minimum(1e5)) + 1
+            for part in 0..<many {
+                let place = a + (b - a) * ((F32(part) + 0.5) / F32(many))
+                let ends = (place - line[0]).length.minimum((place - line[line.count - 1]).length)
+                if graph.nearest(face, place).far < (ends * 0.5).minimum(settings.apart * 0.8) {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    // Streets that end inside a block, in those with room for one.
+    mutating fn close() {
+        for face in 0..<graph.faces.count where graph.faces[face].loops.count == 1 && islands.unit(graph.faces[face].number) < settings.deadEnds {
+            let ring = graph.faces[face].loops[0]
+            // From the middle of the longest piece of its edge.
+            var (at, long): (Int, F32) = (0, 0)
+            for piece in 0..<ring.count {
+                let own = (graph.nodes[ring[(piece + 1) % ring.count]] - graph.nodes[ring[piece]]).length
+                if own > long {
+                    (at, long) = (piece, own)
+                }
+            }
+
+            let (a, b) = (graph.nodes[ring[at]], graph.nodes[ring[(at + 1) % ring.count]])
+            let (middle, way) = ((a + b) * 0.5, Vector2(a.y - b.y, b.x - a.x) * (1 / long.maximum(1e-6)))
+            guard long > settings.apart * 3, let far = graph.hit(face, middle + way * (settings.apart * 0.1), middle + way * (settings.main * 1e3)) else {
+                continue
+            }
+
+            let deep = (far.point - middle).length * 0.55
+            let tip = middle + way * deep
+            if deep < settings.apart * 1.5 || graph.nearest(face, tip).far < settings.apart {
+                continue
+            }
+
+            let node = graph.node(face, StreetGraph.Hit(loop: 0, at: at, point: middle), settings.apart)
+            graph.end(node, tip, 3)
+        }
+    }
+}

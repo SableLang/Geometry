@@ -1,0 +1,236 @@
+module Geometry.Roads
+
+import Geometry
+import Geometry.Planar
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A town's streets, where they cross, and the blocks between them.
+///
+/// An area is divided in two again and again, by main streets first, until none is larger than
+/// a block. So the blocks cover the area once, each is closed, and every street leads to every
+/// other, whatever is done to the plan. Lakes in the area and roads that end in it are joined
+/// with the rest first.
+///
+/// How large blocks are, beside `StreetSettings.length` times `depth`, times how much they
+/// loosen there: the middle one of a town is 0.45 to 1.4 times that, and none that streets
+/// were laid for is less than 0.3 times. A block is larger than twice it only where no street fits: where one
+/// would leave a sliver or come too near to another.
+///
+/// ```sable
+/// let town = PlanarShape(box: Vector2(-500, -400), Vector2(500, 400))
+/// let plan = try! StreetPlan(town, StreetSettings(loosening: 1))
+/// assert(plan.blocks.count > 60 && plan.blocks.reduce(0 as F32) { $0 + $1.area }.rounded() == 800_000)
+/// ```
+public struct StreetPlan: Sendable {
+    /// Where streets meet or end.
+    public private(set) var crossings: Vector2[] = []
+
+    /// The streets.
+    public private(set) var streets: Street[] = []
+
+    /// What they enclose.
+    public private(set) var blocks: StreetBlock[] = []
+
+    // What it is made of; for each face what the block has besides its edge; for each crossing
+    // its node; for each street its nodes.
+    private var graph: StreetGraph
+    private var marks: [Int: (density: F32, age: F32, use: BlockUse)] = [:]
+    private var crossingNodes: Int[] = []
+    private var streetNodes: Int[][] = []
+    private let settings: StreetSettings
+
+    /// Streets for an area, whose border is a street too, with roads that are there. An area of
+    /// several pieces has a net for each. Throws `InvalidSetting` or `Canceled`; an area or
+    /// roads with places that are no number, or too far apart, are an `InvalidSetting` too.
+    public init(_ area: PlanarShape, _ settings: StreetSettings = StreetSettings(), roads: Polyline[] = [], cancel: CancellationToken = .never) throws(RoadError) {
+        try settings.validate()
+        self.settings = settings
+        guard let graph = try? StreetGraph(area, roads) else {
+            throw .InvalidSetting(name: "area", reason: "and roads must have places that are numbers, and not too far apart")
+        }
+
+        var planner = StreetPlanner(graph, settings)
+        planner.join()
+        planner.divide { cancel.isCancellationRequested }
+        if cancel.isCancellationRequested {
+            throw .Canceled
+        }
+
+        planner.close()
+        self.graph = planner.graph
+        mark()
+        gather()
+    }
+
+    // Says what blocks are for.
+    private mutating fn mark() {
+        let middles = graph.faces.map { StreetPlanner.middle(graph.outline($0.loops[0])) }.toArray()
+        let farthest = middles.reduce(1e-6 as F32) { $0.maximum(($1 - settings.center).length) }
+        let (ages, uses) = (settings.seed.branch(4), settings.seed.branch(5))
+        for at in 0..<graph.faces.count {
+            let number = graph.faces[at].number
+            let density = StreetPlanner.density(middles[at], settings)
+            let age = ((middles[at] - settings.center).length / farthest * 0.85 + ages.unit(number) * 0.15).minimum(1)
+            // Factories lie together, on one side.
+            let side = PortableMath.sinCos(uses.unit(1, 2) * 2 * F32.pi)
+            let way = (middles[at] - settings.center) * (1 / farthest)
+            let use: BlockUse = if uses.unit(number) < settings.parks { .Park } else if density > 0.8 { .Center } else if density > 0.55 { .Mixed } else if way.x * side.cos + way.y * side.sin > 0.6 { .Industry } else { .Homes }
+            marks[number] = (density: density, age: age, use: use)
+        }
+    }
+
+    // Puts pieces together to streets, and streets round blocks.
+    private mutating fn gather() {
+        var (isCrossing, order) = (Bool[](repeating: false, count: graph.nodes.count), Int[](repeating: -1, count: graph.nodes.count))
+        for node in 0..<graph.nodes.count {
+            isCrossing[node] = graph.links[node].count > 2 || graph.links[node].count == 1
+            if graph.links[node].count == 2 {
+                let (one, two) = (graph.links[node][0], graph.links[node][1])
+                isCrossing[node] = graph.level(node, one) != graph.level(node, two)
+            }
+        }
+
+        // A ring that nothing meets has one at its first place.
+        for face in graph.faces {
+            for loop in face.loops where !loop.contains(where: { isCrossing[$0] }) {
+                isCrossing[loop.reduce(loop[0]) { $0.min($1) }] = true
+            }
+        }
+
+        (crossings, crossingNodes, streets, streetNodes, blocks) = ([], [], [], [], [])
+        for node in 0..<graph.nodes.count where isCrossing[node] {
+            order[node] = crossings.count
+            crossings.append(graph.nodes[node])
+            crossingNodes.append(node)
+        }
+
+        var street: [Int: Int] = [:]
+        for start in crossingNodes {
+            for first in graph.links[start] where street[StreetGraph.key(start, first)] == none {
+                var way = [start, first]
+                while !isCrossing[way[way.count - 1]] {
+                    let (last, on) = (way[way.count - 2], graph.links[way[way.count - 1]])
+                    way.append(on[0] == last ? on[1] : on[0])
+                }
+
+                for at in 1..<way.count {
+                    street[StreetGraph.key(way[at - 1], way[at])] = streets.count
+                    street[StreetGraph.key(way[at], way[at - 1])] = streets.count
+                }
+
+                streets.append(Street(from: order[start], to: order[way[way.count - 1]], points: way.map { graph.nodes[$0] }.toArray(), level: graph.level(start, first)))
+                streetNodes.append(way)
+            }
+        }
+
+        for face in graph.faces {
+            let loop = face.loops[0]
+            var round: Int[] = []
+            for at in 0..<loop.count {
+                let own = street[StreetGraph.key(loop[at], loop[(at + 1) % loop.count])]!
+                if round.last != own {
+                    round.append(own)
+                }
+            }
+
+            if round.count > 1 && round[0] == round[round.count - 1] {
+                round.removeLast()
+            }
+
+            let mark = marks[face.number]!
+            blocks.append(StreetBlock(streets: round, outline: graph.outline(loop), density: mark.density, age: mark.age, use: mark.use))
+        }
+    }
+
+    /// The same without a street: the blocks on both sides of it are one, with the marks of the
+    /// first. None for the town's edge, as there is a block on one side only.
+    ///
+    /// ```sable
+    /// let plan = try! StreetPlan(PlanarShape(box: Vector2(-200, -200), Vector2(200, 200)))
+    /// let inner = (0..<plan.streets.count).first(where: { plan.streets[$0].level > 0 })!
+    /// assert(plan.without(street: inner)!.blocks.count == plan.blocks.count - 1 && plan.without(street: 1000) == none)
+    /// ```
+    public fn without(street: Int) -> StreetPlan? {
+        if street < 0 || street >= streets.count {
+            return none
+        }
+
+        var made = self
+        let way = streetNodes[street]
+        if made.graph.isEnd(way[way.count - 1]) || made.graph.isEnd(way[0]) {
+            made.graph.removeEnd(way)
+        } else {
+            let faces = made.graph.faces.count
+            made.graph.remove(way)
+            if made.graph.faces.count == faces {
+                return none
+            }
+        }
+
+        made.gather()
+        return made
+    }
+
+    /// The same with a street more: along a line through one block, whose ends are put on its
+    /// edge. The block becomes two, both with its marks. None if the line crosses the block's
+    /// edge between, or comes near it.
+    ///
+    /// ```sable
+    /// let plan = try! StreetPlan(PlanarShape(box: Vector2(0, 0), Vector2(100, 60)))
+    /// assert(plan.with(street: Polyline([Vector2(50, 0), Vector2(50, 60)]))!.blocks.count == 2)
+    /// ```
+    public fn with(street line: Polyline) -> StreetPlan? {
+        let middle = line.point(at: line.length * 0.5)
+        guard line.points.count > 1, let face = blocks.firstIndex(where: { PlanarShape([$0.outline]).contains(middle) }) else {
+            return none
+        }
+
+        var planner = StreetPlanner(graph, settings)
+        guard planner.lay(face, line.points) else {
+            return none
+        }
+
+        var made = self
+        made.graph = planner.graph
+        let mark = marks[graph.faces[face].number]!
+        for own in made.graph.faces where made.marks[own.number] == none {
+            made.marks[own.number] = mark
+        }
+
+        made.gather()
+        return made
+    }
+
+    /// The same with a crossing somewhere else, and the streets that meet there. None if one
+    /// of them would cross or touch another then.
+    ///
+    /// ```sable
+    /// let plan = try! StreetPlan(PlanarShape(box: Vector2(0, 0), Vector2(400, 300)))
+    /// let moved = plan.moved(crossing: 0, to: plan.crossings[0] + Vector2(-5, -5))!
+    /// assert((0..<plan.blocks.count).filter { moved.blocks[$0] != plan.blocks[$0] }.toArray().count <= 4)
+    /// ```
+    public fn moved(crossing: Int, to: Vector2) -> StreetPlan? {
+        if crossing < 0 || crossing >= crossings.count || !to.isFinite {
+            return none
+        }
+
+        var made = self
+        let node = crossingNodes[crossing]
+        made.graph.nodes[node] = to
+        for face in made.graph.faces where face.loops.contains(where: { $0.contains(node) }) {
+            let ring = made.graph.outline(face.loops[0])
+            if PlanarShape.area(ring) <= 0 {
+                return none
+            }
+        }
+
+        if made.graph.isMet(node) {
+            return none
+        }
+
+        made.gather()
+        return made
+    }
+}

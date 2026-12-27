@@ -1,0 +1,472 @@
+module Geometry.Roads
+
+import Geometry
+import Geometry.Planar
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+// Streets while they are laid: places joined by straight pieces, and the areas between as
+// loops of places, counterclockwise with y up, with those round holes clockwise. Each piece
+// knows the area to its left, so that a place put on one is put into both beside it.
+struct StreetGraph: Sendable {
+    struct Face: Sendable {
+        // The outer first.
+        var loops: Int[][]
+
+        // Which it was, of all there ever were.
+        var number: Int
+    }
+
+    struct Hit {
+        var loop: Int
+
+        // The corner that the piece hit begins at.
+        var at: Int
+        var point: Vector2
+    }
+
+    var nodes: Vector2[] = []
+    var faces: Face[] = []
+    var links: Int[][] = []
+
+    // By a piece's two ends: the face to its left, if it is inside; and how much it matters.
+    private var beside: [Int: Int] = [:]
+    var levels: [Int: Int] = [:]
+    var count: Int = 0
+    var ends: (from: Int, to: Int)[] = []
+
+    init(_ area: PlanarShape, _ roads: Polyline[]) throws(PlanarError) {
+        var lines: Vector2[][] = []
+        for ring in try area.repaired().rings {
+            var line = ring
+            line.append(ring[0])
+            lines.append(line)
+        }
+
+        lines.append(contentsOf: roads.map { road in
+            var line = road.points
+            if road.isClosed {
+                line.append(road.points[0])
+            }
+
+            return line
+        })
+
+        let map = try PlanarArrangement(lines)
+        nodes = map.nodes
+        links = Int[][](repeating: [], count: nodes.count)
+        for face in map.faces {
+            var loops = [face.outer]
+            loops.append(contentsOf: face.holes)
+            if StreetGraph.inside(loops.map { loop in
+                loop.map { map.nodes[$0] }.toArray()
+            }.toArray()).map({ area.contains($0) }) ?? false {
+                add(loops, count)
+                count += 1
+            }
+        }
+    }
+
+    static fn key(_ from: Int, _ to: Int) -> Int => from << 31 | to
+
+    private mutating fn add(_ loops: Int[][], _ number: Int) {
+        faces.append(Face(loops: loops, number: number))
+        own(faces.count - 1)
+    }
+
+    // Tells its pieces that it is beside them.
+    private mutating fn own(_ face: Int) {
+        for loop in faces[face].loops {
+            for at in 0..<loop.count {
+                let (from, to) = (loop[at], loop[(at + 1) % loop.count])
+                beside[StreetGraph.key(from, to)] = face
+                link(from, to, 0)
+            }
+        }
+    }
+
+    private mutating fn link(_ from: Int, _ to: Int, _ level: Int) {
+        if !links[from].contains(to) {
+            links[from].append(to)
+            links[to].append(from)
+            levels[StreetGraph.key(from.min(to), from.max(to))] = level
+        }
+    }
+
+    // A place in an area: in the middle of the widest gap at half its height, or at a third.
+    static fn inside(_ rings: Vector2[][]) -> Vector2? {
+        let shape = PlanarShape(rings)
+        let (low, high) = (rings[0].reduce(F32.infinity) { $0.minimum($1.y) }, rings[0].reduce(-F32.infinity) { $0.maximum($1.y) })
+        for share in [0.5 as F32, 0.3307, 0.6711, 0.1713, 0.8317, 0.0517, 0.9503] {
+            let y = low + (high - low) * share
+            var cuts: F32[] = []
+            for ring in rings {
+                for at in 0..<ring.count {
+                    let (a, b) = (ring[at], ring[(at + 1) % ring.count])
+                    if (a.y > y) != (b.y > y) {
+                        cuts.append(a.x + (b.x - a.x) * ((y - a.y) / (b.y - a.y)))
+                    }
+                }
+            }
+
+            let sorted = cuts.sorted()
+            var (best, wide): (F32, F32) = (0, 0)
+            for at in 1..<sorted.count.max(1) where sorted[at] - sorted[at - 1] > wide && shape.contains(Vector2((sorted[at] + sorted[at - 1]) * 0.5, y)) {
+                (best, wide) = ((sorted[at] + sorted[at - 1]) * 0.5, sorted[at] - sorted[at - 1])
+            }
+
+            if wide > 0 {
+                return Vector2(best, y)
+            }
+        }
+
+        return none
+    }
+
+    fn outline(_ loop: Int[]) -> Vector2[] => loop.map { nodes[$0] }.toArray()
+
+    // Where a line from one place to another first meets a face's edges, but at `from` itself.
+    fn hit(_ face: Int, _ from: Vector2, _ to: Vector2, but node: Int = -1) -> Hit? {
+        var (best, found): (F32, Hit?) = (.infinity, none)
+        let way = to - from
+        for number in 0..<faces[face].loops.count {
+            let loop = faces[face].loops[number]
+            for at in 0..<loop.count {
+                let (one, two) = (loop[at], loop[(at + 1) % loop.count])
+                if one == node || two == node {
+                    continue
+                }
+
+                let (a, b) = (nodes[one], nodes[two])
+                let (sideA, sideB) = (way.x * (a.y - from.y) - way.y * (a.x - from.x), way.x * (b.y - from.y) - way.y * (b.x - from.x))
+                if (sideA > 0) == (sideB > 0) {
+                    continue
+                }
+
+                let point = a + (b - a) * (sideA / (sideA - sideB))
+                let along = (point - from).dot(way) / way.lengthSquared
+                if along >= 0 && along <= 1 && along < best {
+                    best = along
+                    found = Hit(loop: number, at: at, point: point)
+                }
+            }
+        }
+
+        return found
+    }
+
+    // The nearest place on a face's edges, but for the pieces at `node`.
+    fn nearest(_ face: Int, _ to: Vector2, but node: Int = -1) -> (hit: Hit, far: F32) {
+        var (far, found) = (F32.infinity, Hit(loop: 0, at: 0, point: to))
+        for number in 0..<faces[face].loops.count {
+            let loop = faces[face].loops[number]
+            for at in 0..<loop.count {
+                let (one, two) = (loop[at], loop[(at + 1) % loop.count])
+                if one == node || two == node {
+                    continue
+                }
+
+                let (a, b) = (nodes[one], nodes[two])
+                let long = (b - a).lengthSquared
+                let point = a + (b - a) * (long > 0 ? ((to - a).dot(b - a) / long).maximum(0).minimum(1) : 0)
+                let gap = (point - to).length
+                if gap < far {
+                    (far, found) = (gap, Hit(loop: number, at: at, point: point))
+                }
+            }
+        }
+
+        return (hit: found, far: far)
+    }
+
+    // The node at a place on an edge: an end of the piece if it is as near as `least`, or a new
+    // one, that is put into both faces beside it.
+    mutating fn node(_ face: Int, _ hit: Hit, _ least: F32) -> Int {
+        let loop = faces[face].loops[hit.loop]
+        let (from, to) = (loop[hit.at], loop[(hit.at + 1) % loop.count])
+        let (one, two) = ((nodes[from] - hit.point).length, (nodes[to] - hit.point).length)
+        if one.minimum(two) <= least {
+            return one <= two ? from : to
+        }
+
+        nodes.append(hit.point)
+        links.append([])
+        let new = nodes.count - 1
+        let name = StreetGraph.key(from.min(to), from.max(to))
+        let level = levels[name] ?? 0
+        levels[name] = none
+        for (a, b) in [(from, to), (to, from)] {
+            links[a] = links[a].filter { $0 != b }.toArray()
+            if let owner = beside[StreetGraph.key(a, b)] {
+                beside[StreetGraph.key(a, b)] = none
+                for number in 0..<faces[owner].loops.count {
+                    let old = faces[owner].loops[number]
+                    if let at = (0..<old.count).first(where: { old[$0] == a && old[($0 + 1) % old.count] == b }) {
+                        faces[owner].loops[number].insert(new, at: at + 1)
+                    }
+                }
+
+                beside[StreetGraph.key(a, new)] = owner
+                beside[StreetGraph.key(new, b)] = owner
+            }
+        }
+
+        link(from, new, level)
+        link(new, to, level)
+        return new
+    }
+
+    // The corner of a face at a node that opens towards a place.
+    private fn corner(_ face: Int, _ node: Int, _ towards: Vector2) -> (loop: Int, at: Int)? {
+        for number in 0..<faces[face].loops.count {
+            let loop = faces[face].loops[number]
+            for at in 0..<loop.count where loop[at] == node {
+                let own = nodes[node]
+                let (back, on, to) = (nodes[loop[(at + loop.count - 1) % loop.count]] - own, nodes[loop[(at + 1) % loop.count]] - own, towards - own)
+                // From the way on, counterclockwise to the way back, is inside.
+                if StreetGraph.turn(on, to) <= StreetGraph.turn(on, back) {
+                    return (loop: number, at: at)
+                }
+            }
+        }
+
+        return none
+    }
+
+    // How far to turn from one way to another counterclockwise, 0 to a whole turn; a whole one
+    // for none.
+    private static fn turn(_ from: Vector2, _ to: Vector2) -> F32 {
+        let angle = PortableMath.atan2(y: from.x * to.y - from.y * to.x, x: from.dot(to))
+        return angle > 1e-6 ? angle : angle + 2 * F32.pi
+    }
+
+    // Whether a street may start at a node towards a place: at `least` in radians from those
+    // beside it.
+    fn opens(_ face: Int, _ node: Int, _ towards: Vector2, _ least: F32) -> Bool {
+        guard let corner = corner(face, node, towards) else {
+            return false
+        }
+
+        let loop = faces[face].loops[corner.loop]
+        let own = nodes[node]
+        let (back, on) = (nodes[loop[(corner.at + loop.count - 1) % loop.count]] - own, nodes[loop[(corner.at + 1) % loop.count]] - own)
+        let (all, part) = (StreetGraph.turn(on, back), StreetGraph.turn(on, towards - own))
+        return part >= least && all - part >= least
+    }
+
+    // What a street from one node of a face to another would make of it: two loops if it cuts
+    // it, one if it joins an island.
+    fn split(_ face: Int, _ from: Int, _ through: Vector2[], _ to: Int) -> (loops: Int[][], one: (loop: Int, at: Int), two: (loop: Int, at: Int))? {
+        if from == to {
+            return none
+        }
+
+        guard let one = corner(face, from, through.first ?? nodes[to]), let two = corner(face, to, through.last ?? nodes[from]) else {
+            return none
+        }
+
+        // New nodes have the numbers they will get.
+        let new = (0..<through.count).map { nodes.count + $0 }.toArray()
+        fn way(_ loop: Int, _ start: Int, _ end: Int, _ isWhole: Bool) -> Int[] {
+            let all = faces[face].loops[loop]
+            var made = [all[start]]
+            var at = start
+            while at != end || isWhole && made.count == 1 {
+                at = (at + 1) % all.count
+                made.append(all[at])
+            }
+
+            return made
+        }
+
+        if one.loop == two.loop {
+            // From the end round to the start, and back over the street; and the other half.
+            var (left, right) = (way(one.loop, two.at, one.at, false), way(one.loop, one.at, two.at, false))
+            left.append(contentsOf: new)
+            right.append(contentsOf: new.reversed())
+            return (loops: [left, right], one: one, two: two)
+        }
+
+        var all = way(one.loop, one.at, one.at, true)
+        all.append(contentsOf: new)
+        all.append(contentsOf: way(two.loop, two.at, two.at, true))
+        all.append(contentsOf: new.reversed())
+        return (loops: [all], one: one, two: two)
+    }
+
+    // Lays a street, and gives the faces that are new or changed.
+    mutating fn lay(_ face: Int, _ from: Int, _ through: Vector2[], _ to: Int, _ level: Int) -> Int[] {
+        guard let split = split(face, from, through, to) else {
+            return []
+        }
+
+        let first = nodes.count
+        nodes.append(contentsOf: through)
+        links.append(contentsOf: Int[][](repeating: [], count: through.count))
+        var last = from
+        for at in 0..<through.count + 1 {
+            let next = at < through.count ? first + at : to
+            link(last, next, level)
+            last = next
+        }
+
+        var rest: Int[][] = []
+        for number in 0..<faces[face].loops.count where number != split.one.loop && number != split.two.loop {
+            rest.append(faces[face].loops[number])
+        }
+
+        if split.loops.count == 1 {
+            // The outer loop stays the first.
+            let isOuter = split.one.loop == 0 || split.two.loop == 0
+            rest.insert(split.loops[0], at: isOuter ? 0 : rest.count)
+            faces[face].loops = rest
+            own(face)
+            return [face]
+        }
+
+        // An island is in the half that holds it.
+        var (one, two) = ([split.loops[0]], [split.loops[1]])
+        if split.one.loop > 0 {
+            // A loop about an island has the outside of itself for one half.
+            let outer = rest.remove(at: 0)
+            let isFirst = PlanarShape.area(outline(split.loops[0])) < 0
+            (one, two) = isFirst ? ([outer, split.loops[0]], [split.loops[1]]) : ([split.loops[0]], [outer, split.loops[1]])
+        }
+
+        for loop in rest {
+            let at = nodes[loop[0]]
+            let isIn = one.count == 1 ? PlanarShape([outline(one[0])]).contains(at) : !PlanarShape([outline(two[0])]).contains(at)
+            if isIn {
+                one.append(loop)
+            } else {
+                two.append(loop)
+            }
+        }
+
+        faces[face].loops = one
+        own(face)
+        faces.append(Face(loops: two, number: count))
+        count += 1
+        own(faces.count - 1)
+        return [face, faces.count - 1]
+    }
+
+    // A street into a face that ends there. It is no part of the face's edge.
+    mutating fn end(_ from: Int, _ tip: Vector2, _ level: Int) {
+        nodes.append(tip)
+        links.append([])
+        link(from, nodes.count - 1, level)
+        ends.append((from: from, to: nodes.count - 1))
+    }
+
+    fn level(_ from: Int, _ to: Int) -> Int => levels[StreetGraph.key(from.min(to), from.max(to))] ?? 0
+
+    // Whether a piece crosses a street that ends inside a face.
+    fn isMet(_ end: (from: Int, to: Int), _ a: Vector2, _ b: Vector2) -> Bool => StreetGraph.isCrossed(a, b, nodes[end.from], nodes[end.to])
+
+    // Whether a piece from a node crosses or touches any that does not start there.
+    fn isMet(_ node: Int) -> Bool {
+        let own = nodes[node]
+        for from in 0..<nodes.count where from != node {
+            for to in links[from] where to > from && to != node {
+                for end in links[node] {
+                    let (a, b) = (nodes[from], nodes[to])
+                    // From a place they share they go apart, or lie on each other.
+                    let isShared = end == from || end == to
+                    if isShared {
+                        let (one, two) = (own - nodes[end], (end == from ? b : a) - nodes[end])
+                        if one.x * two.y == one.y * two.x && one.dot(two) > 0 {
+                            return true
+                        }
+                    } else if StreetGraph.isCrossed(own, nodes[end], a, b) {
+                        return true
+                    }
+                }
+            }
+        }
+
+        return false
+    }
+
+    fn isEnd(_ node: Int) -> Bool => ends.contains(where: { $0.to == node })
+
+    // Takes a street away that ends inside a face.
+    mutating fn removeEnd(_ way: Int[]) {
+        for at in 1..<way.count {
+            unlink(way[at - 1], way[at])
+        }
+
+        ends = ends.filter { !way.contains($0.to) }.toArray()
+    }
+
+    private mutating fn unlink(_ from: Int, _ to: Int) {
+        links[from] = links[from].filter { $0 != to }.toArray()
+        links[to] = links[to].filter { $0 != from }.toArray()
+        levels[StreetGraph.key(from.min(to), from.max(to))] = none
+    }
+
+    // Whether two pieces cross or touch.
+    static fn isCrossed(_ a: Vector2, _ b: Vector2, _ c: Vector2, _ d: Vector2) -> Bool {
+        if a.max(b).x < c.min(d).x || c.max(d).x < a.min(b).x || a.max(b).y < c.min(d).y || c.max(d).y < a.min(b).y {
+            return false
+        }
+
+        fn side(_ a: Vector2, _ b: Vector2, _ c: Vector2) -> F64 => (F64(b.x) - F64(a.x)) * (F64(c.y) - F64(a.y)) - (F64(b.y) - F64(a.y)) * (F64(c.x) - F64(a.x))
+        let (u, v, w, t) = (side(a, b, c), side(a, b, d), side(c, d, a), side(c, d, b))
+        return (u >= 0 && v <= 0 || u <= 0 && v >= 0) && (w >= 0 && t <= 0 || w <= 0 && t >= 0)
+    }
+
+    // Which loop of a face has a piece.
+    private fn loop(_ face: Int, _ from: Int, _ to: Int) -> Int {
+        let loops = faces[face].loops
+        return (0..<loops.count).first(where: { number in
+            let loop = loops[number]
+            return (0..<loop.count).contains(where: { loop[$0] == from && loop[($0 + 1) % loop.count] == to })
+        }) ?? 0
+    }
+
+    // Takes a street between two faces away: they become one, with the lower number.
+    mutating fn remove(_ way: Int[]) {
+        let (first, next) = (way[0], way[1])
+        guard let left = beside[StreetGraph.key(first, next)], let right = beside[StreetGraph.key(next, first)], left != right else {
+            return
+        }
+
+        // Round a loop from the street's one end to the other, without it.
+        fn round(_ face: Int, _ number: Int, _ start: Int, _ after: Int) -> Int[] {
+            let loop = faces[face].loops[number]
+            let at = (0..<loop.count).first(where: { loop[$0] == start && loop[($0 + 1) % loop.count] == after })!
+            return (0..<loop.count - way.count + 1).map { loop[(at + way.count - 1 + $0) % loop.count] }.toArray()
+        }
+
+        let (one, two) = (loop(left, first, next), loop(right, next, first))
+        // From its end to just before its start, and from its start to just before its end.
+        var joined = round(left, one, first, next)
+        joined.append(contentsOf: round(right, two, way[way.count - 1], way[way.count - 2]))
+        var loops = [joined]
+        for (face, but) in [(left, one), (right, two)] {
+            for number in 0..<faces[face].loops.count where number != but {
+                loops.append(faces[face].loops[number])
+            }
+        }
+
+        for at in 1..<way.count {
+            unlink(way[at - 1], way[at])
+            beside[StreetGraph.key(way[at - 1], way[at])] = none
+            beside[StreetGraph.key(way[at], way[at - 1])] = none
+        }
+
+        // Round an island the outer loop is that of the other face.
+        let sizes = loops.map { PlanarShape.area(outline($0)) }.toArray()
+        let outer = (0..<sizes.count).reduce(0) { sizes[$1] > sizes[$0] ? $1 : $0 }
+        loops.swapAt(0, outer)
+        let (keep, drop) = (left.min(right), left.max(right))
+        faces[keep].loops = loops
+        faces.remove(at: drop)
+        own(keep)
+        for face in drop..<faces.count {
+            own(face)
+        }
+    }
+}

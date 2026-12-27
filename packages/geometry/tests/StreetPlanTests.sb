@@ -1,0 +1,284 @@
+module StreetPlanTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Planar
+import Geometry.Roads
+import Geometry.Testing
+import Sable.Concurrency
+import Sable.Drawing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn ring(_ count: Int, _ radius: F32, _ center: Vector2 = .zero, _ rough: F32 = 0, _ seed: Seed = Seed(1)) -> Vector2[] => (0..<count).map { at in
+    let turn = PortableMath.sinCos(F32(at) * 2 * F32.pi / F32(count))
+    return center + Vector2(turn.cos, turn.sin) * (radius * (1 - rough * seed.unit(at, 77)))
+}.toArray()
+
+fn isSimple(_ ring: Vector2[]) -> Bool {
+    fn side(_ a: Vector2, _ b: Vector2, _ c: Vector2) -> F64 => (F64(b.x) - F64(a.x)) * (F64(c.y) - F64(a.y)) - (F64(b.y) - F64(a.y)) * (F64(c.x) - F64(a.x))
+    for one in 0..<ring.count {
+        let (a, b) = (ring[one], ring[(one + 1) % ring.count])
+        for two in 0..<one where two + 1 < one && !(two == 0 && one == ring.count - 1) {
+            let (c, d) = (ring[two], ring[two + 1])
+            if side(a, b, c) * side(a, b, d) <= 0 && side(c, d, a) * side(c, d, b) <= 0 && a.max(b).x >= c.min(d).x && c.max(d).x >= a.min(b).x && a.max(b).y >= c.min(d).y && c.max(d).y >= a.min(b).y {
+                return false
+            }
+        }
+    }
+
+    return true
+}
+
+// What must be true of any plan of one area in one piece.
+fn problems(_ plan: StreetPlan, _ area: F64) -> String[] {
+    var found: String[] = []
+    var sum = 0.0
+    var beside = Int[](repeating: 0, count: plan.streets.count)
+    for at in 0..<plan.blocks.count {
+        let block = plan.blocks[at]
+        sum += PlanarShape.area(block.outline)
+        if !(PlanarShape.area(block.outline) > 0) || !isSimple(block.outline) {
+            found.append("block \(at) is no polygon")
+        }
+
+        for street in block.streets {
+            beside[street] += 1
+        }
+    }
+
+    if (sum / area - 1).abs() > 1e-4 {
+        found.append("the blocks have \(sum) of \(area)")
+    }
+
+    // A street has a block on both sides, but at the edge, and one that ends is in none.
+    for at in 0..<plan.streets.count {
+        let street = plan.streets[at]
+        if street.points[0] != plan.crossings[street.from] || street.points[street.points.count - 1] != plan.crossings[street.to] {
+            found.append("street \(at) does not go from its crossing to its crossing")
+        }
+
+        if beside[at] > 2 || (beside[at] == 0) != (street.level == 3) || beside[at] == 1 && street.level != 0 {
+            found.append("street \(at) of level \(street.level) has \(beside[at]) blocks")
+        }
+    }
+
+    // All hang together.
+    let links = plan.streets.map { (from: $0.from, to: $0.to, cost: 1 as F32) }.toArray()
+    if let paths = try? ShortestPaths(plan.crossings.count, links: links, isBothWays: true, from: [0]), !paths.costs.allSatisfy({ $0 < .infinity }) {
+        found.append("not every street can be reached")
+    }
+
+    return found
+}
+
+// The shares of all blocks that are more than `most` times as large as is wanted there.
+fn large(_ plan: StreetPlan, _ settings: StreetSettings, _ most: F32) -> F32 {
+    let many = plan.blocks.filter { block in
+        let scale = 1 + (settings.loosening - 1) * (1 - block.density)
+        return block.area > most * settings.length * settings.depth * scale * scale
+    }.toArray().count
+
+    return F32(many) / F32(plan.blocks.count)
+}
+
+@test
+fn aGridHasBlocksOfTheSizeAsked() throws {
+    let settings = StreetSettings(length: 125, depth: 75, main: 500, variation: 0, loosening: 1)
+    let plan = try StreetPlan(PlanarShape(box: Vector2(0, 0), Vector2(1000, 600)), settings)
+    expect(problems(plan, 600_000).isEmpty, "\(problems(plan, 600_000))")
+    expect(plan.blocks.count == 64 && plan.blocks.allSatisfy { ($0.area - 9375).abs() < 1 }, "\(plan.blocks.count) \(plan.blocks.map { $0.area }.toArray().sorted())")
+    // All cross, and none ends at another: 9 by 9, but for the corners, where none meet.
+    expect(plan.crossings.count == 77, "\(plan.crossings.count)")
+}
+
+@test
+fn townsOfAllRulesHold() throws {
+    let area = PlanarShape([ring(40, 700, .zero, 0.3)])
+    for rule in [StreetRule.Traced, .Divided, .Grown] {
+        let both: StreetGuide[] = [.Rings(center: .zero, reach: 400), .Grid(degrees: 20)]
+        for guides in [both, both.prefix(0).toArray()] {
+            let settings = StreetSettings(rule: rule, guides: guides, deadEnds: 0.3)
+            let plan = try StreetPlan(area, settings)
+            expect(problems(plan, area.area).isEmpty, "\(rule) \(guides.count): \(problems(plan, area.area).prefix(5).toArray())")
+            expect(large(plan, settings, 2) < 0.08, "\(rule) \(guides.count): \(large(plan, settings, 2)) of \(plan.blocks.count)")
+            expect(plan.streets.contains(where: { $0.level == 3 }))
+        }
+    }
+
+    // None where they are not allowed.
+    expect(!(try StreetPlan(area)).streets.contains(where: { $0.level == 3 }))
+}
+
+@test
+fn lakesAndRoadsAreJoined() throws {
+    let area = PlanarShape([ring(30, 600), ring(20, 120, Vector2(100, 50)).reversed().toArray()])
+    // One road through, one that ends inside, and one that touches nothing.
+    let roads = [Polyline([Vector2(-900, -200), Vector2(0, -250), Vector2(900, -200)]), Polyline([Vector2(-300, 700), Vector2(-250, 200)]), Polyline([Vector2(-300, 0), Vector2(-200, 20)])]
+    let plan = try StreetPlan(area, roads: roads)
+    expect(problems(plan, area.area).isEmpty, "\(problems(plan, area.area).prefix(5).toArray())")
+    expect(plan.streets.filter { $0.level == 0 }.toArray().contains(where: { $0.points.contains(where: { ($0 - Vector2(0, -250)).length < 1 }) }))
+    // The lake is no block.
+    expect(!plan.blocks.contains(where: { PlanarShape([$0.outline]).contains(Vector2(100, 50)) }))
+}
+
+@test
+fn anEditChangesTheBlocksBesideItOnly() throws {
+    let area = PlanarShape([ring(40, 500, .zero, 0.2)])
+    let plan = try StreetPlan(area, StreetSettings(guides: [.Rings(center: .zero, reach: 300)]))
+    var edits = 0
+    for street in 0..<plan.streets.count {
+        guard let less = plan.without(street: street) else {
+            expect(plan.streets[street].level == 0)
+            continue
+        }
+
+        edits += 1
+        let beside = plan.blocks.filter { $0.streets.contains(street) }.toArray()
+        expect(problems(less, area.area).isEmpty && less.blocks.count == plan.blocks.count - 1, "\(problems(less, area.area))")
+        // All others are there, to the bit.
+        expect(plan.blocks.allSatisfy { block in
+            beside.contains(block) || less.blocks.contains(where: { $0.outline.count == block.outline.count && $0.outline == block.outline && $0.use == block.use })
+        })
+    }
+
+    expect(edits > 50)
+    let block = (0..<plan.blocks.count).reduce(0) { plan.blocks[$1].area > plan.blocks[$0].area ? $1 : $0 }
+    let box = plan.blocks[block].outline
+    let more = (0..<box.count / 2).compactMap { plan.with(street: Polyline([box[$0], box[$0 + box.count / 2]])) }.first
+    require(more != none)
+    expect(more!.blocks.count == plan.blocks.count + 1 && problems(more!, area.area).isEmpty)
+    var moves = 0
+    for crossing in 0..<plan.crossings.count {
+        if let moved = plan.moved(crossing: crossing, to: plan.crossings[crossing] + Vector2(6, 4)) {
+            moves += 1
+            let changed = (0..<plan.blocks.count).filter { moved.blocks[$0] != plan.blocks[$0] }.toArray()
+            expect(changed.allSatisfy { at in
+                plan.blocks[at].streets.contains(where: { plan.streets[$0].from == crossing || plan.streets[$0].to == crossing })
+            })
+        }
+    }
+
+    expect(moves > plan.crossings.count / 2 && plan.moved(crossing: 0, to: plan.crossings[0] * -1.5) == none && plan.moved(crossing: -1, to: .zero) == none)
+}
+
+@test
+fn theMiddleIsDenserAndOlder() throws {
+    let plan = try StreetPlan(PlanarShape([ring(40, 900)]), StreetSettings(loosening: 2))
+    let (inner, outer) = (plan.blocks.filter { $0.density > 0.8 }.toArray(), plan.blocks.filter { $0.density < 0.4 }.toArray())
+    let (small, wide) = (inner.reduce(0 as F32) { $0 + $1.area } / F32(inner.count), outer.reduce(0 as F32) { $0 + $1.area } / F32(outer.count))
+    expect(wide > small * 1.7 && inner.allSatisfy { $0.age < 0.5 } && inner.contains(where: { $0.use == .Center }) && outer.contains(where: { $0.use == .Homes }), "\(small) \(wide)")
+}
+
+@test
+fn badInputIsRefusedAndNothingGivesNothing() throws {
+    let box = PlanarShape(box: Vector2(0, 0), Vector2(300, 300))
+    for settings in [StreetSettings(length: 10), StreetSettings(depth: 20), StreetSettings(main: 5), StreetSettings(apart: 0), StreetSettings(loosening: 0), StreetSettings(deadEnds: 2), StreetSettings(center: Vector2(.nan, 0))] {
+        expectThrows(RoadError.self) { _ = try StreetPlan(box, settings) }
+    }
+
+    expectThrows(RoadError.self) { _ = try StreetPlan(PlanarShape([[Vector2(.nan, 0), Vector2(1, 0), Vector2(1, 1)]])) }
+    expect(try StreetPlan(PlanarShape()).blocks.isEmpty)
+    // One too small for a street is one block, with a street round it.
+    let small = try StreetPlan(PlanarShape(box: Vector2(0, 0), Vector2(50, 50)))
+    expect(small.blocks.count == 1 && small.streets.count == 1 && small.crossings.count == 1)
+    GeneratorChecks.expectSeedMatters { seed in
+        try StreetPlan(box, StreetSettings(seed: seed)).crossings.flatMap { [$0.x, $0.y] }.toArray()
+    }
+
+    GeneratorChecks.expectSameOnEverySystem(try StreetPlan(PlanarShape([ring(40, 600, .zero, 0.2)]), StreetSettings(rule: .Grown, guides: [.Rings(center: .zero, reach: 300)])).crossings.flatMap { [$0.x, $0.y] }.toArray(), named: "streets")
+}
+
+@test(tags: ["property"])
+fn everyTownHolds() {
+    forAll(cases: 60) { (number: U32) in
+        let seed = Seed(U64(number))
+        let rules: StreetRule[] = [.Traced, .Divided, .Grown]
+        let rough = seed.unit(1) * 0.6
+        var rings = [ring(3 + seed.index(below: 40, 2), 300 + seed.unit(3) * 500, .zero, rough, seed)]
+        if seed.unit(4) < 0.4 {
+            rings.append(ring(3 + seed.index(below: 12, 5), 40 + 60 * seed.unit(6), Vector2(seed.unit(7), seed.unit(8)) * 40, 0.3, seed.branch(1)).reversed().toArray())
+        }
+
+        let area = PlanarShape(rings)
+        guard let parts = try? area.parts(), parts.count == 1 else {
+            return
+        }
+
+        let guides: StreetGuide[] = [.Grid(degrees: seed.unit(9) * 90), .Rings(center: Vector2(seed.unit(10), seed.unit(11)) * 200, reach: 200), .Along(Polyline([Vector2(-600, -300 * seed.unit(12)), Vector2(0, 100), Vector2(600, -100)]), reach: 150)]
+        let roads = (0..<seed.index(below: 3, 13)).map { at in
+            Polyline((0..<3).map { (Vector2(seed.unit(at, $0, 14), seed.unit(at, $0, 15)) - Vector2(0.5, 0.5)) * 1400 }.toArray())
+        }.toArray()
+
+        let settings = StreetSettings(rule: rules[seed.index(below: 3, 16)], guides: guides.prefix(seed.index(below: 4, 17)).toArray(), length: 90 + seed.unit(18) * 80, depth: 68 + seed.unit(19) * 20, deadEnds: seed.unit(20) * 0.5, seed: seed.branch(2))
+        let plan = try! StreetPlan(parts[0], settings, roads: roads)
+        let wrong = problems(plan, parts[0].area)
+        expect(wrong.isEmpty, "\(number): \(wrong.prefix(4).toArray())")
+        // Of roads that cross as they like nothing is promised.
+        if roads.isEmpty && plan.blocks.count > 30 {
+            let parts = plan.blocks.map { block in
+                let scale = 1 + (settings.loosening - 1) * (1 - block.density)
+                return block.area / (settings.length * settings.depth * scale * scale)
+            }.toArray().sorted()
+
+            let middle = parts[parts.count / 2]
+            // The density is that at the middle of what is divided, and not of the block.
+            expect(middle > 0.45 && middle < 1.4 && parts[0] > 0.2, "\(number): \(middle) \(parts[0])")
+            expect(large(plan, settings, 2) < 0.2, "\(number): \(large(plan, settings, 2)) of \(plan.blocks.count) are large")
+        }
+    }
+}
+
+fn picture(_ plan: StreetPlan, _ size: F32) -> GroundPicture {
+    var image = Image(width: 360, height: 360, fill: L8(255))
+    let scale = 360 / size
+    for z in 0..<360 {
+        for x in 0..<360 {
+            let at = Vector2(F32(x) + 0.5, F32(z) + 0.5) * (1 / scale) - Vector2(size, size) * 0.5
+            if let block = plan.blocks.first(where: { PlanarShape([$0.outline]).contains(at) }) {
+                let shade: U8 = match block.use {
+                    case .Center   => 150
+                    case .Mixed    => 185
+                    case .Homes    => 225
+                    case .Industry => 205
+                    case .Park     => 240
+                }
+
+                image[x, z] = L8(shade)
+            }
+        }
+    }
+
+    for street in plan.streets {
+        let wide: F32 = street.level < 2 ? 1.6 : 0.8
+        let line = Polyline(street.points)
+        var along: F32 = 0
+        while along <= line.length {
+            let at = (line.point(at: along) + Vector2(size, size) * 0.5) * scale
+            for z in Int(at.y - wide).max(0)..<(Int(at.y + wide) + 1).min(360) {
+                for x in Int(at.x - wide).max(0)..<(Int(at.x + wide) + 1).min(360) where (Vector2(F32(x) + 0.5, F32(z) + 0.5) - at).length <= wide {
+                    image[x, z] = L8(street.level < 2 ? 0 : 60)
+                }
+            }
+
+            along += 0.4 / scale
+        }
+    }
+
+    return GroundPicture(image)
+}
+
+@test
+fn townsLookLikeTowns() throws {
+    let coast = Polyline([Vector2(-800, 350), Vector2(-300, 420), Vector2(100, 300), Vector2(800, 450)])
+    let area = try PlanarShape([ring(48, 760, .zero, 0.2)]).difference(PlanarShape([[Vector2(-900, 340), Vector2(-300, 420), Vector2(100, 300), Vector2(900, 460), Vector2(900, 900), Vector2(-900, 900)]]))
+    let river = Polyline([Vector2(-900, -100), Vector2(-200, 0), Vector2(300, -200), Vector2(900, -150)])
+    let plans = [
+        try StreetPlan(area, StreetSettings(guides: [.Grid(degrees: 15)])),
+        try StreetPlan(area, StreetSettings(guides: [.Rings(center: Vector2(-50, -50), reach: 350), .Along(coast, reach: 120)])),
+        try StreetPlan(area, StreetSettings(rule: .Grown, guides: [.Rings(center: .zero, reach: 250), .Along(river, reach: 150)], variation: 0.8, deadEnds: 0.4), roads: [river]),
+        try StreetPlan(area, StreetSettings(rule: .Divided, variation: 0.6)),
+    ]
+    GroundPicture.sheet(plans.map { picture($0, 1560) }.toArray(), columns: 2).expectLooksLike(named: "towns")
+}
