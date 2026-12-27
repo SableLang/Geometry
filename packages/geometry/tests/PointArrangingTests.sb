@@ -1,0 +1,116 @@
+module PointArrangingTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Points
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn crowd(_ count: Int, _ size: F32) -> Vector3[] => (0..<count).map { Vector3(Seed(1).unit($0, 0), Seed(1).unit($0, 1) * 0.2, Seed(1).unit($0, 2)) * size }.toArray()
+
+@test
+fn neighborsAreThoseABruteSearchFinds() throws {
+    let places = crowd(500, 20)
+    let near = try PointNeighbors(places, reach: 3)
+    for step in 0..<200 {
+        let at = Vector3(Seed(2).unit(step, 0), Seed(2).unit(step, 1) * 0.2, Seed(2).unit(step, 2)) * 22
+        let far = places.map { ($0 - at).lengthSquared }.toArray()
+        expect(near.within(2.5, of: at) == (0..<500).filter { far[$0] <= 6.25 }.toArray())
+        var best = -1
+        for other in 0..<500 where far[other] < 9 && (best < 0 || far[other] < far[best]) {
+            best = other
+        }
+
+        expect((near.nearest(to: at) ?? -1) == best)
+    }
+
+    let odd = try PointNeighbors([Vector3(.nan, 0, 0), .zero, .zero], reach: 1)
+    expect(odd.nearest(to: .zero) == 1 && odd.nearest(to: .zero, except: 1) == 2 && odd.within(1, of: Vector3(.nan, 0, 0)).isEmpty && odd.nearest(to: Vector3(.infinity, 0, 0)) == none)
+    expect((try? PointNeighbors([], reach: 0)) == none && (try? PointNeighbors([Vector3(1e12, 0, 0)], reach: 1)) == none)
+}
+
+@test
+fn noTwoThatStayOverlapAndEachThatGoesDidWithAStronger() throws {
+    let places = crowd(400, 30)
+    let box = BoundingBox(Vector3(-1, 0, -0.5), Vector3(1, 1, 0.5))
+    let points = try PointSet(places, bounds: BoundingBox[](repeating: box, count: 400), densities: (0..<400).map { Seed(3).unit($0) }.toArray(), ids: (0..<400).map { U64($0) }.toArray()).varied(scale: 0.5...1.5, seed: Seed(4))
+    let kept = try points.withoutOverlaps()
+    expect(kept.count > 50 && kept.count < 400)
+    expect(try kept.withoutOverlaps() == kept)
+    // Each that went meets one that stayed and is as strong.
+    for at in 0..<400 where !kept.ids.contains(points.ids[at]) {
+        let one = points.selected([at])
+        var isMet = false
+        for other in 0..<kept.count where kept.densities[other] >= one.densities[0] {
+            isMet = isMet || (try one.appended(kept.selected([other])).withoutOverlaps()).count == 1
+        }
+
+        expect(isMet)
+    }
+}
+
+@test
+fn boxesThatOnlyTouchDoNotMeet() throws {
+    let box = BoundingBox(Vector3(-1, 0, -1), Vector3(1, 2, 1))
+    let beside = try PointSet([.zero, Vector3(2, 0, 0)], bounds: [box, box])
+    expect(try beside.withoutOverlaps().count == 2)
+    // Turned an eighth, a corner reaches 1.41.
+    let turned = Quaternion(axis: .unitY, angle: F32.pi / 4)
+    expect(try beside.with(rotations: [.identity, turned]).withoutOverlaps().count == 1)
+    expect(try PointSet([.zero, .zero]).withoutOverlaps().count == 2 && (try? beside.withoutOverlaps(priorities: [1])) == none)
+}
+
+@test
+fn relaxingEvensACrowdOut() throws {
+    let points = try PointSet(crowd(300, 20))
+    fn closest(_ set: PointSet) throws -> F32 {
+        let near = try PointNeighbors(set.positions.map { Vector3($0.x, 0, $0.z) }.toArray(), reach: 5)
+        var sum: F32 = 0
+        for at in 0..<set.count {
+            sum += (near.positions[near.nearest(to: near.positions[at], except: at)!] - near.positions[at]).length
+        }
+
+        return sum / F32(set.count)
+    }
+
+    let even = try points.relaxed(distance: 1, rounds: 30)
+    expect(try closest(even) > closest(points) * 1.4)
+    for at in 0..<300 {
+        expect(even.positions[at].y == points.positions[at].y)
+    }
+
+    // Two in one place come apart, and a far one stays.
+    let pair = try PointSet([.zero, .zero, Vector3(50, 0, 0)]).relaxed(distance: 1, rounds: 20)
+    expect((pair.positions[0] - pair.positions[1]).length > 0.95 && pair.positions[2] == Vector3(50, 0, 0))
+    expect((try? points.relaxed(distance: 0)) == none && (try? points.relaxed(distance: 1, rounds: -1)) == none)
+}
+
+@test
+fn pointsStandOnTheGroundByTheirFootprint() throws {
+    let slope = Field(FieldGrid(width: 41, depth: 41)) { at in at.x * 0.5 }
+    let house = BoundingBox(Vector3(-2, 0, -1), Vector3(2, 3, 1))
+    let points = try PointSet([Vector3(20, 99, 20)], bounds: [house])
+    expect((points.standing(on: slope).positions[0].y - 9).abs() < 1e-5 && (points.standing(on: slope, isSunk: false).positions[0].y - 10).abs() < 1e-5)
+    // Leaning all the way it is square to the ground, and its corners are all on it.
+    let leaning = points.standing(on: slope, leaning: 1)
+    let up = leaning.rotations[0].transform(.unitY)
+    expect((up - ScaleSafe.unit(Vector3(-0.5, 1, 0))).length < 1e-4 && (leaning.positions[0].y - 10).abs() < 1e-3)
+    let hole = Field(slope.grid, repeating: .nan)
+    expect(points.standing(on: hole).positions[0].y == 99)
+}
+
+@test
+fn chanceTurnsAndSizesByIds() throws {
+    let points = try Scatter.over(.zero, Vector2(60, 60), ScatterSettings(distance: 2), seed: Seed(1))
+    let varied = try points.varied(turn: 30, scale: 0.5...2, seed: Seed(2))
+    let part = try points.selected([7, 3]).varied(turn: 30, scale: 0.5...2, seed: Seed(2))
+    expect(part == varied.selected([7, 3]))
+    for at in 0..<points.count {
+        let size = varied.scales[at]
+        expect(size.x >= 0.5 && size.x <= 2 && size.x == size.y && varied.rotations[at].transform(.unitX).x >= 0.866)
+    }
+
+    expect((try? points.varied(scale: 0...1, seed: Seed())) == none)
+}

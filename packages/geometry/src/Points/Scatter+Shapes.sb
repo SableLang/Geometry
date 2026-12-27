@@ -1,0 +1,317 @@
+module Geometry.Points
+
+import Geometry
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+extension Scatter {
+    /// Points on a mesh's triangles, no two nearer than the distance as the crow flies, each
+    /// turned so that its y stands on the surface. Attribute `triangle` has which of them it
+    /// is on, by its place in `indices` over 3.
+    ///
+    /// Eight candidates for each square of the distance are laid out by chance and thinned:
+    /// few places that a point would fit in stay empty, but there may be some.
+    ///
+    /// A triangle that has no area or a corner that is no place has none. Throws
+    /// `InvalidSetting`, for the indices too if there are not three for each triangle, all of
+    /// them places in `positions`, and for the distance if there would be more than a
+    /// billion candidates.
+    ///
+    /// ```sable
+    /// let box = MeshShapes.create(.Box)
+    /// let points = try! Scatter.on(box.positions, box.triangulate()[0...], distance: 0.2, seed: Seed(1))
+    /// assert(points.count > 100 && points.attribute("triangle")!.values.count == points.count)
+    /// ```
+    public static fn on(_ positions: Vector3[:], _ indices: Int[:], distance: F32, seed: Seed) throws(PointError) -> PointSet {
+        try ScatterSettings(distance: distance).validate()
+        if indices.count % 3 != 0 || indices.contains(where: { $0 < 0 || $0 >= positions.count }) {
+            throw .InvalidSetting(name: "indices", reason: "must be three places in the positions for each triangle")
+        }
+
+        var (places, normals, ids, owners): (Vector3[], Vector3[], U64[], Int[]) = ([], [], [], [])
+        for triangle in 0..<indices.count / 3 {
+            let (a, b, c) = (positions[indices[triangle * 3]], positions[indices[triangle * 3 + 1]], positions[indices[triangle * 3 + 2]])
+            let across = (b - a).cross(c - a)
+            let normal = ScaleSafe.normal(a, b, c)
+            if !across.isFinite || normal == .zero {
+                continue
+            }
+
+            // As many as it has squares, and one more as often as is over.
+            if !((a / distance).length < 1e9) || !((b / distance).length < 1e9) || !((c / distance).length < 1e9) {
+                throw .InvalidSetting(name: "distance", reason: "must be more than a billionth of how far the mesh is from the origin")
+            }
+
+            let wanted = across.length * 0.5 / (distance * distance) * 8
+            if !(wanted + F32(places.count) < 1e9) {
+                throw .InvalidSetting(name: "distance", reason: "must leave fewer than a billion candidates")
+            }
+
+            let whole = Int(wanted)
+            let count = whole + (seed.unit(triangle, -1) < wanted - F32(whole) ? 1 : 0)
+            for number in 0..<count {
+                var (one, two) = (seed.unit(triangle, number, 0), seed.unit(triangle, number, 1))
+                if one + two > 1 {
+                    (one, two) = (1 - one, 1 - two)
+                }
+
+                places.append(a + (b - a) * one + (c - a) * two)
+                normals.append(normal)
+                ids.append(seed.bits(triangle, number, 2))
+                owners.append(triangle)
+            }
+        }
+
+        // The strongest first; each stays if none that stayed is too near.
+        let order = (0..<places.count).toArray().sorted { ids[$0] > ids[$1] || ids[$0] == ids[$1] && $0 < $1 }
+        var taken: [Int3: Int[]] = [:]
+        var kept: Int[] = []
+        let around = neighbors(1)
+        for at in order {
+            let cell = Scatter.cell(places[at], distance)
+            var isFree = true
+            for near in around where isFree {
+                for other in taken[cell + near] ?? [] where (places[other] - places[at]).lengthSquared < distance * distance {
+                    isFree = false
+                    break
+                }
+            }
+
+            if isFree {
+                taken[cell, default: []].append(at)
+                kept.append(at)
+            }
+        }
+
+        kept.sort()
+        return try PointSet(kept.map { places[$0] }.toArray(), rotations: kept.map { Quaternion(from: .unitY, to: normals[$0]) }.toArray(), ids: kept.map { ids[$0] }.toArray(), attributes: [PointAttribute("triangle", kept.map { F32(owners[$0]) }.toArray())])
+    }
+
+    /// Points in a box of space wherever `isInside` says, no two nearer than the distance,
+    /// with no room for one more where it says so everywhere: no place is farther than two
+    /// distances from one. As over ground, a part of the box has the points the whole has.
+    ///
+    /// Throws `InvalidSetting`, for the box too if it is no place or has more than a billion
+    /// cells of half the distance.
+    ///
+    /// ```sable
+    /// let ball = try! Scatter.within(BoundingBox(Vector3(-5, -5, -5), Vector3(5, 5, 5)), distance: 1, seed: Seed(1)) { $0.length < 5 }
+    /// assert(ball.count > 200 && ball.positions.allSatisfy { $0.length < 5 })
+    /// ```
+    public static fn within(_ box: BoundingBox, distance: F32, seed: Seed, _ isInside: @escaping (Vector3) -> Bool = { _ in true }) throws(PointError) -> PointSet {
+        try ScatterSettings(distance: distance).validate()
+        let side = distance * 0.5
+        let size = (box.maximum - box.minimum) / side
+        if !box.minimum.isFinite || !box.maximum.isFinite || !(size.x.maximum(1) * size.y.maximum(1) * size.z.maximum(1) < 1e9) || !((box.minimum / side).length < 1e6) || !((box.maximum / side).length < 1e6) {
+            throw .InvalidSetting(name: "box", reason: "must be places, with fewer than a billion cells of half the distance")
+        }
+
+        // What is known of each cell so far: its candidate, and whether it stays.
+        var known: [Int3: SpaceCandidate] = [:]
+        fn candidate(_ cell: Int3) -> SpaceCandidate {
+            if let found = known[cell] {
+                return found
+            }
+
+            // Three axes in two numbers, neither of which another cell has.
+            let bits = seed.bits(Int(cell.x), Int(cell.y), Int(cell.z))
+            let more = Seed.mixed(bits)
+            let at = Vector3(F32(cell.x) + F32(more >> 43) * 4.7683716e-7, F32(cell.y) + F32((more >> 22) & 0x1FFFFF) * 4.7683716e-7, F32(cell.z) + F32(more & 0x1FFFFF) * 4.7683716e-7) * side
+            let made = SpaceCandidate(at: at, id: bits, state: isInside(at) ? 0 : 2)
+            known[cell] = made
+            return made
+        }
+
+        var kept: SpaceCandidate[] = []
+        var waiting: Int3[] = []
+        let around = neighbors(2)
+        let (first, last) = (Scatter.cell(box.minimum, side), Scatter.cell(box.maximum, side))
+        for z in first.z..<last.z + 1 {
+            for y in first.y..<last.y + 1 {
+                for x in first.x..<last.x + 1 {
+                    waiting.append(Int3(x, y, z))
+                    while let cell = waiting.last {
+                        let own = candidate(cell)
+                        if own.state != 0 {
+                            waiting.removeLast()
+                            continue
+                        }
+
+                        var (isTaken, open) = (false, none as Int3?)
+                        for near in around where !isTaken {
+                            let other = candidate(cell + near)
+                            if other.state != 2 && other.id > own.id && (other.at - own.at).lengthSquared < distance * distance {
+                                if other.state == 1 {
+                                    isTaken = true
+                                } else {
+                                    open = cell + near
+                                }
+                            }
+                        }
+
+                        if !isTaken, let open {
+                            waiting.append(open)
+                            continue
+                        }
+
+                        known[cell] = SpaceCandidate(at: own.at, id: own.id, state: isTaken ? 2 : 1)
+                        waiting.removeLast()
+                    }
+
+                    let own = candidate(Int3(x, y, z))
+                    if own.state == 1 && own.at.x >= box.minimum.x && own.at.y >= box.minimum.y && own.at.z >= box.minimum.z && own.at.x < box.maximum.x && own.at.y < box.maximum.y && own.at.z < box.maximum.z {
+                        kept.append(own)
+                    }
+                }
+            }
+        }
+
+        return PointSet(made: kept.map { $0.at }.toArray(), ids: kept.map { $0.id }.toArray())
+    }
+
+    /// Points along a line through places, `spacing` meters apart by the way it runs, each
+    /// moved along it by chance by up to `unevenness` of half of that, 0 to 1. Their x runs
+    /// along the line, and level ground stays level for them. Attribute `along` has how many
+    /// meters each is from the line's start.
+    ///
+    /// Throws `InvalidSetting`, for the line too if a place of it is none.
+    ///
+    /// ```sable
+    /// let posts = try! Scatter.along([Vector3(0, 0, 0), Vector3(10, 0, 0), Vector3(10, 0, 10)], spacing: 2, seed: Seed(1))
+    /// assert(posts.count == 10 && posts.positions[0] == Vector3(1, 0, 0) && posts.positions[9].z == 9)
+    /// ```
+    public static fn along(_ line: Vector3[], isClosed: Bool = false, spacing: F32, unevenness: F32 = 0, seed: Seed) throws(PointError) -> PointSet {
+        try ScatterSettings(distance: spacing).validate()
+        if !line.allSatisfy({ $0.isFinite }) || !(unevenness >= 0) || unevenness > 1 {
+            throw .InvalidSetting(name: "line", reason: "must be places, and unevenness 0 to 1")
+        }
+
+        var ends = line
+        if isClosed && line.count > 2 {
+            ends.append(line[0])
+        }
+
+        var far = [0 as F64]
+        for at in 1..<ends.count.max(1) {
+            far.append(far[at - 1] + F64((ends[at] - ends[at - 1]).length))
+        }
+
+        let count = far[far.count - 1] / F64(spacing)
+        if !(count < 1e8) {
+            throw .InvalidSetting(name: "spacing", reason: "must leave fewer than a hundred million points")
+        }
+
+        // Rounding that takes a hair off the last is not to lose it.
+        let whole = Int(count + 1e-5)
+        var (positions, rotations, ids, places): (Vector3[], Quaternion[], U64[], F32[]) = ([], [], [], [])
+        var piece = 1
+        for number in 0..<whole {
+            let place = ((F64(number) + 0.5 + F64((seed.unit(number, 0) - 0.5) * unevenness)) * F64(spacing)).minimum(far[far.count - 1])
+            while piece < ends.count - 1 && far[piece] < place {
+                piece += 1
+            }
+
+            let (from, to) = (ends[piece - 1], ends[piece])
+            let long = far[piece] - far[piece - 1]
+            positions.append(from + (to - from) * F32(long > 0 ? (place - far[piece - 1]) / long : 0))
+            rotations.append(Quaternion(axis: .unitY, angle: PortableMath.atan2(y: from.z - to.z, x: to.x - from.x)))
+            ids.append(seed.bits(number, 1))
+            places.append(F32(place))
+        }
+
+        return try PointSet(positions, rotations: rotations, ids: ids, attributes: [PointAttribute("along", places)])
+    }
+
+    /// Points in a grid of squares over the ground between two corners, x and z, one in the
+    /// middle of each and moved from there by chance by up to `unevenness` of half a square,
+    /// 0 to 1. A region has the points it has in the whole.
+    ///
+    /// Throws `InvalidSetting`, for the region too if it is no place or has more than a
+    /// hundred million squares.
+    ///
+    /// ```sable
+    /// let orchard = try! Scatter.grid(Vector2(0, 0), Vector2(50, 30), spacing: 5, seed: Seed(1))
+    /// assert(orchard.count == 60 && orchard.positions[0] == Vector3(2.5, 0, 2.5))
+    /// ```
+    public static fn grid(_ low: Vector2, _ high: Vector2, spacing: F32, unevenness: F32 = 0, seed: Seed) throws(PointError) -> PointSet {
+        try ScatterSettings(distance: spacing).validate()
+        let (first, last) = (low / spacing, high / spacing)
+        if !low.isFinite || !high.isFinite || !((last.x - first.x + 2).maximum(1) * (last.y - first.y + 2).maximum(1) < 1e8) || !(first.length < 1e8) || !(unevenness >= 0) || unevenness > 1 {
+            throw .InvalidSetting(name: "region", reason: "must be places with fewer than a hundred million squares between them, and unevenness 0 to 1")
+        }
+
+        var (positions, ids): (Vector3[], U64[]) = ([], [])
+        if !(high.x > low.x) || !(high.y > low.y) {
+            return PointSet(made: [], ids: [])
+        }
+
+        for z in Int(first.y.rounded(.Down))..<Int(last.y.rounded(.Down)) + 1 {
+            for x in Int(first.x.rounded(.Down))..<Int(last.x.rounded(.Down)) + 1 {
+                let at = Vector2(F32(x) + 0.5 + (seed.unit(x, z, 0) - 0.5) * unevenness, F32(z) + 0.5 + (seed.unit(x, z, 1) - 0.5) * unevenness) * spacing
+                if at.x >= low.x && at.x < high.x && at.y >= low.y && at.y < high.y {
+                    positions.append(Vector3(at.x, 0, at.y))
+                    ids.append(seed.bits(x, z, 2))
+                }
+            }
+        }
+
+        return PointSet(made: positions, ids: ids)
+    }
+
+    /// Points round others: for each parent from the lowest to the highest number in `count`,
+    /// as chance has it, up to `radius` meters away over the ground, and the nearer the more
+    /// of them. They are as high as their parent. What comes of a parent hangs on its id and
+    /// the seed, or on its place in the set if it has none. Attribute `parent` has that place.
+    ///
+    /// Throws `InvalidSetting`.
+    ///
+    /// ```sable
+    /// let parents = try! PointSet([Vector3(0, 5, 0), Vector3(100, 0, 0)])
+    /// let ferns = try! Scatter.clusters(round: parents, count: 3...6, radius: 4, seed: Seed(1))
+    /// assert(ferns.count >= 6 && ferns.count <= 12 && ferns.positions[0].y == 5)
+    /// ```
+    public static fn clusters(round parents: PointSet, count: ClosedRange<Int>, radius: F32, seed: Seed) throws(PointError) -> PointSet {
+        if count.lowerBound < 0 || count.upperBound > 1_000_000 || !(radius >= 0) || !radius.isFinite {
+            throw .InvalidSetting(name: "count", reason: "must be 0 to a million, and radius 0 or more")
+        }
+
+        var (positions, ids, owners): (Vector3[], U64[], F32[]) = ([], [], [])
+        for parent in 0..<parents.count {
+            let own = Seed(Seed.mixed(seed.value ^ (parents.ids.isEmpty ? seed.bits(parent) : parents.ids[parent])))
+            let many = count.lowerBound + own.index(below: count.upperBound - count.lowerBound + 1, 0)
+            for number in 0..<many {
+                let (sin, cos) = PortableMath.sinCos(own.unit(number, 1) * F32.tau)
+                let far = own.unit(number, 2) * radius
+                positions.append(parents.positions[parent] + Vector3(cos * far, 0, sin * far))
+                ids.append(own.bits(number, 3))
+                owners.append(F32(parent))
+            }
+        }
+
+        return try PointSet(positions, ids: ids, attributes: [PointAttribute("parent", owners)])
+    }
+
+    private static fn cell(_ at: Vector3, _ side: F32) -> Int3 => Int3(I32((at.x / side).rounded(.Down)), I32((at.y / side).rounded(.Down)), I32((at.z / side).rounded(.Down)))
+
+    // The cells about one, itself among them.
+    private static fn neighbors(_ reach: I32) -> Int3[] {
+        var all: Int3[] = []
+        for z in -reach...reach {
+            for y in -reach...reach {
+                for x in -reach...reach {
+                    all.append(Int3(x, y, z))
+                }
+            }
+        }
+
+        return all
+    }
+}
+
+// A cell's candidate: 0 while nothing is known, 1 if it stays and 2 if it does not.
+private struct SpaceCandidate {
+    let at: Vector3
+    let id: U64
+    let state: Int
+}
