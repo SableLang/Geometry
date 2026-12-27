@@ -1,0 +1,350 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Land that rises while rivers cut into it, so that its ridges, valleys and streams
+/// belong together: the coarse shape of a mountain range, over a whole map.
+///
+/// It is worked out on a coarse grid first and then on ones twice as fine, down to the
+/// one asked for, by an implicit solution of the stream power law along the drainage
+/// (Braun and Willett, 2013; Cordonnier and others, 2016).
+///
+/// ```sable
+/// let grid = FieldGrid(width: 65, depth: 65, spacing: 100)
+/// let land = try! Uplift.raise(Field(grid, repeating: 5e-4), UpliftSettings(steps: 30), seed: Seed(1))
+/// assert(land.range.maximum > 300 && land[0, 30] < 10)
+/// ```
+public enum Uplift {
+    /// The land that comes of a map of uplift, in meters a year.
+    ///
+    /// Rock is as hard as `hardness` says, 1 where there is none: twice as hard is cut
+    /// half as fast, and what is not more than 0 is as soft as a thousandth. Samples where
+    /// `held` is a half or more keep the height it was given in `ground`: a coast, a
+    /// summit, a river's mouth. Water runs off at those too that lie lower than all about
+    /// them. The border is held at the height of `ground`, which is 0 if there is none.
+    ///
+    /// Uplift below 0 sinks. Where it is no number there is none.
+    ///
+    /// Throws `InvalidSetting`, `GridsDiffer` if the fields are not of one grid, `TooLarge`
+    /// if it needs more memory than `limits` allows, and `Canceled` if `cancel` is.
+    public static fn raise(_ uplift: Field, _ settings: UpliftSettings = UpliftSettings(), ground: Field? = none, hardness: Field? = none, held: Field? = none, seed: Seed = Seed(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> Field {
+        try settings.validate()
+        let grid = uplift.grid
+        for other in [ground, hardness, held] {
+            if let other, other.grid != grid {
+                throw .GridsDiffer
+            }
+        }
+
+        // The fields themselves, the drainage of each step and what goes along it.
+        let bytes = grid.count * 180
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        if grid.width < 3 || grid.depth < 3 {
+            return ground ?? Field(grid)
+        }
+
+        // The grids, the finest first.
+        var grids = [grid]
+        while (grids[grids.count - 1].width.min(grids[grids.count - 1].depth) + 1) / 2 >= settings.coarsest {
+            let last = grids[grids.count - 1]
+            grids.append(FieldGrid(width: (last.width + 1) / 2, depth: (last.depth + 1) / 2, spacing: last.spacing * 2, origin: grid.position(0, 0)))
+        }
+
+        // What each costs, for the progress: its samples times its steps.
+        let costs = (0..<grids.count).map { F64(grids[$0].count * steps(settings, $0, of: grids.count)) }.toArray()
+        let total = costs.reduce(0.0) { $0 + $1 }
+        var spent = 0.0
+        var land: Field? = none
+        for back in 0..<grids.count {
+            let level = grids.count - 1 - back
+            let here = grids[level]
+            fn fitted(_ field: Field?) -> Field? => field.map { level == 0 ? $0 : $0.resampled(to: here, threads: limits.threads) }
+
+            var shaper = LandShaper(settings, uplift: fitted(uplift)!, ground: fitted(ground) ?? Field(here), hardness: fitted(hardness), held: fitted(held), seed: seed.branch(Int(here.spacing.bits)).branch(1), threads: limits.threads)
+            // The unevenness is that of the ground and not of the grid: at each spacing the
+            // same, whichever is asked for in the end.
+            let uneven = (try Noise(NoiseSettings(kind: .Simplex, feature: here.spacing * 3, octaves: 2), seed: seed.branch(Int(here.spacing.bits)).branch(0))).field(here, threads: limits.threads)
+            shaper.start(from: land.map { $0.resampled(to: here, threads: limits.threads) }, uneven)
+            let count = steps(settings, level, of: grids.count)
+            for step in 0..<count {
+                try shaper.step(cancel)
+                progress(F32((spent + costs[level] * F64(step + 1) / F64(count)) / total))
+            }
+
+            spent += costs[level]
+            shaper.finish()
+            land = shaper.land
+        }
+
+        progress(1)
+        return land!
+    }
+
+    /// A map of uplift from faults: along each, one side is pushed up over the other. It
+    /// rises by `rate` meters a year at the fault on the side to the right of its points'
+    /// order as seen from above with z down, less and less over `reach` meters away from
+    /// it, and by a tenth of that on the other side. Noise a third as large as the reach
+    /// varies it by a half.
+    ///
+    /// ```sable
+    /// let grid = FieldGrid(width: 101, depth: 101, spacing: 100)
+    /// let rising = Uplift.faults([[Vector2(5000, 0), Vector2(5000, 10_000)]], reach: 3000, rate: 1e-3, on: grid)
+    /// assert(rising[45, 50] > rising[55, 50])
+    /// ```
+    public static fn faults(_ lines: Vector2[][], reach: F32, rate: F32, on grid: FieldGrid, seed: Seed = Seed(), threads: Int = 0) -> Field {
+        if !(reach > 0) || !reach.isFinite {
+            return Field(grid)
+        }
+
+        let noise = try! Noise(NoiseSettings(feature: reach / 3, octaves: 3), seed: seed)
+        var all = Field(grid)
+        for line in lines {
+            let points = line.filter { $0.isFinite }.toArray()
+            let far = Field(distanceTo: points, on: grid, threads: threads)
+            let one = Field(grid, threads: threads) { at in
+                let share = (1 - far.sample(at) / reach).maximum(0)
+                return share > 0 ? rate * share * share * (3 - 2 * share) * (isRight(at, points) ? 1 : 0.1) * (1 + 0.5 * noise.value(at)) : 0
+            }
+
+            all = try! all.added(one, threads: threads)
+        }
+
+        return all
+    }
+
+    // Which side of the nearest piece of a line a place is on.
+    private static fn isRight(_ at: Vector2, _ points: Vector2[]) -> Bool {
+        var nearest = F32.infinity
+        var side: F32 = 0
+        for piece in 1..<points.count.max(1) {
+            let way = points[piece] - points[piece - 1]
+            let long = way.dot(way)
+            let off = at - points[piece - 1]
+            let share = long > 0 ? (off.dot(way) / long).maximum(0).minimum(1) : 0
+            let far = (off - way * share).lengthSquared
+            if far < nearest {
+                nearest = far
+                side = way.x * off.y - way.y * off.x
+            }
+        }
+
+        return side > 0
+    }
+
+    private static fn steps(_ settings: UpliftSettings, _ level: Int, of levels: Int) -> Int => level == levels - 1 ? settings.steps : (settings.steps / (levels - level + 1)).max(1)
+}
+
+// Land at one spacing, and what one step does to it.
+private struct LandShaper {
+    let settings: UpliftSettings
+    let uplift: Field
+    let ground: Field
+    let erodibility: F32[]
+    let isHeld: Bool[]
+    let threads: Int
+    var land: Field
+    private let bounds: Field
+
+    // How far it is from each sample to each of its neighbors, eight for each.
+    private let far: F32[]
+
+    init(_ settings: UpliftSettings, uplift: Field, ground: Field, hardness: Field?, held: Field?, seed: Seed, threads: Int) {
+        self.settings = settings
+        self.uplift = uplift.map(threads: threads) { $0.isFinite ? $0 : 0 }
+        self.ground = ground
+        self.threads = threads
+        land = ground
+        let grid = uplift.grid
+        erodibility = hardness.map { all in
+            all.values.map { settings.erodibility / $0.maximum(1e-3) }.toArray()
+        } ?? F32[](repeating: settings.erodibility, count: grid.count)
+
+        var isHeld = held.map { all in
+            all.values.map { $0 >= 0.5 }.toArray()
+        } ?? Bool[](repeating: false, count: grid.count)
+
+        for x in 0..<grid.width {
+            isHeld[x] = true
+            isHeld[grid.index(x, grid.depth - 1)] = true
+        }
+
+        for z in 0..<grid.depth {
+            isHeld[grid.index(0, z)] = true
+            isHeld[grid.index(grid.width - 1, z)] = true
+        }
+
+        // What is no number stays so, and water runs off there.
+        for at in 0..<grid.count where !ground.values[at].isFinite {
+            isHeld[at] = true
+        }
+
+        self.isHeld = isHeld
+        // By the sample's place on the ground, so that it is the same in any window.
+        let uneven = settings.unevenness
+        fn place(_ x: Int, _ z: Int) -> Vector2 {
+            let (wholeX, wholeZ) = (grid.x + x, grid.z + z)
+            return Vector2(F32(x) + (seed.unit(wholeX, wholeZ, 0) * 2 - 1) * uneven, F32(z) + (seed.unit(wholeX, wholeZ, 1) * 2 - 1) * uneven)
+        }
+
+        far = (0..<grid.count * 8).parallel.withDegree(threads).map { at in
+            let (x, z) = (at / 8 % grid.width, at / 8 / grid.width)
+            let (dx, dz) = Drainage.directions[at % 8]
+            return (place(x + dx, z + dz) - place(x, z)).length * grid.spacing
+        }
+
+        // A held place that lies low is where water may end, as at a coast.
+        let known = isHeld
+        bounds = .byRows(grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                let own = ground[x, z]
+                let isLow = known[grid.index(x, z)] && Drainage.directions.allSatisfy { !grid.contains(x + $0.x, z + $0.z) || !known[grid.index(x + $0.x, z + $0.z)] || ground[x + $0.x, z + $0.z] >= own }
+                row[x] = isLow ? 1 : 0
+            }
+        }
+    }
+
+    mutating fn start(from coarse: Field?, _ uneven: Field) {
+        let (ground, isHeld, roughness) = (self.ground, self.isHeld, settings.roughness)
+        let grid = ground.grid
+        land = .byRows(grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                let at = grid.index(x, z)
+                row[x] = isHeld[at] ? ground.values[at] : (coarse?.values[at] ?? ground.values[at]) + roughness * (uneven.values[at] * 0.5 + 0.5)
+            }
+        }
+    }
+
+    mutating fn step(_ cancel: CancellationToken) throws(FieldError) {
+        let grid = land.grid
+        let drainage = try Drainage(land, lakes: bounds, threads: threads, cancel: cancel)
+        let (ways, order, areas) = routed(drainage)
+        // How much lower a place would be over a step for each meter it stands above what
+        // it runs to.
+        let one = grid.spacing * grid.spacing
+        let (years, concavity, erodibility) = (settings.years, settings.concavity, self.erodibility)
+        let (uplift, far) = (self.uplift.values, self.far)
+        let steady = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                let at = grid.index(x, z)
+                let long = ways[at] < 8 ? far[at * 8 + Int(ways[at])] : grid.spacing
+                row[x] = years * erodibility[at] * PortableMath.pow(F32(areas[at]) * one, concavity) / long
+            }
+        }
+
+        // From where water runs off upward: each once what it runs to has its new height,
+        // so a step of any length is stable.
+        let old = land.values
+        let steepest = settings.steepest
+        let isHeld = self.isHeld
+        var heights = old
+        for at in order {
+            if isHeld[at] {
+                continue
+            }
+
+            let way = Int(ways[at])
+            if way == 8 {
+                continue
+            }
+
+            let down = heights[at + Drainage.directions[way].z * grid.width + Drainage.directions[way].x]
+            let cut = steady.values[at]
+            let height = (old[at] + years * uplift[at] + cut * down) / (1 + cut)
+            heights[at] = height.minimum(down + steepest * far[at * 8 + way])
+        }
+
+        land = Field(made: heights, grid)
+        if settings.creep > 0 {
+            // Creep is the heat equation, whose solution over a time is a bell.
+            let soft = land.blurred(radius: (2 * settings.creep * years).squareRoot(), threads: threads)
+            let sharp = land
+            land = .byRows(grid, threads: threads) { z, row in
+                for x in 0..<row.count {
+                    let at = grid.index(x, z)
+                    row[x] = isHeld[at] ? sharp.values[at] : soft.values[at]
+                }
+            }
+        }
+    }
+
+    // The way each sample runs by the distances of uneven ground, and what drains through
+    // it. Over level ground and lakes it is the drainage's own.
+    private fn routed(_ drainage: Drainage) -> (U8[], Int[], U32[]) {
+        let grid = land.grid
+        let (level, own, far) = (drainage.level.values, drainage.ways, self.far)
+        let ways = (0..<grid.count).parallel.withDegree(threads).map { at in
+            if own[at] == 8 {
+                return own[at]
+            }
+
+            // Not at the border, so all eight are there.
+            var way = own[at]
+            var best: F32 = 0
+            for turn in 0..<8 {
+                let slope = (level[at] - level[at + Drainage.directions[turn].z * grid.width + Drainage.directions[turn].x]) / far[at * 8 + turn]
+                if slope > best {
+                    best = slope
+                    way = U8(turn)
+                }
+            }
+
+            return way
+        }
+
+        let order = Drainage.upstream(ways, grid)
+        var areas = U32[](repeating: 1, count: grid.count)
+        for back in 0..<order.count {
+            let at = order[order.count - 1 - back]
+            if ways[at] < 8 {
+                areas[at + Drainage.directions[Int(ways[at])].z * grid.width + Drainage.directions[Int(ways[at])].x] += areas[at]
+            }
+        }
+
+        return (ways, order, areas)
+    }
+
+    // Lets fall what stands above any neighbor by more than the steepest slope, but for
+    // what is held.
+    mutating fn finish() {
+        let grid = land.grid
+        let near = settings.steepest * grid.spacing
+        var heights = land.values
+        // Down and up again carries a fall all the way unless something held is between, so
+        // few rounds are needed; each only lowers, and the count bounds them.
+        for _ in 0..<64 {
+            var isChanged = false
+            for turn in 0..<2 {
+                for count in 0..<grid.count {
+                    let at = turn == 0 ? count : grid.count - 1 - count
+                    if isHeld[at] {
+                        continue
+                    }
+
+                    var most = heights[at]
+                    for way in 0..<8 {
+                        let other = heights[at + Drainage.directions[way].z * grid.width + Drainage.directions[way].x]
+                        most = most.minimum(other + (way < 4 ? near : near * 1.4142135))
+                    }
+
+                    if most < heights[at] {
+                        heights[at] = most
+                        isChanged = true
+                    }
+                }
+            }
+
+            if !isChanged {
+                break
+            }
+        }
+
+        land = Field(made: heights, grid)
+    }
+}

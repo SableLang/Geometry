@@ -1,0 +1,135 @@
+module UpliftTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Terrain
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+let grid: FieldGrid = FieldGrid(width: 97, depth: 81, spacing: 150)
+
+fn rising(_ grid: FieldGrid) -> Field => Field(grid, repeating: 5e-4)
+
+@test
+fn inTheEndRiversAreAsSteepAsTheLawSays() throws {
+    // Nothing but the law: no creep, slopes that never fail, and the grid's own distances.
+    let small = FieldGrid(width: 61, depth: 49, spacing: 150)
+    let settings = UpliftSettings(steps: 1600, steepest: 100, creep: 0, unevenness: 0, coarsest: 1000)
+    let land = try Uplift.raise(rising(small), settings, seed: Seed(3))
+    let drainage = try Drainage(land)
+    var worst: F32 = 0
+    for z in 1..<small.depth - 1 {
+        for x in 1..<small.width - 1 {
+            let at = small.index(x, z)
+            let to = drainage.receiver(x, z)
+            let long = drainage.ways[at] < 4 ? small.spacing : small.spacing * 1.4142135
+            let slope = (land.values[at] - land.values[to]) / long
+            let steady = settings.steadySlope(rising: 5e-4, draining: F32(drainage.areas[at]) * small.spacing * small.spacing)
+            worst = worst.maximum((slope / steady - 1).abs())
+        }
+    }
+
+    // Every sample, to a thousandth: there is no hollow left either.
+    expect(drainage.level == land && worst < 1e-3, "\(worst) off")
+}
+
+@test
+fn harderRockStandsHigherAndNoSlopeIsTooSteep() throws {
+    let hard = Field(grid) { at in at.x > 7200 ? 3 : 1 }
+    let settings = UpliftSettings(creep: 0)
+    let land = try Uplift.raise(rising(grid), settings, hardness: hard, seed: Seed(1))
+    var (soft, stiff) = (0 as F32, 0 as F32)
+    for z in 0..<grid.depth {
+        for x in 0..<48 {
+            soft += land[x, z]
+            stiff += land[grid.width - 1 - x, z]
+        }
+    }
+
+    expect(stiff > soft * 1.3, "\(stiff) and \(soft)")
+    for z in 1..<grid.depth - 1 {
+        for x in 1..<grid.width - 1 {
+            for (dx, dz) in Drainage.directions {
+                let long = dx == 0 || dz == 0 ? grid.spacing : grid.spacing * 1.4142135
+                expect((land[x, z] - land[x + dx, z + dz]) / long <= settings.steepest * 1.0001)
+            }
+        }
+    }
+}
+
+@test
+fn whatIsHeldStaysAndTheBorderIsTheGrounds() throws {
+    let ground = Field(grid) { at in at.x * 0.01 }
+    let held = Field(grid) { at in (at - Vector2(6000, 6000)).length < 1000 ? 1 : 0 }
+    let land = try Uplift.raise(rising(grid), UpliftSettings(steps: 30), ground: ground, held: held, seed: Seed(1))
+    for z in 0..<grid.depth {
+        for x in 0..<grid.width {
+            let isBorder = x == 0 || z == 0 || x == grid.width - 1 || z == grid.depth - 1
+            if isBorder || held[x, z] >= 0.5 {
+                expect(land[x, z] == ground[x, z])
+            }
+        }
+    }
+}
+
+@test
+fn itIsTheSameEveryTimeAndOnEverySystem() throws {
+    let small = FieldGrid(width: 70, depth: 66, spacing: 200)
+    let settings = UpliftSettings(steps: 20, coarsest: 32)
+    GeneratorChecks.expectSameOnAnyThreads { (try Uplift.raise(rising(small), settings, seed: Seed(9), limits: GeneratorLimits(threads: $0))).values }
+    GeneratorChecks.expectSameOnEverySystem((try Uplift.raise(rising(small), settings, seed: Seed(9))).values, named: "uplift")
+}
+
+@test
+fn brokenFieldsGiveLandAllTheSame() throws {
+    for broken in GroundShapes.broken() {
+        let plain = Field(broken.grid, repeating: 1e-3)
+        let settings = UpliftSettings(steps: 5)
+        for land in [try Uplift.raise(broken, settings), try Uplift.raise(plain, settings, ground: broken), try Uplift.raise(plain, settings, hardness: broken), try Uplift.raise(plain, settings, held: broken)] {
+            expect(land.values.count == broken.values.count)
+        }
+    }
+}
+
+@test
+fn badSettingsAndFieldsAreRefusedAndWorkCanBeStopped() throws {
+    for bad in [UpliftSettings(years: 0), UpliftSettings(steps: 0), UpliftSettings(erodibility: .nan), UpliftSettings(concavity: 1), UpliftSettings(steepest: 0), UpliftSettings(creep: -1), UpliftSettings(roughness: .infinity), UpliftSettings(unevenness: 0.5), UpliftSettings(coarsest: 2)] {
+        expect((try? Uplift.raise(rising(grid), bad)) == none)
+    }
+
+    expectThrows(FieldError.GridsDiffer) { _ = try Uplift.raise(rising(grid), ground: Field(FieldGrid(width: 3, depth: 3))) }
+    let settings = UpliftSettings(steps: 6)
+    GeneratorChecks.expectReportsAndStops { progress, cancel in _ = try Uplift.raise(rising(grid), settings, progress: progress, cancel: cancel) }
+    GeneratorChecks.expectKeepsToMemory { limits in _ = try Uplift.raise(rising(grid), settings, limits: limits) }
+}
+
+@test
+fn oneSideOfAFaultRises() {
+    let faults = Uplift.faults([[Vector2(7000, -1000), Vector2(7000, 14_000)]], reach: 3000, rate: 1e-3, on: grid)
+    expect(faults[44, 40] > faults[50, 40] * 3 && faults[2, 40] == 0 && faults[90, 40] == 0)
+    expect(Uplift.faults([[], [Vector2(.nan, 0)]], reach: 3000, rate: 1e-3, on: grid).range.maximum == 0)
+    expect(Uplift.faults([], reach: .nan, rate: 1e-3, on: grid).range.maximum == 0)
+}
+
+@test
+fn aPictureOfARangeAtTwoSpacings() throws {
+    let fine = FieldGrid(width: 257, depth: 257, spacing: 60)
+    let coarse = FieldGrid(width: 129, depth: 129, spacing: 120)
+    let lands = [try Uplift.raise(rising(fine), seed: Seed(4)), try Uplift.raise(rising(coarse), seed: Seed(4))]
+    // The same valleys: the rivers of one that drain 3 square kilometers are within 250 m
+    // of the other's that drain 2.
+    let rivers = try lands.map { try Drainage($0).drained() }.toArray()
+    let near = rivers[0].map { $0 >= 2e6 ? 1 : 0 }.distances()
+    var (found, all) = (0, 0)
+    for z in 0..<129 {
+        for x in 0..<129 where rivers[1][x, z] >= 3e6 {
+            all += 1
+            found += near[x * 2, z * 2] <= 250 ? 1 : 0
+        }
+    }
+
+    expect(all > 200 && F32(found) > F32(all) * 0.9, "\(found) of \(all)")
+    GroundPicture.sheet([GroundPicture(shading: lands[0]), GroundPicture(shading: lands[1]), GroundPicture(shading: try GroundShapes.smokyMountains())], columns: 3).expectLooksLike(named: "uplift")
+}
