@@ -64,3 +64,44 @@ public class MeshOperationsScanBench {
     [Arguments("sphere-256")]
     public int MergeByDistance(string input) => MeshOperations.MergeByDistance(sphere, 1e-5f);
 }
+
+/// <summary>
+///     A grid's faces extruded each on its own, and the diagonals of the triangulated grid dissolved: Vixen rebuilds
+///     the mesh for each. Fresh copies, made outside the time.
+/// </summary>
+[Config(typeof(PerInvocationConfig))]
+public class MeshOperationsEachBench {
+    EditMesh grid = null!;
+    EditMesh triangles = null!;
+    int[] faces = [];
+    int[] diagonals = [];
+    EditMesh copy = null!;
+
+    [Params(16, 32)]
+    public int Cells { get; set; }
+
+    [GlobalSetup]
+    public void Setup() {
+        grid = Vixen.Geometry.Tests.TestShapes.Grid(Cells, Cells);
+        faces = Inputs.FirstFaces(grid.FaceCount);
+        triangles = EditMesh.FromTriangles(grid.Positions, grid.Triangulate(), coplanar: 2f);
+        diagonals = [
+            ..Enumerable.Range(0, triangles.Edges.Count).Where(edge => {
+                var (a, b) = (triangles.Positions[triangles.Edges[edge].A], triangles.Positions[triangles.Edges[edge].B]);
+                return a.X != b.X && a.Z != b.Z;
+            })
+        ];
+    }
+
+    [IterationSetup(Target = nameof(ExtrudeEach))]
+    public void CopyGrid() => copy = new(grid);
+
+    [IterationSetup(Target = nameof(DissolveDiagonals))]
+    public void CopyTriangles() => copy = new(triangles);
+
+    [Benchmark]
+    public int ExtrudeEach() => MeshOperations.Extrude(copy, faces, 0.05f, true).Count;
+
+    [Benchmark]
+    public int DissolveDiagonals() => MeshOperations.Dissolve(copy, diagonals);
+}

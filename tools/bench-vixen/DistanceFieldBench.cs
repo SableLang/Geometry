@@ -17,6 +17,7 @@ namespace Geometry.BenchVixen;
 public class DistanceFieldBench {
     (Vector3[] Vertices, int[] Indices) sphere;
     (Vector3[] Vertices, int[] Indices) box;
+    (Vector3[] Vertices, int[] Indices) panel;
 
     [Params(false, true)]
     public bool Parallel { get; set; }
@@ -24,6 +25,7 @@ public class DistanceFieldBench {
     [GlobalSetup]
     public void Setup() {
         sphere = Shapes.Sphere(1f, 32, 64);
+        panel = ([..sphere.Vertices.Select(static at => new Vector3(at.X, at.Y, at.Z * 0.02f))], sphere.Indices);
         box = Shapes.Box(new(2f, 0.25f, 0.25f));
     }
 
@@ -35,6 +37,10 @@ public class DistanceFieldBench {
 
     [Benchmark]
     public float LongBoxAt32() => Bake(box, 32);
+
+    /// <summary>Two or three slices along Z (#204).</summary>
+    [Benchmark]
+    public float PanelAt128() => Bake(panel, 128);
 
     float Bake((Vector3[] Vertices, int[] Indices) mesh, int resolution) =>
         MeshDistanceFieldBaker.Bake(mesh.Vertices, mesh.Indices, new() { Resolution = resolution, Parallel = Parallel }).Distances[0];

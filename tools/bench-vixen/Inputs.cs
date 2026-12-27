@@ -49,6 +49,20 @@ static class Inputs {
         return mesh;
     }
 
+    /// <summary>One convex face of so many corners, on the unit circle.</summary>
+    public static EditMesh Round(int corners) {
+        var mesh = new EditMesh();
+        var loop = new int[corners];
+
+        for (var corner = 0; corner < corners; corner++) {
+            var angle = Math.PI * 2 * corner / corners;
+            loop[corner] = mesh.AddPosition(new((float)Math.Cos(angle), (float)Math.Sin(angle), 0f));
+        }
+
+        mesh.AddFace(loop);
+        return mesh;
+    }
+
     /// <summary>A flat fan of triangles round the origin, every one meeting at the center.</summary>
     public static (Vector3[] Positions, Vector3[] Normals, Vector2[] TexCoords) Pole(int sides) {
         var positions = new List<Vector3>();

@@ -17,6 +17,7 @@ public class EditMeshBench {
     (Vector3[] Positions, int[] Indices) soup;
     (Vector3[] Positions, int[] Indices) faceted;
     EditMesh ngon = null!;
+    EditMesh round = null!;
 
     [GlobalSetup]
     public void Setup() {
@@ -24,6 +25,7 @@ public class EditMeshBench {
         soup = Inputs.Soup(sphere);
         faceted = Oracle.Fixtures.FacetedSoup(128, 128);
         ngon = Inputs.Ngon(1024);
+        round = Inputs.Round(16000);
     }
 
     [Benchmark]
@@ -38,7 +40,8 @@ public class EditMeshBench {
     [Benchmark]
     [Arguments("sphere-256")]
     [Arguments("ngon-1024")]
-    public int Triangulate(string input) => (input == "sphere-256" ? sphere : ngon).Triangulate().Length;
+    [Arguments("round-16k")]
+    public int Triangulate(string input) => (input == "sphere-256" ? sphere : input == "round-16k" ? round : ngon).Triangulate().Length;
 
     [Benchmark]
     [Arguments("sphere-256")]
