@@ -138,19 +138,21 @@ package final class FieldLevel {
     ///
     /// With no `degree`, on the calling thread, in ascending order (Vixen's
     /// sweep with no scheduler); with one, on that many threads (0: as many
-    /// as there are workers), each taking at least `grain` nodes at a time
-    /// (Vixen's parallel loop over a color, `CrossFieldSolver.cs:756`). A
-    /// color is an independent set, so a node of it reads only other
-    /// colors' directions, and the result is the same bits either way, at
-    /// any degree and grain.
-    package fn sweep(_ iterations: Int, degree: Int? = none, grain: Int = 1) {
+    /// as there are workers), `grain` nodes at a time, and a color of no more
+    /// than that on the calling thread (Vixen's parallel loop over a color,
+    /// `CrossFieldSolver.cs:756`). A color is an independent set, so a node
+    /// of it reads only other colors' directions, and the result is the same
+    /// bits either way, at any degree and grain.
+    package fn sweep(_ iterations: Int, degree: Int? = none, grain: Int = FieldLevel.grain) {
         precondition((degree ?? 0) >= 0 && grain >= 1, "a sweep on \(degree ?? 0) threads, \(grain) nodes at a time")
         let stencil = FieldStencil(self, turned: iterations > 1)
+        // Each color's nodes relaxed, before they are written back.
+        var relaxed = Vector3[][](repeating: [], count: degree == none ? 0 : colors)
         for _ in 0..<iterations.max(0) {
             for color in 0..<colors {
                 let start = colorStarts[color]
                 let end = colorStarts[color + 1]
-                guard let degree = degree else {
+                guard let degree = degree, end - start > grain else {
                     for at in start..<end {
                         let node = colorOrder[at]
                         directions[node] = stencil.relaxed(node, directions)
@@ -159,12 +161,29 @@ package final class FieldLevel {
                     continue
                 }
 
-                if end > start {
-                    directions.parallelUpdate(at: colorOrder[start..<end], degree: degree, grain: grain) { node, field in
-                        return stencil.relaxed(node, field)
-                    }
+                if relaxed[color].isEmpty {
+                    relaxed[color] = Vector3[](repeating: .zero, count: end - start)
+                }
+
+                FieldLevel.relax(&relaxed[color], colorOrder[start..<end], stencil, directions, degree: degree, grain: grain)
+                for at in start..<end {
+                    directions[colorOrder[at]] = relaxed[color][at - start]
                 }
             }
+        }
+    }
+
+    /// How many nodes a thread takes at a time: some 20 µs of them, so that a
+    /// small level is not slower for the threads.
+    package static let grain = 128
+
+    // What each of the nodes becomes, a run of them to a thread. Not
+    // `parallelUpdate`, which calls its body a node at a time: that counted the
+    // stencil's arrays up and down for each, on one cache line for all the threads,
+    // and a sweep was slower on 32 than on one.
+    private static fn relax(_ relaxed: inout Vector3[], _ nodes: Int[:], _ stencil: FieldStencil, _ field: Vector3[:], degree: Int, grain: Int) {
+        relaxed.parallelModifyChunks(of: grain, degree: degree) { chunk in
+            stencil.relax(chunk, nodes, field)
         }
     }
 
@@ -260,6 +279,14 @@ private struct FieldStencil: Sendable {
         }
 
         self.turns = turns
+    }
+
+    // A run of the nodes, relaxed.
+    fn relax(_ chunk: ArrayChunk<Vector3>, _ nodes: Int[:], _ field: Vector3[:]) {
+        let first = chunk.startIndex
+        for at in 0..<chunk.count {
+            chunk[at] = relaxed(nodes[first + at], field)
+        }
     }
 
     // The node's direction once relaxed against the field: `relax`'s.

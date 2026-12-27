@@ -210,6 +210,10 @@ user of Vixen's output would notice.
   (#381). Vixen gave the map up for a rounding error, or for a blend of the sides that
   folded less, and a blend can lie outside its patch. The map of a large rough patch,
   whose sweeps grew without end, is now solved.
+- **A remesh uses every thread unless told otherwise**, as its documentation said
+  (#38): the cross field was solved on one when no `degree` was given, and the
+  shrinkwrap took all whatever was. The solve on every core now gains from them, 75 ms
+  for 50,000 vertices instead of 275.
 - **A mirrored remesh has no positions that nothing uses**: those of a quad flat in
   the plane, which is left out, were kept.
 
