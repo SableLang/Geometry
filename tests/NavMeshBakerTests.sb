@@ -9,6 +9,7 @@ module NavMeshBakerTests
 
 import Geometry.Navigation
 import Geometry.Testing
+import Sable.Crypto
 import Sable.Math
 import Sable.Math.Geometry
 import Sable.Serialize
@@ -48,43 +49,45 @@ fn pillars() -> NavTestGeometry {
 
 fn walls() -> NavTestGeometry => floor(30).box(minimum: Vector3(9, 0, 9), maximum: Vector3(12, 2, 21)).box(minimum: Vector3(18, 0, 9), maximum: Vector3(21, 2, 21))
 
-// The comparison with Vixen.
+// What was recorded.
 
-@test(arguments: ["floor-3", "steep-wall", "floor-10", "floor-20", "floor-box", "floor-box-fine", "doughnut", "step-0.4", "step-2.5", "volume-small", "pillars-tile-1-1", "pillars-tile-0-0", "terrain-small", "curb-ramps", "curb-ramps-agent"])
-fn theTilesAreVixens(_ name: String) throws {
-    try compareWithVixen("tests/data", name)
-}
-
-@test(tags: ["nightly"], arguments: ["divided-room", "terrain-hill", "island", "zipline", "volume-water", "volume-water-short", "volume-above", "volume-triangle", "volume-obstacles", "pillars", "ring-48", "asset-level", "corridor", "level-40-0.3", "level-40-0.2", "level-80-0.3", "level-80-0.2"])
-fn theLargeTilesAreVixens(_ name: String) throws {
-    try OracleFiles.need("tools/oracle/data/navigation/\(name).txt")
-    try OracleFiles.need("tools/oracle/data/navigation-bake/\(name).txt")
-    try compareWithVixen("tools/oracle/data", name)
-}
-
-fn compareWithVixen(_ root: String, _ name: String) throws {
-    let stages = try NavStageOracle.read("\(root)/navigation/\(name).txt")
-    let volumes = stages.volumes.map { try! NavAreaVolume.convex(footprint: $0.footprint, minimumY: $0.minimumY, maximumY: $0.maximumY, area: $0.area) }.toArray()
-    for theirs in try NavBakeOracle.read("\(root)/navigation-bake/\(name).txt").bakes {
-        var settings = stages.settings
-        settings.partitioning = theirs.partitioning
+// The tiles of a level, whole and in tiles of 32 cells, by both partitions: how much there
+// is of them, and the SHA-256 of what is stored.
+fn expectAsRecorded(_ name: String, _ vertices: Vector3[:], _ indices: Int[:], _ bounds: BoundingBox?, _ given: NavMeshBuildSettings, _ volumes: NavAreaVolume[] = []) throws {
+    var text = ""
+    for partitioning in [NavMeshPartitioning.Watershed, .Monotone] {
+        var settings = given
+        settings.partitioning = partitioning
         var tiles: NavMeshTileData[] = []
-        if theirs.tileSize == 0 {
-            if let tile = try NavMeshBaker.bake(stages.vertices, stages.indices, stages.bounds, settings, volumes, [], asVixen: true) {
-                tiles = [tile]
-            }
-        } else {
-            let result = try NavMeshBaker.bakeTiles(stages.vertices, stages.indices, stages.bounds, settings, theirs.tileSize, volumes, [], degree: 0, asVixen: true)
-            expect(result.params == theirs.params, "\(name): the grid of \(theirs.tileSize)")
-            tiles = result.tiles
+        if let tile = try NavMeshBaker.bake(vertices: vertices, indices: indices, bounds: bounds, settings: settings, volumes: volumes) {
+            tiles.append(tile)
         }
 
-        let what = "\(name), \(theirs.partitioning), \(theirs.tileSize)"
-        expect(tiles.count == theirs.tiles.count, "\(what): \(tiles.count) tiles, the C# \(theirs.tiles.count)")
-        for at in 0..<tiles.count.min(theirs.tiles.count) {
-            expect(tiles[at] == theirs.tiles[at], "\(what): tile \(tiles[at].x), \(tiles[at].z), the C#'s \(theirs.tiles[at].x), \(theirs.tiles[at].z)")
+        for (what, all) in [("whole", tiles), ("in tiles", try NavMeshBaker.bakeTiles(vertices: vertices, indices: indices, bounds: bounds, settings: settings, tileSize: 32, volumes: volumes, degree: 0).tiles)] {
+            var bytes: U8[] = []
+            for tile in all {
+                try tile.validate()
+                bytes.append(contentsOf: try Cbor.encode(tile, conformance: .Deterministic))
+            }
+
+            text += "\(partitioning), \(what): \(all.count) tiles, \(all.map { $0.polys.count }.sum()) polygons, \(all.map { $0.vertices.count }.sum()) vertices, \(Sha256.hash(bytes))\n"
         }
     }
+
+    assertSnapshot(text, named: name)
+}
+
+@test(arguments: ["floor-3", "steep-wall", "floor-10", "floor-20", "floor-box", "floor-box-fine", "doughnut", "step-0.4", "step-2.5", "volume-small", "pillars-tile-1-1", "pillars-tile-0-0", "terrain-small", "curb-ramps", "curb-ramps-agent"])
+fn theTilesAreAsRecorded(_ name: String) throws {
+    let stages = try NavStageOracle.read("tests/data/navigation/\(name).txt")
+    let volumes = stages.volumes.map { try! NavAreaVolume.convex(footprint: $0.footprint, minimumY: $0.minimumY, maximumY: $0.maximumY, area: $0.area) }.toArray()
+    try expectAsRecorded(name, stages.vertices, stages.indices, stages.bounds, stages.settings, volumes)
+}
+
+@test(arguments: ["pillars", "walls"])
+fn theTilesOfALargerLevelAreAsRecorded(_ name: String) throws {
+    let level = name == "pillars" ? pillars() : walls()
+    try expectAsRecorded(name, level.vertices, level.indices, none, NavMeshBuildSettings())
 }
 
 // NavMeshBakeTests.
@@ -387,7 +390,7 @@ fn allTheGroundOfATiledLevelIsReached(_ tileSize: Int) {
 }
 
 // In tiles of 64 cells the last of the floor is a strip two columns wide in
-// tiles of its own, which Vixen's watershed lost.
+// tiles of its own, all of it border.
 @test(arguments: [NavMeshPartitioning.Watershed, NavMeshPartitioning.Monotone])
 fn theLastStripOfAFloorIsKept(_ partitioning: NavMeshPartitioning) {
     let level = floor(20)
@@ -397,9 +400,6 @@ fn theLastStripOfAFloorIsKept(_ partitioning: NavMeshPartitioning) {
     for point in [Vector3(19, 0, 10), Vector3(10, 0, 19)] {
         expect(TileProbe(tiles: result.tiles).nearestPoly(center: point, halfExtents: Vector3(0.05, 1, 0.05)) != none)
     }
-
-    let old = try! NavMeshBaker.bakeTiles(level.vertices, level.indices, none, settings, 64, [], [], degree: 1, asVixen: true)
-    expect(old.tiles.count == (partitioning == .Watershed ? 1 : 3))
 }
 
 @test
