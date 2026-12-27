@@ -1,0 +1,108 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Geometry.Volumes
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Loose rocks as solids and closed meshes, one for each seed: to be made once and placed many
+/// times, as by `Scree`.
+///
+/// ```sable
+/// let rock = try! Rock.mesh(.Boulder, size: 1, seed: Seed(1))
+/// assert(rock.validate().isManifold && rock.validate().boundary.isEmpty)
+/// ```
+public enum Rock {
+    /// A rock about its middle, `size` meters along its longest side or a little less. Throws
+    /// `InvalidSetting` for a size that is not more than 0.
+    public static fn solid(_ kind: RockKind, size: F32, seed: Seed) throws(FieldError) -> Solid {
+        if !(size > 0) || !size.isFinite {
+            throw .InvalidSetting(name: "size", reason: "must be more than 0")
+        }
+
+        fn pick(_ number: Int, _ low: F32, _ high: F32) -> F32 => low + (high - low) * seed.unit(number, 0)
+        let rough = try Noise(NoiseSettings(kind: .Simplex, feature: 0.35, octaves: 3), seed: seed.branch(1))
+        // At a size of 1, and scaled last.
+        match kind {
+            case .Boulder => {
+                let sides = Vector3(1, pick(1, 0.55, 0.85), pick(2, 0.65, 0.95)) * 0.92
+                // Broken off by planes from all about, as even as a spiral lays them.
+                let count = 9 + seed.index(below: 8, 3)
+                let planes = (0..<count).map { number in
+                    let up = 1 - (F32(number) + 0.5) * 2 / F32(count)
+                    let turn = PortableMath.sinCos(F32(number) * 2.3999631 + pick(4, 0, 6.28))
+                    let flat = (1 - up * up).maximum(0).squareRoot()
+                    let way = ScaleSafe.unit(Vector3(turn.cos * flat, up, turn.sin * flat) + Vector3(seed.unit(number, 1) - 0.5, seed.unit(number, 2) - 0.5, seed.unit(number, 3) - 0.5) * 0.6)
+                    let reach = (sides * way).length * 0.5
+                    return Plane(way, -reach * (0.72 + 0.2 * seed.unit(number, 4)))
+                }.toArray()
+
+                return Rock.cut(.box(sides), planes).smoothed(0.035).displaced(by: rough, amount: 0.02).scaled(by: size)
+            }
+            case .Slab => {
+                let thick = pick(1, 0.12, 0.24)
+                let count = 5 + seed.index(below: 3, 3)
+                // Its broken rim stands nearly upright.
+                let planes = (0..<count).map { number in
+                    let turn = PortableMath.sinCos((F32(number) + (seed.unit(number, 1) - 0.5) * 0.7) * 6.2831855 / F32(count))
+                    let way = ScaleSafe.unit(Vector3(turn.cos, (seed.unit(number, 2) - 0.5) * 0.7, turn.sin))
+                    return Plane(way, -(0.3 + 0.14 * seed.unit(number, 3)))
+                }.toArray()
+
+                return Rock.cut(.box(Vector3(0.96, thick, 0.96)), planes).smoothed(0.02).displaced(by: rough, amount: 0.012).scaled(by: size)
+            }
+            case .Column => {
+                let wide = pick(1, 0.17, 0.24)
+                var planes = (0..<6).map { number in
+                    let turn = PortableMath.sinCos((F32(number) + (seed.unit(number, 1) - 0.5) * 0.25) * 1.0471976)
+                    return Plane(Vector3(turn.cos, 0, turn.sin), -wide * (0.88 + 0.24 * seed.unit(number, 2)))
+                }.toArray()
+
+                // Broken across at both ends, at a slant.
+                for (number, up) in [(6, 1 as F32), (7, -1 as F32)] {
+                    planes.append(Plane(ScaleSafe.unit(Vector3((seed.unit(number, 1) - 0.5) * 0.7, up, (seed.unit(number, 2) - 0.5) * 0.7)), -(0.36 + 0.08 * seed.unit(number, 3))))
+                }
+
+                return Rock.cut(.box(Vector3(0.6, 0.96, 0.6)), planes).smoothed(0.02).displaced(by: rough, amount: 0.012).scaled(by: size)
+            }
+            case .Pebble => {
+                let sides = Vector3(1, pick(1, 0.4, 0.7), pick(2, 0.6, 0.95)) * 0.47
+                let least = sides.y.minimum(sides.z)
+                let wide = try! Noise(NoiseSettings(kind: .Simplex, feature: 0.8), seed: seed.branch(2))
+                let bounds = BoundingBox(-sides, sides)
+                // An egg's distance is not known in short; this is never more than it.
+                return Solid(bounds: bounds) { (($0 / sides).length - 1) * least }.displaced(by: wide, amount: 0.025).scaled(by: size)
+            }
+        }
+    }
+
+    /// A rock as a closed mesh. `detail` is how many samples go along its longest side; 24 has
+    /// about 2000 triangles for a boulder, and half of them a quarter. For fewer without
+    /// losing its shape, `MeshSimplifier` goes farther than a small `detail` does. Throws
+    /// `InvalidSetting` for a size that is not more than 0 and a detail that is not 4 to 1000.
+    public static fn mesh(_ kind: RockKind, size: F32, detail: Int = 24, seed: Seed) throws(FieldError) -> EditMesh {
+        if detail < 4 || detail > 1000 {
+            throw .InvalidSetting(name: "detail", reason: "must be 4 to 1000")
+        }
+
+        let solid = try Rock.solid(kind, size: size, seed: seed)
+        guard let volume = try? Volume(solid, VolumeSettings(spacing: size / F32(detail))) else {
+            throw .InvalidSetting(name: "size", reason: "must be more than 0")
+        }
+
+        // Only the outside, if noise has made a hollow.
+        return volume.mesh(isFilled: true)
+    }
+
+    private static fn cut(_ solid: Solid, _ planes: Plane[]) -> Solid {
+        return Solid(bounds: solid.bounds) { at in
+            var far = solid.distance(at)
+            for plane in planes {
+                far = far.maximum(plane.normal.dot(at) + plane.d)
+            }
+
+            return far
+        }
+    }
+}

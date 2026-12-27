@@ -1,0 +1,164 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Steep ground as meshes of its own, which have what a height field cannot: ledges that
+/// overhang, beds that stand out, and cracks.
+///
+/// A cliff's mesh starts as the ground's own triangles, cut finer. Each corner is then pushed
+/// out or in, by the bed it is in, by the cracks near it and by noise, and less so toward the
+/// cliff's edge, where it lies on the ground's surface. So there is no gap there, at any
+/// detail; and two panels at one detail share the corners between them to the bit.
+///
+/// The ground's cells are taken as two triangles each, parted from the corner that is first
+/// in x and z to the one that is last. Ground drawn with the other diagonal leaves gaps only
+/// inside a cell, never along its sides.
+///
+/// ```sable
+/// let grid = FieldGrid(width: 33, depth: 33, spacing: 2)
+/// let ground = Field(grid) { at in at.x < 30 ? 0 : at.x > 36 ? 24 : (at.x - 30) * 4 }
+/// let cliffs = try! Cliffs(ground, CliffSettings(detail: 1), seed: Seed(1))
+/// assert(cliffs.panels.count == 1 && cliffs.panels[0].cells.count == 3 * 32)
+/// ```
+public struct Cliffs {
+    /// The panels, by their cliffs.
+    public let panels: CliffPanel[]
+
+    /// How many cliffs there are.
+    public let count: Int
+
+    /// Finds the steep ground, and makes a mesh for each part of it. `layers` say how hard the
+    /// rock is at a place, and without them no bed stands out. `cracks` go through the ground
+    /// as `RockCracks.distances` has them.
+    ///
+    /// Heights that are no number are not steep. Throws `InvalidSetting`, for the detail too
+    /// where a cell would have more than a million triangles.
+    public init(_ ground: Field, _ settings: CliffSettings = CliffSettings(), layers: RockLayers? = none, cracks: RockCracks? = none, seed: Seed = Seed(), threads: Int = 0) throws(FieldError) {
+        try settings.validate()
+        let grid = ground.grid
+        let (across, along) = ((grid.width - 1).max(0), (grid.depth - 1).max(0))
+        let steep = (0..<across * along).map { cell in
+            let slope = Cliffs.slope(ground, cell % across, cell / across)
+            return slope >= settings.steepness && slope.isFinite
+        }.toArray()
+
+        // Cliffs are cells that share a side.
+        var owner = Int[](repeating: -1, count: steep.count)
+        var cliffs: Int[][] = []
+        for first in 0..<steep.count where steep[first] && owner[first] < 0 {
+            var cells = [first]
+            owner[first] = cliffs.count
+            var next = 0
+            while next < cells.count {
+                let (x, z) = (cells[next] % across, cells[next] / across)
+                next += 1
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] where x + dx >= 0 && x + dx < across && z + dz >= 0 && z + dz < along {
+                    let other = (z + dz) * across + x + dx
+                    if steep[other] && owner[other] < 0 {
+                        owner[other] = cliffs.count
+                        cells.append(other)
+                    }
+                }
+            }
+
+            cliffs.append(cells)
+        }
+
+        let kept = cliffs.filter { $0.count >= settings.least }.toArray()
+        count = kept.count
+        var isCliff = Bool[](repeating: false, count: steep.count)
+        var parts: (cliff: Int, cells: Int[])[] = []
+        for number in 0..<kept.count {
+            // In squares of the whole grid, so that a panel is the same whatever else there is.
+            var squares: [Int2: Int[]] = [:]
+            var order: Int2[] = []
+            for cell in kept[number].sorted() {
+                isCliff[cell] = true
+                let square = Int2(I32((cell % across + grid.x) / settings.panel), I32((cell / across + grid.z) / settings.panel))
+                if squares[square] == none {
+                    order.append(square)
+                }
+
+                squares[square, default: []].append(cell)
+            }
+
+            for square in order {
+                parts.append((cliff: number, cells: squares[square]!))
+            }
+        }
+
+        if parts.isEmpty {
+            panels = []
+            return
+        }
+
+        var highest: F32 = 0
+        for number in 0..<parts.count {
+            for cell in parts[number].cells {
+                highest = highest.maximum(Cliffs.slope(ground, cell % across, cell / across))
+            }
+        }
+
+        if !((grid.spacing * (1 + highest * highest).squareRoot() / settings.detail) < 700) {
+            throw .InvalidSetting(name: "detail", reason: "must be more than a 700th of a cell's side")
+        }
+
+        // How far each corner of the ground is from the nearest that is not all in cliffs, in
+        // meters on the map: 0 along the edge.
+        var rim = Bool[](repeating: true, count: grid.count)
+        for z in 1..<along.max(1) {
+            for x in 1..<across.max(1) {
+                rim[grid.index(x, z)] = !(isCliff[z * across + x] && isCliff[z * across + x - 1] && isCliff[(z - 1) * across + x] && isCliff[(z - 1) * across + x - 1])
+            }
+        }
+
+        let shape = CliffShape(ground, settings, layers, cracks.map { $0.distances(grid) }, Cliffs.inward(grid, rim), seed)
+        let all = parts
+        let made = (0..<all.count).parallel.withDegree(threads).map { shape.faces(all[$0].cells) }.toArray()
+        panels = (0..<all.count).map { number in
+            let cells = all[number].cells
+            var length: F32 = 0
+            for cell in cells {
+                length += shape.length(cell % across, cell / across)
+            }
+
+            return CliffPanel(cliff: all[number].cliff, cells: cells.map { Int2(I32($0 % across), I32($0 / across)) }.toArray(), mesh: made[number].mesh(), length: length)
+        }.toArray()
+    }
+
+    // How steep the steeper triangle of a cell is.
+    private static fn slope(_ ground: Field, _ x: Int, _ z: Int) -> F32 {
+        let (a, b, c, d) = (ground[x, z], ground[x + 1, z], ground[x, z + 1], ground[x + 1, z + 1])
+        let one = Vector2(b - a, d - b).length
+        let two = Vector2(d - c, c - a).length
+        return !one.isFinite || !two.isFinite ? .nan : one.maximum(two) / ground.grid.spacing
+    }
+
+    // The distance to the rim, by sweeps there and back over the eight neighbors.
+    private static fn inward(_ grid: FieldGrid, _ rim: Bool[]) -> Field {
+        let far = F32(grid.width + grid.depth) * grid.spacing
+        var made = rim.map { $0 ? 0 : far }.toArray()
+        let slant = grid.spacing * 1.4142135
+        for z in 0..<grid.depth {
+            for x in 0..<grid.width {
+                for (dx, dz, step) in [(-1, 0, grid.spacing), (-1, -1, slant), (0, -1, grid.spacing), (1, -1, slant)] where grid.contains(x + dx, z + dz) {
+                    made[grid.index(x, z)] = made[grid.index(x, z)].minimum(made[grid.index(x + dx, z + dz)] + step)
+                }
+            }
+        }
+
+        for z in (0..<grid.depth).reversed() {
+            for x in (0..<grid.width).reversed() {
+                for (dx, dz, step) in [(1, 0, grid.spacing), (1, 1, slant), (0, 1, grid.spacing), (-1, 1, slant)] where grid.contains(x + dx, z + dz) {
+                    made[grid.index(x, z)] = made[grid.index(x, z)].minimum(made[grid.index(x + dx, z + dz)] + step)
+                }
+            }
+        }
+
+        return try! Field(grid, values: made)
+    }
+}

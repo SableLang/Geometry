@@ -1,0 +1,160 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Math
+import Sable.Math.Geometry
+
+// What pushes a cliff's rock about, all told by the place alone.
+struct CliffShape: Sendable {
+    let ground: Field
+    let settings: CliffSettings
+    let layers: RockLayers?
+    let cracks: Field?
+
+    // How far each corner of the ground is from the cliff's edge.
+    let inward: Field
+
+    // Which way the ground faces at each corner, on the map.
+    let downhill: Vector2[]
+    let rough: Noise
+
+    init(_ ground: Field, _ settings: CliffSettings, _ layers: RockLayers?, _ cracks: Field?, _ inward: Field, _ seed: Seed) {
+        self.ground = ground
+        self.settings = settings
+        self.layers = layers
+        self.cracks = cracks
+        self.inward = inward
+        let grid = ground.grid
+        downhill = (0..<grid.count).map { at in
+            // Over two cells each way, so that small steps do not turn it about.
+            let (x, z) = (at % grid.width, at / grid.width)
+            let way = Vector2(ground.clamped(x - 2, z) - ground.clamped(x + 2, z), ground.clamped(x, z - 2) - ground.clamped(x, z + 2))
+            let long = way.length
+            return long > 0 && long.isFinite ? way / long : .zero
+        }.toArray()
+
+        rough = try! Noise(NoiseSettings(kind: .Simplex, feature: grid.spacing * 3, octaves: 5), seed: seed.branch(1))
+    }
+
+    // How long a cell is across the slope.
+    fn length(_ x: Int, _ z: Int) -> F32 {
+        let way = downhill[ground.grid.index(x, z)]
+        // A square is as deep along a way as its sides are, seen from there.
+        let deep = way.x.abs() + way.y.abs()
+        return ground.grid.spacing / deep.maximum(1)
+    }
+
+    // The mesh over some cells: their triangles, each side cut in halves until it is short
+    // enough. Whether a side is cut hangs on its two ends alone, so two triangles agree.
+    fn faces(_ cells: Int[]) -> CliffFaces {
+        let grid = ground.grid
+        let across = grid.width - 1
+        // Corners before they are pushed, with what is told at the ground's corners between
+        // them: how far in, and which way out.
+        var rest: Vector3[] = []
+        var inside: F32[] = []
+        var ways: Vector2[] = []
+        var cracked: F32[] = []
+        var known: [Int: Int] = [:]
+        fn corner(_ x: Int, _ z: Int) -> Int {
+            let name = grid.index(x, z)
+            if let place = known[name] {
+                return place
+            }
+
+            let at = grid.position(x, z)
+            known[name] = rest.count
+            rest.append(Vector3(at.x, ground[x, z], at.y))
+            inside.append(inward[x, z])
+            ways.append(downhill[name])
+            cracked.append(cracks?[x, z] ?? .infinity)
+            return rest.count - 1
+        }
+
+        var triangles: Int[] = []
+        for cell in cells {
+            let (x, z) = (cell % across, cell / across)
+            let (a, b, c, d) = (corner(x, z), corner(x + 1, z), corner(x, z + 1), corner(x + 1, z + 1))
+            triangles.append(contentsOf: [a, d, b, a, c, d])
+        }
+
+        let most = settings.detail * settings.detail
+        var isDone = false
+        while !isDone {
+            isDone = true
+            var halves: [Int2: Int] = [:]
+            fn half(_ a: Int, _ b: Int) -> Int {
+                if !((rest[a] - rest[b]).lengthSquared > most) {
+                    return -1
+                }
+
+                let name = Int2(I32(a.min(b)), I32(a.max(b)))
+                if let place = halves[name] {
+                    return place
+                }
+
+                halves[name] = rest.count
+                rest.append((rest[a] + rest[b]) * 0.5)
+                inside.append((inside[a] + inside[b]) * 0.5)
+                ways.append((ways[a] + ways[b]) * 0.5)
+                cracked.append((cracked[a] + cracked[b]) * 0.5)
+                return rest.count - 1
+            }
+
+            var next: Int[] = []
+            for at in 0..<triangles.count / 3 {
+                let (a, b, c) = (triangles[at * 3], triangles[at * 3 + 1], triangles[at * 3 + 2])
+                let (ab, bc, ca) = (half(a, b), half(b, c), half(c, a))
+                if ab < 0 && bc < 0 && ca < 0 {
+                    next.append(contentsOf: [a, b, c])
+                    continue
+                }
+
+                isDone = false
+                if ab >= 0 && bc >= 0 && ca >= 0 {
+                    next.append(contentsOf: [a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca])
+                } else {
+                    // Turned so that the first side is cut, and the last is not.
+                    let (p, q, r, pq, qr) = ab >= 0 && ca < 0 ? (a, b, c, ab, bc) : bc >= 0 && ab < 0 ? (b, c, a, bc, ca) : (c, a, b, ca, ab)
+                    if qr < 0 {
+                        next.append(contentsOf: [p, pq, r, pq, q, r])
+                    } else {
+                        next.append(contentsOf: [pq, q, qr, p, pq, qr, p, qr, r])
+                    }
+                }
+            }
+
+            triangles = next
+        }
+
+        var made = CliffFaces()
+        made.corners = triangles
+        made.positions = (0..<rest.count).map { placed(rest[$0], inside[$0], ways[$0], cracked[$0]) }.toArray()
+        made.beds = (0..<triangles.count / 3).map { at in
+            let middle = (rest[triangles[at * 3]] + rest[triangles[at * 3 + 1]] + rest[triangles[at * 3 + 2]]) / 3
+            return layers?.bed(at: middle) ?? -1
+        }.toArray()
+
+        return made
+    }
+
+    // Where a place of the ground goes.
+    private fn placed(_ at: Vector3, _ inside: F32, _ way: Vector2, _ crack: F32) -> Vector3 {
+        if !(inside > 0) {
+            return at
+        }
+
+        var push = rough.value(at) * settings.roughness
+        if let layers {
+            push += (layers.hardness(at: at) * 2 - 1).maximum(-1).minimum(1) * settings.relief
+        }
+
+        // As a groove, deepest in the crack and gone at as far from it as twice it is deep.
+        let near = 1 - crack / (settings.crackDepth * 2).maximum(1e-6)
+        push -= near.maximum(0) * settings.crackDepth
+        let most = inside * 0.5
+        let held = push.maximum(-most).minimum(most)
+        return at + Vector3(way.x, 0, way.y) * held
+    }
+}

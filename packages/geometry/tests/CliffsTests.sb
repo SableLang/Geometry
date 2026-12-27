@@ -1,0 +1,168 @@
+module CliffsTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Terrain
+import Geometry.Testing
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// A bent escarpment 24 m high.
+fn land() -> Field => Field(FieldGrid(width: 65, depth: 65, spacing: 2)) { at in
+    let edge = 60 + PortableMath.sin(at.y * 0.05) * 14
+    return ((at.x - edge) * 3).maximum(0).minimum(24) + at.y * 0.02
+}
+
+fn beds() throws -> RockLayers => try RockLayers([RockBed(thickness: 3, hardness: 1), RockBed(thickness: 2, hardness: 0.1), RockBed(thickness: 1.5, hardness: 0.7)], base: -20, unevenness: 1.2, seed: Seed(4))
+
+// The ground's height, by the triangles cliffs are made of.
+fn height(_ ground: Field, _ at: Vector3) -> F32 {
+    let place = (Vector2(at.x, at.z) - ground.grid.origin) / ground.grid.spacing
+    let (x, z) = (Int(place.x).min(ground.width - 2), Int(place.y).min(ground.depth - 2))
+    let (u, v) = (place.x - F32(x), place.y - F32(z))
+    let (a, d) = (ground[x, z], ground[x + 1, z + 1])
+    return u >= v ? a + (ground[x + 1, z] - a) * u + (d - ground[x + 1, z]) * v : a + (ground[x, z + 1] - a) * v + (d - ground[x, z + 1]) * u
+}
+
+@test
+fn noGapIsAtTheEdge() throws {
+    let ground = land()
+    for detail in [0.4 as F32, 0.8, 1.6] {
+        let cliffs = try Cliffs(ground, CliffSettings(detail: detail, panel: 9), layers: try beds(), seed: Seed(2))
+        expect(cliffs.count == 1 && cliffs.panels.count > 5)
+        // All the panels as one: joined where their corners are the same to the bit.
+        let all = EditMesh()
+        var known: [Vector3: Int] = [:]
+        for panel in cliffs.panels {
+            let names = panel.mesh.positions.map { at in
+                if let place = known[at] {
+                    return place
+                }
+
+                let made = all.addPosition(at)
+                known[at] = made
+                return made
+            }.toArray()
+
+            for face in 0..<panel.mesh.faceCount {
+                _ = try all.addFace(panel.mesh.corners(of: face).map { names[$0] }.toArray())
+            }
+        }
+
+        let report = all.validate()
+        expect(report.isManifold, "\(report.describe() ?? "")")
+        // What is open is the cliff's rim, and all of it lies on the ground.
+        var (worst, long) = (0 as F32, 0 as F32)
+        for edge in report.boundary {
+            let (a, b) = (all.positions[all.edges[edge].a], all.positions[all.edges[edge].b])
+            for at in [a, (a + b) * 0.5, b] {
+                worst = worst.maximum((at.y - height(ground, at)).abs())
+            }
+
+            long += Vector2(b.x - a.x, b.z - a.z).length
+        }
+
+        // Its way round on the map is that of its cells.
+        var cells = Set<Int2>()
+        for panel in cliffs.panels {
+            for cell in panel.cells {
+                cells.insert(cell)
+            }
+        }
+
+        var round = 0
+        for cell in cells {
+            for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] where !cells.contains(Int2(cell.x + I32(dx), cell.y + I32(dz))) {
+                round += 1
+            }
+        }
+
+        expect(worst < 1e-4 && (long - F32(round) * 2).abs() < 0.1, "\(worst), \(long) of \(round * 2)")
+    }
+}
+
+@test
+fn bedsStandOutAndOverhang() throws {
+    let ground = land()
+    let made = try Cliffs(ground, CliffSettings(detail: 0.4), layers: try beds(), seed: Seed(2))
+    let bare = try Cliffs(ground, CliffSettings(detail: 0.4, relief: 0, roughness: 0), seed: Seed(2))
+    fn hanging(_ cliffs: Cliffs) -> Int => cliffs.panels.reduce(0) { sum, panel in
+        sum + (0..<panel.mesh.faceCount).count(where: { panel.mesh.normal($0).y < -0.05 })
+    }
+
+    expect(hanging(made) > 200 && hanging(bare) == 0, "\(hanging(made))")
+    for panel in made.panels {
+        expect(Set(panel.mesh.faces.map { $0.group }).count == 3)
+    }
+
+    let whole = EditMesh()
+    for panel in made.panels {
+        let first = whole.positions.count
+        for at in panel.mesh.positions {
+            // Turned so that it is seen from its foot.
+            _ = whole.addPosition(Vector3(-at.x, at.y, -at.z))
+        }
+
+        for face in 0..<panel.mesh.faceCount {
+            _ = try whole.addFace(panel.mesh.corners(of: face).map { $0 + first }.toArray())
+        }
+    }
+
+    GroundPicture(mesh: whole, size: 640).expectLooksLike(named: "cliff")
+    // Without anything to push it, it is the ground.
+    expect(bare.panels.allSatisfy { panel in
+        panel.mesh.positions.allSatisfy { ($0.y - height(ground, $0)).abs() < 1e-4 }
+    })
+
+    // A crack goes in.
+    let cracks = try RockCracks.parallel(CrackSettings(spacing: 12), direction: 1.5, over: ground.grid, seed: Seed(1))
+    let cut = try Cliffs(ground, CliffSettings(detail: 0.4, relief: 0, roughness: 0, crackDepth: 1), cracks: cracks, seed: Seed(2))
+    let (one, two) = (cut.panels[0].mesh.positions, bare.panels[0].mesh.positions)
+    let pairs = (0..<one.count).map { (one[$0] - two[$0]).length }.toArray()
+    expect(pairs.contains(where: { $0 > 0.4 }) && pairs.allSatisfy { $0 <= 1.0001 })
+}
+
+@test
+fn itSaysWhatACliffCosts() throws {
+    // Triangles for each 100 m of a cliff 24 m high, at the level of 0.5 m and each at twice
+    // that: what the README states.
+    let ground = land()
+    var text = ""
+    for detail in [0.5 as F32, 1, 2, 4] {
+        let made = try Cliffs(ground, CliffSettings(detail: detail), layers: try beds(), seed: Seed(2))
+        let (faces, long) = (made.panels.reduce(0) { $0 + $1.mesh.faceCount }, made.panels.reduce(0 as F32) { $0 + $1.length })
+        text += "\(detail) m: \(Int(F32(faces) / long * 100)) triangles\n"
+    }
+
+    assertSnapshot(text, named: "cost of a cliff")
+}
+
+@test
+fn onlySteepGroundIsACliff() throws {
+    let flat = try Cliffs(Field(FieldGrid(width: 9, depth: 9)) { $0.x }, seed: Seed(1))
+    expect(flat.panels.isEmpty && flat.count == 0)
+    // One cell is too few, and a hole in the ground is no cliff.
+    let grid = FieldGrid(width: 9, depth: 9)
+    let step = Field(grid) { at in at.x == 4 && at.y == 4 ? 3 : 0 }
+    expect((try Cliffs(step)).count == 1 && (try Cliffs(step, CliffSettings(least: 5))).count == 0)
+    expect((try Cliffs(Field(grid) { at in at.x == 4 ? .nan : 0 })).count == 0)
+    for empty in [FieldGrid(width: 0, depth: 0), FieldGrid(width: 1, depth: 9)] {
+        expect((try Cliffs(Field(empty))).panels.isEmpty)
+    }
+}
+
+@test
+fn itKeepsAGeneratorsPromises() throws {
+    fn numbers(_ threads: Int) throws -> F32[] => (try Cliffs(land(), CliffSettings(detail: 1, panel: 10), layers: try beds(), seed: Seed(1), threads: threads)).panels.flatMap { $0.mesh.positions.flatMap { [$0.x, $0.y, $0.z] }.toArray() }.toArray()
+    GeneratorChecks.expectSameOnAnyThreads { try numbers($0) }
+    GeneratorChecks.expectSameOnEverySystem(try numbers(0), named: "cliffs")
+}
+
+@test
+fn badSettingsAreRefused() {
+    for bad in [CliffSettings(steepness: 0), CliffSettings(detail: -1), CliffSettings(detail: .nan), CliffSettings(relief: -1), CliffSettings(roughness: .infinity), CliffSettings(crackDepth: -1), CliffSettings(panel: 0), CliffSettings(least: 0), CliffSettings(detail: 1e-4)] {
+        expect((try? Cliffs(land(), bad)) == none)
+    }
+}
