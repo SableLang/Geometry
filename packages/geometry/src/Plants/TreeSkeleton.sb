@@ -1,0 +1,153 @@
+module Geometry.Plants
+
+import Geometry
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A tree as its branches: lines with a thickness, before it has bark and leaves.
+///
+/// It grows year by year. Buds that get light let the tree grow, and what grows goes where
+/// there is light; branches in the shade are shed (Palubicki and others, 2009). So a tree
+/// beside others, under a rock or with a wall behind it grows as it would.
+///
+/// The radius at each place is, to the power `TreeSpecies.forking`, the sum of a twig's and of
+/// those of all that grows on from there.
+///
+/// ```sable
+/// let tree = try! TreeSkeleton(TreePreset.Birch.species, age: 12, seed: Seed(1))
+/// assert(tree.branches[0].order == 0 && tree.branches.count > 20)
+/// assert(tree.radii[0] == tree.radii.reduce(0 as F32) { $0.maximum($1) })
+/// ```
+@derive(Equatable, Debug, Serializable)
+public struct TreeSkeleton: Sendable {
+    /// Where each place is, in meters from the foot; those of a branch one after the other.
+    public let positions: Vector3[]
+
+    /// The place each grows from, or -1 for the foot.
+    public let parents: Int[]
+
+    /// How thick it is there, as a radius in meters.
+    public let radii: F32[]
+
+    /// How many years ago it grew.
+    public let ages: Int[]
+
+    /// Its branches, the trunk first, each after the one it grows on.
+    public let branches: TreeBranch[]
+
+    /// Grows a tree for so many years: 0 to 1000. Throws `InvalidSetting`, `TooLarge` when it
+    /// gets larger than `limits` have memory for, and `Canceled`.
+    public init(_ species: TreeSpecies, age: Int, seed: Seed, place: TreePlace = TreePlace(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(PlantError) {
+        try species.validate()
+        if age < 0 || age > 1000 {
+            throw .InvalidSetting(name: "age", reason: "must be 0 to 1000")
+        }
+
+        if !place.wind.isFinite {
+            throw .InvalidSetting(name: "wind", reason: "must be a direction")
+        }
+
+        let work = WorkProgress(progress, total: age.max(1), cancel: cancel)
+        var growth = TreeGrowth(species, place, seed)
+        for year in 1..<age + 1 {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
+            growth.grow(year)
+            let bytes = growth.positions.count * 160 + growth.shade.bytes
+            if !limits.allows(bytes: bytes) {
+                throw .TooLarge(bytes: bytes, limit: limits.memory)
+            }
+
+            work.finish()
+        }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        if species.fronds > 0 {
+            growth.crown(age)
+        }
+
+        if species.decay > 0 {
+            growth.decay()
+        }
+
+        growth.clear()
+        self = TreeSkeleton(growth, age)
+        work.done()
+    }
+
+    // Puts the nodes in order of their branches.
+    private init(_ growth: TreeGrowth, _ age: Int) {
+        let count = growth.positions.count
+        var next = Int[](repeating: -1, count: count)
+        var starts = [0]
+        for node in 1..<count.max(1) {
+            // A branch goes on as one line; what else would go on it starts its own.
+            if growth.isOn[node] && next[growth.parents[node]] < 0 {
+                next[growth.parents[node]] = node
+            } else {
+                starts.append(node)
+            }
+        }
+
+        let thick = growth.thickness()
+        var (order, branchOf, places): (Int[], Int[], Int[]) = ([], Int[](repeating: 0, count: count), Int[](repeating: 0, count: count))
+        var branches: TreeBranch[] = []
+        for start in starts {
+            let first = order.count
+            var node = start
+            while node >= 0 {
+                branchOf[node] = branches.count
+                places[node] = order.count
+                order.append(node)
+                node = next[node]
+            }
+
+            let from = growth.parents[start]
+            branches.append(TreeBranch(parent: from < 0 ? -1 : branchOf[from], from: from < 0 ? first : places[from], order: growth.orders[start], first: first, count: order.count - first))
+        }
+
+        positions = order.map { growth.positions[$0] }.toArray()
+        parents = order.map { growth.parents[$0] < 0 ? -1 : places[growth.parents[$0]] }.toArray()
+        radii = order.map { thick[$0] }.toArray()
+        ages = order.map { age - growth.births[$0] }.toArray()
+        self.branches = branches
+    }
+
+    private init(_ other: TreeSkeleton, _ positions: Vector3[]) {
+        self.positions = positions
+        (parents, radii, ages, branches) = (other.parents, other.radii, other.ages, other.branches)
+    }
+
+    /// How high above its foot it reaches, in meters.
+    public var height: F32 => positions.reduce(0 as F32) { $0.maximum($1.y - positions[0].y) }
+
+    /// How far from its foot it reaches on the ground, in meters.
+    public var spread: F32 => positions.reduce(0 as F32) { $0.maximum(Vector2($1.x - positions[0].x, $1.z - positions[0].z).length) }
+
+    /// It bent by a steady wind: each piece turned with it, by more the thinner it is, and
+    /// all beyond carried along. `wind` is how far a piece a centimeter thick turns, as the
+    /// tangent of the angle; its lengths and radii stay. What it stood clear of before it may
+    /// touch now.
+    public fn bent(by wind: Vector3) -> TreeSkeleton {
+        if !wind.isFinite {
+            return self
+        }
+
+        var places = positions
+        for node in 1..<positions.count.max(1) {
+            let piece = positions[node] - positions[parents[node]]
+            let long = piece.length
+            let soft = (0.01 / radii[node]).minimum(4)
+            let way = ScaleSafe.unit(ScaleSafe.unit(piece) + wind * soft)
+            places[node] = places[parents[node]] + (way == .zero ? piece : way * long)
+        }
+
+        return TreeSkeleton(self, places)
+    }
+}

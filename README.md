@@ -85,6 +85,7 @@ try! quads.setTexCoords(uvs)
 | build solids from shapes that melt together, and mesh them | `Solid`, `Volume` | `Geometry.Volumes` |
 | break a solid into pieces that fit, and find which touch | `Fracture` | `Geometry.Fracture` |
 | make cliffs with ledges and cracks, boulders, and scree to lay them on | `Cliffs`, `Rock`, `Scree` | `Geometry.Terrain` |
+| grow trees that make room for walls, rocks and each other | `TreeSkeleton`, `TreePreset` | `Geometry.Plants` |
 | join, cut and widen polygons, and lines into areas | `PlanarShape`, `PlanarArrangement` | `Geometry.Planar` |
 | work on lines in the plane, and find the cheapest way | `Polyline`, `ShortestPaths` | `Geometry.Planar` |
 | scatter points on ground, meshes, in space and along lines | `Scatter`, `PointSet` | `Geometry.Points` |

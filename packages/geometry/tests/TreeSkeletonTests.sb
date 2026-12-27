@@ -1,0 +1,192 @@
+module TreeSkeletonTests
+
+import Geometry
+import Geometry.Plants
+import Geometry.Testing
+import Geometry.Volumes
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn grown(_ kind: TreePreset, _ seed: U64, _ place: TreePlace = TreePlace()) -> TreeSkeleton => try! TreeSkeleton(kind.species, age: kind.age, seed: Seed(seed), place: place)
+
+fn picture(_ tree: TreeSkeleton, _ height: F32) -> GroundPicture => GroundPicture(lines: (1..<tree.positions.count).map { (from: tree.positions[tree.parents[$0]], to: tree.positions[$0], radius: tree.radii[$0]) }.toArray(), height: height, size: 240)
+
+// Whether the arrays say one tree, each branch in order, and thickness follows its rule.
+fn check(_ tree: TreeSkeleton, _ species: TreeSpecies, _ name: String) {
+    let count = tree.positions.count
+    expect(tree.parents.count == count && tree.radii.count == count && tree.ages.count == count && tree.positions.allSatisfy { $0.isFinite }, name)
+    var next = 0
+    for number in 0..<tree.branches.count {
+        let branch = tree.branches[number]
+        expect(branch.first == next && branch.count > 0 && branch.parent < number, name)
+        next += branch.count
+        for at in branch.first + 1..<branch.first + branch.count {
+            expect(tree.parents[at] == at - 1, name)
+        }
+
+        if number > 0 {
+            let onto = tree.branches[branch.parent]
+            expect(branch.from >= onto.first && branch.from < onto.first + onto.count && tree.parents[branch.first] == branch.from && branch.order == onto.order + 1, name)
+        }
+    }
+
+    expect(next == count, name)
+    let power = species.forking
+    var sums = F64[](repeating: PortableMath.pow(F64(species.tip), F64(power)), count: count)
+    for at in 1..<count {
+        sums[tree.parents[at]] += PortableMath.pow(F64(tree.radii[at]), F64(power))
+    }
+
+    expect((0..<count).allSatisfy { (PortableMath.pow(sums[$0], 1 / F64(power)) / F64(tree.radii[$0]) - 1).abs() < 1e-4 }, name)
+}
+
+@test
+fn tenSeedsOfAKindAreAlikeAndNotTheSame() throws {
+    var text = ""
+    var pictures: GroundPicture[] = []
+    for kind in TreePreset.all {
+        let trees = (0..<10).parallel.map { grown(kind, U64($0)) }.toArray()
+        for tree in trees {
+            check(tree, kind.species, "\(kind)")
+        }
+
+        let (heights, spreads) = (trees.map { $0.height }.toArray(), trees.map { $0.spread }.toArray())
+        let (tall, wide) = (heights.reduce(0 as F32) { $0 + $1 } / 10, spreads.reduce(0 as F32) { $0 + $1 } / 10)
+        // Within a quarter of the mean in height, and two fifths across.
+        expect(heights.allSatisfy { ($0 / tall - 1).abs() < 0.25 }, "\(kind): \(heights)")
+        expect(spreads.allSatisfy { ($0 / wide - 1).abs() < 0.4 }, "\(kind): \(spreads)")
+        for one in 0..<10 {
+            for other in 0..<one {
+                expect(trees[one].positions != trees[other].positions)
+            }
+        }
+
+        let first = trees[0]
+        text += "\(kind): \((tall * 10).rounded() / 10) m high, \((wide * 10).rounded() / 10) m to a side, \(first.positions.count) places, \(first.branches.count) branches, trunk \((first.radii[0] * 1000).rounded() / 10) cm\n"
+        pictures.append(contentsOf: trees[0..<3].map { picture($0, tall.maximum(wide * 2) * 1.2) })
+    }
+
+    assertSnapshot(text, named: "presets")
+    GroundPicture.sheet(pictures, columns: 6).expectLooksLike(named: "trees")
+}
+
+@test
+fn noBranchIsInAnObstacle() throws {
+    let wall = Solid.box(Vector3(12, 9, 1)).moved(by: Vector3(0, 4.5, 1.4))
+    let rock = Solid.sphere(radius: 1.5).moved(by: Vector3(1.5, 4, -1.5))
+    let place = TreePlace(obstacles: wall.union(rock))
+    for kind in [TreePreset.Oak, .Birch, .Spruce, .Palm] {
+        for seed in 0..<3 {
+            let tree = grown(kind, U64(seed), place)
+            check(tree, kind.species, "\(kind)")
+            var least = F32.infinity
+            for at in 1..<tree.positions.count {
+                let (from, to) = (tree.positions[tree.parents[at]], tree.positions[at])
+                for step in 1..<41 {
+                    least = least.minimum(place.obstacles!.distance(from + (to - from) * (F32(step) / 40)) - tree.radii[at])
+                }
+            }
+
+            expect(least > 0 && tree.positions.count > 100, "\(kind) \(seed): \(least), \(tree.positions.count)")
+        }
+    }
+}
+
+@test
+fn itFillsACrownAndFollowsATrunk() throws {
+    let shape = Solid.box(Vector3(4, 4, 4)).moved(by: Vector3(0, 5, 0))
+    var species = TreePreset.Maple.species
+    species.bareTrunk = 0
+    let hedge = try TreeSkeleton(species, age: 30, seed: Seed(1), place: TreePlace(crown: shape))
+    check(hedge, species, "hedge")
+    // Each year's shoot starts inside, so none is farther out than one.
+    let far = hedge.positions.filter { $0.y > 3 }.reduce(0 as F32) { $0.maximum(shape.distance($1)) }
+    expect(far < 1.3 && hedge.height > 6 && hedge.spread > 1.8, "\(far) \(hedge.height) \(hedge.spread)")
+
+    let line = [Vector3(5, 1, 0), Vector3(6, 2, 0), Vector3(6, 3, 1), Vector3(5.5, 5, 1)]
+    let drawn = try TreeSkeleton(TreePreset.Oak.species, age: 8, seed: Seed(1), place: TreePlace(trunk: line))
+    check(drawn, TreePreset.Oak.species, "drawn")
+    expect(drawn.positions[0] == line[0] && drawn.branches.count > 5)
+    for corner in line {
+        expect(drawn.positions[0..<drawn.branches[0].count].contains(where: { ($0 - corner).length < 0.2 }), "\(corner)")
+    }
+}
+
+@test
+fn treesMakeWayForEachOther() throws {
+    // One with a neighbor to its right leans its crown to the left.
+    let other = grown(.Oak, 1)
+    var (alone, beside) = (0 as F32, 0 as F32)
+    for seed in 2..<6 {
+        fn middle(_ tree: TreeSkeleton) -> F32 => tree.positions.reduce(0 as F32) { $0 + $1.x } / F32(tree.positions.count)
+        alone += middle(grown(.Oak, U64(seed)))
+        beside += middle(grown(.Oak, U64(seed), TreePlace(neighbors: other.positions.map { $0 + Vector3(3, 0, 0) }.toArray())))
+    }
+
+    expect(beside < alone - 0.8, "\(beside) \(alone)")
+}
+
+@test
+fn windBendsAndTurns() throws {
+    let tree = grown(.Birch, 1)
+    let bent = tree.bent(by: Vector3(0.1, 0, 0))
+    for at in 1..<tree.positions.count {
+        let (one, two) = ((tree.positions[at] - tree.positions[tree.parents[at]]).length, (bent.positions[at] - bent.positions[tree.parents[at]]).length)
+        expect((one - two).abs() < 1e-4)
+    }
+
+    fn mean(_ tree: TreeSkeleton) -> F32 => tree.positions.reduce(0 as F32) { $0 + $1.x } / F32(tree.positions.count)
+    expect(mean(bent) > mean(tree) + 0.1 && mean(grown(.Birch, 1, TreePlace(wind: Vector3(0.15, 0, 0)))) > mean(tree) + 0.5)
+    expect(tree.bent(by: .zero).positions.count == tree.positions.count && tree.bent(by: Vector3(.nan, 0, 0)) == tree)
+}
+
+@test
+fn itKeepsAGeneratorsPromises() throws {
+    for kind in TreePreset.all {
+        let tree = grown(kind, 7)
+        GeneratorChecks.expectSameOnEverySystem(tree.positions.flatMap { [$0.x, $0.y, $0.z] }.toArray(), named: "tree \(kind)")
+    }
+
+    let oak = TreePreset.Oak.species
+    GeneratorChecks.expectReportsAndStops { progress, cancel in _ = try TreeSkeleton(oak, age: 12, seed: Seed(1), progress: progress, cancel: cancel) }
+    GeneratorChecks.expectKeepsToMemory { limits in _ = try TreeSkeleton(oak, age: 12, seed: Seed(1), limits: limits) }
+}
+
+@test
+fn badInputIsHandled() throws {
+    let oak = TreePreset.Oak.species
+    for age in [-1, 1001] {
+        expect((try? TreeSkeleton(oak, age: age, seed: Seed(1))) == none)
+    }
+
+    var bad: TreeSpecies[] = []
+    for change in 0..<8 {
+        var species = oak
+        match change {
+            case 0  => species.internode = 0
+            case 1  => species.vigor = .nan
+            case 2  => species.dominance = 1
+            case 3  => species.longest = 0
+            case 4  => species.whorl = 13
+            case 5  => species.orders = -1
+            case 6  => species.tip = -1
+            default => species.forking = 0.5
+        }
+
+        bad.append(species)
+    }
+
+    expect(bad.allSatisfy { (try? TreeSkeleton($0, age: 3, seed: Seed(1))) == none } && (try? TreeSkeleton(oak, age: 3, seed: Seed(1), place: TreePlace(wind: Vector3(.nan, 0, 0)))) == none)
+    let bare = try TreeSkeleton(oak, age: 0, seed: Seed(1))
+    expect(bare.positions.count == 1 && bare.branches.count == 1 && bare.height == 0)
+    // Walled in, and a trunk that is no line.
+    let shut = try TreeSkeleton(oak, age: 9, seed: Seed(1), place: TreePlace(obstacles: .sphere(radius: 5)))
+    expect(shut.positions.count == 1)
+    let odd = try TreeSkeleton(oak, age: 2, seed: Seed(1), place: TreePlace(trunk: [Vector3(.nan, 0, 0), .zero], neighbors: [Vector3(.infinity, 0, 0)]))
+    expect(odd.positions.allSatisfy { $0.isFinite })
+    for error in [PlantError.InvalidSetting(name: "a", reason: "b"), .TooLarge(bytes: 1, limit: 0), .Canceled] {
+        expect(!error.description().isEmpty)
+    }
+}
