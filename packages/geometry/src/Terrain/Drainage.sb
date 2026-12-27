@@ -1,0 +1,240 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Where water runs over a field of heights: every sample to one of its eight neighbors,
+/// the steepest way down, until it runs off the ground.
+///
+/// Hollows are filled to their rims first, so that all water has a way out: `level` is
+/// the ground with its lakes, and over a lake water takes the shortest way to where it
+/// spills. `carved` is the other way to do it, with the rims cut through instead.
+///
+/// Water runs off at the border of the map, at samples whose height is no number, and at
+/// samples that are kept as lakes. The ground is the same as whole and by tiles
+/// (`DrainageMap`), to the bit.
+///
+/// ```sable
+/// let cone = Field(FieldGrid(width: 33, depth: 33)) { at in at.x + at.y * 0.25 }
+/// let drainage = try! Drainage(cone)
+/// // Down along x, and off the map at its first column.
+/// assert(drainage.receiver(5, 5) == 5 * 33 + 4 && drainage.isOutlet(0, 5))
+/// assert(drainage.areas[5 * 33] > 1)
+/// ```
+public struct Drainage: Sendable {
+    /// Where the samples are.
+    public let grid: FieldGrid
+
+    /// The heights with every hollow filled to its rim: the ground, and the lakes' level.
+    public let level: Field
+
+    /// The heights with a way cut through every rim instead: no sample is above any that
+    /// runs to it, and none is above the ground.
+    public let carved: Field
+
+    /// For every sample which neighbor it runs to, as its place in
+    /// `Drainage.directions`, or 8 where water runs off.
+    public let ways: U8[]
+
+    /// How many samples run through each, itself among them.
+    public let areas: U32[]
+
+    /// For every sample which it runs off at last, as a number of the whole map's
+    /// samples, row by row: what has one is one catchment.
+    public let catchments: Int[]
+
+    /// The eight neighbors, those beside before those across a corner: of ways that are
+    /// as steep the first is taken.
+    public static let directions: (x: Int, z: Int)[] = [(x: 1, z: 0), (x: 0, z: 1), (x: -1, z: 0), (x: 0, z: -1), (x: 1, z: 1), (x: -1, z: 1), (x: -1, z: -1), (x: 1, z: -1)]
+
+    /// The drainage of a field of heights. Water runs off at the samples of `lakes` that
+    /// are a half or more, too; it is of the same grid, or `GridsDiffer` is thrown.
+    /// Throws `Canceled` if `cancel` is.
+    public init(_ height: Field, lakes: Field? = none, threads: Int = 0, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) {
+        if let lakes, lakes.grid != height.grid {
+            throw .GridsDiffer
+        }
+
+        // Tiles only to share the work out.
+        let tiling = FieldTiling(height.grid, size: 256)
+        let map = try DrainageMap(tiling, limits: GeneratorLimits(threads: threads), progress: { progress($0 * 0.8) }, cancel: cancel, lakes: { grid in
+            lakes.map { $0.cropped(to: grid, threads: 1) }
+        }) { height.cropped(to: $0, threads: 1) }
+
+        let parts = (0..<tiling.count).parallel.withDegree(threads).map { map.tile($0) }
+        if cancel.isCancellationRequested {
+            throw .Canceled
+        }
+
+        let whole = height.grid
+        var (ways, areas, catchments) = (U8[](repeating: 8, count: whole.count), U32[](repeating: 0, count: whole.count), Int[](repeating: 0, count: whole.count))
+        for part in parts {
+            for z in 0..<part.grid.depth {
+                let from = z * part.grid.width
+                let to = (part.grid.z - whole.z + z) * whole.width + part.grid.x - whole.x
+                for x in 0..<part.grid.width {
+                    ways[to + x] = part.ways[from + x]
+                    areas[to + x] = part.areas[from + x]
+                    catchments[to + x] = part.catchments[from + x]
+                }
+            }
+        }
+
+        self.init(grid: whole, level: try tiling.join(parts.map { $0.level }.toArray()), carved: try tiling.join(parts.map { $0.carved }.toArray()), ways: ways, areas: areas, catchments: catchments)
+        progress(1)
+    }
+
+    init(grid: FieldGrid, level: Field, carved: Field, ways: U8[], areas: U32[], catchments: Int[]) {
+        self.grid = grid
+        self.level = level
+        self.carved = carved
+        self.ways = ways
+        self.areas = areas
+        self.catchments = catchments
+    }
+
+    /// Whether water runs off at a sample, which must be in the grid.
+    public fn isOutlet(_ x: Int, _ z: Int) -> Bool => ways[grid.index(x, z)] == 8
+
+    /// The sample another runs to, as its place in this grid's values, or -1 where it
+    /// runs off or, in a tile, into the next.
+    public fn receiver(_ x: Int, _ z: Int) -> Int {
+        let way = Int(ways[grid.index(x, z)])
+        if way == 8 {
+            return -1
+        }
+
+        let (dx, dz) = Drainage.directions[way]
+        return grid.contains(x + dx, z + dz) ? grid.index(x + dx, z + dz) : -1
+    }
+
+    /// How much ground runs through every sample, in square meters.
+    public fn drained(threads: Int = 0) -> Field {
+        let one = grid.spacing * grid.spacing
+        return .byRows(grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                row[x] = F32(areas[z * grid.width + x]) * one
+            }
+        }
+    }
+
+    /// 1 where one catchment ends and another begins, and 0 elsewhere: the ridges between
+    /// those that run off in different places. Samples that run off at the border beside
+    /// each other are catchments of their own, however small.
+    ///
+    /// ```sable
+    /// let ridge = Field(FieldGrid(width: 21, depth: 3)) { at in -(at.x - 10).abs() }
+    /// assert(try! Drainage(ridge).divides()[10, 1] == 1)
+    /// ```
+    public fn divides(threads: Int = 0) -> Field {
+        let (width, depth) = (grid.width, grid.depth)
+        return .byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                let own = catchments[z * width + x]
+                let isSame = (x + 1 == width || catchments[z * width + x + 1] == own) && (z + 1 == depth || catchments[(z + 1) * width + x] == own)
+                row[x] = isSame ? 0 : 1
+            }
+        }
+    }
+
+    /// How deep the lakes are at every sample, in meters; 0 on land.
+    public fn lakeDepths(of height: Field, threads: Int = 0) throws(FieldError) -> Field {
+        return try level.combined(with: height, threads: threads) { $0 > $1 ? $0 - $1 : 0 }
+    }
+
+    /// How much ground runs through every sample, in square meters, when water does not
+    /// keep to one way but is shared between all that are lower, the steeper the more: by
+    /// the slope to the power of `focus`, of which more is nearer to one way. Smooth where
+    /// `areas` is lines, so for moisture and how worn ground is.
+    ///
+    /// Of a whole map only: between tiles it would have to be handed on sample by sample.
+    ///
+    /// ```sable
+    /// let ground = Field(FieldGrid(width: 33, depth: 33)) { at in (at - Vector2(16, 16)).length }
+    /// let shared = try! Drainage(ground).shared()
+    /// assert(shared.range.minimum >= 1)
+    /// ```
+    public fn shared(focus: F32 = 1.1) -> Field {
+        let count = grid.count
+        var amounts = F32[](repeating: grid.spacing * grid.spacing, count: count)
+        // Highest first, and where level those that run the farthest: each after all that
+        // give to it.
+        let steps = stepsToEdge()
+        let heights = level.values
+        let order = (0..<count).toArray().sorted { heights[$0] > heights[$1] || heights[$0] == heights[$1] && (steps[$0] > steps[$1] || steps[$0] == steps[$1] && $0 < $1) }
+        for at in order {
+            let way = Int(ways[at])
+            if way == 8 {
+                continue
+            }
+
+            let (x, z) = (at % grid.width, at / grid.width)
+            var shares = InlineShares()
+            var total: F32 = 0
+            for next in 0..<8 {
+                let (dx, dz) = Drainage.directions[next]
+                if grid.contains(x + dx, z + dz) {
+                    let fall = heights[at] - heights[grid.index(x + dx, z + dz)]
+                    if fall > 0 && fall.isFinite {
+                        let share = PortableMath.pow(next < 4 ? fall : fall * 0.70710677, focus)
+                        shares[next] = share
+                        total += share
+                    }
+                }
+            }
+
+            if !(total > 0) || !total.isFinite {
+                let to = receiver(x, z)
+                if to >= 0 {
+                    amounts[to] += amounts[at]
+                }
+
+                continue
+            }
+
+            for next in 0..<8 where shares[next] > 0 {
+                let (dx, dz) = Drainage.directions[next]
+                amounts[grid.index(x + dx, z + dz)] += amounts[at] * (shares[next] / total)
+            }
+        }
+
+        return Field(made: amounts, grid)
+    }
+
+    // How many steps each sample is from where it runs off.
+    private fn stepsToEdge() -> Int[] {
+        var steps = Int[](repeating: -1, count: grid.count)
+        var way: Int[] = []
+        for first in 0..<grid.count where steps[first] < 0 {
+            var at = first
+            way.removeAll(keepingCapacity: true)
+            while at >= 0 && steps[at] < 0 {
+                way.append(at)
+                at = receiver(at % grid.width, at / grid.width)
+            }
+
+            var far = at < 0 ? -1 : steps[at]
+            while let back = way.popLast() {
+                far += 1
+                steps[back] = far
+            }
+        }
+
+        return steps
+    }
+}
+
+// Eight shares, without an array for each sample.
+private struct InlineShares {
+    private var low: SIMD<F32, 8> = SIMD(repeating: 0)
+
+    subscript(at: Int) -> F32 {
+        get => low[at]
+        set {
+            low[at] = newValue
+        }
+    }
+}

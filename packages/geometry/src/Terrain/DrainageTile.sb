@@ -1,0 +1,241 @@
+module Geometry.Terrain
+
+import Geometry.Fields
+import Sable.Collections
+import Sable.Math
+
+// One tile's samples while its drainage is worked out, with a halo of one sample of its
+// neighbors all round: places count the halo, so that a neighbor is always a fixed step
+// away.
+struct DrainageTile {
+    static let endless: I32 = 1 << 30
+
+    let inner: FieldGrid
+    let side: Int
+    let rows: Int
+    let steps: Int[]
+
+    // The ground, and where water runs off.
+    var height: F32[]
+    var isOutlet: Bool[]
+
+    // The level of each, how many steps over level ground it is from where it falls, and
+    // which way it runs. The halo's are given.
+    var level: F32[]
+    var far: I32[]
+    var way: U8[]
+
+    init(_ inner: FieldGrid, in whole: FieldGrid, _ ground: Field, _ lakes: Field?) {
+        self.inner = inner
+        side = inner.width + 2
+        rows = inner.depth + 2
+        let across = inner.width + 2
+        steps = Drainage.directions.map { $0.z * across + $0.x }.toArray()
+        let count = side * rows
+        height = F32[](repeating: .infinity, count: count)
+        isOutlet = Bool[](repeating: false, count: count)
+        level = F32[](repeating: .infinity, count: count)
+        far = I32[](repeating: DrainageTile.endless, count: count)
+        way = U8[](repeating: 8, count: count)
+        for z in 0..<inner.depth {
+            for x in 0..<inner.width {
+                let at = place(x, z)
+                let value = ground[x, z]
+                let (wholeX, wholeZ) = (inner.x - whole.x + x, inner.z - whole.z + z)
+                let isEdge = wholeX == 0 || wholeZ == 0 || wholeX == whole.width - 1 || wholeZ == whole.depth - 1
+                // What is no number is below all else, so that what is beside it runs in.
+                height[at] = value.isFinite ? value : -.infinity
+                isOutlet[at] = isEdge || !value.isFinite || (lakes.map { $0[x, z] >= 0.5 } ?? false)
+            }
+        }
+    }
+
+    @inline(always)
+    fn place(_ x: Int, _ z: Int) -> Int => (z + 1) * side + x + 1
+
+    @inline(always)
+    fn isInner(_ at: Int) -> Bool {
+        let (x, z) = (at % side, at / side)
+        return x > 0 && z > 0 && x < side - 1 && z < rows - 1
+    }
+
+    // The places of the halo.
+    fn halo() -> Int[] {
+        var found: Int[] = []
+        for z in 0..<rows {
+            for x in 0..<side where x == 0 || z == 0 || x == side - 1 || z == rows - 1 {
+                found.append(z * side + x)
+            }
+        }
+
+        return found
+    }
+
+    // Fills every hollow to the lowest level at which it has a way to where water runs
+    // off or to the halo, whose levels are what is known so far (Barnes and others,
+    // "Priority-Flood", 2014).
+    mutating fn flood(_ halo: Int[]) {
+        var isDone = Bool[](repeating: false, count: level.count)
+        let waiting = PriorityQueue<FloodPlace>()
+        for z in 0..<inner.depth {
+            for x in 0..<inner.width {
+                let at = place(x, z)
+                level[at] = .infinity
+                if isOutlet[at] {
+                    level[at] = height[at]
+                    isDone[at] = true
+                    waiting.push(FloodPlace(level: height[at], at: at))
+                }
+            }
+        }
+
+        for at in halo {
+            isDone[at] = true
+            if level[at] < .infinity {
+                waiting.push(FloodPlace(level: level[at], at: at))
+            }
+        }
+
+        // What is no higher than the place it is reached from needs no queue.
+        var pit: Int[] = []
+        while let next = waiting.pop() {
+            pit.append(next.at)
+            while let at = pit.popLast() {
+                let up = level[at]
+                for step in steps {
+                    let to = at + step
+                    if to < 0 || to >= level.count || isDone[to] || !isInner(to) {
+                        continue
+                    }
+
+                    isDone[to] = true
+                    if height[to] <= up {
+                        level[to] = up
+                        pit.append(to)
+                    } else {
+                        level[to] = height[to]
+                        waiting.push(FloodPlace(level: height[to], at: to))
+                    }
+                }
+            }
+        }
+    }
+
+    // How many steps each sample that has nothing lower beside it is from one of its own
+    // level that has: over a lake, to where it spills.
+    mutating fn spread(_ halo: Int[]) {
+        var now: Int[] = []
+        for z in 0..<inner.depth {
+            for x in 0..<inner.width {
+                let at = place(x, z)
+                far[at] = DrainageTile.endless
+                if isOutlet[at] || steps.contains(where: { level[at + $0] < level[at] }) {
+                    far[at] = 0
+                    now.append(at)
+                }
+            }
+        }
+
+        // The halo's join in when their turn comes.
+        let edge = halo.filter { far[$0] < DrainageTile.endless && level[$0] < .infinity }.toArray().sorted { far[$0] < far[$1] || far[$0] == far[$1] && $0 < $1 }
+        var joined = 0
+        var step: I32 = 0
+        while !now.isEmpty || joined < edge.count {
+            if now.isEmpty {
+                step = far[edge[joined]]
+            }
+
+            while joined < edge.count && far[edge[joined]] <= step {
+                now.append(edge[joined])
+                joined += 1
+            }
+
+            var next: Int[] = []
+            for at in now {
+                for turn in steps {
+                    let to = at + turn
+                    if to >= 0 && to < far.count && isInner(to) && level[to] == level[at] && far[to] > step + 1 {
+                        far[to] = step + 1
+                        next.append(to)
+                    }
+                }
+            }
+
+            now = next
+            step += 1
+        }
+    }
+
+    // Which way each runs: the steepest down, or over level ground the way with the
+    // fewest steps left.
+    mutating fn point() {
+        for z in 0..<inner.depth {
+            for x in 0..<inner.width {
+                let at = place(x, z)
+                way[at] = 8
+                if isOutlet[at] {
+                    continue
+                }
+
+                var best: F32 = 0
+                var least = far[at]
+                for turn in 0..<8 {
+                    let to = at + steps[turn]
+                    let fall = (level[at] - level[to]) * (turn < 4 ? 1 : 0.70710677)
+                    if fall > best {
+                        best = fall
+                        way[at] = U8(turn)
+                    } else if best == 0 && level[to] == level[at] && far[to] < least {
+                        least = far[to]
+                        way[at] = U8(turn)
+                    }
+                }
+            }
+        }
+    }
+
+    // The samples, each before the one it runs to.
+    fn order() -> Int[] {
+        var givers = U8[](repeating: 0, count: way.count)
+        for z in 0..<inner.depth {
+            for x in 0..<inner.width {
+                let at = place(x, z)
+                if way[at] < 8 {
+                    givers[at + steps[Int(way[at])]] += 1
+                }
+            }
+        }
+
+        var order: Int[] = []
+        order.reserveCapacity(inner.count)
+        for z in 0..<inner.depth {
+            for x in 0..<inner.width where givers[place(x, z)] == 0 {
+                order.append(place(x, z))
+            }
+        }
+
+        var done = 0
+        while done < order.count {
+            let at = order[done]
+            done += 1
+            if way[at] < 8 {
+                let to = at + steps[Int(way[at])]
+                givers[to] -= 1
+                if givers[to] == 0 && isInner(to) {
+                    order.append(to)
+                }
+            }
+        }
+
+        return order
+    }
+}
+
+private struct FloodPlace: Comparable {
+    let level: F32
+    let at: Int
+
+    static operator < (lhs: FloodPlace, rhs: FloodPlace) -> Bool => lhs.level < rhs.level || lhs.level == rhs.level && lhs.at < rhs.at
+
+    static operator == (lhs: FloodPlace, rhs: FloodPlace) -> Bool => lhs.level == rhs.level && lhs.at == rhs.at
+}

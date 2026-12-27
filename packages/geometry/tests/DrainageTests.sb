@@ -1,0 +1,186 @@
+module DrainageTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Terrain
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn grounds() throws -> Field[] {
+    return [
+        Hills.on(Hills.uneven), GroundShapes.cone(), GroundShapes.basin(), GroundShapes.ridge(), GroundShapes.plane(),
+        (try Noise(NoiseSettings(feature: 60, octaves: 6), seed: Seed(1))).field(FieldGrid(width: 180, depth: 140)).scaled(by: 40),
+        // Terraces: level nearly everywhere, and lakes with level floors.
+        (try Noise(NoiseSettings(feature: 60, octaves: 3), seed: Seed(2))).field(FieldGrid(width: 100, depth: 140)).map { FieldPattern.steps($0 * 40, height: 6) },
+    ]
+}
+
+// All that must be true of any drainage of a whole map.
+fn problems(_ drainage: Drainage, _ height: Field) -> String[] {
+    let grid = drainage.grid
+    var found: String[] = []
+    var off = 0
+    for z in 0..<grid.depth {
+        for x in 0..<grid.width {
+            let at = grid.index(x, z)
+            let to = drainage.receiver(x, z)
+            if to < 0 {
+                off += Int(drainage.areas[at])
+                if drainage.catchments[at] != at {
+                    found.append("what runs off at \(at) is said to at \(drainage.catchments[at])")
+                }
+
+                continue
+            }
+
+            if drainage.areas[to] <= drainage.areas[at] || drainage.catchments[to] != drainage.catchments[at] {
+                found.append("\(at) runs to \(to), which has less or ends elsewhere")
+            }
+
+            if height.values[to].isFinite && !(drainage.level.values[to] <= drainage.level.values[at] && drainage.carved.values[to] <= drainage.carved.values[at]) {
+                found.append("water climbs from \(at) to \(to)")
+            }
+
+            if height.values[at].isFinite && (drainage.level.values[at] < height.values[at] || drainage.carved.values[at] > height.values[at]) {
+                found.append("a level below the ground or a cut above it at \(at)")
+            }
+        }
+    }
+
+    if off != grid.count {
+        found.append("\(off) of \(grid.count) samples run off")
+    }
+
+    return found
+}
+
+@test
+fn everySampleRunsOffAndNoneIsLost() throws {
+    for height in try grounds() {
+        let found = problems(try Drainage(height), height)
+        expect(found.isEmpty, found.prefix(3).joined(separator: "; "))
+    }
+}
+
+@test
+fn hollowsAreFilledAsThePlainestWayDoes() throws {
+    for height in try grounds() {
+        expect(try Drainage(height).level == GroundDrainage(height).filled)
+    }
+}
+
+fn expectSame(_ whole: Drainage, _ map: DrainageMap, line: Int = #line) {
+    for tile in 0..<map.tiling.count {
+        let part = map.tile(tile)
+        for z in 0..<part.grid.depth {
+            for x in 0..<part.grid.width {
+                let at = whole.grid.index(part.grid.x - whole.grid.x + x, part.grid.z - whole.grid.z + z)
+                let own = part.grid.index(x, z)
+                if part.level.values[own].bits != whole.level.values[at].bits || part.carved.values[own].bits != whole.carved.values[at].bits || part.ways[own] != whole.ways[at] || part.areas[own] != whole.areas[at] || part.catchments[own] != whole.catchments[at] {
+                    fail("tile \(tile) of \(map.tiling.size) differs at \(x), \(z)", line: line)
+                    return
+                }
+            }
+        }
+    }
+}
+
+@test(arguments: [1, 2, 5, 23, 64, 100])
+fn byTilesItIsTheSame(_ size: Int) throws {
+    for height in try grounds() where size > 2 || height.values.count < 11_000 {
+        let whole = try Drainage(height)
+        expectSame(whole, try DrainageMap(FieldTiling(height.grid, size: size)) { height.cropped(to: $0) })
+    }
+}
+
+@test
+fn aWholeMapWorkedOutInTilesIsTheSameToo() throws {
+    // Larger than the tiles `Drainage` shares its work out in.
+    let height = (try Noise(NoiseSettings(feature: 200, octaves: 7), seed: Seed(5))).field(FieldGrid(width: 700, depth: 550)).scaled(by: 90)
+    let whole = try Drainage(height)
+    let found = problems(whole, height)
+    expect(found.isEmpty, found.prefix(3).joined(separator: "; "))
+    expect(whole.level == GroundDrainage(height).filled)
+    expectSame(whole, try DrainageMap(FieldTiling(height.grid, size: 173)) { height.cropped(to: $0) })
+    GeneratorChecks.expectSameOnAnyThreads { (try Drainage(height, threads: $0)).drained().values }
+}
+
+@test
+fn theBitsAreTheSameOnEverySystem() throws {
+    let drainage = try Drainage(Hills.on(Hills.uneven))
+    GeneratorChecks.expectSameOnEverySystem([drainage.level, drainage.carved, drainage.drained(), drainage.shared(), drainage.divides()].flatMap { $0.values }.toArray(), named: "drainage")
+}
+
+@test
+fn aLakeThatIsKeptTakesItsWater() throws {
+    let basin = GroundShapes.basin()
+    let lakes = Field(basin.grid) { at in at == Vector2(32, 32) ? 1 : 0 }
+    let drainage = try Drainage(basin, lakes: lakes)
+    let middle = basin.grid.index(32, 32)
+    // The whole hollow, whose rim is 19.5 m from its middle.
+    let share = F32(drainage.areas[middle]) / (F32.pi * 19.5 * 19.5)
+    expect(drainage.isOutlet(32, 32) && share > 0.9 && share < 1.1 && drainage.level == basin)
+    expect(try Drainage(basin).lakeDepths(of: basin)[32, 32] > 7)
+    expectSame(drainage, try DrainageMap(FieldTiling(basin.grid, size: 20), lakes: { lakes.cropped(to: $0) }) { basin.cropped(to: $0) })
+}
+
+@test
+fn aCutGoesThroughTheRim() throws {
+    let basin = GroundShapes.basin()
+    let drainage = try Drainage(basin)
+    // From the bottom out, no higher than the bottom.
+    var at = basin.grid.index(32, 32)
+    while at >= 0 {
+        expect(drainage.carved.values[at] <= 0)
+        at = drainage.receiver(at % 65, at / 65)
+    }
+}
+
+@test
+fn sharedWaterIsAllThere() throws {
+    for height in try grounds() {
+        let drainage = try Drainage(height)
+        let shared = drainage.shared()
+        var off = 0.0
+        for z in 0..<height.depth {
+            for x in 0..<height.width where drainage.isOutlet(x, z) {
+                off += F64(shared[x, z])
+            }
+        }
+
+        GroundChecks.expectConserved(F64(height.values.count) * F64(height.grid.spacing * height.grid.spacing), off, within: 1e-5)
+    }
+
+    // Round a cone, it spreads alike in every direction.
+    let cone = try Drainage(GroundShapes.cone()).shared()
+    expect((cone[32, 12] / cone[52, 32] - 1).abs() < 0.01 && (cone[18, 18] / cone[32, 12] - 1).abs() < 0.35)
+}
+
+@test
+fn groundThatIsNoNumberIsWhereWaterRunsOff() throws {
+    for height in GroundShapes.broken() {
+        let drainage = try Drainage(height)
+        expect(drainage.areas.count == height.values.count && drainage.shared().values.count == height.values.count)
+        expect(problems(drainage, height).isEmpty)
+        for size in [1, 4] {
+            expectSame(drainage, try DrainageMap(FieldTiling(height.grid, size: size)) { height.cropped(to: $0) })
+        }
+    }
+}
+
+@test
+fn aMapReportsStopsAndKeepsToItsMemory() throws {
+    let height = Hills.on(Hills.uneven)
+    let tiling = FieldTiling(Hills.uneven, size: 20)
+    GeneratorChecks.expectReportsAndStops { progress, cancel in
+        _ = try DrainageMap(tiling, progress: progress, cancel: cancel) { height.cropped(to: $0) }
+    }
+
+    GeneratorChecks.expectKeepsToMemory { limits in
+        _ = try DrainageMap(tiling, limits: limits) { height.cropped(to: $0) }
+    }
+
+    expectThrows(FieldError.GridsDiffer) { _ = try Drainage(height, lakes: Field(FieldGrid(width: 1, depth: 1))) }
+}

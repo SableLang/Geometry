@@ -78,13 +78,15 @@ try! quads.setTexCoords(uvs)
 | work on heights and masks over the ground, whole or in tiles | `Field`, `FieldTiling` | `Geometry.Fields` |
 | make noise and patterns, on the ground or in space | `Noise`, `FieldPattern` | `Geometry.Fields` |
 | find ridges, valleys, sun, shelter and distances | `Field.forms`, `sunlight`, `distances` | `Geometry.Fields` |
+| find where water runs, rivers and lakes, whole or in tiles | `Drainage`, `DrainageMap`, `RiverNetwork` | `Geometry.Terrain` |
 | bake a navmesh, whole or in tiles | `NavMeshBaker.bake`, `bakeTiles` | `Geometry.Navigation` |
 
 Every public type has a doc comment, most with an example that the tests run. You
 import only the modules you use: `Geometry.Clusters`, `Geometry.DistanceFields`,
 `Geometry.Fields`, `Geometry.Navigation`, `Geometry.Uv` and `Geometry.Baking` need
 only `Geometry`, and `Geometry.Remeshing` needs the last two as well.
-`Geometry.Testing` holds test meshes and comparisons, for tests of your own.
+`Geometry.Terrain` needs
+`Geometry.Fields`. `Geometry.Testing` holds test meshes and comparisons, for tests of your own.
 
 ## What you can rely on
 

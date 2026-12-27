@@ -1,0 +1,341 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The drainage of a map larger than memory, by tiles. The tiles' rims are worked out
+/// together when it is made and are all that is held; then `tile` gives any tile's
+/// drainage, the same bits as the whole map's.
+///
+/// The heights are asked for a tile at a time, from any thread, and more than once: while
+/// levels still change from tile to tile, a few times for each, and once more by `tile`.
+///
+/// ```sable
+/// let grid = FieldGrid(width: 100, depth: 80)
+/// let ground = Field(grid) { at in (at - Vector2(50, 40)).length }
+/// let map = try! DrainageMap(FieldTiling(grid, size: 32)) { ground.cropped(to: $0) }
+/// let whole = try! Drainage(ground)
+/// assert(map.tile(4).level == whole.level.cropped(to: map.tiling.inner(4)))
+/// ```
+public struct DrainageMap: Sendable {
+    /// The map and its tiles. Their border is not used.
+    public let tiling: FieldTiling
+
+    let source: @Sendable (FieldGrid) -> Field
+    private let lakes: @Sendable (FieldGrid) -> Field?
+
+    // One for each tile: its outermost samples, once round.
+    private var rims: DrainageRim[]
+
+    /// Works out the rims of a map whose heights `source` gives for any part of it.
+    /// Water runs off where `lakes` is a half or more, too. Throws `Canceled` if `cancel`
+    /// is, and `TooLarge` if the rims and a tile for each thread are more than `limits`
+    /// allows.
+    public init(_ tiling: FieldTiling, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never, lakes: @escaping @Sendable (FieldGrid) -> Field? = { _ in none }, _ source: @escaping @Sendable (FieldGrid) -> Field) throws(FieldError) {
+        self.tiling = tiling
+        self.source = source
+        self.lakes = lakes
+        rims = (0..<tiling.count).map { DrainageRim(tiling.inner($0)) }.toArray()
+        let threads = limits.threads > 0 ? limits.threads : Thread.availableParallelism
+        let bytes = rims.reduce(0) { $0 + $1.count * 64 } + threads.min(tiling.count) * tiling.size * tiling.size * 32
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        // First the levels, then the steps over level ground, each from tile to tile until
+        // nothing changes. Both only ever fall, and where they end is the same whichever
+        // tile is first.
+        var done: F32 = 0
+        for isLevel in [true, false] {
+            var waiting = (0..<tiling.count).toArray()
+            while !waiting.isEmpty {
+                if cancel.isCancellationRequested {
+                    throw .Canceled
+                }
+
+                let known = self
+                let tiles = waiting
+                let found = (0..<tiles.count).parallel.withDegree(limits.threads).map { known.rim(tiles[$0], isLevel) }
+                var isNext = Bool[](repeating: false, count: tiling.count)
+                for at in 0..<tiles.count {
+                    let tile = tiles[at]
+                    if found[at] != rims[tile] {
+                        rims[tile] = found[at]
+                        for near in neighbors(of: tile) {
+                            isNext[near] = true
+                        }
+                    }
+                }
+
+                // The share that is still waiting says little of how long it takes, but
+                // never falls back.
+                done = done.maximum((isLevel ? 0 as F32 : 0.45) + 0.45 * (1 - F32(tiles.count) / F32(tiling.count)))
+                progress(done)
+                waiting = (0..<tiling.count).filter { isNext[$0] }.toArray()
+            }
+        }
+
+        // Then what runs through each tile, and from rim to rim.
+        let known = self
+        rims = (0..<tiling.count).parallel.withDegree(limits.threads).map { known.passage($0) }
+        if cancel.isCancellationRequested {
+            throw .Canceled
+        }
+
+        join()
+        progress(1)
+    }
+
+    /// One tile's drainage, without a border. The tile must be one of the tiling's.
+    public fn tile(_ tile: Int) -> Drainage {
+        let part = prepared(tile)
+        let rim = rims[tile]
+        let inner = tiling.inner(tile)
+        var amounts = U32[](repeating: 0, count: part.level.count)
+        var lowest = F32[](repeating: .infinity, count: part.level.count)
+        for at in 0..<rim.count {
+            let (x, z) = rim.place(at)
+            amounts[part.place(x, z)] = rim.inflow[at]
+            lowest[part.place(x, z)] = rim.lowestIn[at]
+        }
+
+        let order = part.order()
+        for at in order {
+            amounts[at] += 1
+            lowest[at] = lowest[at].minimum(part.height[at])
+            if part.way[at] < 8 {
+                let to = at + part.steps[Int(part.way[at])]
+                amounts[to] += amounts[at]
+                lowest[to] = lowest[to].minimum(lowest[at])
+            }
+        }
+
+        var ends = Int[](repeating: 0, count: part.level.count)
+        for back in 0..<order.count {
+            let at = order[order.count - 1 - back]
+            let (x, z) = (at % part.side - 1, at / part.side - 1)
+            if part.way[at] == 8 {
+                ends[at] = number(inner, x, z)
+            } else {
+                let to = at + part.steps[Int(part.way[at])]
+                ends[at] = part.isInner(to) ? ends[to] : rim.end[rim.index(x, z)]
+            }
+        }
+
+        let depths = lowest
+        // What is no number stays as it was.
+        let ground = source(inner)
+        let level = Field.byRows(inner, threads: 1) { z, row in
+            for x in 0..<row.count {
+                row[x] = ground[x, z].isFinite ? part.level[part.place(x, z)] : ground[x, z]
+            }
+        }
+
+        let carved = Field.byRows(inner, threads: 1) { z, row in
+            for x in 0..<row.count {
+                row[x] = ground[x, z].isFinite ? depths[part.place(x, z)] : ground[x, z]
+            }
+        }
+
+        return Drainage(grid: inner, level: level, carved: carved, ways: inside(part) { part.way[$0] }, areas: inside(part) { amounts[$0] }, catchments: inside(part) { ends[$0] })
+    }
+
+    private fn inside<T>(_ part: DrainageTile, _ value: (Int) -> T) -> T[] {
+        var all: T[] = []
+        all.reserveCapacity(part.inner.count)
+        for z in 0..<part.inner.depth {
+            for x in 0..<part.inner.width {
+                all.append(value(part.place(x, z)))
+            }
+        }
+
+        return all
+    }
+
+    // A sample's number in the whole map.
+    private fn number(_ inner: FieldGrid, _ x: Int, _ z: Int) -> Int => (inner.z - tiling.grid.z + z) * tiling.grid.width + inner.x - tiling.grid.x + x
+
+    private fn neighbors(of tile: Int) -> Int[] {
+        let (x, z) = (tile % tiling.columns, tile / tiling.columns)
+        var found: Int[] = []
+        for dz in -1...1 {
+            for dx in -1...1 where (dx != 0 || dz != 0) && x + dx >= 0 && x + dx < tiling.columns && z + dz >= 0 && z + dz < tiling.rows {
+                found.append((z + dz) * tiling.columns + x + dx)
+            }
+        }
+
+        return found
+    }
+
+    // The tile that has a sample of the map, and its place on that tile's rim, or none
+    // outside the map. The sample is given in a tile's own columns and rows.
+    private fn rimPlace(_ tile: Int, _ x: Int, _ z: Int) -> (tile: Int, at: Int)? {
+        let (wholeX, wholeZ) = (tile % tiling.columns * tiling.size + x, tile / tiling.columns * tiling.size + z)
+        if wholeX < 0 || wholeZ < 0 || wholeX >= tiling.grid.width || wholeZ >= tiling.grid.depth {
+            return none
+        }
+
+        let other = wholeZ / tiling.size * tiling.columns + wholeX / tiling.size
+        return (tile: other, at: rims[other].index(wholeX % tiling.size, wholeZ % tiling.size))
+    }
+
+    // A tile with what is known of its neighbors all round it.
+    private fn started(_ tile: Int) -> (DrainageTile, Int[]) {
+        let inner = tiling.inner(tile)
+        var part = DrainageTile(inner, in: tiling.grid, source(inner), lakes(inner))
+        let halo = part.halo()
+        for at in halo {
+            if let (other, place) = rimPlace(tile, at % part.side - 1, at / part.side - 1) {
+                part.level[at] = rims[other].level[place]
+                part.far[at] = rims[other].far[place]
+            }
+        }
+
+        return (part, halo)
+    }
+
+    // A tile whose rims are done, with all it takes to follow the water.
+    private fn prepared(_ tile: Int) -> DrainageTile {
+        var (part, halo) = started(tile)
+        part.flood(halo)
+        part.spread(halo)
+        part.point()
+        return part
+    }
+
+    private fn rim(_ tile: Int, _ isLevel: Bool) -> DrainageRim {
+        var (part, halo) = started(tile)
+        part.flood(halo)
+        if !isLevel {
+            part.spread(halo)
+        }
+
+        var rim = rims[tile]
+        for at in 0..<rim.count {
+            let (x, z) = rim.place(at)
+            rim.level[at] = part.level[part.place(x, z)]
+            rim.far[at] = part.far[part.place(x, z)]
+        }
+
+        return rim
+    }
+
+    // What of the tile's own ground leaves by each sample of its rim, and where what
+    // comes in at it leaves.
+    private fn passage(_ tile: Int) -> DrainageRim {
+        let part = prepared(tile)
+        let order = part.order()
+        var amounts = U32[](repeating: 0, count: part.level.count)
+        var lowest = part.height
+        for at in order {
+            amounts[at] += 1
+            if part.way[at] < 8 {
+                let to = at + part.steps[Int(part.way[at])]
+                amounts[to] += amounts[at]
+                lowest[to] = lowest[to].minimum(lowest[at])
+            }
+        }
+
+        var last = Int[](repeating: 0, count: part.level.count)
+        for back in 0..<order.count {
+            let at = order[order.count - 1 - back]
+            let to = part.way[at] < 8 ? at + part.steps[Int(part.way[at])] : at
+            last[at] = to != at && part.isInner(to) ? last[to] : at
+        }
+
+        var rim = rims[tile]
+        for at in 0..<rim.count {
+            let (x, z) = rim.place(at)
+            let here = part.place(x, z)
+            let end = last[here]
+            let (endX, endZ) = (end % part.side - 1, end / part.side - 1)
+            rim.way[at] = part.way[here]
+            rim.isExit[at] = end == here && part.way[here] < 8
+            rim.amount[at] = amounts[here]
+            rim.lowest[at] = lowest[here]
+            rim.exit[at] = part.way[end] < 8 ? rim.index(endX, endZ) : -1
+            rim.end[at] = part.way[end] < 8 ? -1 : number(tiling.inner(tile), endX, endZ)
+        }
+
+        return rim
+    }
+
+    // Follows the water from rim to rim, over all the tiles.
+    private mutating fn join() {
+        // Every place of every rim as one number.
+        var first = [0]
+        for rim in rims {
+            first.append(first[first.count - 1] + rim.count)
+        }
+
+        let count = first[first.count - 1]
+        // For each exit where it comes in next; for each place that is come in at, by
+        // which exit that leaves.
+        var into = Int[](repeating: -1, count: count)
+        var givers = Int[](repeating: 0, count: count)
+        var exits: Int[] = []
+        for tile in 0..<rims.count {
+            let rim = rims[tile]
+            for at in 0..<rim.count where rim.isExit[at] {
+                let (x, z) = rim.place(at)
+                let (dx, dz) = Drainage.directions[Int(rim.way[at])]
+                let (other, place) = rimPlace(tile, x + dx, z + dz)!
+                into[first[tile] + at] = first[other] + place
+                if rims[other].exit[place] >= 0 {
+                    givers[first[other] + rims[other].exit[place]] += 1
+                }
+
+                exits.append(first[tile] + at)
+            }
+        }
+
+        var tileOf = Int[](repeating: 0, count: count)
+        for tile in 0..<rims.count {
+            for at in first[tile]..<first[tile + 1] {
+                tileOf[at] = tile
+            }
+        }
+
+        // Each exit after all that run to it.
+        var order = exits.filter { givers[$0] == 0 }.toArray()
+        var done = 0
+        while done < order.count {
+            let exit = order[done]
+            done += 1
+            let (tile, to) = (tileOf[exit], into[exit])
+            let (own, other) = (exit - first[tile], tileOf[to])
+            let entry = to - first[other]
+            let (amount, lowest) = (rims[tile].amount[own], rims[tile].lowest[own])
+            rims[other].inflow[entry] += amount
+            rims[other].lowestIn[entry] = rims[other].lowestIn[entry].minimum(lowest)
+            let next = rims[other].exit[entry]
+            if next >= 0 {
+                rims[other].amount[next] += amount
+                rims[other].lowest[next] = rims[other].lowest[next].minimum(lowest)
+                givers[first[other] + next] -= 1
+                if givers[first[other] + next] == 0 {
+                    order.append(first[other] + next)
+                }
+            }
+        }
+
+        // And back, where each runs off at last.
+        for back in 0..<order.count {
+            let exit = order[order.count - 1 - back]
+            let (tile, to) = (tileOf[exit], into[exit])
+            let other = tileOf[to]
+            let entry = to - first[other]
+            let next = rims[other].exit[entry]
+            rims[tile].end[exit - first[tile]] = next >= 0 ? rims[other].end[next] : rims[other].end[entry]
+        }
+
+        for tile in 0..<rims.count {
+            for at in 0..<rims[tile].count where !rims[tile].isExit[at] && rims[tile].exit[at] >= 0 {
+                rims[tile].end[at] = rims[tile].end[rims[tile].exit[at]]
+            }
+        }
+    }
+}

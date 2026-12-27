@@ -1,0 +1,347 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The rivers of a map, as curves that run into each other, and its lakes. The same from
+/// a whole map and from one by tiles.
+///
+/// ```sable
+/// // A valley that falls toward z = 0.
+/// let ground = Field(FieldGrid(width: 41, depth: 61, spacing: 10)) { at in (at.x - 200).abs() + at.y * 0.2 }
+/// let network = try! RiverNetwork(Drainage(ground), of: ground, RiverSettings(source: 20_000))
+/// assert(network.rivers.count == 1 && network.rivers[0].points.count > 40 && network.lakes.isEmpty)
+/// assert(network.rivers[0].points[30].x == 200)
+/// ```
+public struct RiverNetwork: Sendable {
+    /// The rivers' pieces, by where on the map they begin.
+    public private(set) var rivers: River[]
+
+    /// The lakes, by where on the map they are first met, row by row.
+    public private(set) var lakes: Lake[]
+
+    /// The rivers and lakes of ground whose drainage is known. Throws `InvalidSetting`,
+    /// and `GridsDiffer` if the heights are not of the drainage's grid.
+    public init(_ drainage: Drainage, of height: Field, _ settings: RiverSettings = RiverSettings()) throws(FieldError) {
+        try settings.validate()
+        if drainage.grid != height.grid {
+            throw .GridsDiffer
+        }
+
+        self = RiverNetwork(height.grid, [RiverPart(drainage, height, of: height.grid, settings)], settings)
+    }
+
+    /// The rivers and lakes of a map by tiles. What is held is a tile for each thread, and
+    /// the samples that have a river or a shore. Throws `InvalidSetting`, and `Canceled`
+    /// if `cancel` is.
+    public init(_ map: DrainageMap, _ settings: RiverSettings = RiverSettings(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) {
+        try settings.validate()
+        let work = WorkProgress(progress, total: map.tiling.count, cancel: cancel)
+        let whole = map.tiling.grid
+        let parts = (0..<map.tiling.count).parallel.withDegree(limits.threads).map { tile in
+            if work.isCanceled {
+                return RiverPart()
+            }
+
+            let part = RiverPart(map.tile(tile), map.source(map.tiling.inner(tile)), of: whole, settings)
+            work.finish()
+            return part
+        }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        self = RiverNetwork(whole, parts, settings)
+        work.done()
+    }
+
+    private init(_ whole: FieldGrid, _ parts: RiverPart[], _ settings: RiverSettings) {
+        rivers = RiverNetwork.rivers(whole, parts.flatMap { $0.samples }.toArray().sorted { $0.at < $1.at }, settings)
+        lakes = RiverNetwork.lakes(whole, parts.flatMap { $0.shores }.toArray().sorted { $0.first < $1.first })
+    }
+
+    private static fn rivers(_ whole: FieldGrid, _ samples: RiverSample[], _ settings: RiverSettings) -> River[] {
+        // Which sample each runs to, by its place among these, and how many run to each.
+        // What a river runs to drains more, so it is one of them.
+        var next = Int[](repeating: -1, count: samples.count)
+        var givers = Int[](repeating: 0, count: samples.count)
+        for at in 0..<samples.count {
+            if samples[at].to >= 0, let to = find(samples, samples[at].to) {
+                next[at] = to
+                givers[to] += 1
+            }
+        }
+
+        // One piece begins at each source and each meeting that is not where it ends.
+        var pieces: Int[] = []
+        var pieceAt = Int[](repeating: -1, count: samples.count)
+        for at in 0..<samples.count where givers[at] != 1 && next[at] >= 0 {
+            pieceAt[at] = pieces.count
+            pieces.append(at)
+        }
+
+        var ways: Int[][] = []
+        for first in pieces {
+            var way = [first]
+            var at = next[first]
+            while at >= 0 {
+                way.append(at)
+                if givers[at] > 1 {
+                    break
+                }
+
+                at = next[at]
+            }
+
+            ways.append(way)
+        }
+
+        let orders = orders(ways, givers, pieceAt)
+        var rivers: River[] = []
+        for piece in 0..<ways.count {
+            let way = ways[piece]
+            var points = way.map { at in
+                let place = whole.position(samples[at].at % whole.width, samples[at].at / whole.width)
+                return Vector3(place.x, samples[at].level, place.y)
+            }.toArray()
+
+            smooth(&points, settings.smoothing)
+            var drained = way.map { F32(samples[$0].area) * whole.spacing * whole.spacing }.toArray()
+            let last = way[way.count - 1]
+            if givers[last] > 1 {
+                drained[way.count - 1] = drained[way.count - 2]
+            }
+
+            rivers.append(River(points: points, drained: drained, order: orders[piece], into: pieceAt[last] >= 0 && givers[last] > 1 ? pieceAt[last] : none, settings: settings))
+        }
+
+        return rivers
+    }
+
+    // The order of each piece, once those that run into it have theirs.
+    private static fn orders(_ ways: Int[][], _ givers: Int[], _ pieceAt: Int[]) -> Int[] {
+        var orders = Int[](repeating: 1, count: ways.count)
+        var highest = Int[](repeating: 0, count: ways.count)
+        var ties = Int[](repeating: 0, count: ways.count)
+        var waiting = ways.map { givers[$0[0]] }.toArray()
+        var ready = (0..<ways.count).filter { waiting[$0] == 0 }.toArray()
+        var done = 0
+        while done < ready.count {
+            let piece = ready[done]
+            done += 1
+            if highest[piece] > 0 {
+                orders[piece] = ties[piece] > 1 ? highest[piece] + 1 : highest[piece]
+            }
+
+            let into = pieceAt[ways[piece][ways[piece].count - 1]]
+            if into < 0 {
+                continue
+            }
+
+            ties[into] = orders[piece] > highest[into] ? 1 : (orders[piece] == highest[into] ? ties[into] + 1 : ties[into])
+            highest[into] = highest[into].max(orders[piece])
+            waiting[into] -= 1
+            if waiting[into] == 0 {
+                ready.append(into)
+            }
+        }
+
+        return orders
+    }
+
+    // Each point moved halfway to the middle of its neighbors, but for the ends, where
+    // others join. Levels that fall still fall, and what rounding undoes is held.
+    private static fn smooth(_ points: inout Vector3[], _ times: Int) {
+        for _ in 0..<times {
+            var before = points[0]
+            for at in 1..<(points.count - 1).max(1) {
+                let own = points[at]
+                points[at] = own * 0.5 + (before + points[at + 1]) * 0.25
+                before = own
+            }
+        }
+
+        let end = points[points.count - 1].y
+        for at in 1..<points.count {
+            points[at].y = points[at].y.minimum(points[at - 1].y).maximum(end)
+        }
+    }
+
+    private static fn find(_ samples: RiverSample[], _ number: Int) -> Int? {
+        var (low, high) = (0, samples.count)
+        while low < high {
+            let middle = (low + high) / 2
+            if samples[middle].at < number {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low < samples.count && samples[low].at == number ? low : none
+    }
+
+    private static fn isWater(_ shores: ShoreRow[], _ number: Int, _ level: F32) -> Bool {
+        var (low, high) = (0, shores.count)
+        while low < high {
+            let middle = (low + high) / 2
+            if shores[middle].end <= number {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        return low < shores.count && shores[low].first <= number && shores[low].level == level
+    }
+
+    // Rows of water that touch at one level are one lake.
+    private static fn lakes(_ whole: FieldGrid, _ shores: ShoreRow[]) -> Lake[] {
+        var roots = (0..<shores.count).toArray()
+        fn root(_ of: Int) -> Int {
+            var at = of
+            while roots[at] != at {
+                roots[at] = roots[roots[at]]
+                at = roots[at]
+            }
+
+            return at
+        }
+
+        fn join(_ a: Int, _ b: Int) {
+            let (one, other) = (root(a), root(b))
+            roots[one.max(other)] = one.min(other)
+        }
+
+        // Each with the next of its own row, and with those of the row above it.
+        var above = 0
+        for at in 0..<shores.count {
+            let row = shores[at]
+            if at > 0 && shores[at - 1].end == row.first && row.first % whole.width != 0 && shores[at - 1].level == row.level {
+                join(at - 1, at)
+            }
+
+            // Corners count as touching.
+            while above < at && shores[above].end + whole.width < row.first {
+                above += 1
+            }
+
+            var other = above
+            while other < at && shores[other].first + whole.width <= row.end {
+                if shores[other].first / whole.width + 1 == row.first / whole.width && shores[other].end + whole.width >= row.first && shores[other].level == row.level {
+                    join(other, at)
+                }
+
+                other += 1
+            }
+        }
+
+        var totals = shores
+        for at in 0..<shores.count where root(at) != at {
+            let to = root(at)
+            totals[to].count += totals[at].count
+            totals[to].volume += totals[at].volume
+            totals[to].deepest = totals[to].deepest.maximum(totals[at].deepest)
+            totals[to].exits.append(contentsOf: totals[at].exits)
+        }
+
+        let one = F64(whole.spacing) * F64(whole.spacing)
+        return (0..<shores.count).filter { root($0) == $0 }.map { at in
+            let lake = totals[at]
+            // Water runs out where it meets no water of its own level.
+            let outlet = lake.exits.filter { !isWater(shores, $0, lake.level) }.toArray().reduce(Int.max) { $0.min($1) }
+            return Lake(level: lake.level, area: F32(F64(lake.count) * one), volume: F32(F64(lake.volume) / ShoreRow.one * one), deepest: lake.deepest, outlet: whole.position(outlet % whole.width, outlet / whole.width))
+        }.toArray()
+    }
+}
+
+// A sample that has a river: its number in the map and that of the one it runs to.
+private struct RiverSample: Sendable {
+    let at: Int
+    let to: Int
+    let level: F32
+    let area: U32
+}
+
+// Samples of one lake beside each other in a row.
+private struct ShoreRow: Sendable {
+    // A cubic meter's parts: depths are added up as whole numbers, so that it does not
+    // matter in which order.
+    static let one: F64 = 65536
+
+    let first: Int
+    var end: Int
+    let level: F32
+    var count: Int
+    var volume: Int
+    var deepest: F32
+
+    // The numbers of the samples outside this row that it runs to and that may be land.
+    var exits: Int[]
+}
+
+// What a tile has of rivers and lakes.
+private struct RiverPart: Sendable {
+    var samples: RiverSample[] = []
+    var shores: ShoreRow[] = []
+
+    init() { }
+
+    init(_ drainage: Drainage, _ height: Field, of whole: FieldGrid, _ settings: RiverSettings) {
+        let grid = drainage.grid
+        let least = F64(settings.source) / (F64(grid.spacing) * F64(grid.spacing))
+        for z in 0..<grid.depth {
+            var open = -1
+            for x in 0..<grid.width {
+                let own = grid.index(x, z)
+                let at = (grid.z - whole.z + z) * whole.width + grid.x - whole.x + x
+                let way = Int(drainage.ways[own])
+                let to = way == 8 ? -1 : at + Drainage.directions[way].z * whole.width + Drainage.directions[way].x
+                let level = drainage.level.values[own]
+                if F64(drainage.areas[own]) >= least && level.isFinite {
+                    samples.append(RiverSample(at: at, to: to, level: level, area: drainage.areas[own]))
+                }
+
+                let deep = level - height.values[own]
+                if !(deep > 0) || !deep.isFinite {
+                    open = -1
+                    continue
+                }
+
+                if open < 0 || shores[open].level != level {
+                    open = shores.count
+                    shores.append(ShoreRow(first: at, end: at, level: level, count: 0, volume: 0, deepest: 0, exits: []))
+                }
+
+                shores[open].end = at + 1
+                shores[open].count += 1
+                // Deeper than any planet's, so that the sum always has room.
+                shores[open].volume += Int((F64(deep).minimum(100_000) * ShoreRow.one).rounded())
+                shores[open].deepest = shores[open].deepest.maximum(deep)
+            }
+        }
+
+        // Where a lake runs out. What it runs to in the next tile may be water of its own,
+        // which is told when all tiles are together.
+        for at in 0..<shores.count {
+            for number in shores[at].first..<shores[at].end {
+                let (x, z) = (number % whole.width - grid.x + whole.x, number / whole.width - grid.z + whole.z)
+                let way = Int(drainage.ways[grid.index(x, z)])
+                if way == 8 {
+                    continue
+                }
+
+                let (dx, dz) = Drainage.directions[way]
+                let isInside = grid.contains(x + dx, z + dz)
+                let other = isInside ? grid.index(x + dx, z + dz) : 0
+                if !isInside || !(drainage.level.values[other] > height.values[other]) || drainage.level.values[other] != shores[at].level {
+                    shores[at].exits.append(number + dz * whole.width + dx)
+                }
+            }
+        }
+    }
+}
