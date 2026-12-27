@@ -2,7 +2,7 @@
 // (#51): each benchmark's median time and the bytes an operation allocates
 // within 1.2× of the C#'s, or a known gap with an issue.
 //
-//     sable run tools/bench-vixen/Compare.sb -- SABLE.json VIXEN.csv tools/bench-vixen/gaps.csv [OPEN]
+//     sable run tools/bench-vixen/Compare.sb -- SABLE.json VIXEN.csv tools/bench-vixen/gaps.csv [OPEN] [--over FILE] [--again DIRECTORY]
 //
 // SABLE.json is 'sable bench --json''s, or '--csv''s, which leaves out what a
 // benchmark checked; VIXEN.csv is tools/bench-vixen/run.sh's
@@ -31,6 +31,14 @@
 // A fourth file, if given, has the numbers of the open issues, one a line (gh
 // issue list --limit 1000 --json number --jq '.[].number'): a row of an issue
 // that is not among them is reported.
+//
+// Two runs on a machine others share do not agree on a time, and what each side
+// took is minutes apart (#305). So a time that is over is looked at again: --over
+// writes the Sable names of the benchmarks whose time fails, one a line and without
+// their arguments; judge.sh runs each on both sides, one right after the other, and
+// --again names the directory of what came out (N.json and N.csv, for 1, 2, ...).
+// A time then fails only where it was over both times. Bytes do not vary, and fail
+// at once.
 //
 // It prints a Markdown table (for $GITHUB_STEP_SUMMARY) and exits with 1 if
 // a miss is not excused, or if there was no pair to compare. A file it cannot
@@ -241,33 +249,80 @@ fn readCsv(_ path: String, to rows: inout [String: Row]) {
     }
 }
 
+// The benchmarks of a run of Vixen's.
+fn readVixen(_ path: String) -> [String: Row] {
+    var rows: [String: Row] = [:]
+    let table = records(path)
+    let name = column(table[0], "benchmark", in: path)
+    let median = column(table[0], "median_ns", in: path)
+    let bytes = column(table[0], "allocated_bytes", in: path)
+    let check = column(table[0], "check", in: path)
+    for row in table[1...] {
+        add(Row(median: number(row, median, in: path), bytes: number(row, bytes, in: path), check: row[check]), row[name], to: &rows, in: path)
+    }
+
+    return rows
+}
+
+// Sable's time over Vixen's of each benchmark that was run again.
+fn ratiosAgain(_ directory: String) -> [String: F64] {
+    var ratios: [String: F64] = [:]
+    var at = 1
+    while File.exists("\(directory)/\(at).json") {
+        let theirs = readVixen("\(directory)/\(at).csv")
+        for made in report("\(directory)/\(at).json") {
+            let name = plain(made.name)
+            if let vixen = theirs[name] {
+                ratios[name] = made.median / vixen.median
+            }
+        }
+
+        at += 1
+    }
+
+    return ratios
+}
+
 fn main() {
-    let arguments = Environment.arguments()
+    var arguments: String[] = []
+    var over: String? = none
+    var again: [String: F64] = [:]
+    let given = Environment.arguments()
+    var next = 0
+    while next < given.count {
+        if given[next] == "--over" && next + 1 < given.count {
+            over = given[next + 1]
+            next += 2
+        } else if given[next] == "--again" && next + 1 < given.count {
+            again = ratiosAgain(given[next + 1])
+            next += 2
+        } else {
+            arguments.append(given[next])
+            next += 1
+        }
+    }
+
     if arguments.count != 3 && arguments.count != 4 {
-        print("usage: sable run tools/bench-vixen/Compare.sb -- SABLE.json VIXEN.csv GAPS.csv [OPEN]")
+        print("usage: sable run tools/bench-vixen/Compare.sb -- SABLE.json VIXEN.csv GAPS.csv [OPEN] [--over FILE] [--again DIRECTORY]")
         Process.exit(2)
     }
+
+    // The names with their modules, for --over.
+    var full: [String: String] = [:]
+    var slow: String[] = []
 
     var sable: [String: Row] = [:]
     let isChecked = arguments[0].hasSuffix(".json")
     if isChecked {
         for made in report(arguments[0]) {
+            full[plain(made.name)] = made.name.splitOnce("(")?.0 ?? made.name
             add(Row(median: made.median, bytes: made.allocatedBytes + made.nativeBytes, check: made.check), plain(made.name), to: &sable, in: arguments[0])
         }
     } else {
         readCsv(arguments[0], to: &sable)
     }
 
-    var vixen: [String: Row] = [:]
-    let vixenRows = records(arguments[1])
-    let vixenName = column(vixenRows[0], "benchmark", in: arguments[1])
-    let vixenMedian = column(vixenRows[0], "median_ns", in: arguments[1])
-    let vixenBytes = column(vixenRows[0], "allocated_bytes", in: arguments[1])
-    let vixenCheck = column(vixenRows[0], "check", in: arguments[1])
-    for row in vixenRows[1...] {
-        add(Row(median: number(row, vixenMedian, in: arguments[1]), bytes: number(row, vixenBytes, in: arguments[1]), check: row[vixenCheck]), row[vixenName], to: &vixen, in: arguments[1])
-    }
-
+    let vixen = readVixen(arguments[1])
     var known = gaps(arguments[2])
 
     var names: String[] = []
@@ -320,24 +375,47 @@ fn main() {
                 continue
             }
 
-            guard var gap = known["\(name) \(measure)"] else {
-                verdicts.append("**\(measure) over**")
-                failed += 1
-                continue
+            var limit = target
+            var what = "\(measure) over"
+            if var gap = known["\(name) \(measure)"] {
+                gap.isUsed = true
+                known["\(name) \(measure)"] = gap
+                limit = gap.ratio * leeway(measure)
+                if !(ratio > limit) {
+                    verdicts.append("\(measure) over, \(gap.issue)")
+                    continue
+                }
+
+                what = "\(measure) over its \(gap.ratio:.2f) of \(gap.issue)"
             }
 
-            gap.isUsed = true
-            known["\(name) \(measure)"] = gap
-            if ratio > gap.ratio * leeway(measure) {
-                verdicts.append("**\(measure) over its \(gap.ratio:.2f) of \(gap.issue)**")
-                failed += 1
-            } else {
-                verdicts.append("\(measure) over, \(gap.issue)")
+            if measure == "time", let second = again[name] {
+                if !(second > limit) {
+                    verdicts.append("\(what) once, \(second:.2f) when run again")
+                    continue
+                }
+
+                what = "\(what), and \(second:.2f) when run again"
+            }
+
+            verdicts.append("**\(what)**")
+            failed += 1
+            if measure == "time", let named = full[name], !slow.contains(named) {
+                slow.append(named)
             }
         }
 
         let verdict = verdicts.isEmpty ? "within" : verdicts.joined(separator: "; ")
         print("| \(name) | \(time(ours.median)) | \(time(theirs.median)) | \(timeRatio:.2f) | \(size(ours.bytes)) | \(size(theirs.bytes)) | \(judged ? "\(memoryRatio:.2f)" : "–") | \(verdict) |")
+    }
+
+    if let path = over {
+        do {
+            try File.write(path, slow.map { "\($0)\n" }.toArray().joined())
+        } catch {
+            print("compare: cannot write \(path)")
+            Process.exit(2)
+        }
     }
 
     print("")
