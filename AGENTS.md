@@ -39,6 +39,8 @@ is what to hold to while changing things.
   bit, on every run, debug or release, at every thread count: a parallel loop
   reduces in a fixed order, a sampler is seeded from its settings, and no
   hash-map order reaches a result.
+  On every system too: the sine, exponential and the like are `PortableMath`'s,
+  never `Sable.Math`'s, which are the system's (`PackageLayoutTests` looks).
 - **Input is untrusted.** A mesh may be non-manifold, degenerate, have
   NaNs, zero-area faces, duplicate vertices or out-of-range indices: every
   operation says what it does with each, and none crashes or loops on them.

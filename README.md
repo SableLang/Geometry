@@ -86,8 +86,8 @@ and comparisons, for tests of your own.
 ## What you can rely on
 
 - **The same result every time.** The same mesh and settings give the same bits on
-  every run and at every thread count. Between platforms the last bits can differ,
-  as each has its own sine and cosine.
+  every run, at every thread count and on every system.
+  `PortableMath` has the sine, exponential and others that make it so.
 - **Broken input is handled.** Meshes with holes, NaNs, zero-area or duplicate faces
   and out-of-range indices do not crash or hang it. Each operation says what it
   does with them, and refuses with an error or a warning what it cannot use.
