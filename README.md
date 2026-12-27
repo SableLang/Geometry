@@ -1,103 +1,120 @@
 # Geometry
 
-Meshes and mesh operations, UV unwrapping and packing, remeshing and
-attribute transfer, and the bake kernels — mesh maps, ambient occlusion, the
-distance-field bake and the navmesh bake — written in
-[Sable](https://github.com/Rikarin/Sable), each taking meshes in and giving
-arrays out. It depends on nothing but the Sable toolchain.
+Mesh processing for [Sable](https://github.com/Rikarin/Sable): build and edit
+meshes, unwrap them, remesh them to quads, and bake them to texture maps,
+clusters, distance fields and navmeshes. It is written in Sable alone, with no C
+libraries and no dependency but the toolchain.
 
-It is being ported from the C# of [Vixen](https://github.com/Rikarin/Vixen):
-`Vixen.Geometry`, `Vixen.Geometry.Uv` and `Vixen.Geometry.Remeshing` (about
-42,000 lines, with 677 tests in 30,700 more), the bake of
-`Vixen.Rendering.DistanceFields` and of `Vixen.Navigation`, the cluster DAG
-of `Vixen.Rendering.VirtualGeometry`, and the engine-free part of the
-editor's mesh maps. Nothing here names an engine, a
-GPU, an asset or an editor: those are vixen-engine's and vixen-editor's, and
-they depend on this repository, never the other way. Tracked upstream as
-Sable [#357](https://github.com/Rikarin/Sable/issues/357), the first
-repository of the port plan in
-[#328](https://github.com/Rikarin/Sable/issues/328).
+- **Meshes.** Parametric shapes, modeling verbs (extrude, inset, bevel, loop cut,
+  bridge and more), booleans and plane cuts, simplification, tangent frames.
+- **UVs.** Charting, flattening, packing, texel density, stacking, UDIM tiles.
+- **Remeshing.** Any triangle mesh to an all-quad mesh that follows its features,
+  with a mirror plane if you want one.
+- **Baking.** Normal, displacement, ambient occlusion, bent normal, thickness,
+  curvature, position and ID maps from a detailed mesh onto a light one, and
+  transfer of UVs, colors and skin weights.
+- **For engines.** Cluster level of detail, mesh distance fields, navmeshes.
 
-## Status
+Meshes and settings go in and arrays come out. Nothing here knows about a GPU, a
+renderer or a file format, so it fits in a build tool, an editor or a game alike.
 
-Every module is ported and held to Vixen's own output. What is left is in the
-issues.
-
-[#1](https://github.com/SableLang/Geometry/issues/1) tracks the work module by
-module, in the order it has to happen, and lists what is waiting on Sable.
-
-## The modules
-
-What each module is once it is whole (the status above says what is missing).
-The core is the library; an extension is built on it, and no core module
-imports one (the compiler reports S3239 if one does).
-
-| Module | Tier | What it is | Ported from |
-|---|---|---|---|
-| `Geometry` | core | `EditMesh`, topology and selection, parametric shapes, modeling verbs, booleans and plane cuts, surface attributes and collision shells, MikkTSpace, the simplifier | `Vixen.Geometry` (9.2k lines) |
-| `Geometry.Uv` | core | charting, flattening (LSCM, ARAP), packing, texel density, stacking, UDIM tiles | `Vixen.Geometry.Uv` (8.0k; its sparse solvers are Sable's `Sable.Math.Sparse`) |
-| `Geometry.Baking` | core | the ray tree, the texel bake and its maps (normals, displacement, AO, bent normals, thickness, curvature, ids, edges, ...), attribute transfer | `Vixen.Geometry.Remeshing`'s `Transfer/` (8.0k), `MeshMapBake.Encode` |
-| `Geometry.Remeshing` | core | conditioning, features, the cross field, the patch layout, quantization, quad extraction, the remesher, symmetry and the layout atlas | `Vixen.Geometry.Remeshing` (15.6k) |
-| `Geometry.Clusters` | core | the cluster-LOD build: partitioning, the cluster DAG, its validator and the CPU cut | `Vixen.Rendering.VirtualGeometry`, without its GPU page format (2.3k) |
-| `Geometry.DistanceFields` | core | the mesh distance-field bake | `Vixen.Rendering.DistanceFields`' bake (0.5k) |
-| `Geometry.Navigation` | core | the navmesh bake, after Recast, and the tile format the engine loads | `Vixen.Navigation/Baking` (5.2k) |
-| `Geometry.Testing` | extension | test meshes, invariants, generators, comparisons with Vixen's output | new in this port |
-
-Imports point one way: `Geometry`, then `Geometry.Uv`, `Geometry.Baking` and
-`Geometry.Remeshing`; `Geometry.Clusters`, `Geometry.DistanceFields` and
-`Geometry.Navigation` need only `Geometry`. Vectors, bounds, rays, the
-bounding-volume hierarchy, the triangle tree, the exact predicates and
-Delaunay triangulation are `Sable.Math.Geometry`'s.
-
-## The C# Vixen as the oracle
-
-Vixen's tests are ported before the code they test is called done, and where
-a result is numerical the Sable answer is compared with what the C# made of
-the same input, stage by stage, to the tolerance each issue states. Bit-for-bit
-agreement with .NET is not the aim (the two math libraries differ); within
-Sable, every result is the same bits on every run, in every mode and at every
-thread count of one platform. Between platforms the last bits may differ where
-a sine or a cosine is taken, since those are the platform's own.
-
-The remesher is compared a stage at a time, each stage given what the C# made of
-the stage before it, so that a difference belongs to one stage and does not grow
-through the rest (#54). Whole remeshes are held to what must be true of one, not to
-the C#'s quads. The real meshes Vixen was tried on (`Trellis/*.glb`) are not in
-either repository: they stay on the machines that have them, and what needs them
-skips, with the reason, where they are not.
-
-## Building
-
-The toolchain version is pinned in `sable-toolchain`.
+## Install
 
 ```bash
-sable check
+sable add geometry --git https://github.com/SableLang/Geometry
 ```
 
-```bash
-sable test --doc --filter '!tag:nightly'
+There is no tagged release yet, so this takes the tip of `master`; your lock file
+pins the commit. The API may still change between commits.
+
+> **Sable 0.26.0 cannot build it as a dependency yet.** The compiler stops with "the SIL
+> of a library's copied functions does not parse". It is a bug in Sable, tracked in
+> [Rikarin/Sable#6463](https://github.com/Rikarin/Sable/issues/6463).
+
+## A first example
+
+Cut a hole through a box, remesh the result to quads, and lay out its UVs:
+
+```sable
+import Geometry
+import Geometry.Remeshing
+import Geometry.Uv
+import Sable.Math.Geometry
+
+let block = MeshShapes.create(ShapeParameters(kind: .Box, size: Vector3(4, 1, 4)))
+let drill = MeshShapes.create(ShapeParameters(kind: .Cylinder, size: Vector3(1, 2, 1)))
+
+// None if nothing is left of it.
+let part = MeshBoolean.apply(block, drill, .Difference)!
+
+let (quads, report) = Remesher.remesh(part, RemeshSettings(targetQuads: 400))
+print("\(report.quadCount) quads, all quads: \(report.isAllQuad)")
+for warning in report.warnings {
+    print(warning)
+}
+
+// One coordinate for each face corner.
+let (uvs, _) = try! UvUnwrap.all(quads, packing: PackSettings(resolution: 1024))
+try! quads.setTexCoords(uvs)
 ```
 
-```bash
-sable fmt --check
-```
+## Where to start
 
-Tests run in two tiers: the unit tests on every pull request, with the
-property tests at a tenth of their counts, and every night the tests tagged
-`nightly` — large meshes and the comparisons with Vixen — with the property
-tests at fifteen times as many cases, others each night.
+| To | Call | In |
+|---|---|---|
+| make a box, sphere, cylinder, torus or stairs | `MeshShapes.create` | `Geometry` |
+| edit a mesh | `EditMesh` and its extensions, `MeshOperations` | `Geometry` |
+| join, cut out or intersect two meshes | `MeshBoolean.apply` | `Geometry` |
+| cut a mesh by a plane | `MeshBoolean.planeCut` | `Geometry` |
+| reduce a triangle mesh | `MeshSimplifier.simplify` | `Geometry` |
+| check that a mesh is closed and manifold | `mesh.validate()` | `Geometry` |
+| unwrap and pack in one go | `UvUnwrap.all` | `Geometry.Uv` |
+| do it a step at a time | `UvUnwrap.charts`, `flatten`, `pack` | `Geometry.Uv` |
+| turn a mesh into quads | `Remesher.remesh` | `Geometry.Remeshing` |
+| bake maps from one mesh onto another | `MapBaker.bake` | `Geometry.Baking` |
+| carry UVs, colors and weights across | `AttributeTransfer.transfer` | `Geometry.Baking` |
+| build cluster levels of detail | `MeshletBuilder.build` | `Geometry.Clusters` |
+| bake a signed distance field | `MeshDistanceFieldBaker.bake` | `Geometry.DistanceFields` |
+| bake a navmesh, whole or in tiles | `NavMeshBaker.bake`, `bakeTiles` | `Geometry.Navigation` |
 
-The `.glb` benchmark meshes are not in the repository, nor is what Vixen
-made of them, and the tests that need either skip without it
-([CONTRIBUTING.md](CONTRIBUTING.md)). Stages are compared one at a time: each
-is given Vixen's output of the stage before, so that a difference is found
-where it is made.
+Every public type has a doc comment, most with an example that the tests run. You
+import only the modules you use: `Geometry.Clusters`, `Geometry.DistanceFields`,
+`Geometry.Navigation`, `Geometry.Uv` and `Geometry.Baking` need only `Geometry`, and
+`Geometry.Remeshing` needs the last two as well. `Geometry.Testing` holds test meshes
+and comparisons, for tests of your own.
 
-## What is waiting on Sable
+## What you can rely on
 
-Where the standard library falls short, the port works around it and says
-so: each gap is an issue here, noting the workaround and where it is used,
-so it can be taken out when the gap closes. See the `blocked: sable` label.
+- **The same result every time.** The same mesh and settings give the same bits on
+  every run and at every thread count. Between platforms the last bits can differ,
+  as each has its own sine and cosine.
+- **Broken input is handled.** Meshes with holes, NaNs, zero-area or duplicate faces
+  and out-of-range indices do not crash or hang it. Each operation says what it
+  does with them, and refuses with an error or a warning what it cannot use.
+- **It uses your cores.** The heavy bakes and the remesher run in parallel, and the
+  settings limit the threads where you need that. Unwrapping, the map, cluster and
+  distance-field bakes and the transfer take a progress callback and a cancellation
+  token; the remesher and the navmesh bake do not yet.
+
+## Limits to know about
+
+- The remesher can leave a few folded quads on very coarse targets and on patches
+  one quad wide. `report.minScaledJacobian` is below zero when it did.
+- A target far below what a shape's features need is not met: you get more quads
+  than you asked for, and a warning.
+- Booleans work best near the origin. A kilometer away from it, some results have
+  an edge shared by more than two faces; `validate()` finds them.
+- There is no lightmap bake, and no reading or writing of mesh files.
+
+## Platforms
+
+Linux, macOS and Windows, with the Sable version named in `sable-toolchain`.
+
+## Contributing
+
+[CONTRIBUTING.md](CONTRIBUTING.md) has the layout, the commands and how the tests
+are run. Bugs and ideas go in the
+[issues](https://github.com/SableLang/Geometry/issues).
 
 ## License
 
