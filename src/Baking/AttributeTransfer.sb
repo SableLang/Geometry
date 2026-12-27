@@ -155,11 +155,15 @@ public enum AttributeTransfer {
 
         // 3. Everything per corner, asked from the corner's side of any crease.
         let wantsCoordinates = settings.keepTexCoords && surface.hasTexCoords
-        let samples = AttributeTransfer.corners(surface, tree, sided, faces, attributes.colors, texCoords: wantsCoordinates, threads, work)
+        let hits = AttributeTransfer.corners(surface, tree, sided, faces, threads, work)
         try AttributeTransfer.proceed(work)
 
         // 4. Corners at one position in one shading group share one normal.
-        var normals = samples.map { $0.normal }.toArray()
+        var normals = Vector3[](repeating: .zero, count: hits.count)
+        for corner in 0..<hits.count where hits[corner].triangle >= 0 {
+            normals[corner] = surface.normalAt(Int(hits[corner].triangle), hits[corner].barycentric)
+        }
+
         AttributeTransfer.reconcile(target, shading, &normals)
 
         // 5. Weights, per position, clamped to what the target can hold.
@@ -193,7 +197,12 @@ public enum AttributeTransfer {
 
         try! target.setNormals(normals)
         if wantsCoordinates {
-            try! target.setTexCoords(samples.map { $0.texCoord }.toArray())
+            var texCoords = Vector2[](repeating: .zero, count: hits.count)
+            for corner in 0..<hits.count where hits[corner].triangle >= 0 {
+                texCoords[corner] = surface.texCoordAt(Int(hits[corner].triangle), hits[corner].barycentric)
+            }
+
+            try! target.setTexCoords(texCoords)
         } else if settings.keepTexCoords {
             warnings.append("Texture coordinates were asked for and the source had none.")
         }
@@ -202,7 +211,16 @@ public enum AttributeTransfer {
             warnings.append("An influence limit below one is not a limit; one was used.")
         }
 
-        let colors = attributes.colors.isEmpty ? [] : samples.map { $0.color }.toArray()
+        var colors: Vector4[] = []
+        if !attributes.colors.isEmpty {
+            colors = Vector4[](repeating: .zero, count: hits.count)
+            for corner in 0..<hits.count where hits[corner].triangle >= 0 {
+                let slots = surface.cornersOf(Int(hits[corner].triangle))
+                let share = hits[corner].barycentric
+                colors[corner] = attributes.colors[slots[0]] * share.x + attributes.colors[slots[1]] * share.y + attributes.colors[slots[2]] * share.z
+            }
+        }
+
         work.done()
         return TransferResult(colors: colors, weights: weights, unboundVertices: unbound, smoothingGroups: components, warnings: warnings)
     }
@@ -272,7 +290,7 @@ public enum AttributeTransfer {
                 let face = chunk.startIndex + at
                 groupVotes.removeAll(keepingCapacity: true)
                 smoothingVotes.removeAll(keepingCapacity: true)
-                let side = SourceSide(surface, sided, target, face)
+                let side = target.sides[face]
                 for triangle in target.firstTriangle[face]..<target.firstTriangle[face + 1] {
                     asked += lattice.count
                     let a = target.positions[target.triangles[triangle * 3]]
@@ -286,7 +304,7 @@ public enum AttributeTransfer {
                     // Vixen divides the area by sixteen; a multiply by 1/16 is the same bits.
                     let vote = area * share
                     for (u, v) in lattice {
-                        guard let hit = side.closest(tree, a + (b - a) * u + (c - a) * v) else {
+                        guard let hit = side.closest(surface, tree, sided, a + (b - a) * u + (c - a) * v) else {
                             continue
                         }
 
@@ -305,10 +323,10 @@ public enum AttributeTransfer {
         return found
     }
 
-    // What each target corner reads off the source, zeros where it misses.
-    private static fn corners(_ surface: SourceSurface, _ tree: TriangleTree, _ sided: Lazy<BakeTree>, _ target: TransferTarget, _ colors: Vector4[], texCoords: Bool, _ threads: Int, _ work: WorkProgress) -> CornerSample[] {
-        var samples = CornerSample[](repeating: CornerSample(), count: target.corners.count)
-        samples.parallelModifyChunks(of: AttributeTransfer.pointsAPiece, degree: threads) { chunk in
+    // Where each target corner reads the source.
+    private static fn corners(_ surface: SourceSurface, _ tree: TriangleTree, _ sided: Lazy<BakeTree>, _ target: TransferTarget, _ threads: Int, _ work: WorkProgress) -> CornerHit[] {
+        var hits = CornerHit[](repeating: CornerHit(), count: target.corners.count)
+        hits.parallelModifyChunks(of: AttributeTransfer.pointsAPiece, degree: threads) { chunk in
             var at = 0
             while at < chunk.count {
                 if work.isCanceled {
@@ -316,26 +334,15 @@ public enum AttributeTransfer {
                 }
 
                 // The rest of one face, or of the piece.
-                let face = target.faceOf[chunk.startIndex + at]
+                let face = Int(target.faceOf[chunk.startIndex + at])
                 let entry = target.faces[face]
-                let side = SourceSide(surface, sided, target, face)
+                let side = target.sides[face]
                 let centroid = target.centroid(face)
                 let end = (entry.start + entry.count - chunk.startIndex).min(chunk.count)
                 while at < end {
                     let position = target.positions[target.corners[chunk.startIndex + at]]
-                    if let hit = side.closest(tree, position + (centroid - position) * cornerInset) {
-                        var sample = CornerSample()
-                        sample.normal = surface.normalAt(hit.triangle, hit.barycentric)
-                        if texCoords {
-                            sample.texCoord = surface.texCoordAt(hit.triangle, hit.barycentric)
-                        }
-
-                        if !colors.isEmpty {
-                            let slots = surface.cornersOf(hit.triangle)
-                            sample.color = colors[slots[0]] * hit.barycentric.x + colors[slots[1]] * hit.barycentric.y + colors[slots[2]] * hit.barycentric.z
-                        }
-
-                        chunk[at] = sample
+                    if let hit = side.closest(surface, tree, sided, position + (centroid - position) * cornerInset) {
+                        chunk[at] = CornerHit(triangle: I32(hit.triangle), barycentric: hit.barycentric)
                     }
 
                     at += 1
@@ -345,7 +352,7 @@ public enum AttributeTransfer {
             work.finish(chunk.count)
         }
 
-        return samples
+        return hits
     }
 
     // Whether the triangles from a face's first corner all turn its way, and
@@ -438,33 +445,37 @@ public enum AttributeTransfer {
 
     // The corners at one position in one shading group given the unit sum
     // of their normals ('Reconcile', :572). The sums are added in face, then
-    // corner, order, which is what their rounding depends on; the table
-    // only finds each sum's slot.
+    // corner, order, which is what their rounding depends on; the lists
+    // only find each sum's slot.
     private static fn reconcile(_ target: EditMesh, _ shading: Int[:], _ normals: inout Vector3[]) {
-        var slots: [Int: Int] = [:]
-        var sums: Vector3[] = []
-        var slotOf = Int[](repeating: 0, count: target.cornerCount)
-        let groups = target.faceCount + 1
+        // The sums of a position are a list from `first`, the newest at its head.
+        var first = I32[](repeating: -1, count: target.positionCount)
+        var sums: (sum: Vector3, group: I32, next: I32)[] = []
+        sums.reserveCapacity(target.positionCount)
+        var slotOf = I32[](repeating: 0, count: target.cornerCount)
         for face in 0..<target.faceCount {
             let entry = target.faces[face]
             let loop = target.corners(of: face)
+            let group = I32(shading[face])
             for index in 0..<loop.count {
-                let key = loop[index] * groups + shading[face]
-                var slot = sums.count
-                if let found = slots[key] {
-                    slot = found
-                } else {
-                    slots[key] = slot
-                    sums.append(.zero)
+                var slot = first[loop[index]]
+                while slot >= 0 && sums[Int(slot)].group != group {
+                    slot = sums[Int(slot)].next
                 }
 
-                sums[slot] = sums[slot] + normals[entry.start + index]
+                if slot < 0 {
+                    slot = I32(sums.count)
+                    sums.append((sum: .zero, group: group, next: first[loop[index]]))
+                    first[loop[index]] = slot
+                }
+
+                sums[Int(slot)].sum = sums[Int(slot)].sum + normals[entry.start + index]
                 slotOf[entry.start + index] = slot
             }
         }
 
         for corner in 0..<target.cornerCount {
-            let averaged = ScaleSafe.unit(sums[slotOf[corner]])
+            let averaged = ScaleSafe.unit(sums[Int(slotOf[corner])].sum)
             if averaged.lengthSquared > 0 {
                 normals[corner] = averaged
             }
@@ -488,7 +499,6 @@ public enum AttributeTransfer {
                     continue
                 }
 
-                let slots = surface.positionsOf(hit.triangle)
                 var kept = 0
                 var total: F32 = 0
                 // Again, made smaller, where the sum is past an F32: only the
@@ -501,8 +511,9 @@ public enum AttributeTransfer {
                             continue
                         }
 
+                        let bound = surface.position(hit.triangle, corner) * source.stride
                         for slot in 0..<source.stride {
-                            let influence = source.influences[slots[corner] * source.stride + slot]
+                            let influence = source.influences[bound + slot]
                             if AttributeTransfer.holds(influence) {
                                 AttributeTransfer.accumulate(&gathered, influence.bone, influence.weight * weight)
                             }
@@ -566,11 +577,10 @@ public enum AttributeTransfer {
     }
 }
 
-// What one target corner reads off the source.
-private struct CornerSample: Sendable {
-    var normal: Vector3 = .zero
-    var texCoord: Vector2 = .zero
-    var color: Vector4 = .zero
+// Where one target corner reads the source: a triangle, or -1 for a miss.
+private struct CornerHit: Sendable {
+    var triangle: I32 = -1
+    var barycentric: Vector3 = .zero
 }
 
 // The target as the threads read it, for an EditMesh is not shared across
@@ -580,8 +590,9 @@ private struct TransferTarget: Sendable {
     let positions: Vector3[]
     let corners: Int[]
     let faces: MeshFace[]
-    let faceOf: Int[]
+    let faceOf: I32[]
     let normals: Vector3[]
+    let sides: SourceSide[]
     let triangles: Int[]
     let firstTriangle: Int[]
 
@@ -589,20 +600,25 @@ private struct TransferTarget: Sendable {
         positions = mesh.positions.toArray()
         corners = mesh.corners.toArray()
         faces = mesh.faces.toArray()
-        var faceOf = Int[](repeating: 0, count: mesh.cornerCount)
+        var faceOf = I32[](repeating: 0, count: mesh.cornerCount)
         var normals: Vector3[] = []
         normals.reserveCapacity(mesh.faceCount)
+        var sides: SourceSide[] = []
+        sides.reserveCapacity(mesh.faceCount)
         var triangles = mesh.triangulate()
         var firstTriangle = [0]
         firstTriangle.reserveCapacity(mesh.faceCount + 1)
         for face in 0..<mesh.faceCount {
             let entry = mesh.faces[face]
+            var size: F32 = 0
             for corner in entry.start..<entry.start + entry.count {
-                faceOf[corner] = face
+                faceOf[corner] = I32(face)
+                size = size.maximum(mesh.positions[mesh.corners[corner]].distance(to: mesh.positions[mesh.corners[entry.start]]))
             }
 
             let normal = mesh.normal(face)
             normals.append(normal)
+            sides.append(SourceSide(normal: normal, size: size))
             let first = firstTriangle[face]
             let count = (entry.count - 2).max(0)
             // The fan covers a face it does not fold on, as Vixen's did any;
@@ -621,6 +637,7 @@ private struct TransferTarget: Sendable {
 
         self.faceOf = faceOf
         self.normals = normals
+        self.sides = sides
         self.triangles = triangles
         self.firstTriangle = firstTriangle
     }
@@ -641,32 +658,18 @@ private struct TransferTarget: Sendable {
     }
 }
 
-// The source as one target face asks it.
+// The source as one target face asks it: its normal, and how far its corners are
+// from its first. No arrays, which threads would count their holds on by turns.
 private struct SourceSide {
-    let surface: SourceSurface
-    let sided: Lazy<BakeTree>
     let normal: Vector3
     let size: F32
 
-    init(_ surface: SourceSurface, _ sided: Lazy<BakeTree>, _ target: TransferTarget, _ face: Int) {
-        self.surface = surface
-        self.sided = sided
-        normal = target.normals[face]
-        let entry = target.faces[face]
-        var longest: F32 = 0
-        for corner in entry.start..<entry.start + entry.count {
-            longest = longest.maximum(target.positions[target.corners[corner]].distance(to: target.positions[target.corners[entry.start]]))
-        }
-
-        size = longest
-    }
-
     // The closest point of the source, none for a point that is not finite.
-    // Where the triangle there faces away
-    // from the face, the closest of those that do not, if it is no farther
+    // Where the triangle there faces away from the face, the closest of those
+    // that do not, if it is no farther
     // than that by the face's size: the two sides of a card or a thin plate
     // are nearer each other than a remesh is to either (#120).
-    fn closest(_ tree: TriangleTree, _ point: Vector3) -> (triangle: Int, barycentric: Vector3)? {
+    fn closest(_ surface: SourceSurface, _ tree: TriangleTree, _ sided: Lazy<BakeTree>, _ point: Vector3) -> (triangle: Int, barycentric: Vector3)? {
         guard let hit = AttributeTransfer.closest(tree, point) else {
             return none
         }
