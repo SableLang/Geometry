@@ -103,11 +103,4 @@ closed sphere; and the closed torus whole and with one face left out),
 read by `UvUnwrapTests`' nightly test; #26's larger `packs/` (2.4 MB: 422
 and 3,000 islands), read by `UvPackTests`' nightly test; #40's `quantize/`
 file, read by `QuantizerTests`' nightly test; #41's `extract/` records
-of every other case (15 MB), read by `PatchExtractorTests`' nightly test;
-and the larger
-`uv-charts/` cases (4.5 MB: the sphere cut open, also at 2^-10 times; the
-slit and closed tori, the closed one also at a depth bound of 0; the
-hemisphere, also at a threshold of 1 and depth 4; the saddle; the nearly
-closed sphere; and the dumbbell, also with no merge-back, every seam
-weight 0, a decomposition into halves and a threshold of 100), read by
-`CharterTests`' nightly test.
+of every other case (15 MB), read by `PatchExtractorTests`' nightly test.
