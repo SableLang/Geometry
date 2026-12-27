@@ -1,18 +1,12 @@
 # Working on Geometry: notes for coding agents
 
-Geometry is the geometry of the Vixen port to Sable: meshes and mesh
-operations, UV unwrapping and packing, remeshing and attribute transfer, and
-the baking kernels — mesh maps, AO, the cluster-LOD build, the
-distance-field bake and the navmesh bake — each taking meshes in and giving
-arrays out.
-It is ported from Vixen (`~/Projects/Vixen`: `Core/Vixen.Geometry`,
-`Core/Vixen.Geometry.Uv`, `Core/Vixen.Geometry.Remeshing`, the bake of
-`Core/Vixen.Rendering.DistanceFields` and of `Core/Vixen.Navigation`, the
-cluster DAG of `Core/Vixen.Rendering.VirtualGeometry`, and the engine-free
-part of `Editor/Vixen.Editor.Assets/MeshMaps`), and depends
-on nothing but the Sable toolchain. [README.md](README.md) has the modules
-and their tiers; [CONTRIBUTING.md](CONTRIBUTING.md) has the layout and the
-commands; this file is what to hold to while changing things.
+Geometry is a Sable package of meshes and mesh operations, UV unwrapping and
+packing, remeshing and attribute transfer, and the baking kernels — mesh maps,
+AO, the cluster-LOD build, the distance-field bake and the navmesh bake — each
+taking meshes in and giving arrays out. It depends on nothing but the Sable
+toolchain. [README.md](README.md) is for its users;
+[CONTRIBUTING.md](CONTRIBUTING.md) has the layout and the commands; this file
+is what to hold to while changing things.
 
 ## Ground rules
 
@@ -22,16 +16,16 @@ commands; this file is what to hold to while changing things.
 - **No engine, no GPU, no editor, no assets.** Nothing here names an ECS, a
   renderer, a texture, an asset database or a window. A bake takes meshes and
   settings in and gives arrays out; encoding them as images, uploading them
-  and showing them belong to vixen-engine and vixen-editor, and a dependency
-  may point from those at this repository, never the other way.
-- **The C# Vixen is the oracle.** Its tests are ported first, before the code
-  they test is called done, and where a result is numerical the Sable answer
-  is compared with what the C# gave on the same input (`tools/oracle`), to a
-  tolerance the issue states. A difference is a bug here or in Vixen, and
-  which it is is found out and written down, never averaged away. Vixen is
-  retired once the port is done and is never changed: a bug found in it is
-  fixed here (or ported as it is, by decision), and the difference from the
-  frozen C# is written down beside the comparison.
+  and showing them belong to the engine or the editor that uses it, and a
+  dependency may point from those at this repository, never the other way.
+- **A result changes only by decision.** Numerical results are held to
+  recorded ones (`tests/data`, `tests/__snapshots__`), to a tolerance the test
+  states. A difference is a bug until it is shown to be an improvement: which
+  it is is found out and written down beside the test, never loosened away,
+  and a snapshot is blessed again only with the reason in the commit message.
+- **Fast.** Hot loops use SIMD and allocate nothing they need not. A change to
+  one is timed with `sable bench` before and after; the nightly compares every
+  benchmark with the day before.
 - **Geometry primitives are Sable's.** Vectors, matrices, bounds, rays,
   `BoundingVolumeHierarchy`, `TriangleTree`, `ExactPredicates` and Delaunay
   are `Sable.Math.Geometry`'s; they are used, not copied. What they lack is
@@ -51,24 +45,22 @@ commands; this file is what to hold to while changing things.
 - **A layer that is not there is empty,** as in `EditMesh`: normals, colors,
   weights and per-face lists are an empty array or an empty `SkinBinding`,
   never `none`. Any other length than the mesh's is an error.
-- **Vixen's workarounds are not ported.** Where the C# works around .NET or
-  a library, the issue says so and the Sable is written without it.
 - **Breaking changes are fine:** there are no users. No deprecation shims.
 - **US spelling, in code and in text:** names, messages, comments, tests and
   documents (`color`, `center`, `neighbor`, `-ize`, `canceled`), as in Sable
-  (Rikarin/Sable#5039). What is quoted keeps its own: Vixen's names and
-  messages, and the keywords of the records in `tests/data`. The exceptions
+  (Rikarin/Sable#5039). What is quoted keeps its own: the keywords and
+  messages of the records in `tests/data`. The exceptions
   are listed in `tests/SpellingTests.sb`, which finds the rest.
 - **One spelling for each thing.** Before adding API, look for what exists
   (here, and in Sable's library); extend it rather than add a rival.
 - **One public type per file, named after it.** A private type that exists
   only to serve the public one in the same file may stay with it; the moment
-  it is used elsewhere it gets its own file. A C# static class of many
-  operations (`MeshOperations`) becomes extensions or free functions grouped
-  by what they do, one file each.
+  it is used elsewhere it gets its own file. Many operations of
+  one kind (`MeshOperations`) are extensions or free functions grouped by what
+  they do, one file each.
 - **Each module has an index file,** `src/<Module>/<Module>.sb` (`src/lib.sb`
   for `Geometry` itself), holding the module's own comment — what belongs in
-  it, what it was ported from, what it is waiting on — and declaring nothing
+  it, what it is waiting on — and declaring nothing
   at all. Where the module has a type named like its last segment, the type
   keeps `<Type>.sb` and the index is `src/<Module>/<Segment>Module.sb`.
 - **Every module is core or an extension,** listed in `package.sb`. A core
@@ -97,7 +89,7 @@ sable fmt --check
 - A change to `package.sb` or `sable-toolchain` selects every
   test; that is the one case where the whole suite runs, and it does so
   through `--affected` too.
-- Oracle data reaches its readers through `tests:` in `package.sb`, which
+- Recorded data reaches its readers through `tests:` in `package.sb`, which
   names the `tests/data/` folders each test module reads. A test module that
   starts reading a folder adds it there. Any other changed file `--affected`
   lists as unmapped (a script, a bench) reaches no test: run the tests that
@@ -108,7 +100,7 @@ sable fmt --check
   pass.
 - **Two tiers.** Unit tests run on every pull request. A test that takes
   more than ten seconds in CI's debug build — a property run at its full count, a large mesh,
-  an oracle comparison over a benchmark mesh — is tagged `nightly`
+  a comparison over a benchmark mesh — is tagged `nightly`
   (`@test(tags: ["nightly"])`) and runs in `.github/workflows/nightly.yml`.
   A property test is one test tagged `property`, at a tenth of its full
   count; the nightly tier runs it with `SABLE_TEST_CASES_SCALE=15` and
@@ -126,40 +118,25 @@ sable fmt --check
 - `expect`, `require`, `expectThrows`, cases with `@test(arguments:)`,
   fixtures, `forAll`. One test file per type, named `<Type>Tests.sb` in
   `tests/`, its module `<Type>Tests`.
-- **Vixen's tests are ported first,** named so they can be found beside the
-  C# (`ArapTests.FlattensACylinderWithoutFolds` is `ArapTests`'s
-  `flattensACylinderWithoutFolds`), with their tolerances as the C# had
-  them. A tolerance loosened in the port says why in a comment.
-- CsCheck's property tests become `forAll`, with the same generators, the
-  same iteration count in the nightly tier and a tenth of it on a pull
-  request.
+- A tolerance that is loosened says why in a comment.
+- A property test runs a tenth of its full count on a pull request, and all of
+  it in the nightly tier.
 - **No test may depend on the clock, the network or scheduling.** A time or
   memory target is a benchmark under `benches/`, never a test assertion.
 - Test meshes are built in code, or are small records under `tests/data`.
 - Each type has tests, doc comments with ```sable examples, and coverage of
   at least 85% of lines and 70% of branches.
 
-## Porting from Vixen
+## Settings and results
 
-- Read the C# before writing the Sable, and its tests: they say what the
-  behavior is meant to be. Each issue names the files and lines it covers.
-- Keep the names where they still fit, so a file can be read beside its
-  original. Drop the `Vixen.` prefix: `Vixen.Geometry.Uv` is `Geometry.Uv`,
-  `Vixen.Rendering.DistanceFields`' bake is `Geometry.DistanceFields`. An
-  interface loses its `I`.
-- Vixen's serialization and reflection attributes are not ported as
-  attributes: a settings type is a plain `Sendable` struct with a public
-  `validate()` that throws the module's error and is the one place its ranges
-  are written; only the shapes', the remesher's and the transfer's are
-  clamped where they are read instead, and their comments say to what. Settings
-  and the results an engine loads derive `Serializable`, so that a stored build
-  can be repeated; a type that holds a mesh or a closure does not
+- A settings type is a plain `Sendable` struct with a public `validate()` that
+  throws the module's error and is the one place its ranges are written; only
+  the shapes', the remesher's and the transfer's are clamped where they are
+  read instead, and their comments say to what.
+- Settings and the results an engine loads derive `Serializable`, so that a
+  stored build can be repeated; a type that holds a mesh or a closure does not
   (`BakeSettings`, `UvSettings`, `EditMesh`), and storing those is the
   engine's.
-- Port bottom-up: `Geometry` first; then `Geometry.Uv` and `Geometry.Baking`; then
-  `Geometry.Remeshing`, which imports both. `Geometry.Clusters`,
-  `Geometry.DistanceFields` and `Geometry.Navigation` depend only on
-  `Geometry` and can go beside them.
 
 ## Language habits
 

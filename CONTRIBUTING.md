@@ -55,11 +55,11 @@ sable test --coverage
 ## The two tiers
 
 The unit tests run on every pull request (`.github/workflows/ci.yml`),
-the property tests (tagged `property`) among them at a tenth of Vixen's
-counts. The tests tagged `nightly` — large meshes and the comparisons with
-the C# Vixen's output — and the property tests again, at one and a half times
-Vixen's counts for a commit (`SABLE_TEST_CASES_SCALE=15`, which multiplies
-every `forAll`'s cases), run nightly (`.github/workflows/nightly.yml`), and on
+the property tests (tagged `property`) among them at a tenth of their full
+count. The tests tagged `nightly`, which are the large meshes, and the property
+tests again, at one and a half times their full count
+(`SABLE_TEST_CASES_SCALE=15`, which multiplies every `forAll`'s cases), run
+nightly (`.github/workflows/nightly.yml`), and on
 a branch on request:
 
 ```bash

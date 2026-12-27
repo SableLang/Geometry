@@ -1,0 +1,241 @@
+module Geometry.Testing
+
+import Geometry.Clusters
+import Sable.IO
+import Sable.Math.Geometry
+
+/// A recorded cluster DAG (#56, #58), under `tests/data/cluster-dag/`: the settings,
+/// the input when the file has one, the DAG, and the validator's problems.
+///
+/// One record per line, a keyword and its values separated by single spaces: `settings
+/// maxTriangles maxVertices groupSize simplifyRatio fallbackTriangles maxLevels
+/// lockClusterBoundaries unlockGroupBoundaries`; `position x y z` and `texcoord u v`
+/// per vertex, `indices`, `material` when it is not zero, `bones` and `weights`;
+/// `meshlet` per cluster (its 22 fields in declaration order), `group level error
+/// children... | parents...` per group, `vertices`, `triangles`, `roots`, `levels n`
+/// and `fallback`; and `problem SENTENCE` per problem. Each float reads back as the
+/// bits that were written. A blank line or one starting with `#` is skipped.
+///
+/// ```sable
+/// let dag = try! RecordedDag.parse("settings 64 48 16 0.5 4096 32 0 1\nlevels 1\nroots 0\nproblem Cluster 0 is lost.\n")
+/// assert(dag.settings.maxTriangles == 64 && dag.settings.unlockGroupBoundaries)
+/// assert(dag.built.levelCount == 1 && dag.built.roots == [0])
+/// assert(dag.problems == ["Cluster 0 is lost."])
+/// assert(RecordedDag.sameProblem("Group 0 has an error of 0.5.", "Group 0 has an error of 0.50."))
+/// assert(RecordedDag.fixture("sphere-1")!.triangleCount == 80)
+/// ```
+public struct RecordedDag {
+    /// The settings the DAG was built with.
+    public var settings = MeshletBuildSettings()
+
+    /// The input.
+    public var mesh = MeshletBuildInput()
+
+    /// The recorded DAG.
+    public var built = MeshletMesh()
+
+    /// What the validator is recorded to say of the DAG, in its order.
+    public var problems: String[] = []
+
+    /// An empty case.
+    public init() { }
+
+    /// The case in `path`.
+    public static fn read(_ path: String) throws -> RecordedDag {
+        return try parse(try RecordLine.read(path))
+    }
+
+    /// The case `text` holds.
+    public static fn parse(_ text: String) throws(RecordedDataError) -> RecordedDag {
+        return try parse(RecordLine.parse(text))
+    }
+
+    private static fn parse(_ records: RecordLine[:]) throws(RecordedDataError) -> RecordedDag {
+        var dag = RecordedDag()
+        var meshlets: Meshlet[] = []
+        var groups: MeshletGroup[] = []
+        var vertices: Int[] = []
+        var triangles: U8[] = []
+        var roots: Int[] = []
+        var levelCount = 0
+        var fallback: Int[] = []
+        for record in records {
+            let keyword = record.keyword
+            if keyword == "problem" {
+                dag.problems.append(record.rest)
+            } else if keyword == "settings" {
+                try record.expectCount(8)
+                dag.settings = MeshletBuildSettings(
+                    maxTriangles: try record.int(at: 1),
+                    maxVertices: try record.int(at: 2),
+                    groupSize: try record.int(at: 3),
+                    simplifyRatio: try record.float(at: 4),
+                    leastReduction: 0,
+                    fallbackTriangles: try record.int(at: 5),
+                    maxLevels: try record.int(at: 6),
+                )
+                dag.settings.lockClusterBoundaries = try record.flag(at: 7)
+                dag.settings.unlockGroupBoundaries = try record.flag(at: 8)
+            } else if keyword == "position" {
+                dag.mesh.positions.append(try record.vector3())
+            } else if keyword == "texcoord" {
+                dag.mesh.texCoords.append(try record.vector2())
+            } else if keyword == "indices" {
+                dag.mesh.indices = try record.ints()
+            } else if keyword == "material" {
+                dag.mesh.materialIndex = try record.int()
+            } else if keyword == "bones" {
+                dag.mesh.boneIndices = try record.ints()
+            } else if keyword == "weights" {
+                dag.mesh.boneWeights = try record.floats()
+            } else if keyword == "meshlet" {
+                try record.expectCount(22)
+                meshlets.append(try RecordedDag.meshlet(record))
+            } else if keyword == "group" {
+                var children: Int[] = []
+                var parents: Int[] = []
+                var bars = 0
+                for place in 3..<(record.count + 1).max(3) {
+                    if try record.word(at: place) == "|" {
+                        bars += 1
+                    } else if bars > 0 {
+                        parents.append(try record.int(at: place))
+                    } else {
+                        children.append(try record.int(at: place))
+                    }
+                }
+
+                if bars != 1 {
+                    throw record.malformed("a group has one '|'")
+                }
+
+                groups.append(MeshletGroup(children: children, parents: parents, error: try record.float(at: 2), level: try record.int(at: 1)))
+            } else if keyword == "vertices" {
+                vertices = try record.ints()
+            } else if keyword == "triangles" {
+                triangles = try (1..<record.count + 1).map { try record.byte(at: $0) }
+            } else if keyword == "roots" {
+                roots = try record.ints()
+            } else if keyword == "levels" {
+                levelCount = try record.int()
+            } else if keyword == "fallback" {
+                fallback = try record.ints()
+            } else {
+                throw record.unknown()
+            }
+        }
+
+        try RecordLine.expectLengths([
+            (name: "texcoord", count: dag.mesh.texCoords.count, needed: dag.mesh.positions.count),
+            (name: "bones", count: dag.mesh.boneIndices.count, needed: 4 * dag.mesh.positions.count),
+            (name: "weights", count: dag.mesh.boneWeights.count, needed: 4 * dag.mesh.positions.count),
+            (name: "vertices", count: vertices.count, needed: meshlets.reduce(0) { $0 + $1.vertexCount }),
+            (name: "triangles", count: triangles.count, needed: 3 * meshlets.reduce(0) { $0 + $1.triangleCount }),
+        ], records)
+        dag.built = MeshletMesh(meshlets: meshlets, groups: groups, vertices: vertices, triangles: triangles, roots: roots, levelCount: levelCount, fallback: fallback)
+        return dag
+    }
+
+    /// The input a case of mesh `name` is of: `sphere-N`, `grid-N`, `grid-16-skinned`
+    /// (a bone a row, `Int(z × 16)`, of weight one) and `strip`. None for a name it
+    /// does not know.
+    public static fn fixture(_ name: String) -> MeshletBuildInput? {
+        if name == "strip" {
+            let strip = ClusterShapes.seamedStrip()
+            return MeshletBuildInput(positions: strip.positions, indices: strip.indices, texCoords: strip.texCoords)
+        }
+
+        if name == "grid-16-skinned" {
+            let grid = ClusterShapes.grid(cells: 16)
+            var bones = Int[](repeating: 0, count: grid.positions.count * 4)
+            var weights = F32[](repeating: 0, count: grid.positions.count * 4)
+            for vertex in 0..<grid.positions.count {
+                bones[vertex * 4] = Int(grid.positions[vertex].z * 16)
+                weights[vertex * 4] = 1
+            }
+
+            return MeshletBuildInput(positions: grid.positions, indices: grid.indices, boneIndices: bones, boneWeights: weights)
+        }
+
+        if name.hasPrefix("sphere-") {
+            if let subdivisions = try? Int.parse(String(name.dropFirst(7))) {
+                let sphere = ClusterShapes.sphere(subdivisions: subdivisions)
+                return MeshletBuildInput(positions: sphere.positions, indices: sphere.indices)
+            }
+        }
+
+        if name.hasPrefix("grid-") {
+            if let cells = try? Int.parse(String(name.dropFirst(5))) {
+                let grid = ClusterShapes.grid(cells: cells)
+                return MeshletBuildInput(positions: grid.positions, indices: grid.indices)
+            }
+        }
+
+        return none
+    }
+
+    /// Whether two of the validator's sentences say the same: the same words, a word
+    /// that reads as a number (a trailing `.` or `,` aside) compared as one, so that
+    /// `0.5` and `0.50` agree. A record may spell a float in another way than Sable
+    /// does.
+    public static fn sameProblem(_ left: String, _ right: String) -> Bool {
+        let a = left.split(separator: ' ')
+        let b = right.split(separator: ' ')
+        if a.count != b.count {
+            return false
+        }
+
+        for at in 0..<a.count {
+            if a[at] == b[at] {
+                continue
+            }
+
+            let x = try? F32.parse(RecordedDag.unpunctuated(a[at]))
+            let y = try? F32.parse(RecordedDag.unpunctuated(b[at]))
+            if let x = x {
+                if let y = y {
+                    if x == y && a[at].hasSuffix(".") == b[at].hasSuffix(".") && a[at].hasSuffix(",") == b[at].hasSuffix(",") {
+                        continue
+                    }
+                }
+            }
+
+            return false
+        }
+
+        return true
+    }
+
+    private static fn unpunctuated(_ word: String) -> String {
+        if word.hasSuffix(".") || word.hasSuffix(",") {
+            return String(word.dropLast(1))
+        }
+
+        return word
+    }
+
+    // VO VC TO TC MINX MINY MINZ MAXX MAXY MAXZ AX AY AZ COS ERROR
+    // PARENTERROR LEVEL GROUP SOURCE MATERIAL FIRSTBONE BONECOUNT
+    private static fn meshlet(_ f: RecordLine) throws(RecordedDataError) -> Meshlet {
+        return Meshlet(
+            vertexOffset: try f.int(at: 1),
+            vertexCount: try f.int(at: 2),
+            triangleOffset: try f.int(at: 3),
+            triangleCount: try f.int(at: 4),
+            bounds: BoundingBox(
+                try f.vector3(at: 5),
+                try f.vector3(at: 8),
+            ),
+            coneAxis: try f.vector3(at: 11),
+            coneCosine: try f.float(at: 14),
+            error: try f.float(at: 15),
+            parentError: try f.float(at: 16),
+            level: try f.int(at: 17),
+            group: try f.int(at: 18),
+            source: try f.int(at: 19),
+            materialIndex: try f.int(at: 20),
+            firstBone: try f.int(at: 21),
+            boneCount: try f.int(at: 22),
+        )
+    }
+}

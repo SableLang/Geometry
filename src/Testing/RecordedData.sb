@@ -1,0 +1,309 @@
+module Geometry.Testing
+
+import Geometry
+import Sable.IO
+import Sable.Math.Geometry
+
+/// A recorded result under `tests/data`: the soups and meshes of one file, in file
+/// order.
+///
+/// The format is plain UTF-8 text, one record per line: a keyword, then its
+/// values, separated by single spaces. `soup NAME` and `mesh NAME` start a
+/// soup or a mesh, and the records after it are its own:
+///
+/// - `position x y z`, `normal x y z`, `texcoord u v`: one per position, or
+///   per corner of a mesh's layer;
+/// - `triangle a b c`: a soup's triangles, or a mesh's `triangulate()`;
+/// - `remap ...`: a soup's weld remap, on one line;
+/// - `groups coplanarity|assigned` and `face group smoothing c0 c1 ...`: a
+///   mesh's group source and faces;
+/// - `non-manifold ...`, `boundary ...`, `reversed ...`, `degenerate ...`
+///   (each list on one line) and `orphans n`: a mesh's `validate()`.
+///
+/// A blank line or one starting with `#` is skipped. Floats are the shortest text that
+/// reads back as the same bits.
+///
+/// ```sable
+/// let data = try! RecordedData.parse("# a comment\nsoup s\nposition 0.5 -0 1E-05\ntriangle 0 0 0\n")
+/// assert(data.soups.count == 1 && data.meshes.isEmpty)
+/// assert(data.soup(named: "s")!.positions[0] == Vector3(0.5, 0, 0.00001))
+/// assert(try! RecordedData.parse(data.written()) == data)
+/// ```
+@derive(Equatable, Debug)
+public struct RecordedData {
+    /// The soups, in file order.
+    public var soups: RecordedSoup[] = []
+
+    /// The meshes, in file order.
+    public var meshes: RecordedMesh[] = []
+
+    /// No soups and no meshes.
+    public init() { }
+
+    /// The soup of that name, or `none`.
+    public fn soup(named name: String) -> RecordedSoup? {
+        for soup in soups {
+            if soup.name == name {
+                return soup
+            }
+        }
+
+        return none
+    }
+
+    /// The mesh of that name, or `none`.
+    public fn mesh(named name: String) -> RecordedMesh? {
+        for mesh in meshes {
+            if mesh.name == name {
+                return mesh
+            }
+        }
+
+        return none
+    }
+
+    /// The file at the path, relative to where the tests run (the
+    /// repository root).
+    public static fn read(_ path: some PathLike) throws -> RecordedData {
+        return try parse(try RecordLine.read(path))
+    }
+
+    /// The records of the text. One whose indices name no position, or whose
+    /// layers are neither empty nor of the right length, is refused.
+    public static fn parse(_ text: String) throws(RecordedDataError) -> RecordedData {
+        return try parse(RecordLine.parse(text))
+    }
+
+    private static fn parse(_ records: RecordLine[:]) throws(RecordedDataError) -> RecordedData {
+        var data = RecordedData()
+        var soup: RecordedSoup? = none
+        var mesh: RecordedMesh? = none
+        var last = 0
+        for record in records {
+            defer {
+                last = record.line
+            }
+
+            let keyword = record.keyword
+            if keyword == "soup" || keyword == "mesh" {
+                if record.count != 1 {
+                    throw record.malformed("a \(keyword) wants one name")
+                }
+
+                let taken = keyword == "soup" ? data.soup(named: record.rest) != none || soup?.name == record.rest : data.mesh(named: record.rest) != none || mesh?.name == record.rest
+                if taken {
+                    throw record.malformed("a second \(keyword) \(record.rest)")
+                }
+
+                if let done = soup {
+                    try check(done, last)
+                    data.soups.append(done)
+                }
+
+                if let done = mesh {
+                    try check(done, last)
+                    data.meshes.append(done)
+                }
+
+                soup = keyword == "soup" ? RecordedSoup(name: record.rest) : none
+                mesh = keyword == "mesh" ? RecordedMesh(name: record.rest) : none
+                continue
+            }
+
+            // Taken out while it is appended to: held in both places, its
+            // arrays would be copied for every line.
+            if var current = soup {
+                soup = none
+                try readSoup(&current, record)
+                soup = current
+            } else if var current = mesh {
+                mesh = none
+                try readMesh(&current, record)
+                mesh = current
+            } else {
+                throw record.malformed("a \(keyword) belongs to no soup or mesh")
+            }
+        }
+
+        if let done = soup {
+            try check(done, last)
+            data.soups.append(done)
+        }
+
+        if let done = mesh {
+            try check(done, last)
+            data.meshes.append(done)
+        }
+
+        return data
+    }
+
+    // A record that does not fit together is a damaged file: what a test compared would
+    // not be what was recorded. The line is the record's last. A record of a layer or
+    // of indices and no positions belongs to the mesh recorded beside it.
+    private static fn check(_ soup: RecordedSoup, _ line: Int) throws(RecordedDataError) {
+        if soup.positions.isEmpty {
+            return
+        }
+
+        try check(soup.name, soup.positions.count, soup.indices, line)
+        try check(soup.name, soup.positions.count, soup.remap, line)
+        for (what, count) in [("normals", soup.normals.count), ("texture coordinates", soup.texCoords.count), ("remapped positions", soup.remap.count)] {
+            if count != 0 && count != soup.positions.count {
+                throw .Malformed(line: line, reason: "soup \(soup.name) has \(count) \(what) for \(soup.positions.count) positions")
+            }
+        }
+    }
+
+    private static fn check(_ mesh: RecordedMesh, _ line: Int) throws(RecordedDataError) {
+        if mesh.positions.isEmpty {
+            return
+        }
+
+        try check(mesh.name, mesh.positions.count, mesh.corners, line)
+        try check(mesh.name, mesh.positions.count, mesh.triangles, line)
+        for (what, count) in [("normals", mesh.normals.count), ("texture coordinates", mesh.texCoords.count)] {
+            if count != 0 && count != mesh.corners.count {
+                throw .Malformed(line: line, reason: "mesh \(mesh.name) has \(count) \(what) for \(mesh.corners.count) corners")
+            }
+        }
+    }
+
+    private static fn check(_ name: String, _ positions: Int, _ indices: Int[:], _ line: Int) throws(RecordedDataError) {
+        for index in indices {
+            if index < 0 || index >= positions {
+                throw .Malformed(line: line, reason: "\(name) names position \(index) of \(positions)")
+            }
+        }
+    }
+
+    private static fn readSoup(_ soup: inout RecordedSoup, _ record: RecordLine) throws(RecordedDataError) {
+        let keyword = record.keyword
+        if keyword == "position" {
+            soup.positions.append(try record.vector3())
+        } else if keyword == "normal" {
+            soup.normals.append(try record.vector3())
+        } else if keyword == "texcoord" {
+            soup.texCoords.append(try record.vector2())
+        } else if keyword == "triangle" {
+            soup.indices.append(contentsOf: try record.ints(count: 3))
+        } else if keyword == "remap" {
+            soup.remap.append(contentsOf: try record.ints())
+        } else {
+            throw record.malformed("a soup has no \(keyword)")
+        }
+    }
+
+    private static fn readMesh(_ mesh: inout RecordedMesh, _ record: RecordLine) throws(RecordedDataError) {
+        let keyword = record.keyword
+        if keyword == "position" {
+            mesh.positions.append(try record.vector3())
+        } else if keyword == "normal" {
+            mesh.normals.append(try record.vector3())
+        } else if keyword == "texcoord" {
+            mesh.texCoords.append(try record.vector2())
+        } else if keyword == "triangle" {
+            mesh.triangles.append(contentsOf: try record.ints(count: 3))
+        } else if keyword == "groups" {
+            if record.rest == "assigned" {
+                mesh.groupSource = .Assigned
+            } else if record.rest == "coplanarity" {
+                mesh.groupSource = .Coplanarity
+            } else {
+                throw record.malformed("groups are assigned or coplanarity")
+            }
+        } else if keyword == "face" {
+            let values = try record.ints()
+            if values.count < 2 {
+                throw record.malformed("a face wants its group and smoothing")
+            }
+
+            mesh.faces.append(MeshFace(start: mesh.corners.count, count: values.count - 2, group: values[0], smoothing: values[1]))
+            mesh.corners.append(contentsOf: values[2..<values.count])
+        } else if keyword == "non-manifold" {
+            mesh.report.nonManifold = try record.ints()
+        } else if keyword == "boundary" {
+            mesh.report.boundary = try record.ints()
+        } else if keyword == "reversed" {
+            mesh.report.reversed = try record.ints()
+        } else if keyword == "degenerate" {
+            mesh.report.degenerate = try record.ints()
+        } else if keyword == "orphans" {
+            mesh.report.orphans = try record.int()
+        } else {
+            throw record.malformed("a mesh has no \(keyword)")
+        }
+    }
+
+    /// The records in the format `parse` reads, soups first and then meshes,
+    /// each float written so that it reads back as the same bits: what the
+    /// reader's own test writes and reads back.
+    public fn written() -> String {
+        var text = ""
+        for soup in soups {
+            text += "soup \(soup.name)\n"
+            RecordedData.write(&text, "position", soup.positions)
+            RecordedData.write(&text, "normal", soup.normals)
+            RecordedData.write(&text, "texcoord", soup.texCoords)
+            RecordedData.writeTriangles(&text, soup.indices)
+            if !soup.remap.isEmpty {
+                RecordedData.writeLine(&text, "remap", soup.remap)
+            }
+        }
+
+        for mesh in meshes {
+            text += "mesh \(mesh.name)\n"
+            text += mesh.groupSource == .Assigned ? "groups assigned\n" : "groups coplanarity\n"
+            RecordedData.write(&text, "position", mesh.positions)
+            for face in mesh.faces {
+                var values = [face.group, face.smoothing]
+                values.append(contentsOf: mesh.corners[face.start..<face.start + face.count])
+                RecordedData.writeLine(&text, "face", values)
+            }
+
+            RecordedData.write(&text, "normal", mesh.normals)
+            RecordedData.write(&text, "texcoord", mesh.texCoords)
+            RecordedData.writeTriangles(&text, mesh.triangles)
+            RecordedData.writeLine(&text, "non-manifold", mesh.report.nonManifold)
+            RecordedData.writeLine(&text, "boundary", mesh.report.boundary)
+            RecordedData.writeLine(&text, "reversed", mesh.report.reversed)
+            RecordedData.writeLine(&text, "degenerate", mesh.report.degenerate)
+            text += "orphans \(mesh.report.orphans)\n"
+        }
+
+        return text
+    }
+
+    private static fn write(_ text: inout String, _ keyword: String, _ values: Vector3[:]) {
+        for value in values {
+            text += "\(keyword) \(float(value.x)) \(float(value.y)) \(float(value.z))\n"
+        }
+    }
+
+    private static fn write(_ text: inout String, _ keyword: String, _ values: Vector2[:]) {
+        for value in values {
+            text += "\(keyword) \(float(value.x)) \(float(value.y))\n"
+        }
+    }
+
+    private static fn writeTriangles(_ text: inout String, _ indices: Int[:]) {
+        var index = 0
+        while index + 2 < indices.count {
+            text += "triangle \(indices[index]) \(indices[index + 1]) \(indices[index + 2])\n"
+            index += 3
+        }
+    }
+
+    private static fn writeLine(_ text: inout String, _ keyword: String, _ values: Int[:]) {
+        text += keyword
+        for value in values {
+            text += " \(value)"
+        }
+
+        text += "\n"
+    }
+
+    // Nine significant digits, which is enough for any F32 to read back as
+    // the same bits.
+    private static fn float(_ value: F32) -> String => "\(value:.8e)"
+}

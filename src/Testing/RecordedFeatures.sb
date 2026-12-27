@@ -1,0 +1,186 @@
+module Geometry.Testing
+
+import Geometry
+import Geometry.Remeshing
+import Sable.IO
+import Sable.Math.Geometry
+
+/// The recorded features of one conditioned mesh (#37), under `tests/data/features/`:
+/// the input — the settings, the view's arrays and the curves — and the graph.
+///
+/// One record per line, a keyword and its values separated by single spaces: `settings
+/// angle creases groups seams border` (the switches 0 or 1); `position x y z` per
+/// vertex; `triangles`, `groups`, `half-sources`, `half-strength`, `vertex-sources`,
+/// `degree` and `corners` each a whole list on one line; `source coplanarity|assigned`;
+/// `curve SOURCE STRENGTH x y z ...` per curve; `pruned CHAINS EDGES`; `polyline
+/// SOURCES STRENGTH CLOSED`, then that polyline's `vertices` and `keys`; and `tangent x
+/// y z` per vertex. Flags are their integers, and each float reads back as the bits
+/// that were written. A blank line or one starting with `#` is skipped.
+///
+/// Package-internal, as the types it reads into are.
+///
+/// ```sable
+/// let text = "# Recorded\nsettings 35 1 1 0 1\nposition 0 0 0\ntriangles 0 0 0\nsource assigned\ncurve 16 0.5 0 0 0 1 0 0\npolyline 17 0.5 1\nvertices 4 5 4\nkeys 0 2\npruned 2 3\n"
+/// let stored = try! RecordedFeatures.parse(text)
+/// assert(stored.settings == RemeshSettings() && stored.groupSource == MeshGroupSource.Assigned)
+/// assert(stored.curves[0].source == FeatureSource.Guide && stored.curves[0].points == [Vector3.zero, Vector3.unitX])
+/// assert(stored.polylines[0].sources == [.Dihedral, .Guide] && stored.polylines[0].isClosed)
+/// assert(stored.polylines[0].keys == [0, 2] && stored.prunedChains == 2 && stored.prunedEdges == 3)
+/// ```
+package struct RecordedFeatures {
+    /// The settings detection ran with.
+    package var settings: RemeshSettings = RemeshSettings()
+
+    /// The conditioned view's vertices.
+    package var positions: Vector3[] = []
+
+    /// Its triangles, three indices each.
+    package var triangles: Int[] = []
+
+    /// Its group per triangle.
+    package var groups: Int[] = []
+
+    /// Where its groups came from.
+    package var groupSource: MeshGroupSource = .Coplanarity
+
+    /// The curves detection was given.
+    package var curves: FeatureCurve[] = []
+
+    /// Per half-edge, its sources.
+    package var halfSources: FeatureSource[] = []
+
+    /// Per half-edge, its strength.
+    package var halfStrength: F32[] = []
+
+    /// Per vertex, its sources.
+    package var vertexSources: FeatureSource[] = []
+
+    /// Per vertex, its feature degree.
+    package var degree: Int[] = []
+
+    /// The corners, ascending.
+    package var corners: Int[] = []
+
+    /// How many chains, and edges, the prune threw away.
+    package var prunedChains: Int = 0
+    package var prunedEdges: Int = 0
+
+    /// The polylines, in the graph's order.
+    package var polylines: FeaturePolyline[] = []
+
+    /// Per vertex, its tangent.
+    package var tangents: Vector3[] = []
+
+    /// An empty record.
+    package init() { }
+
+    /// The view the graph was detected on.
+    package fn view() -> ManifoldMesh => .build(points: positions, indices: triangles, groups: groups, source: groupSource)
+
+    /// The recorded graph: what a later stage is given as its input when it is tested
+    /// on its own (#54). A corner is a vertex of degree neither zero nor two, as the
+    /// detector's.
+    package fn graph() -> FeatureGraph {
+        let corner = degree.map { $0 != 0 && $0 != 2 }
+        return FeatureGraph(halfSources: halfSources, vertexSources: vertexSources, halfStrength: halfStrength, tangents: tangents, corner: corner, degree: degree, polylines: polylines, corners: corners, prunedChains: prunedChains, prunedEdges: prunedEdges)
+    }
+
+    /// The file at the path, relative to where the tests run (the
+    /// repository root).
+    package static fn read(_ path: some PathLike) throws -> RecordedFeatures {
+        return try parse(try RecordLine.read(path))
+    }
+
+    /// The records of the text.
+    ///
+    /// ```sable
+    /// do {
+    ///     _ = try RecordedFeatures.parse("vertices 1\n")
+    ///     assert(false)
+    /// } catch {
+    ///     assert(error == RecordedDataError.Malformed(line: 1, reason: "vertices comes before any polyline"))
+    /// }
+    /// ```
+    package static fn parse(_ text: String) throws(RecordedDataError) -> RecordedFeatures {
+        return try parse(RecordLine.parse(text))
+    }
+
+    private static fn parse(_ records: RecordLine[:]) throws(RecordedDataError) -> RecordedFeatures {
+        var stored = RecordedFeatures()
+        for record in records {
+            let keyword = record.keyword
+            if keyword == "position" {
+                stored.positions.append(try record.vector3())
+            } else if keyword == "tangent" {
+                stored.tangents.append(try record.vector3())
+            } else if keyword == "settings" {
+                try record.expectCount(5)
+                stored.settings = RemeshSettings(featureAngle: try record.float(at: 1), keepCreases: try record.flag(at: 2), keepGroups: try record.flag(at: 3), keepUvSeams: try record.flag(at: 4), freezeBorder: try record.flag(at: 5))
+            } else if keyword == "curve" {
+                if record.count < 2 || (record.count - 2) % 3 != 0 {
+                    throw record.malformed("a curve wants a source, a strength and whole points")
+                }
+
+                var points: Vector3[] = []
+                var at = 3
+                while at <= record.count {
+                    points.append(try record.vector3(at: at))
+                    at += 3
+                }
+
+                stored.curves.append(FeatureCurve(points: points, source: try sources(record, 1), strength: try record.float(at: 2)))
+            } else if keyword == "polyline" {
+                try record.expectCount(3)
+                stored.polylines.append(FeaturePolyline(vertices: [], keys: [], sources: try sources(record, 1), strength: try record.float(at: 2), isClosed: try record.flag(at: 3)))
+            } else if keyword == "vertices" || keyword == "keys" {
+                if stored.polylines.isEmpty {
+                    throw record.malformed("\(keyword) comes before any polyline")
+                }
+
+                let values = try record.ints()
+                let last = stored.polylines.count - 1
+                if keyword == "vertices" {
+                    stored.polylines[last].vertices = values
+                } else {
+                    stored.polylines[last].keys = values
+                }
+            } else if keyword == "pruned" {
+                let values = try record.ints(count: 2)
+                stored.prunedChains = values[0]
+                stored.prunedEdges = values[1]
+            } else if keyword == "triangles" {
+                stored.triangles = try record.ints()
+            } else if keyword == "groups" {
+                stored.groups = try record.ints()
+            } else if keyword == "half-sources" {
+                stored.halfSources = try (1..<record.count + 1).map { try sources(record, $0) }
+            } else if keyword == "half-strength" {
+                stored.halfStrength = try record.floats()
+            } else if keyword == "vertex-sources" {
+                stored.vertexSources = try (1..<record.count + 1).map { try sources(record, $0) }
+            } else if keyword == "degree" {
+                stored.degree = try record.ints()
+            } else if keyword == "corners" {
+                stored.corners = try record.ints()
+            } else if keyword == "source" && (record.rest == "assigned" || record.rest == "coplanarity") {
+                stored.groupSource = record.rest == "assigned" ? .Assigned : .Coplanarity
+            } else {
+                throw record.unknown()
+            }
+        }
+
+        try RecordLine.expectLengths([
+            (name: "groups", count: stored.groups.count, needed: stored.triangles.count / 3),
+            (name: "half-sources", count: stored.halfSources.count, needed: stored.triangles.count),
+            (name: "half-strength", count: stored.halfStrength.count, needed: stored.triangles.count),
+            (name: "vertex-sources", count: stored.vertexSources.count, needed: stored.positions.count),
+            (name: "degree", count: stored.degree.count, needed: stored.positions.count),
+            (name: "tangent", count: stored.tangents.count, needed: stored.positions.count),
+        ], records)
+
+        return stored
+    }
+
+    // A set of sources, which is one byte.
+    private static fn sources(_ record: RecordLine, _ place: Int) throws(RecordedDataError) -> FeatureSource => (try record.byte(at: place)) as FeatureSource
+}
