@@ -1,0 +1,234 @@
+module Geometry.Climate
+
+import Geometry
+import Geometry.Fields
+import Geometry.Terrain
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The climate of a map, sample by sample, as means over a year.
+///
+/// The wind crosses the map with its water. Air that rises over a slope holds less and rains
+/// it out; beyond the ridge it is dry, and stays so until it is over sea again. No water is
+/// made or lost on the way: what falls is what the air has less.
+///
+/// ```sable
+/// // A ridge across a wind from the west.
+/// let ridge = Field(FieldGrid(width: 81, depth: 5, spacing: 500)) { at in (2000 - (at.x - 20_000).abs() * 0.2).maximum(0) }
+/// let climate = try! Climate(ridge)
+/// assert(climate.rain[36, 2] > climate.rain[50, 2] * 2)
+/// assert(climate.temperature[40, 2] < climate.temperature[0, 2] - 12)
+/// ```
+public struct Climate: Sendable {
+    /// How many bytes it takes for each sample while it is made.
+    static let bytes: Int = 120
+
+    /// The mean over the year, in degrees Celsius.
+    public let temperature: Field
+
+    /// Rain and snow, in millimeters a year.
+    public let rain: Field
+
+    /// How much water plants find in the ground, from 0 to 1: by rain and warmth, by what runs
+    /// together there, and by water near it.
+    public let moisture: Field
+
+    /// How deep the soil is, in meters.
+    public let soil: Field
+
+    /// What the soil is of, row by row.
+    public let soilKinds: SoilKind[]
+
+    /// How much sun there is at the equinox, beside level ground with nothing about it.
+    public let light: Field
+
+    /// The climate over a field of heights in meters, all of the map at once. `sediment` is
+    /// how deep loose ground lies on the rock, in meters, on the same grid. A height that is no
+    /// number is taken for the sea's.
+    ///
+    /// Throws `InvalidSetting`, `NoSamples`, `GridsDiffer`, `TooLarge` or `Canceled`.
+    public init(_ given: Field, sediment: Field? = none, _ settings: ClimateSettings = ClimateSettings(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) {
+        try settings.validate()
+        let grid = given.grid
+        if grid.isEmpty {
+            throw .NoSamples
+        }
+
+        if let sediment, sediment.grid != grid {
+            throw .GridsDiffer
+        }
+
+        if !limits.allows(bytes: grid.count * Climate.bytes) {
+            throw .TooLarge(bytes: grid.count * Climate.bytes, limit: limits.memory)
+        }
+
+        fn step(_ share: F32) throws(FieldError) {
+            if cancel.isCancellationRequested {
+                throw .Canceled
+            }
+
+            progress(share)
+        }
+
+        try step(0)
+        let threads = limits.threads
+        let (sea, latitude, radians) = (settings.sea, settings.latitude, F32.pi / 180)
+        let height = given.map(threads: threads) { $0.isFinite ? $0 : sea }
+        let north = Field.way(settings.north * radians)
+        let (lapse, warmer) = (settings.lapse, settings.warmer)
+        let warmth = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                let at = grid.position(x, z)
+                // 111 km to a degree.
+                let own = (latitude + at.dot(north) / 111_195).maximum(-90).minimum(90)
+                row[x] = Climate.warmth(own) + warmer - (height[x, z] - sea).maximum(0) * lapse * 0.001
+            }
+        }
+
+        temperature = warmth
+        let falls = Climate.rain(over: height, settings, threads)
+        rain = falls
+        try step(0.2)
+        let steep = height.steepness(threads: threads)
+        let drainage = try Drainage(height, threads: threads, cancel: cancel)
+        try step(0.5)
+        let shared = drainage.shared()
+        try step(0.7)
+        let lakes = try drainage.lakeDepths(of: height, threads: threads)
+        let drained = drainage.drained(threads: threads)
+        let stream = settings.stream
+        let water = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                row[x] = height[x, z] < sea || lakes[x, z] > 0.05 || drained[x, z] >= stream ? 1 : 0
+            }
+        }
+
+        let far = water.distances(threads: threads)
+        let (bank, spacing) = (settings.bank, grid.spacing)
+        let wet = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                // What plants could give off in a year, by Holdridge.
+                let need = (58.93 * warmth[x, z].maximum(0).minimum(30)).maximum(100)
+                let ofRain = 1 - PortableMath.exp(-falls[x, z] / need)
+                // What runs through each meter across, over how fast it runs off.
+                let index = PortableMath.log(shared[x, z] / spacing / (steep[x, z] + 0.01))
+                let gathered = ((index - 6) / 8).maximum(0).minimum(1) * 0.6 * ofRain
+                let near = PortableMath.exp(-far[x, z].maximum(0) / bank)
+                row[x] = 1 - (1 - ofRain) * (1 - gathered) * (1 - near)
+            }
+        }
+
+        moisture = wet
+        try step(0.8)
+        let ofItself = settings.soil
+        let deep = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                let laid = sediment.map { $0[x, z] } ?? 0
+                row[x] = ofItself * PortableMath.exp(-steep[x, z] * 2) * (1 - (steep[x, z] - 0.8).maximum(0).minimum(1)) + (laid > 0 && laid.isFinite ? laid : 0)
+            }
+        }
+
+        soil = deep
+        var kinds: SoilKind[] = []
+        for at in 0..<grid.count {
+            let (slope, moist) = (steep.values[at], wet.values[at])
+            let laid = sediment.map { $0.values[at] } ?? 0
+            let above = height.values[at] - sea
+            let kind: SoilKind = if deep.values[at] < 0.1 {
+                .Rock
+            } else if above < 2 && above > -10 && slope < 0.2 || moist < 0.15 {
+                .Sand
+            } else if moist > 0.85 && warmth.values[at] < 12 && slope < 0.05 {
+                .Peat
+            } else if laid > 0.5 && slope < 0.03 {
+                .Clay
+            } else {
+                .Loam
+            }
+
+            kinds.append(kind)
+        }
+
+        soilKinds = kinds
+        light = height.sunlight(SunSettings(latitude: latitude * radians, north: settings.north * radians), within: settings.shadow, threads: threads)
+        try step(1)
+    }
+
+    /// The mean over the year at the level of the sea, at so many degrees north or south of the
+    /// equator, in degrees Celsius: 27 at the equator, about 10 at 45 and -20 at the poles.
+    public static fn warmth(_ latitude: F32) -> F32 {
+        let share = PortableMath.sin(latitude.abs().minimum(90) * (F32.pi / 180))
+        return 27 - 47 * share * share * share
+    }
+
+    /// How well a kind of plant does at every sample, from 0 to 1: as well as what it has the
+    /// worst of lets it.
+    public fn suitability(_ needs: PlantNeeds, threads: Int = 0) -> Field {
+        return .byRows(temperature.grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                row[x] = needs.temperature.share(temperature[x, z]).minimum(needs.rain.share(rain[x, z])).minimum(needs.moisture.share(moisture[x, z])).minimum(needs.soil.share(soil[x, z])).minimum(needs.light.share(light[x, z]))
+            }
+        }
+    }
+
+    // Goes over the map with the wind, a line of samples at a time.
+    private static fn rain(over height: Field, _ settings: ClimateSettings, _ threads: Int) -> Field {
+        let (sea, ceiling) = (settings.sea, settings.ceiling)
+        // The most water air holds at the ground, beside that at the sea.
+        let most = height.map(threads: threads) { PortableMath.exp(-($0 - sea).maximum(0) / ceiling) }
+        let way = -Field.way(settings.windFrom * (F32.pi / 180))
+        let grid = height.grid
+        let isAlongX = way.x.abs() >= way.y.abs()
+        let (lines, across) = isAlongX ? (grid.width, grid.depth) : (grid.depth, grid.width)
+        let (along, aside) = isAlongX ? (way.x, way.y) : (way.y, way.x)
+        // From one line to the next, and where on the last one the air was.
+        let long = grid.spacing / along.abs()
+        let shift = -aside / along.abs()
+        let whole = Int(shift.rounded(.Down))
+        let part = shift - F32(whole)
+        let humidity = settings.humidity
+        // Millimeters for each meter of the way, for all of the water at the sea.
+        let scale = settings.rain * settings.reach / humidity / long
+        let share = long / settings.reach
+        let falling = settings.drift > 0 ? 1 - PortableMath.exp(-long / settings.drift) : 1
+        let mixing = AirMixing(across, settings.mixing * long / (grid.spacing * grid.spacing))
+        var made = F32[](repeating: 0, count: grid.count)
+        var (air, drops) = (F32[](repeating: 0, count: across), F32[](repeating: 0, count: across))
+        for number in 0..<lines {
+            let line = along > 0 ? number : lines - 1 - number
+            var (nextAir, nextDrops) = (F32[](repeating: 0, count: across), F32[](repeating: 0, count: across))
+            for place in 0..<across {
+                let at = isAlongX ? place * grid.width + line : line * grid.width + place
+                let room = most.values[at]
+                var (water, drop) = (0 as F32, 0 as F32)
+                for (from, amount) in [(place + whole, 1 - part), (place + whole + 1, part)] {
+                    let isNew = number == 0 || from < 0 || from >= across
+                    water += amount * (isNew ? humidity * room : air[from])
+                    drop += amount * (isNew ? 0 : drops[from])
+                }
+
+                // Over the sea the air gets back what it can.
+                if height.values[at] < sea {
+                    water += (humidity * room - water).maximum(0) * (share / (1 + share))
+                }
+
+                let above = (water - room).maximum(0)
+                water -= above
+                drop += above
+                // It rains the less the drier the air is.
+                let rate = share * water / room / humidity
+                let lost = water * rate / (1 + rate)
+                let fallen = drop * falling
+                made[at] = (lost + fallen) * scale
+                nextAir[place] = water - lost
+                nextDrops[place] = drop - fallen
+            }
+
+            mixing.mix(&nextAir)
+            (air, drops) = (nextAir, nextDrops)
+        }
+
+        return Field(made: made, grid)
+    }
+}

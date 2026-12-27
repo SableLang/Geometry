@@ -1,0 +1,208 @@
+module ClimateTests
+
+import Geometry
+import Geometry.Climate
+import Geometry.Fields
+import Geometry.Testing
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// A ridge 2500 m high and 40 km wide at its foot in the middle of a map of 100 km, along z.
+fn ridge() -> Field => Field(FieldGrid(width: 201, depth: 9, spacing: 500)) { at in (2500 - (at.x - 50_000).abs() * 0.125).maximum(0) }
+
+fn sum(_ field: Field, _ from: Int, _ to: Int) -> F64 => (from..<to).reduce(0 as F64) { $0 + F64(field[$1, 4]) }
+
+@test
+fn aRangeIsWetterOnTheSideOfTheWind() throws {
+    // Full air loses 1 - 1/e of its water on the way up as many meters as its ceiling, and
+    // what rains anyway takes next to none of it.
+    let settings = ClimateSettings(rain: 100, humidity: 1, reach: 1e7, drift: 0)
+    let rain = try Climate(ridge(), settings).rain
+    // All the water of the air, in millimeters times samples.
+    let water = 100 * 1e7 / 500 as F64
+    let (near, far) = (sum(rain, 60, 101), sum(rain, 101, 141))
+    expect((near / water - 0.632).abs() < 0.005, "\(near / water)")
+    expect(near > far * 50, "\(near) \(far)")
+    // The other way round it is the other side.
+    var east = settings
+    east.windFrom = 0
+    let other = try Climate(ridge(), east).rain
+    expect((sum(other, 100, 141) / water - 0.632).abs() < 0.005)
+    // With the usual settings, too: more than on the plain before it, and then less.
+    let usual = try Climate(ridge()).rain
+    expect(usual[2, 4] > 750 && usual[2, 4] < 900 && usual[95, 4] > usual[2, 4] * 2 && usual[150, 4] < usual[2, 4] * 0.6, "\(usual[2, 4]) \(usual[95, 4]) \(usual[150, 4])")
+}
+
+@test
+fn noWaterIsMadeOrLost() throws {
+    // Over land the rain is no more than the air had, however it is carried.
+    for windFrom in [180 as F32, 0, 90, 215] {
+        let hills = Field(FieldGrid(width: 120, depth: 120, spacing: 400)) { at in 600 + 600 * PortableMath.sin(at.x * 0.0004) * PortableMath.cos(at.y * 0.0003) }
+        let settings = ClimateSettings(windFrom: windFrom, rain: 1000, humidity: 1, reach: 20_000, drift: 1000)
+        let rain = try Climate(hills, settings).rain
+        let all = rain.values.reduce(0 as F64) { $0 + F64($1) }
+        // What comes in over the borders the wind is on, at most.
+        let way = PortableMath.sinCos(windFrom * (F32.pi / 180))
+        let most = 1000.0 * 20_000 / 400 * 120 * F64(way.sin.abs() + way.cos.abs())
+        expect(rain.range.minimum > 0 && all < most && all > most * 0.4, "\(windFrom): \(all / most)")
+    }
+
+    // Beside a ridge the dry air mixes with the other, and the sum stays.
+    let half = Field(FieldGrid(width: 201, depth: 61, spacing: 500)) { at in at.y < 15_000 ? (2500 - (at.x - 50_000).abs() * 0.125).maximum(0) : 0 }
+    let (mixed, streaks) = (try Climate(half).rain, try Climate(half, ClimateSettings(mixing: 0)).rain)
+    expect(streaks[190, 28] < streaks[190, 32] * 0.6 && mixed[190, 28] > mixed[190, 32] * 0.8, "\(streaks[190, 28]) \(streaks[190, 32]) \(mixed[190, 28]) \(mixed[190, 32])")
+    // The same at half the spacing.
+    GeneratorChecks.expectSameAtAnySpacing([1000, 500, 250], within: 0.03) { spacing in
+        let count = Int(100_000 / spacing) + 1
+        let land = Field(FieldGrid(width: count, depth: 3, spacing: spacing)) { at in (2500 - (at.x - 50_000).abs() * 0.125).maximum(0) }
+        return try Climate(land).rain.sample(Vector2(45_000, 0)) / 1000
+    }
+}
+
+@test
+fn warmthFollowsLatitudeAndHeight() throws {
+    expect(Climate.warmth(0) == 27 && Climate.warmth(-45) == Climate.warmth(45) && (Climate.warmth(45) - 10.4).abs() < 0.1 && Climate.warmth(90) == -20)
+    let climate = try Climate(ridge(), ClimateSettings(warmer: 2))
+    expect((climate.temperature[0, 0] - 12.4).abs() < 0.1 && (climate.temperature[0, 0] - climate.temperature[100, 0] - 16.25).abs() < 0.01)
+    // North is against z: 100 km that way it is colder.
+    let long = try Climate(Field(FieldGrid(width: 3, depth: 101, spacing: 1000)))
+    expect(long.temperature[1, 0] < long.temperature[1, 100])
+}
+
+// A valley with a stream in it, that runs to the sea along x.
+fn valley() -> Field => Field(FieldGrid(width: 128, depth: 128, spacing: 20)) { at in (at.y - 1280).abs() * 0.3 + (at.x - 200) * 0.02 }
+
+@test
+fn groundIsMoistByWaterAndBareOnSlopes() throws {
+    let land = valley()
+    let laid = Field(land.grid) { at in (at.y - 1280).abs() < 60 ? 2 : 0 }
+    let climate = try Climate(land, sediment: laid, ClimateSettings(rain: 400))
+    expect(climate.moisture[60, 64] > 0.95 && climate.moisture[60, 64] > climate.moisture[60, 40] + 0.2, "\(climate.moisture[60, 64]) \(climate.moisture[60, 40])")
+    expect(climate.moisture.range.minimum >= 0 && climate.moisture.range.maximum <= 1)
+    expect(climate.soil[60, 64] > 2 && climate.soil[60, 20] < 1)
+    expect(climate.soilKinds.count == land.grid.count && climate.soilKinds[64 * 128 + 90] != .Rock && climate.soilKinds[64 * 128 + 5] == .Sand)
+    let cliff = try Climate(Field(FieldGrid(width: 20, depth: 20)) { at in 50 + at.x * 3 })
+    expect(cliff.soilKinds[10 * 20 + 10] == .Rock)
+    // The side to the south has the sun: z goes south.
+    let sides = try Climate(Field(FieldGrid(width: 9, depth: 65, spacing: 10)) { at in 300 - (at.y - 320).abs() * 0.5 })
+    expect(sides.light[4, 50] > 1.1 && sides.light[4, 14] < 0.8, "\(sides.light[4, 50]) \(sides.light[4, 14])")
+}
+
+@test
+fn everyClimateIsInOneBiome() throws {
+    for warm in -30..<36 {
+        for wet in 0..<50 {
+            let (temperature, rain) = (F32(warm) + 0.5, F32(wet) * 100 + 25)
+            let count = Biome.all.count(where: { temperature >= $0.coldest && temperature <= $0.warmest && rain >= $0.driest && rain <= $0.wettest })
+            expect(count == 1, "\(count) at \(temperature) and \(rain)")
+        }
+    }
+}
+
+@test
+fn everyPlaceHasABiome() throws {
+    let land = Field(FieldGrid(width: 160, depth: 160, spacing: 500)) { at in 3500 * PortableMath.sin(at.x * 0.00004) * PortableMath.sin(at.y * 0.00004) }
+    let climate = try Climate(land)
+    // The usual table, one with gaps, and sharp borders.
+    let few = [Biome("cold", warmest: 0, wettest: 10), Biome("hot", coldest: 30, driest: 9000)]
+    for (table, softness, softRain) in [(Biome.all, 1 as F32, 80 as F32), (few, 1, 80), (Biome.all, 0, 0)] {
+        let map = try BiomeMap(climate, table, softness: softness, softRain: softRain)
+        for at in 0..<land.grid.count {
+            let sum = map.shares.reduce(0 as F32) { $0 + $1.values[at] }
+            expect((sum - 1).abs() < 1e-5 && map.shares.allSatisfy { $0.values[at] >= 0 })
+            expect(map.shares[map.strongest[at]].values[at] >= 1 / F32(table.count))
+        }
+
+        if softness == 0 {
+            expect(map.shares.allSatisfy { $0.values.count(where: { $0 > 0.01 && $0 < 0.99 }) < 200 })
+        }
+    }
+
+    let map = try BiomeMap(climate)
+    let found = (0..<map.biomes.count).filter { map.strongest.contains($0) }.map { map.biomes[$0].name }.toArray()
+    expect(found.count >= 5, "\(found)")
+}
+
+@test
+fn paintWinsWhereItIs() throws {
+    let climate = try Climate(valley())
+    let desert = Biome.all.firstIndex(where: { $0.name == "Desert" })!
+    let mask = Field(climate.rain.grid) { at in at.x < 500 ? 1 : at.x < 1000 ? 0.25 : 0 }
+    let (map, plain) = (try BiomeMap(climate, painted: [BiomePaint(0, mask), BiomePaint(desert, mask)]), try BiomeMap(climate))
+    for z in 0..<128 {
+        // The last goes over those before.
+        expect(map.shares[desert][5, z] == 1 && map.strongest[z * 128 + 5] == desert && map.shares[0][5, z] == 0)
+        expect(map.shares[desert][30, z] >= 0.25 && map.shares[0][30, z] >= 0.18)
+        expect(map.shares[3][100, z] == plain.shares[3][100, z])
+        let sum = map.shares.reduce(0 as F32) { $0 + $1[30, z] }
+        expect((sum - 1).abs() < 1e-5)
+    }
+}
+
+@test
+fn plantsDoAsWellAsTheWorstLetsThem() throws {
+    let climate = try Climate(ridge())
+    let fir = PlantNeeds(temperature: Tolerance(least: -10, low: -3, high: 6, most: 12), rain: Tolerance(least: 300, low: 700))
+    let does = climate.suitability(fir)
+    expect(does[90, 4] > 0.9 && does[0, 4] < 0.4 && does[100, 4] < does[90, 4], "\(does[90, 4]) \(does[0, 4]) \(does[100, 4])")
+    expect(climate.suitability(PlantNeeds()).values.allSatisfy { $0 == 1 })
+    let open = Tolerance(low: 5, high: 6)
+    expect(open.share(4) == 0 && open.share(5) == 1 && open.share(7) == 0 && open.share(.nan) == 0)
+    let step = Tolerance(least: 5, low: 5, high: 5, most: 5)
+    expect(step.share(5) == 1 && step.share(4.999) == 0 && step.share(5.001) == 0)
+}
+
+@test
+fn itKeepsAGeneratorsPromises() throws {
+    let land = valley()
+    fn numbers(_ climate: Climate) throws -> F32[] {
+        var all = climate.temperature.values
+        for field in [climate.rain, climate.moisture, climate.soil, climate.light] {
+            all.append(contentsOf: field.values)
+        }
+
+        all.append(contentsOf: try BiomeMap(climate).shares[5].values)
+        return all
+    }
+
+    GeneratorChecks.expectSameOnAnyThreads { try numbers(Climate(land, limits: GeneratorLimits(threads: $0))) }
+    GeneratorChecks.expectSameOnEverySystem(try numbers(Climate(land)), named: "climate")
+    GeneratorChecks.expectReportsAndStops { progress, cancel in _ = try Climate(land, progress: progress, cancel: cancel) }
+    GeneratorChecks.expectKeepsToMemory { _ = try Climate(land, limits: $0) }
+}
+
+@test
+fn badInputIsHandled() throws {
+    let land = Field(FieldGrid(width: 5, depth: 4), repeating: 10)
+    for bad in [ClimateSettings(latitude: 91), ClimateSettings(windFrom: .nan), ClimateSettings(rain: -1), ClimateSettings(humidity: 0), ClimateSettings(ceiling: 0), ClimateSettings(reach: 0), ClimateSettings(drift: -1), ClimateSettings(mixing: -1), ClimateSettings(bank: 0), ClimateSettings(stream: 0)] {
+        expect((try? Climate(land, bad)) == none)
+    }
+
+    expect((try? Climate(Field(FieldGrid(width: 0, depth: 0)))) == none)
+    expect((try? Climate(land, sediment: Field(FieldGrid(width: 4, depth: 4)))) == none)
+    // Heights and sediment that are no numbers.
+    let climate = try Climate(Field(land.grid) { at in at.x == 1 ? .nan : at.x == 2 ? .infinity : 30 }, sediment: Field(land.grid, repeating: .nan))
+    for field in [climate.temperature, climate.rain, climate.moisture, climate.soil, climate.light] {
+        expect(field.values.allSatisfy { $0.isFinite })
+    }
+
+    // One sample.
+    expect((try Climate(Field(FieldGrid(width: 1, depth: 1)))).rain.values.count == 1)
+    expect((try? BiomeMap(climate, [])) == none && (try? BiomeMap(climate, softness: -1)) == none && (try? BiomeMap(climate, painted: [BiomePaint(12, land)])) == none)
+    expect((try? BiomeMap(climate, painted: [BiomePaint(0, Field(FieldGrid(width: 1, depth: 1)))])) == none)
+    let holes = try BiomeMap(climate, painted: [BiomePaint(0, Field(land.grid, repeating: .nan)), BiomePaint(1, Field(land.grid, repeating: 7))])
+    expect(holes.shares[1].values.allSatisfy { $0 == 1 })
+}
+
+@test
+fn aMapLooksLikeItsClimate() throws {
+    // To be looked at: the ground, rain with the wind from the left, moisture, and biomes.
+    let noise = try Noise(NoiseSettings(kind: .Simplex, feature: 30_000, octaves: 6), seed: Seed(4))
+    let land = Field(FieldGrid(width: 240, depth: 240, spacing: 400)) { at in noise.value(at) * 3000 + 900 }
+    let climate = try Climate(land)
+    let map = try BiomeMap(climate)
+    let kinds = Field(land.grid) { at in F32(map.strongest[Int(at.y / 400 + 0.5) * 240 + Int(at.x / 400 + 0.5)]) }
+    GroundPicture.sheet([GroundPicture(shading: land), GroundPicture(values: climate.rain, from: 0, to: 4000), GroundPicture(values: climate.moisture), GroundPicture(values: kinds)], columns: 4).expectLooksLike(named: "climate")
+}
