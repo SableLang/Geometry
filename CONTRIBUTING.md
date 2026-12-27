@@ -26,6 +26,15 @@ In a package:
 benchmarks are run from their package's directory,** `packages/geometry`: they find
 their files from there.
 
+A generator has no recorded result to be compared with, so its tests check what must be
+true: `GeneratorChecks` has the seeds, threads, tiles, limits and bits, and
+`GroundChecks`, `GroundMeasures` and `Invariants` what is made. `GroundShapes` is ground
+whose answers are known, and some that is real. `GroundChecksTests.aGeneratorWithItsChecks`
+is one with all its checks, to copy. A `GroundPicture` in `tests/data/pictures` is for a
+person to judge: record it with `SABLE_UPDATE_SNAPSHOTS=1 sable test NAME`, look at it, and
+say in the commit what it shows. Each generator has a benchmark under `benches/`, which
+the nightly compares with the day before.
+
 A module's directory name is the part of its name after `Geometry.`, dots and
 all: `Geometry.Uv` is `src/Uv/`, whose index file is `Uv.sb`.
 
