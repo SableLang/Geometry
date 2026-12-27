@@ -1,0 +1,158 @@
+module RockLayersTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Terrain
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn beds() -> RockBed[] {
+    return [RockBed(thickness: 14, hardness: 0.4, color: Vector3(0.5, 0.3, 0.2)), RockBed(thickness: 6, hardness: 6), RockBed(thickness: 20, hardness: 1)]
+}
+
+@test
+fn aBedIsAsHighOnBothSidesOfAValley() throws {
+    // A valley 120 m deep through level beds: going up either side the same beds come out
+    // at the same heights.
+    let valley = Field(FieldGrid(width: 401, depth: 3)) { at in (at.x - 200).abs() * 0.6 }
+    let rock = try RockLayers(beds(), base: -7)
+    let found = rock.beds(on: valley)
+    for x in 0..<200 {
+        expect(found[x, 1] == found[400 - x, 1])
+    }
+
+    // Tilted, they are higher by the tilt.
+    let tilted = try RockLayers(beds(), base: -7, tilt: Vector2(0.1, 0))
+    for height in 0..<100 {
+        expect(tilted.bed(at: Vector3(0, F32(height) + 0.5, 9)) == tilted.bed(at: Vector3(100, F32(height) + 10.5, 9)))
+    }
+}
+
+@test
+fn foldsAndFaultsMoveBeds() throws {
+    let folded = try RockLayers(beds(), folds: [RockFold(height: 5, length: 80, direction: 90)])
+    expect((folded.lift(Vector2(3, 20)) - 5).abs() < 1e-3 && (folded.lift(Vector2(7, 60)) + 5).abs() < 1e-3 && folded.lift(Vector2(50, 0)).abs() < 1e-3)
+    // Along x, what is to the right with z down is toward z.
+    let broken = try RockLayers(beds(), faults: [RockFault(at: Vector2(0, 10), direction: 0, rise: 12)])
+    expect(broken.lift(Vector2(5, 11)) == 12 && broken.lift(Vector2(5, 9)) == 0)
+    // A place alone and one of a field are of the same bed.
+    let all = try RockLayers(beds(), base: 3, tilt: Vector2(0.05, -0.02), folds: [RockFold(height: 5, length: 80)], faults: [RockFault(at: .zero, direction: 40, rise: 9)], unevenness: 2, seed: Seed(4))
+    let hills = Hills.on(Hills.uneven)
+    let found = all.beds(on: hills)
+    for z in 0..<hills.depth {
+        for x in 0..<hills.width {
+            let at = hills.grid.position(x, z)
+            expect(F32(all.bed(at: Vector3(at.x, hills[x, z], at.y))) == found[x, z])
+        }
+    }
+}
+
+// The mean slope of ground worn down across the outcrops of each bed.
+fn slopes(_ height: Field, _ rock: RockLayers) -> F32[] {
+    let steep = height.gradients().lengths()
+    let bed = rock.beds(on: height)
+    var (sums, counts) = (F32[](repeating: 0, count: rock.beds.count), F32[](repeating: 0, count: rock.beds.count))
+    for at in 0..<height.values.count {
+        sums[Int(bed.values[at])] += steep.values[at]
+        counts[Int(bed.values[at])] += 1
+    }
+
+    return (0..<sums.count).map { sums[$0] / counts[$0].maximum(1) }.toArray()
+}
+
+fn hillside() -> Field {
+    let noise = try! Noise(NoiseSettings(feature: 300, octaves: 6), seed: Seed(5))
+    return Field(FieldGrid(width: 257, depth: 257, spacing: 4)) { at in at.y * 0.35 + 25 * noise.value(at) }
+}
+
+@test
+fn erosionLeavesLedgesAtHardBeds() throws {
+    // Beds a slope of 0.35 at 4 m has several samples of.
+    let rock = try RockLayers([RockBed(thickness: 30, hardness: 0.4), RockBed(thickness: 12, hardness: 10), RockBed(thickness: 18, hardness: 1)], unevenness: 2, seed: Seed(2))
+    let hill = hillside()
+    let worn = try Erosion.wear(ErosionGround(hill, rock: rock), ErosionSettings(strength: 2))
+    let plain = try Erosion.wear(ErosionGround(hill), ErosionSettings(strength: 2))
+    // Before, beds do not differ; after, the hard one is steeper than the soft one below it.
+    let (before, after) = (slopes(hill, rock), slopes(worn.height, rock))
+    expect((before[1] / before[0] - 1).abs() < 0.05 && after[1] > after[0] * 1.08 && after[1] > after[2] * 1.08, "\(before) and \(after)")
+    // Beside rock that is alike all through, the soft bed is worn more and the hard one
+    // much less, so it stands out.
+    let bed = rock.beds(on: hill)
+    var (own, alike) = ([0 as F32, 0, 0], [0 as F32, 0, 0])
+    for at in 0..<bed.values.count {
+        own[Int(bed.values[at])] += worn.wear.values[at]
+        alike[Int(bed.values[at])] += plain.wear.values[at]
+    }
+
+    expect(own[0] > alike[0] && own[1] < alike[1] * 0.75, "\(own) beside \(alike)")
+    GroundPicture.sheet([GroundPicture(shading: hill), GroundPicture(shading: plain.height), GroundPicture(shading: worn.height), GroundPicture(values: rock.beds(on: worn.height), from: 0, to: 2), GroundPicture(shading: rock.terraced(hill)), GroundPicture(shading: (try RockCracks.net(CrackSettings(spacing: 60, width: 14, depth: 8), over: hill.grid, seed: Seed(1))).cut(into: hill))], columns: 3).expectLooksLike(named: "rock")
+}
+
+@test
+fn wornByTilesLayersAreTheSame() throws {
+    let rock = try RockLayers(beds(), tilt: Vector2(0.05, 0), unevenness: 1)
+    let hill = hillside().cropped(to: FieldGrid(width: 121, depth: 90, spacing: 4))
+    let settings = ErosionSettings(steps: 7)
+    let whole = try Erosion.wear(ErosionGround(hill, rock: rock), settings)
+    let tiling = FieldTiling(hill.grid, size: 60)
+    try Erosion.wear(tiling, settings, { ErosionGround(hill.cropped(to: $0), rock: rock) }) { tile, land in
+        expect(land.height == whole.height.cropped(to: tiling.inner(tile)))
+    }
+}
+
+@test
+fn terracesKeepTheHeightOfAllBeds() throws {
+    let rock = try RockLayers(beds())
+    let slope = Field(FieldGrid(width: 401, depth: 1, spacing: 0.25)) { at in at.x }
+    let steps = rock.terraced(slope, strength: 1)
+    for at in 1..<401 {
+        expect(steps.values[at] >= steps.values[at - 1])
+    }
+
+    // Forty meters of beds: 0, 40 and 80 stay.
+    expect((steps[160, 0] - 40).abs() < 1e-3 && (steps[320, 0] - 80).abs() < 1e-3 && steps[0, 0] == 0)
+    expect(rock.terraced(slope, strength: 0) == slope && rock.terraced(slope, strength: .nan) == slope)
+}
+
+@test
+fn aCliffStandsOutAtHardBeds() throws {
+    let rock = try RockLayers([RockBed(thickness: 1, hardness: 0.5), RockBed(thickness: 1, hardness: 5)])
+    let cliff = MeshShapes.create(ShapeParameters(kind: .Cylinder, size: Vector3(4, 8, 4)))
+    let before = cliff.positions.toArray()
+    rock.displace(cliff, by: 0.25)
+    for at in 0..<before.count {
+        let moved = (cliff.positions[at] - before[at]).length
+        expect((moved - 0.25).abs() < 1e-4 || moved == 0)
+    }
+
+    let same = MeshShapes.create(.Box)
+    (try RockLayers([RockBed(thickness: 1)])).displace(same, by: 1)
+    expect(same.positions.toArray() == MeshShapes.create(.Box).positions.toArray())
+}
+
+@test
+fn badBedsAreRefusedAndBrokenGroundIsRead() throws {
+    for bad in [RockBed(thickness: 0), RockBed(thickness: 1, hardness: 0), RockBed(thickness: .nan), RockBed(thickness: 1, hardness: .infinity)] {
+        expect((try? RockLayers([bad])) == none)
+    }
+
+    let one = [RockBed(thickness: 1)]
+    expect((try? RockLayers([])) == none && (try? RockLayers(one, base: .nan)) == none && (try? RockLayers(one, folds: [RockFold(height: 1, length: 0)])) == none)
+    expect((try? RockLayers(one, faults: [RockFault(at: .zero, direction: .nan, rise: 1)])) == none && (try? RockLayers(one, unevenness: -1)) == none)
+    let rock = try RockLayers(beds(), unevenness: 1)
+    for broken in GroundShapes.broken() {
+        expect(rock.beds(on: broken).values.allSatisfy { $0 >= 0 && $0 < 3 })
+        expect(rock.terraced(broken).values.count == broken.values.count)
+        _ = try Erosion.wear(ErosionGround(broken, rock: rock), ErosionSettings(steps: 3))
+    }
+}
+
+@test
+fn itIsTheSameOnEverySystem() throws {
+    let rock = try RockLayers(beds(), tilt: Vector2(0.03, 0.01), folds: [RockFold(height: 8, length: 150, direction: 30)], unevenness: 2)
+    let hills = Hills.on(Hills.uneven)
+    GeneratorChecks.expectSameOnAnyThreads { rock.terraced(hills, threads: $0).values }
+    GeneratorChecks.expectSameOnEverySystem([rock.terraced(hills), rock.hardness(on: hills)].flatMap { $0.values }.toArray(), named: "rock")
+}

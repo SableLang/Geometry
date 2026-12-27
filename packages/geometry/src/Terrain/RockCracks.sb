@@ -1,0 +1,211 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Cracks over a piece of ground, as lines seen from above and as the planes that cut the
+/// rock below them: parallel ones, or a net of blocks.
+///
+/// A crack is where its seed and its place put it, so a part of the ground has those the
+/// whole has.
+///
+/// ```sable
+/// let grid = FieldGrid(width: 101, depth: 101)
+/// let cracks = try! RockCracks.parallel(CrackSettings(spacing: 25), direction: 90, over: grid)
+/// assert(cracks.lines.count >= 3 && cracks.lines.count == cracks.planes.count)
+/// let worn = cracks.cut(into: Field(grid, repeating: 10))
+/// assert(worn.range.minimum < 8.5 && worn.range.maximum == 10)
+/// ```
+public struct RockCracks: Sendable {
+    /// Each crack from end to end, x and z.
+    public let lines: (from: Vector2, to: Vector2)[]
+
+    /// The plane each goes down in, its normal of length 1.
+    public let planes: Plane[]
+
+    private let settings: CrackSettings
+
+    /// Cracks one beside the other, `direction` degrees from x toward z, that go down
+    /// upright or lean over by `lean` degrees, to 80 at the most. Throws `InvalidSetting`.
+    public static fn parallel(_ settings: CrackSettings = CrackSettings(), direction: F32 = 0, lean: F32 = 0, over grid: FieldGrid, seed: Seed = Seed()) throws(FieldError) -> RockCracks {
+        try settings.validate()
+        if !direction.isFinite || !(lean.abs() <= 80) {
+            throw .InvalidSetting(name: "direction", reason: "must be a number, and lean -80 to 80")
+        }
+
+        let (sin, cos) = PortableMath.sinCos(direction * (F32.pi / 180))
+        let (down, level) = PortableMath.sinCos(lean * (F32.pi / 180))
+        let across = Vector2(-sin, cos)
+        let ends = RockCracks.corners(grid)
+        let reach = ends.map { $0.dot(across) / settings.spacing }.toArray()
+        let first = (reach.reduce(F32.infinity) { $0.minimum($1) } - 1).rounded(.Down)
+        let last = (reach.reduce(-F32.infinity) { $0.maximum($1) } + 1).rounded(.Up)
+        if !(last - first < 1e6) || !(first.abs() < 1e9) {
+            throw .InvalidSetting(name: "spacing", reason: "must be more than a millionth of the ground")
+        }
+
+        var lines: (from: Vector2, to: Vector2)[] = []
+        var planes: Plane[] = []
+        for number in Int(first)...Int(last) {
+            let off = (F32(number) + (seed.unit(number) - 0.5) * settings.unevenness) * settings.spacing
+            if let line = RockCracks.clipped(across * off, Vector2(cos, sin), grid) {
+                lines.append(line)
+                let normal = Vector3(across.x * level, down, across.y * level)
+                planes.append(Plane(normal, -normal.dot(Vector3(line.from.x, 0, line.from.y))))
+            }
+        }
+
+        return RockCracks(lines: lines, planes: planes, settings: settings)
+    }
+
+    /// Cracks round blocks: the borders between places that are each nearest to one of the
+    /// points of a jittered grid. Throws `InvalidSetting`.
+    public static fn net(_ settings: CrackSettings = CrackSettings(), over grid: FieldGrid, seed: Seed = Seed()) throws(FieldError) -> RockCracks {
+        try settings.validate()
+        let ends = RockCracks.corners(grid)
+        let low = ends.reduce(ends[0]) { Vector2($0.x.minimum($1.x), $0.y.minimum($1.y)) } / settings.spacing
+        let high = ends.reduce(ends[0]) { Vector2($0.x.maximum($1.x), $0.y.maximum($1.y)) } / settings.spacing
+        if !((high.x - low.x + 4) * (high.y - low.y + 4) < 1e7) || !(low.length + high.length < 1e9) {
+            throw .InvalidSetting(name: "spacing", reason: "must leave fewer than ten million blocks")
+        }
+
+        // Of a jittered grid, only points two cells away at the most are neighbors.
+        fn point(_ x: Int, _ z: Int) -> Vector2 {
+            return Vector2(F32(x) + 0.5 + (seed.unit(x, z, 0) - 0.5) * settings.unevenness, F32(z) + 0.5 + (seed.unit(x, z, 1) - 0.5) * settings.unevenness) * settings.spacing
+        }
+
+        var lines: (from: Vector2, to: Vector2)[] = []
+        var planes: Plane[] = []
+        for z in Int(low.y.rounded(.Down)) - 1...Int(high.y.rounded(.Down)) + 1 {
+            for x in Int(low.x.rounded(.Down)) - 1...Int(high.x.rounded(.Down)) + 1 {
+                let own = point(x, z)
+                for (dx, dz) in [(1, 0), (0, 1), (1, 1), (-1, 1), (2, 1), (1, 2), (-1, 2), (-2, 1), (2, 0), (0, 2)] {
+                    let other = point(x + dx, z + dz)
+                    let way = other - own
+                    let long = way.length
+                    if !(long > 0) {
+                        continue
+                    }
+
+                    // The line between the two, and the part of it no third is nearer to.
+                    let (normal, middle) = (way / long, (own + other) * 0.5)
+                    let along = Vector2(-normal.y, normal.x)
+                    var (from, to) = (-settings.spacing * 3, settings.spacing * 3)
+                    for nearZ in -2...2 {
+                        for nearX in -2...2 {
+                            for base in [(x, z), (x + dx, z + dz)] {
+                                let (thirdX, thirdZ) = (base.0 + nearX, base.1 + nearZ)
+                                if thirdX == x && thirdZ == z || thirdX == x + dx && thirdZ == z + dz {
+                                    continue
+                                }
+
+                                let third = point(thirdX, thirdZ)
+                                // Nearer to the third than to the first beyond where the two
+                                // lines meet.
+                                let toThird = third - own
+                                let slope = along.dot(toThird)
+                                let height = toThird.dot((own + third) * 0.5 - middle)
+                                if slope > 0 {
+                                    to = to.minimum(height / slope)
+                                } else if slope < 0 {
+                                    from = from.maximum(height / slope)
+                                } else if height < 0 {
+                                    to = from
+                                }
+                            }
+                        }
+                    }
+
+                    if from < to, let line = RockCracks.clipped(middle, along, grid, from, to) {
+                        lines.append(line)
+                        let upright = Vector3(normal.x, 0, normal.y)
+                        planes.append(Plane(upright, -upright.dot(Vector3(middle.x, 0, middle.y))))
+                    }
+                }
+            }
+        }
+
+        return RockCracks(lines: lines, planes: planes, settings: settings)
+    }
+
+    /// How far each sample is from the nearest crack, in meters; infinite where none is
+    /// within half its width and a sample.
+    public fn distances(_ grid: FieldGrid) -> Field {
+        let reach = settings.width * 0.5 + grid.spacing
+        var far = Field(grid, repeating: .infinity)
+        for (from, to) in lines {
+            let long = to - from
+            let whole = long.lengthSquared
+            let low = (Vector2(from.x.minimum(to.x), from.y.minimum(to.y)) - Vector2(reach, reach) - grid.position(0, 0)) / grid.spacing
+            let high = (Vector2(from.x.maximum(to.x), from.y.maximum(to.y)) + Vector2(reach, reach) - grid.position(0, 0)) / grid.spacing
+            let (firstZ, lastZ) = (Int(low.y.maximum(0).minimum(1e9)), Int(high.y.maximum(-1).minimum(F32(grid.depth - 1))))
+            for z in firstZ..<(lastZ + 1).max(firstZ) {
+                // Of the row only what is near the line.
+                let row = grid.position(0, z).y
+                var (left, right) = (low.x, high.x)
+                if long.y != 0 {
+                    let (one, two) = ((row - reach - from.y) / long.y, (row + reach - from.y) / long.y)
+                    let (a, b) = (from.x + long.x * one.minimum(two).maximum(0).minimum(1), from.x + long.x * one.maximum(two).maximum(0).minimum(1))
+                    let start = grid.position(0, 0).x
+                    left = left.maximum((a.minimum(b) - reach - start) / grid.spacing)
+                    right = right.minimum((a.maximum(b) + reach - start) / grid.spacing)
+                }
+
+                let firstX = Int(left.maximum(0).minimum(1e9))
+                for x in firstX..<(Int(right.maximum(-1).minimum(F32(grid.width - 1))) + 1).max(firstX) {
+                    let off = grid.position(x, z) - from
+                    let share = whole > 0 ? (off.dot(long) / whole).maximum(0).minimum(1) : 0
+                    let away = (off - long * share).length
+                    if away <= reach && away < far[x, z] {
+                        far[x, z] = away
+                    }
+                }
+            }
+        }
+
+        return far
+    }
+
+    /// Ground with the cracks worn into it: a round furrow as deep and wide as the
+    /// settings say.
+    public fn cut(into height: Field, threads: Int = 0) -> Field {
+        let far = distances(height.grid)
+        // A crack narrower than a sample still shows, less deep.
+        let half = (settings.width * 0.5).maximum(height.grid.spacing * 0.5)
+        let deep = settings.depth * (settings.width * 0.5 / half)
+        return .byRows(height.grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                let share = (far[x, z] / half).minimum(1)
+                row[x] = height[x, z] - deep * (1 - share * share) * (1 - share * share)
+            }
+        }
+    }
+
+    private static fn corners(_ grid: FieldGrid) -> Vector2[] {
+        let (low, high) = (grid.position(0, 0), grid.position((grid.width - 1).max(0), (grid.depth - 1).max(0)))
+        return [low, Vector2(high.x, low.y), high, Vector2(low.x, high.y)]
+    }
+
+    // The part of a line that is over a grid, or none.
+    private static fn clipped(_ at: Vector2, _ way: Vector2, _ grid: FieldGrid, _ from: F32 = -1e9, _ to: F32 = 1e9) -> (from: Vector2, to: Vector2)? {
+        let ends = corners(grid)
+        var (first, last) = (from, to)
+        for (place, step, low, high) in [(at.x, way.x, ends[0].x, ends[2].x), (at.y, way.y, ends[0].y, ends[2].y)] {
+            if step.abs() < 1e-7 {
+                if place < low || place > high {
+                    return none
+                }
+
+                continue
+            }
+
+            let (one, two) = ((low - place) / step, (high - place) / step)
+            first = first.maximum(one.minimum(two))
+            last = last.minimum(one.maximum(two))
+        }
+
+        return first < last ? (from: at + way * first, to: at + way * last) : none
+    }
+}

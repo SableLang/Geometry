@@ -1,0 +1,232 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Rock in beds, that are tilted, folded and broken: what lies at any place under the
+/// ground or on it. A bed goes on through a mountain, so it comes out at the same height
+/// on both sides of a valley, but for the tilt.
+///
+/// The beds follow each other upward from `base` and begin again after the last, without
+/// an end up or down.
+///
+/// ```sable
+/// let rock = try! RockLayers([RockBed(thickness: 20, hardness: 0.5), RockBed(thickness: 5, hardness: 4)])
+/// assert(rock.bed(at: Vector3(100, 22, 7)) == 1 && rock.bed(at: Vector3(-900, 47, 0)) == 1)
+/// assert(rock.hardness(at: Vector3(0, 10, 0)) == 0.5)
+/// ```
+@derive(Equatable, Debug, Serializable)
+public struct RockLayers: Sendable {
+    /// The beds, the lowest first.
+    public let beds: RockBed[]
+
+    /// How high the bottom of the first bed is at the origin, before folds and faults.
+    public let base: F32
+
+    /// How many meters the beds rise for each meter along x and along z.
+    public let tilt: Vector2
+
+    /// The waves the beds are bent into, one over the other.
+    public let folds: RockFold[]
+
+    /// The breaks. Folds are broken, not bent round them.
+    public let faults: RockFault[]
+
+    /// How uneven the beds lie, in meters: noise that makes the edge of a ledge vary.
+    public let unevenness: F32
+
+    /// What the unevenness is made of.
+    public let seed: Seed
+
+    // The bottoms of the beds above that of the first, and the top of the last.
+    private let bottoms: F32[]
+
+    /// Beds of rock. Throws `FieldError.InvalidSetting` if there is no bed, or for the
+    /// first that is out of its range.
+    public init(_ beds: RockBed[], base: F32 = 0, tilt: Vector2 = .zero, folds: RockFold[] = [], faults: RockFault[] = [], unevenness: F32 = 0, seed: Seed = Seed()) throws(FieldError) {
+        try RockLayers.require(!beds.isEmpty && beds.allSatisfy { $0.thickness > 0 && $0.hardness > 0 && $0.thickness.isFinite && $0.hardness.isFinite }, "beds", "must be one or more, each with a thickness and a hardness more than 0")
+        try RockLayers.require(base.isFinite && tilt.isFinite, "base", "and tilt must be numbers")
+        try RockLayers.require(folds.allSatisfy { $0.length > 0 && $0.length.isFinite && $0.height.isFinite && $0.direction.isFinite && $0.shift.isFinite }, "folds", "must have a length more than 0")
+        try RockLayers.require(faults.allSatisfy { $0.at.isFinite && $0.direction.isFinite && $0.rise.isFinite }, "faults", "must be numbers")
+        try RockLayers.require(unevenness >= 0 && unevenness.isFinite, "unevenness", "must be 0 or more")
+        self.beds = beds
+        self.base = base
+        self.tilt = tilt
+        self.folds = folds
+        self.faults = faults
+        self.unevenness = unevenness
+        self.seed = seed
+        var bottoms = [0 as F32]
+        for bed in beds {
+            bottoms.append(bottoms[bottoms.count - 1] + bed.thickness)
+        }
+
+        self.bottoms = bottoms
+    }
+
+    /// How far beds are moved up at a place, x and z, from where they would lie flat.
+    public fn lift(_ at: Vector2) -> F32 {
+        var sum = base + tilt.dot(at)
+        for fold in folds {
+            let (sin, cos) = PortableMath.sinCos(fold.direction * (F32.pi / 180))
+            let along = (at.x * cos + at.y * sin) / fold.length + fold.shift
+            sum += fold.height * PortableMath.sin((along - along.rounded(.Down)) * F32.tau)
+        }
+
+        for fault in faults {
+            let (sin, cos) = PortableMath.sinCos(fault.direction * (F32.pi / 180))
+            if cos * (at.y - fault.at.y) - sin * (at.x - fault.at.x) > 0 {
+                sum += fault.rise
+            }
+        }
+
+        return sum
+    }
+
+    /// `lift` and the unevenness over a grid.
+    public fn lifts(_ grid: FieldGrid, threads: Int = 0) -> Field {
+        let flat = Field(grid, threads: threads) { lift($0) }
+        if unevenness == 0 {
+            return flat
+        }
+
+        let noise = uneven().field(grid, threads: threads)
+        return try! flat.combined(with: noise, threads: threads) { $0 + $1 * unevenness }
+    }
+
+    /// Which of `beds` is at a place; the first where it is no number.
+    public fn bed(at: Vector3) -> Int {
+        let plan = Vector2(at.x, at.z)
+        return bed(above: at.y - lift(plan) - (unevenness > 0 ? uneven().value(plan) * unevenness : 0))
+    }
+
+    /// How hard the rock is at a place.
+    public fn hardness(at: Vector3) -> F32 => beds[bed(at: at)].hardness
+
+    /// The bed that is at the surface at every sample of a field of heights, as a number:
+    /// what a material is chosen by.
+    ///
+    /// ```sable
+    /// let rock = try! RockLayers([RockBed(thickness: 2), RockBed(thickness: 2)])
+    /// let slope = Field(FieldGrid(width: 5, depth: 1)) { at in at.x }
+    /// assert(rock.beds(on: slope).values == [0, 0, 1, 1, 0])
+    /// ```
+    public fn beds(on height: Field, threads: Int = 0) -> Field => read(height, threads) { F32($0) }
+
+    /// How hard the rock at the surface is: a mask for `Uplift` and `Erosion`. As ground is
+    /// worn other beds come to the surface; `ErosionGround.rock` follows that.
+    public fn hardness(on height: Field, threads: Int = 0) -> Field => read(height, threads) { beds[$0].hardness }
+
+    /// The heights drawn into terraces: steep over hard beds and gentle over soft ones, as
+    /// if soft rock had been worn back. What is at the bottom of the first bed stays, and
+    /// so does the height of all the beds together: a mesa's top is a hard bed.
+    ///
+    /// `strength` is by which power of its hardness a bed is steeper; 0 changes nothing, and
+    /// what is less than 0 or more than 8 is held to that.
+    ///
+    /// ```sable
+    /// let rock = try! RockLayers([RockBed(thickness: 8, hardness: 0.5), RockBed(thickness: 2, hardness: 4)])
+    /// let slope = Field(FieldGrid(width: 21, depth: 1)) { at in at.x * 0.5 }
+    /// let steps = rock.terraced(slope)
+    /// assert(steps[19, 0] - steps[17, 0] > (steps[9, 0] - steps[7, 0]) * 4 && steps[20, 0] == 10)
+    /// ```
+    public fn terraced(_ height: Field, strength: F32 = 1, threads: Int = 0) -> Field {
+        let power = strength > 0 ? strength.minimum(8) : 0
+        // How much of the whole each bed takes afterward.
+        let weights = beds.map { $0.thickness * PortableMath.pow($0.hardness, power) }.toArray()
+        let total = weights.reduce(0 as F32) { $0 + $1 }
+        if power == 0 || !(total > 0) || !total.isFinite {
+            return height
+        }
+
+        let whole = bottoms[beds.count]
+        var made = [0 as F32]
+        for weight in weights {
+            made.append(made[made.count - 1] + weight / total * whole)
+        }
+
+        let ends = made
+        let lifts = self.lifts(height.grid, threads: threads)
+        return .byRows(height.grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                let own = height[x, z]
+                if !own.isFinite {
+                    row[x] = own
+                    continue
+                }
+
+                let above = own - lifts[x, z]
+                let turn = (above / whole).rounded(.Down)
+                let within = above - turn * whole
+                let bed = self.bed(above: above)
+                let share = ((within - bottoms[bed]) / beds[bed].thickness).maximum(0).minimum(1)
+                row[x] = own + (ends[bed] + (ends[bed + 1] - ends[bed]) * share - within)
+            }
+        }
+    }
+
+    /// Moves the corners of a mesh of a cliff out along their normals where a bed is hard
+    /// and in where it is soft: by `amount` meters times how much harder it is than the
+    /// middle of all, up to the whole of it, by the logarithm of the hardness.
+    ///
+    /// The mesh's edges should be shorter than the beds are thick, or they fall between.
+    public fn displace(_ mesh: EditMesh, by amount: F32) {
+        let hard = beds.map { PortableMath.log($0.hardness) }.toArray()
+        let (low, high) = (hard.reduce(F32.infinity) { $0.minimum($1) }, hard.reduce(-F32.infinity) { $0.maximum($1) })
+        if !(high > low) || !amount.isFinite {
+            return
+        }
+
+        // Each corner by the faces about it, the larger the more.
+        var normals = Vector3[](repeating: .zero, count: mesh.positions.count)
+        for face in 0..<mesh.faceCount {
+            let normal = mesh.normal(face) * mesh.area(face)
+            for corner in mesh.corners(of: face) {
+                normals[corner] = normals[corner] + normal
+            }
+        }
+
+        for at in 0..<normals.count {
+            let long = normals[at].length
+            let place = mesh.positions[at]
+            if long > 0 && long.isFinite && place.isFinite {
+                let share = (hard[bed(at: place)] - low) / (high - low) * 2 - 1
+                mesh.movePosition(at, to: place + normals[at] * (share * amount / long))
+            }
+        }
+    }
+
+    // Which bed so many meters above the bottom of the first are in.
+    fn bed(above: F32) -> Int {
+        if !above.isFinite {
+            return 0
+        }
+
+        let whole = bottoms[beds.count]
+        let within = above - (above / whole).rounded(.Down) * whole
+        for bed in 1..<beds.count.max(1) where within < bottoms[bed] {
+            return bed - 1
+        }
+
+        return beds.count - 1
+    }
+
+    private fn uneven() -> Noise => try! Noise(NoiseSettings(feature: (bottoms[beds.count] * 4).maximum(1e-3).minimum(1e6), octaves: 4), seed: seed)
+
+    private fn read(_ height: Field, _ threads: Int, _ value: @Sendable (Int) -> F32) -> Field {
+        let lifts = self.lifts(height.grid, threads: threads)
+        return .byRows(height.grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                row[x] = value(bed(above: height[x, z] - lifts[x, z]))
+            }
+        }
+    }
+
+    private static fn require(_ isGood: Bool, _ name: String, _ reason: String) throws(FieldError) {
+        if !isGood {
+            throw .InvalidSetting(name: name, reason: reason)
+        }
+    }
+}
