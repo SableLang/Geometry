@@ -27,10 +27,7 @@ sable add geometry --git https://github.com/SableLang/Geometry
 There is no tagged release yet, so this takes the tip of `master`; your lock file
 pins the commit. The API may still change between commits.
 
-> **Sable 0.26.0 cannot build it as a dependency with `--release` yet.** The compiler
-> stops with "the SIL of a library's copied functions does not parse". It is a bug in
-> Sable, [Rikarin/Sable#6463](https://github.com/Rikarin/Sable/issues/6463), fixed for
-> 0.27.0. A debug build works, and is much slower.
+It needs Sable 0.27.0 or newer.
 
 ## A first example
 
