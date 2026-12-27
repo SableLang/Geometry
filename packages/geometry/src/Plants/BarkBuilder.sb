@@ -1,0 +1,438 @@
+module Geometry.Plants
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+// The bark: a tube for each branch, in rings. Where a branch leaves another, the other's tube
+// has a hole and the branch's first ring is joined to its edge, so that all is one surface.
+struct BarkBuilder {
+    let tree: TreeSkeleton
+    let settings: TreeMeshSettings
+    let seed: Seed
+    let mesh: EditMesh
+    var coordinates: Vector2[] = []
+    var owners: Int[] = []
+    var places: Int[] = []
+
+    // The edge of the hole each branch is to grow from.
+    var holes: Int[][]
+    var apart: Int = 0
+    let coarse: F32
+
+    init(_ tree: TreeSkeleton, _ settings: TreeMeshSettings, _ seed: Seed) {
+        self.tree = tree
+        self.settings = settings
+        self.seed = seed
+        mesh = EditMesh()
+        holes = Int[][](repeating: [], count: tree.branches.count)
+        coarse = F32(1 << settings.level)
+    }
+
+    // A place along a branch.
+    private struct Station {
+        var at: Vector3
+        var way: Vector3
+        var radius: F32
+        var node: Int
+    }
+
+    // A ring of corners.
+    private struct Ring {
+        var first: Int
+        var far: F32
+        var sides: Int
+        var radius: F32
+        var right: Vector3
+        var up: Vector3
+    }
+
+    // Two rings between which branches leave.
+    private struct Fork {
+        var from: F32
+        var to: F32
+        var branches: Int[]
+    }
+
+    mutating fn build() {
+        // Which branches grow on each.
+        var children = Int[][](repeating: [], count: tree.branches.count)
+        for number in 1..<tree.branches.count.max(1) {
+            children[tree.branches[number].parent].append(number)
+        }
+
+        var hasBark = Bool[](repeating: false, count: tree.branches.count)
+        for number in 0..<tree.branches.count {
+            let branch = tree.branches[number]
+            let isThick = tree.radii[branch.first] >= settings.thinnest * coarse
+            if number == 0 || hasBark[branch.parent] && isThick {
+                hasBark[number] = tube(number, children[number].filter { tree.radii[tree.branches[$0].first] >= settings.thinnest * coarse }.toArray())
+                if !hasBark[number] && !holes[number].isEmpty {
+                    // It ends before it is out of what it grows on: its hole is closed again.
+                    face(holes[number], Vector2[](repeating: .zero, count: holes[number].count))
+                }
+            }
+        }
+    }
+
+    private mutating fn corner(_ at: Vector3, _ branch: Int, _ node: Int) -> Int {
+        owners.append(branch)
+        places.append(node)
+        return mesh.addPosition(at)
+    }
+
+    private mutating fn face(_ loop: Int[], _ uvs: Vector2[]) {
+        _ = try! mesh.addFace(loop, smoothing: 1)
+        coordinates.append(contentsOf: uvs)
+    }
+
+    // The places along a branch, from the middle of the one it grows on, and how far along
+    // each is.
+    private fn line(_ number: Int) -> (stations: Station[], far: F32[]) {
+        let branch = tree.branches[number]
+        var nodes = (branch.first..<branch.first + branch.count).toArray()
+        let thick = tree.radii[branch.first]
+        var made: Station[] = []
+        if number > 0 {
+            // As thick as the branch itself is, not as what it grows on.
+            made.append(Station(at: tree.positions[branch.from], way: .zero, radius: thick, node: branch.first))
+        }
+
+        for node in nodes {
+            made.append(Station(at: tree.positions[node], way: .zero, radius: tree.radii[node], node: node))
+        }
+
+        nodes = []
+        var far: F32[] = [0]
+        for at in 1..<made.count.max(1) {
+            far.append(far[at - 1] + (made[at].at - made[at - 1].at).length)
+        }
+
+        for at in 0..<made.count {
+            let (before, after) = (made[(at - 1).max(0)].at, made[(at + 1).min(made.count - 1)].at)
+            let (one, two) = (ScaleSafe.unit(made[at].at - before), ScaleSafe.unit(after - made[at].at))
+            made[at].way = ScaleSafe.unit(one + two)
+            if made[at].way == .zero {
+                made[at].way = two == .zero ? .unitY : two
+            }
+        }
+
+        return (stations: made, far: far)
+    }
+
+    private fn station(_ stations: Station[], _ far: F32[], _ at: F32) -> Station {
+        var next = 1
+        while next < stations.count - 1 && far[next] < at {
+            next += 1
+        }
+
+        let (a, b) = (stations[next - 1], stations[next])
+        let share = far[next] > far[next - 1] ? ((at - far[next - 1]) / (far[next] - far[next - 1])).maximum(0).minimum(1) : 0
+        return Station(at: a.at + (b.at - a.at) * share, way: ScaleSafe.unit(a.way + (b.way - a.way) * share), radius: a.radius + (b.radius - a.radius) * share, node: share < 0.5 ? a.node : b.node)
+    }
+
+    // Lays a branch, and says whether there was room for any of it.
+    private mutating fn tube(_ number: Int, _ children: Int[]) -> Bool {
+        let (stations, far) = line(number)
+        let long = far[far.count - 1]
+        if stations.count < 2 || !(long > 0) {
+            return false
+        }
+
+        let thick = stations[0].radius
+        // A number that can be halved, and is as the branch gets thinner.
+        let wanted = 6.2831855 * thick / (settings.side * coarse)
+        let first = [3, 4, 6, 8, 12, 16].first { F32($0) >= wanted } ?? 24
+        // It starts outside of what it grows on.
+        var start: F32 = 0
+        let hole = holes[number]
+        if number > 0 {
+            let branch = tree.branches[number]
+            let onto = tree.radii[branch.from]
+            let foot = stations[0].at
+            let along = tree.branches[branch.parent].count > 1 ? direction(branch.from) : .unitY
+            start = onto * 0.5
+            // Until its whole ring is out: farther for one that leans along it.
+            while start < long {
+                let here = station(stations, far, start)
+                let off = here.at - foot
+                let away = (off - along * off.dot(along)).length
+                let slant = here.way.dot(along).abs()
+                if away > onto + thick * (0.35 + slant) {
+                    break
+                }
+
+                start += (thick * 0.25).maximum(long * 0.002)
+            }
+
+            if start > long * 0.97 {
+                return false
+            }
+
+            if hole.isEmpty {
+                // No hole could be made: it is closed by itself, and starts within the other.
+                start = 0
+                apart += 1
+            }
+        }
+
+        // Where others leave it, and the rings that makes.
+        let forks = forks(number, children, stations, far, start, long)
+        var stops = [start, long]
+        for fork in forks {
+            stops.append(contentsOf: [fork.from, fork.to])
+        }
+
+        // Bends are followed, and the flare at the foot.
+        let reach = (thick * 4).maximum(settings.side * 6) * coarse
+        var last = start
+        for at in 1..<stations.count - 1 where far[at] > start {
+            let turn = 1 - stations[at].way.dot(station(stations, far, last).way)
+            if far[at] - last >= reach || turn > 0.01 * coarse {
+                stops.append(far[at])
+                last = far[at]
+            }
+        }
+
+        if number == 0 && settings.flare > 0 {
+            for share in settings.level < 2 ? [0.5 as F32, 1.2, 2.2, 3.5] : [1 as F32] where share * thick < long * 0.5 {
+                stops.append(share * thick)
+            }
+        }
+
+        stops.sort()
+        // None in a hole, and none closer to another than a tenth of the branch's radius,
+        // but that a hole's own rings stay.
+        var kept: F32[] = []
+        var isLastEdge = true
+        for stop in stops {
+            let isEdge = stop == start || stop == long || forks.contains(where: { $0.from == stop || $0.to == stop })
+            if forks.contains(where: { stop > $0.from && stop < $0.to }) || kept.last == stop {
+                continue
+            }
+
+            if let before = kept.last, stop - before < thick * 0.1 {
+                if !isEdge {
+                    continue
+                }
+
+                if !isLastEdge {
+                    kept.removeLast()
+                }
+            }
+
+            kept.append(stop)
+            isLastEdge = isEdge
+        }
+
+        // The frame is carried along, so that sides do not twist.
+        let firstWay = station(stations, far, kept[0]).way
+        var right = ScaleSafe.unit(firstWay.cross(firstWay.y.abs() < 0.9 ? .unitY : .unitX))
+        var rings: Ring[] = []
+        var way = firstWay
+        var sides = first
+        for stop in kept {
+            let here = station(stations, far, stop)
+            right = ScaleSafe.unit(Quaternion(from: way, to: here.way).transform(right))
+            right = ScaleSafe.unit(right - here.way * right.dot(here.way))
+            way = here.way
+            let up = here.way.cross(right)
+            let isInFork = forks.contains(where: { $0.to == stop })
+            if !rings.isEmpty && !isInFork && sides >= 6 && sides % 2 == 0 && 6.2831855 * here.radius / (settings.side * coarse) <= F32(sides / 2) {
+                sides /= 2
+            }
+
+            rings.append(Ring(first: mesh.positions.count, far: stop, sides: sides, radius: here.radius, right: right, up: up))
+            // The end of one that starts within another is not to stand out behind it.
+            let radius = here.radius * (stop == long ? 0.6 : number > 0 && hole.isEmpty && stop == start ? 0.4 : 1)
+            for side in 0..<sides {
+                let turn = PortableMath.sinCos(F32(side) * 6.2831855 / F32(sides))
+                let wide = radius * shape(number, stop, F32(side) / F32(sides), thick)
+                _ = corner(here.at + (right * turn.cos + up * turn.sin) * wide, number, here.node)
+            }
+        }
+
+        let around = (6.2831855 * thick / settings.tile).rounded().maximum(1)
+        fn spot(_ side: Int, _ along: F32, _ sides: Int) -> Vector2 => Vector2(F32(side) / F32(sides) * around, along / settings.tile)
+        for row in 0..<rings.count - 1 {
+            let (low, high) = (rings[row], rings[row + 1])
+            let count = low.sides
+            if high.sides < count {
+                // Two sides go into one.
+                for side in 0..<high.sides {
+                    let (a, b, c) = (side * 2, side * 2 + 1, (side * 2 + 2) % count)
+                    let (d, e) = (side, (side + 1) % high.sides)
+                    face([low.first + a, low.first + b, high.first + d], [spot(a, low.far, count), spot(b, low.far, count), spot(d, high.far, high.sides)])
+                    face([low.first + b, high.first + e, high.first + d], [spot(b, low.far, count), spot(side + 1, high.far, high.sides), spot(d, high.far, high.sides)])
+                    face([low.first + b, low.first + c, high.first + e], [spot(b, low.far, count), spot(side * 2 + 2, low.far, count), spot(side + 1, high.far, high.sides)])
+                }
+
+                continue
+            }
+
+            var isOpen = Bool[](repeating: false, count: count)
+            for fork in forks where fork.from == low.far && fork.to == high.far {
+                for child in fork.branches {
+                    open(child, low, high, &isOpen)
+                }
+            }
+
+            for side in 0..<count where !isOpen[side] {
+                let next = (side + 1) % count
+                face([low.first + side, low.first + next, high.first + next, high.first + side], [spot(side, low.far, count), spot(side + 1, low.far, count), spot(side + 1, high.far, count), spot(side, high.far, count)])
+            }
+        }
+
+        // The end comes to a point, and the start is a lid or joined to its hole.
+        let (end, top) = (station(stations, far, long), rings[rings.count - 1])
+        let tip = corner(end.at + end.way * (end.radius * 0.5), number, end.node)
+        for side in 0..<top.sides {
+            face([top.first + side, top.first + (side + 1) % top.sides, tip], [spot(side, long, top.sides), spot(side + 1, long, top.sides), spot(side, long + end.radius, top.sides)])
+        }
+
+        if hole.isEmpty {
+            let lid = (0..<rings[0].sides).reversed().map { rings[0].first + $0 }.toArray()
+            face(lid, lid.map { spot($0 - rings[0].first, start, rings[0].sides) }.toArray())
+        } else {
+            join(hole, rings[0].first, rings[0].sides, start, around)
+        }
+
+        return true
+    }
+
+    // Which way the branch a place is on goes there.
+    private fn direction(_ node: Int) -> Vector3 {
+        let before = tree.parents[node]
+        return ScaleSafe.unit(before >= 0 ? tree.positions[node] - tree.positions[before] : (node + 1 < tree.positions.count ? tree.positions[node + 1] - tree.positions[node] : .unitY))
+    }
+
+    // How much wider or narrower than round a branch is at a place: the flare of the trunk in
+    // buttresses, and knots.
+    private fn shape(_ number: Int, _ far: F32, _ turn: F32, _ thick: F32) -> F32 {
+        if number > 0 {
+            return 1
+        }
+
+        let up = far / thick.maximum(1e-9)
+        let lobes = 3 + F32(seed.index(below: 3, 1))
+        let wave = PortableMath.sin(turn * 6.2831855 * lobes + seed.unit(2) * 6.28) * 0.35 + 0.65
+        var wide = 1 + settings.flare * PortableMath.exp(-up * 0.8) * wave
+        if settings.level < 2 {
+            let count = Int((settings.knots * tree.height).minimum(200))
+            for knot in 0..<count {
+                let (at, side) = (seed.unit(knot, 3) * tree.height, seed.unit(knot, 4))
+                var off = (turn - side).abs()
+                off = off.minimum(1 - off) * 6.2831855
+                let (a, b) = ((far - at) / (thick * 0.4), off / 0.45)
+                wide += 0.16 * PortableMath.exp(-(a * a + b * b))
+            }
+        }
+
+        return wide
+    }
+
+    // Makes a hole for a branch between two rings, as wide as it is, if the sides it needs are
+    // whole and so is one on either hand.
+    private mutating fn open(_ child: Int, _ low: Ring, _ high: Ring, _ isOpen: inout Bool[]) {
+        let branch = tree.branches[child]
+        let sides = low.sides
+        let away = tree.positions[branch.first] - tree.positions[branch.from]
+        let turn = PortableMath.atan2(y: away.dot(low.up), x: away.dot(low.right)) / 6.2831855
+        let count = Int((2.3 * tree.radii[branch.first] / (6.2831855 * low.radius) * F32(sides)).rounded()).max(1).min(sides / 2)
+        let column = Int((turn * F32(sides) - F32(count) * 0.5).rounded()) + sides * 2
+        if count + 1 >= sides || (-1..<count + 1).contains(where: { isOpen[(column + $0) % sides] }) {
+            return
+        }
+
+        for side in 0..<count {
+            isOpen[(column + side) % sides] = true
+        }
+
+        var loop = (0..<count + 1).map { low.first + (column + $0) % sides }.toArray()
+        loop.append(contentsOf: (0..<count + 1).reversed().map { high.first + (column + $0) % sides })
+        holes[child] = loop
+    }
+
+    // Between which places along this branch others leave it.
+    private fn forks(_ number: Int, _ children: Int[], _ stations: Station[], _ far: F32[], _ start: F32, _ long: F32) -> Fork[] {
+        let first = tree.branches[number].first
+        let shift = number > 0 ? 1 : 0
+        var made: Fork[] = []
+        // The thickest first, as a tube that is not joined shows the more the thicker it is.
+        let order = children.sorted { tree.radii[tree.branches[$0].first] != tree.radii[tree.branches[$1].first] ? tree.radii[tree.branches[$0].first] > tree.radii[tree.branches[$1].first] : $0 < $1 }
+        // Which fork each place has.
+        var known: [Int: Int] = [:]
+        for child in order {
+            let branch = tree.branches[child]
+            let at = branch.from - first + shift
+            if let fork = known[at] {
+                made[fork].branches.append(child)
+                continue
+            }
+
+            let thick = tree.radii[branch.first]
+            let here = stations[at]
+            let away = ScaleSafe.unit(tree.positions[branch.first] - here.at)
+            // Longer along the branch the more the other leans along it, and where it comes
+            // out, not where it starts.
+            let lean = away.dot(here.way)
+            let square = (1 - lean * lean).maximum(0.09).squareRoot()
+            let (down, up) = (lean < 0 ? thick * 1.15 / square : thick * 1.15, lean > 0 ? thick * 1.15 / square : thick * 1.15)
+            let off = here.radius * lean / square * 0.7
+            var (from, to) = (far[at] + off - down, far[at] + off + up)
+            let room = (thick * 0.05).maximum(stations[0].radius * 0.02)
+            // Where another hole or the branch's start is in the way it may be a little farther
+            // up: the tube from it is slanted then.
+            let low = from
+            for _ in 0..<4 {
+                let more = (made.filter { from <= $0.to + room && to >= $0.from - room }.reduce(start) { $0.maximum($1.to) } + room * 1.01 - from).maximum(0)
+                (from, to) = (from + more, to + more)
+            }
+
+            if from - low > thick * 2.5 || to >= long - room || made.contains(where: { from <= $0.to + room && to >= $0.from - room }) {
+                continue
+            }
+
+            known[at] = made.count
+            made.append(Fork(from: from, to: to, branches: [child]))
+        }
+
+        return made
+    }
+
+    // Closes the gap between a hole's edge and a branch's first ring by triangles, both once
+    // round the same way.
+    private mutating fn join(_ hole: Int[], _ first: Int, _ sides: Int, _ along: F32, _ around: F32) {
+        // From the two corners that are nearest.
+        var (best, one, two) = (F32.infinity, 0, 0)
+        for a in 0..<hole.count {
+            for b in 0..<sides {
+                let away = (mesh.positions[hole[a]] - mesh.positions[first + b]).lengthSquared
+                if away < best {
+                    (best, one, two) = (away, a, b)
+                }
+            }
+        }
+
+        var (a, b) = (0, 0)
+        let back = along - best.squareRoot()
+        fn edge(_ step: Int) -> Int => hole[(one + step) % hole.count]
+        fn ring(_ step: Int) -> Int => first + (two + step) % sides
+        fn spotOfEdge(_ step: Int) -> Vector2 => Vector2((F32(two) + F32(step) / F32(hole.count) * F32(sides)) / F32(sides) * around, back / settings.tile)
+        fn spotOfRing(_ step: Int) -> Vector2 => Vector2(F32(two + step) / F32(sides) * around, along / settings.tile)
+        while a < hole.count || b < sides {
+            // The shorter of the two next lines across, but neither far ahead of the other:
+            // if one were done before the other had started they would close on one line twice.
+            let (edgeAhead, ringAhead) = (F32(a + 1) / F32(hole.count) - F32(b) / F32(sides), F32(b + 1) / F32(sides) - F32(a) / F32(hole.count))
+            let isShorter = (mesh.positions[edge(a + 1)] - mesh.positions[ring(b)]).lengthSquared <= (mesh.positions[ring(b + 1)] - mesh.positions[edge(a)]).lengthSquared
+            let isHole = b == sides || a < hole.count && (ringAhead > 0.4 || isShorter && edgeAhead <= 0.4)
+            if isHole {
+                face([edge(a), edge(a + 1), ring(b)], [spotOfEdge(a), spotOfEdge(a + 1), spotOfRing(b)])
+                a += 1
+            } else {
+                face([edge(a), ring(b + 1), ring(b)], [spotOfEdge(a), spotOfRing(b + 1), spotOfRing(b)])
+                b += 1
+            }
+        }
+    }
+}

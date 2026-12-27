@@ -1,0 +1,196 @@
+module TreeMeshTests
+
+import Geometry
+import Geometry.Plants
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn grown(_ kind: TreePreset, _ seed: U64 = 1) -> TreeSkeleton => try! TreeSkeleton(kind.species, age: kind.age, seed: Seed(seed))
+
+// Bark and twigs, or leaves alone, as one mesh; leaves from both sides.
+fn whole(_ tree: TreeMesh, _ twig: EditMesh, bark: Bool = true) -> EditMesh {
+    let made = bark ? EditMesh(copying: tree.bark) : EditMesh()
+    for place in tree.twigs {
+        let first = made.positions.count
+        for at in twig.positions {
+            _ = made.addPosition(place.position + place.rotation.transform(at * place.scale))
+        }
+
+        for face in 0..<twig.faceCount where bark || twig.faces[face].group > 0 {
+            let loop = twig.corners(of: face).map { $0 + first }.toArray()
+            _ = try! made.addFace(loop)
+            _ = try! made.addFace(loop.reversed().toArray())
+        }
+    }
+
+    return made
+}
+
+@test
+fn barkIsClosed() throws {
+    try closed([.Birch, .Palm, .Sapling], 1)
+}
+
+@test(tags: ["nightly"])
+fn barkOfEveryKindIsClosedAtEveryLevel() throws {
+    try closed(TreePreset.all, 0)
+}
+
+fn closed(_ kinds: TreePreset[], _ first: Int) throws {
+    for kind in kinds {
+        for level in first..<4 {
+            let tree = grown(kind)
+            let made = try TreeMesh(tree, twig: kind.twig, TreeMeshSettings(level: level), seed: Seed(1))
+            let report = made.bark.validate()
+            expect(report.isManifold && report.boundary.isEmpty && report.degenerate.isEmpty, "\(kind) \(level): \(report.describe() ?? "")")
+            expect(made.bark.texCoords.count == made.bark.corners.count && made.bark.texCoords.allSatisfy { $0.x.isFinite && $0.y.isFinite })
+            let shells = MeshCollision.shells(made.bark).count
+            expect(shells == made.apart + 1, "\(kind) \(level): \(shells) shells, \(made.apart) apart")
+            expect(made.wind.allSatisfy { $0.stiffness >= 0 && $0.stiffness <= 1 && $0.phase >= 0 && $0.phase < 1 && $0.branch < tree.branches.count })
+        }
+    }
+}
+
+@test
+fn forksShowNoSeam() throws {
+    // To be looked at: a piece of an oak's trunk with its forks, near.
+    let tree = grown(.Oak, 3)
+    let made = try TreeMesh(tree, TreeMeshSettings(side: 0.02), seed: Seed(1))
+    let near = EditMesh(copying: made.bark)
+    let middle = Vector3(0, 2.6, 0)
+    let far = (0..<near.faceCount).filter { face in
+        near.corners(of: face).contains(where: { (near.positions[$0] - middle).length > 1.2 })
+    }.toArray()
+
+    MeshOperations.delete(near, faces: far)
+    let flare = EditMesh(copying: made.bark)
+    MeshOperations.delete(flare, faces: (0..<flare.faceCount).filter { face in
+        flare.corners(of: face).contains(where: { flare.positions[$0].y > 1.5 })
+    }.toArray())
+
+    GroundPicture.sheet([GroundPicture(mesh: near, size: 480), GroundPicture(mesh: flare, size: 480)], columns: 2).expectLooksLike(named: "bark")
+}
+
+@test(tags: ["nightly"])
+fn treesLookLikeTrees() throws {
+    var pictures: GroundPicture[] = []
+    for kind in TreePreset.all {
+        let made = try TreeMesh(grown(kind), twig: kind.twig, seed: Seed(1))
+        pictures.append(GroundPicture(mesh: whole(made, try kind.twig.mesh(seed: Seed(1))), size: 300))
+    }
+
+    GroundPicture.sheet(pictures, columns: 4).expectLooksLike(named: "trees with leaves")
+}
+
+@test(tags: ["nightly"])
+fn levelsKeepTheirLeavesAndCostLess() throws {
+    var text = ""
+    for kind in TreePreset.all {
+        let tree = grown(kind)
+        var covers: F32[] = []
+        text += "\(kind)\n"
+        for level in 0..<4 {
+            let made = try TreeMesh(tree, twig: kind.twig, TreeMeshSettings(level: level), seed: Seed(1))
+            let twig = try kind.twig.mesh(level: level, seed: Seed(1))
+            // Two specks far apart to the left and right, so that every level is seen from as far away.
+            let leaves = whole(made, twig, bark: false)
+            for corner in [Vector3(-1, 0, 1), Vector3(1, 0, -1)] {
+                let first = leaves.positions.count
+                for off in [.zero, Vector3(1e-4, 0, 0), Vector3(0, 1e-4, 0)] {
+                    _ = leaves.addPosition(corner * tree.height + off)
+                }
+
+                _ = try leaves.addFace([first, first + 1, first + 2])
+            }
+
+            let image = GroundPicture(mesh: leaves, size: 200).image
+            var covered = 0
+            for y in 0..<200 {
+                for x in 0..<200 {
+                    covered += image[x, y].value < 255 ? 1 : 0
+                }
+            }
+
+            covers.append(F32(covered))
+            let (bark, each) = (made.bark.triangulate().count / 3, twig.triangulate().count / 3)
+            // 32 bytes for a vertex, 12 for a triangle, and 32 for a twig's place.
+            let bytes = (made.bark.positions.count + twig.corners.count) * 32 + (bark + each) * 12 + made.twigs.count * 32
+            text += "  \(level): bark \(bark), twigs \(made.twigs.count) of \(each), all \(bark + made.twigs.count * each) triangles, \(bytes / 1024) KiB\n"
+        }
+
+        if kind != .Dead {
+            expect(covers.allSatisfy { ($0 / covers[0] - 1).abs() < 0.2 }, "\(kind) \(covers)")
+        }
+    }
+
+    assertSnapshot(text, named: "levels")
+}
+
+@test
+fn windKnowsWhatHangsOnWhat() throws {
+    let tree = grown(.Birch)
+    let made = try TreeMesh(tree, seed: Seed(1))
+    // The trunk's foot does not move, and nothing is stiffer.
+    expect(made.wind[0].branch == 0 && made.wind[0].stiffness == 1 && made.wind[0].pivot == tree.positions[0])
+    for at in 0..<made.wind.count {
+        let (own, place) = (made.wind[at], made.bark.positions[at])
+        expect(own.pivot == tree.positions[tree.branches[own.branch].from] && (place - own.pivot).length < tree.height + 1)
+    }
+}
+
+@test
+fn hullsAreRoundTheirBranches() throws {
+    let tree = grown(.Oak)
+    let hulls = tree.hulls(thinnest: 0.03)
+    expect(hulls.count > 5 && hulls.count < 400, "\(hulls.count)")
+    for node in 0..<tree.positions.count where tree.radii[node] >= 0.031 {
+        let nearest = hulls.reduce(F32.infinity) { least, one in one.hull.contains(tree.positions[node]) ? -1 : least.minimum((one.hull.positions[0] - tree.positions[node]).length) }
+        expect(nearest < 0.5, "\(node) \(nearest)")
+    }
+}
+
+@test
+fn aTreeIsCutInTwo() throws {
+    let tree = grown(.Oak)
+    let (stump, trunk) = tree.cut(at: 4)!
+    expect(stump.positions.count + trunk.positions.count == tree.positions.count + 1 && trunk.positions[0] == tree.positions[4])
+    for part in [stump, trunk] {
+        var next = 0
+        for branch in part.branches {
+            expect(branch.first == next && branch.from < part.positions.count)
+            next += branch.count
+        }
+
+        expect(next == part.positions.count && (1..<next).allSatisfy { part.parents[$0] < $0 && part.parents[$0] >= 0 })
+        expect((try TreeMesh(part, seed: Seed(1))).bark.validate().boundary.isEmpty)
+    }
+
+    expect(tree.cut(at: 0) == none && tree.cut(at: tree.positions.count) == none)
+}
+
+@test
+fn itKeepsAGeneratorsPromises() throws {
+    let made = try TreeMesh(grown(.Oak), seed: Seed(1))
+    GeneratorChecks.expectSameOnEverySystem(made.bark.positions.flatMap { [$0.x, $0.y, $0.z] }.toArray(), named: "bark")
+    GeneratorChecks.expectSameOnEverySystem(made.twigs.flatMap { [$0.position.x, $0.rotation.x, $0.rotation.w, $0.scale] }.toArray(), named: "twigs")
+}
+
+@test
+fn badInputIsHandled() throws {
+    let tree = grown(.Sapling)
+    for bad in [TreeMeshSettings(level: -1), TreeMeshSettings(level: 9), TreeMeshSettings(side: 0), TreeMeshSettings(thinnest: -1), TreeMeshSettings(flare: .nan), TreeMeshSettings(knots: 21), TreeMeshSettings(tile: 0), TreeMeshSettings(twigs: -1), TreeMeshSettings(leafy: 0)] {
+        expect((try? TreeMesh(tree, bad, seed: Seed(1))) == none)
+    }
+
+    for bad in [TwigSettings(length: 0), TwigSettings(leaves: -1), TwigSettings(leafLength: .nan), TwigSettings(leafWidth: -1), TwigSettings(angle: 181)] {
+        expect((try? bad.mesh(seed: Seed(1))) == none)
+    }
+
+    // A foot alone has no bark, and given leaves and fruit are placed.
+    let seedling = try TreeSkeleton(TreeSpecies(), age: 0, seed: Seed(1))
+    expect((try TreeMesh(seedling, seed: Seed(1))).bark.isEmpty)
+    let twig = try TwigSettings(leaves: 4).mesh(leaf: MeshShapes.create(.Box), others: [(mesh: MeshShapes.create(.Box), count: 2)], seed: Seed(1))
+    expect(twig.faceCount == 3 + 6 * 6 && twig.faces.count(where: { $0.group == 2 }) == 12 && (try TwigSettings(leaves: 0).mesh(seed: Seed(1))).faceCount == 3)
+}
