@@ -275,7 +275,13 @@ package final class PatchLayout {
                     snaky += 1
                 }
 
-                built.append(LayoutPatch(triangles: triangles, sides: PatchLayout.sides(mesh, arcs, uses)))
+                let sides = PatchLayout.sides(mesh, arcs, uses)
+                if repairing && work.halve(&cut, loops[0], arcOfHalf, arcs, sides) {
+                    redo = true
+                    continue
+                }
+
+                built.append(LayoutPatch(triangles: triangles, sides: sides))
             }
 
             if !redo {
@@ -713,6 +719,53 @@ private final class Work {
         if exhausted > 0 {
             warnings.append("\(exhausted) of the seeded walks met their own path and were discarded.")
         }
+
+        let rounded = seeds.count { self.round(&cut, from: $0) }
+        if rounded > 0 {
+            warnings.append("\(rounded) components had walks that only met themselves, so they were cut along one of those.")
+        }
+    }
+
+    // Cuts a component whose every walk met itself along the closed part of one, the
+    // shortest that leaves the component in one piece if there is any, and walks
+    // again from there: round a torus whose field has no singularity that is the
+    // first cut there has to be, and Vixen refused it. Whether it did.
+    private fn round(_ cut: inout Bool[], from seed: Int) -> Bool {
+        if self.anyCut(cut, seed) {
+            return false
+        }
+
+        let component = self.components()
+        let own = component[mesh.outgoing(seed)[0] / 3]
+        for half in 0..<cut.count {
+            if cut[half] && component[half / 3] == own {
+                return false
+            }
+        }
+
+        var best: Int[] = []
+        var bestLength = F32.infinity
+        var bestWhole = false
+        for chain in SeparatrixTracer.rounds(mesh, field, features, cut, from: seed) {
+            var tried = cut
+            SeparatrixTracer.mark(mesh, &tried, chain)
+            let (patches, _) = self.flood(tried)
+            let whole = patches.count { component[$0[0]] == own } == 1
+            let length = (1..<chain.count).reduce(0 as F32) { $0 + mesh.positions[chain[$1]].distance(to: mesh.positions[chain[$1 - 1]]) }
+            if best.isEmpty || whole && !bestWhole || whole == bestWhole && length < bestLength {
+                best = chain
+                bestLength = length
+                bestWhole = whole
+            }
+        }
+
+        if best.isEmpty {
+            return false
+        }
+
+        SeparatrixTracer.mark(mesh, &cut, best)
+        _ = SeparatrixTracer.trace(mesh, field, features, seeds: [best.min()!], cut: &cut)
+        return true
     }
 
     // Peels dangling cut paths leaf by leaf, never a feature edge or an open
@@ -1410,7 +1463,19 @@ private final class Work {
             }
         }
 
-        return path.count > 1
+        if path.count > 1 {
+            return true
+        }
+
+        // A surface cut once round has the two sides of that cut for its rims, which
+        // share every vertex: the way is out of one side and into the other.
+        let round = self.path(cut, from: loops[0].map { ($0, 0 as F32) }.toArray(), to: loops[1].map { ($0, 0 as F32) }.toArray())
+        for half in round {
+            cut[half] = true
+            cut[mesh.twin(half)] = true
+        }
+
+        return !round.isEmpty
     }
 
     // Two more splits, at its thirds, on every arc of four or more vertices
@@ -1469,6 +1534,40 @@ private final class Work {
         return false
     }
 
+    // Cuts a patch with a side that comes back to a vertex it was at into two, from the
+    // middle of that side to the middle of the opposite one: a patch all the way
+    // round a tube, whose side would close on itself in the output and be a hole there.
+    fn halve(_ cut: inout Bool[], _ loop: Int[:], _ arcOfHalf: Int[:], _ arcs: LayoutArc[:], _ sides: ArcUse[][]) -> Bool {
+        for at in 0..<sides.count where sides.count == 4 {
+            var met = Set<Int>()
+            let last = PatchLayout.ends(arcs, sides[at][sides[at].count - 1]).to
+            let closes = !met.insert(last) || sides[at].contains { !met.insert(PatchLayout.ends(arcs, $0).from) }
+            if !closes {
+                continue
+            }
+
+            let path = self.path(cut, from: self.offsets(Work.stretch(loop, arcOfHalf, sides[at])), to: self.offsets(Work.stretch(loop, arcOfHalf, sides[(at + 2) % 4])))
+            for half in path {
+                cut[half] = true
+                cut[mesh.twin(half)] = true
+            }
+
+            if !path.isEmpty {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    // The half-edges of a boundary loop that are on one side's arcs, in its order.
+    private static fn stretch(_ loop: Int[:], _ arcOfHalf: Int[:], _ side: ArcUse[]) -> Int[] {
+        let own = Set(side.map { $0.arc })
+        let isOwn = loop.map { own.contains(arcOfHalf[$0]) }.toArray()
+        let start = (0..<loop.count).first { isOwn[$0] && !isOwn[($0 + loop.count - 1) % loop.count] } ?? 0
+        return (0..<loop.count).map { (start + $0) % loop.count }.filter { isOwn[$0] }.map { loop[$0] }.toArray()
+    }
+
     // Cuts a patch that has an arc on its boundary twice into two that have
     // it once each: along the shortest path through the patch from the
     // middle of the boundary between the arc's two uses to the middle of
@@ -1524,10 +1623,15 @@ private final class Work {
             }
         }
 
-        if stretches.count != 2 {
-            return []
-        }
+        return stretches.count == 2 ? self.path(cut, from: self.offsets(stretches[0]), to: self.offsets(stretches[1])) : []
+    }
 
+    // The shortest way through a patch from one stretch of its boundary to another,
+    // as half-edges: out by an edge between the cut edges at a vertex of the first and
+    // in by one at a vertex of the second, over none on a cut between. Each boundary
+    // half-edge has what starting or ending there costs. The two may be the two sides
+    // of one cut. Empty where there is no way.
+    fn path(_ cut: Bool[:], from: (Int, F32)[:], to: (Int, F32)[:]) -> Int[] {
         // Dijkstra over the vertices on no cut, by length, the vertices of
         // the first stretch at their distance from its middle; `arrive` is
         // the least cost at which an edge into the second stretch ends it.
@@ -1535,7 +1639,7 @@ private final class Work {
         var cost = F32[](repeating: .infinity, count: count)
         var into = Int[](repeating: -1, count: count)
         var arrive: [Int: F32] = [:]
-        for (half, offset) in self.offsets(stretches[1]) {
+        for (half, offset) in to {
             for edge in self.sector(cut, half) {
                 arrive[mesh.twin(edge)] = offset
             }
@@ -1544,7 +1648,7 @@ private final class Work {
         var best = F32.infinity
         var last = -1
         let queue = PriorityQueue<DistanceEntry>()
-        for (half, offset) in self.offsets(stretches[0]) {
+        for (half, offset) in from {
             for edge in self.sector(cut, half) {
                 let reached = offset + self.length(edge)
                 if let offset = arrive[edge] {

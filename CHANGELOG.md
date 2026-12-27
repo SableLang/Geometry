@@ -220,6 +220,10 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the patch layout
 
+- **A torus is not refused** (#400): where every walk that is to cut it meets
+  only itself, it is cut along one of those, the two sides of a single cut are
+  joined, and a patch that goes all the way round is halved. Of 192 remeshes of
+  simple solids 6 were refused and 5 had a hole; 2 have one now.
 - **Fewer holes where patches came to no quads** (#400): the sides of the
   patches are grouped so that every arc can have a quad where there is such a
   grouping, and arcs that would join two corners of a patch get one. Two boxes
