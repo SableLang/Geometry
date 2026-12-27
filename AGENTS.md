@@ -135,10 +135,7 @@ sable fmt --check
   request.
 - **No test may depend on the clock, the network or scheduling.** A time or
   memory target is a benchmark under `benches/`, never a test assertion.
-- Test meshes are built in code. Data too large to commit is made by
-  `tools/oracle/export.sh` under `tools/oracle/data`, and a test that needs
-  it names it with `OracleFiles.need`, which skips until it is there and fails
-  for a file that is committed.
+- Test meshes are built in code, or are small records under `tests/data`.
 - Each type has tests, doc comments with ```sable examples, and coverage of
   at least 85% of lines and 70% of branches.
 

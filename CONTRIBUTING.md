@@ -11,8 +11,7 @@
 | `src/<Module>/<Module>.sb` | that module's index: its comment, and no declarations |
 | `src/<Module>/<Type>.sb` | one file per type, named after it |
 | `tests/<Type>Tests.sb` | one per type, its module `<Type>Tests` |
-| `tests/data/` | what the C# Vixen made of the test inputs, written by `tools/oracle` (its `README.md` says from which commit) |
-| `tools/oracle/` | the C# exporter that writes `tests/data` (`export.sh --vixen PATH`), and, git-ignored, the data too large to commit |
+| `tests/data/` | recorded inputs and results the tests read (its `README.md` says what is in it) |
 | `benches/` | `@bench` programs and their targets, where `sable bench` finds them |
 
 A module's directory name is the part of its name after `Geometry.`, dots and
@@ -76,17 +75,6 @@ sable test --release <TestClass>.<test> --seed <seed> --cases-scale 15
 ```
 
 What a night finds becomes a test of its own, with the input the failure prints.
-
-Many of the nightly tests skip, in CI too, and are meant to: what the C#
-Vixen made of the benchmark meshes is too large to commit. With a checkout
-of Vixen and .NET it is exported once, into `tools/oracle/data`, which git
-ignores, and each test that reads it runs from then on:
-
-```bash
-tools/oracle/export.sh --vixen PATH
-```
-
-Where a file is missing, the test that reads it skips and names it.
 
 ## The benchmarks
 

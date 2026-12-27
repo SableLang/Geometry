@@ -1,18 +1,10 @@
-# What the C# Vixen made of the test inputs
+# What the tests read
 
-Written by `tools/oracle` from Vixen commit
-`7d70c4fcb6131c41df8d08b95bbdaebebbe527c0` (an unmodified checkout: the
-exporter refuses one with changes under `Core`, `Editor` or `Benchmarks` or in
-the build files at its root). Regenerate rather than edit, from the repository root:
+Inputs, and the results recorded for them. Many were written by the C# program this
+package was ported from; its exporter is gone, so they are kept as they are. What this
+package records of itself is in `tests/__snapshots__` and `tests/data/bakes`.
 
-```bash
-tools/oracle/export.sh --vixen ~/Projects/Vixen
-```
-
-Two runs on one machine write the same bytes, and a file that is no longer written
-is removed. Another platform's sines and cosines differ in the last digits: a run on
-x64 Linux (2026-12-27) wrote 578 of the 666 committed files the same, and the tests of
-the pull request tier pass on either. Every file is text, one record per line, with
+Every file is text, one record per line, with
 floats as C#'s `float.ToString("R")`, and ends with `end N`, N the number of
 records before it: a reader refuses a file without it. (`known-values.txt`,
 Vixen's own, and `golden.txt`, written by hand, have none.) There is no one format: soups and
@@ -65,42 +57,3 @@ for one by name, both sides must.
 | `atlas/{name}.txt` | The remesher's own atlas (#43, `tools/oracle/Atlases.cs`) on the grids of `extract/{name}.txt`: at three seam budgets each grid's chart and placement, and at the default one the packed coordinates | `LayoutAtlasTests` |
 | `remesh/reports.txt` | Whole remeshes (#42, `tools/oracle/Remeshes.cs`): the report of Vixen's public `Remesher.Remesh` on `RemesherTests.Fixture`'s seven at 200, 400 and 2,000 quads: faces, whether solid, singularities with their index sum and how many are on a feature, deviations, worst scaled Jacobian, feature error, each stage's elements and the warnings, in that file's own format | `RemesherTests` |
 | `ids/colours.txt` | The id map's colors and the part names' keys (#33, `tools/oracle/Ids.cs`; Vixen's public `MapBaker.IdColour`, `IdColours` and `PackedColour` and `BakeParts.Key`): `idcolour` for ids -1 to 4095, `packed` for -1 and every 4099th id, `idColors` of five id lists in each palette with and without colors (`palette`, then `colours`), and `key` of 18 names with the usual endings and `keyed` of 7 with endings of their own, strings as UTF-8 hex, in that file's own format | `MapBakerIdsTests` |
-
-Not committed: the clamp sweep for #16 (every kind at its default size
-times 1e-3 and 1e3, and at 3, 16 and 256 sides; 1.7 MB) is written by the
-same command to `tools/oracle/data/shapes/`, which is git-ignored; so are
-the other nine hundred boolean pairs (`boolean/pairs-1.txt` to `pairs-9.txt`)
-and the two 256-sided cylinders' union, difference and intersection
-(`boolean/deep.txt`), read by `MeshBooleanTests`' nightly tests; the
-sphere, capsule, torus and pipe's `operations/` files (1.1 MB) and their
-`cleanup/` files (1.1 MB), read by `MeshOperationsTests`' nightly tests;
-and their `surfaces/` files, as built and as welded, with the welded Awkward
-soup of seed 7's (3.6 MB), read by `MeshSurfacesTests`' nightly test;
-and the sphere, capsule, torus and pipe's `remeshing/` files with every
-shape's 10 000 projected queries, `remeshing/{kind}-queries.txt` (7 MB),
-read by the nightly tests of `ManifoldMeshTests`, `TriangleSoupTests` and
-`SurfaceProjectorTests`; and the larger navigation fixtures'
-`navigation/` files (24 MB: the divided room, the terrain hill, the island,
-the zipline floors, NavAreaVolumeTests' four volumes on its 20 m room and
-the tile cache's obstacles on its corridor level, the pillared room whole,
-the ring of 48 blocks, the asset level, the corridor level, and the
-benchmark level at 40 and 80 m with 0.2 and 0.3 m cells), read by the
-nightly tests of `HeightfieldTests` and `CompactHeightfieldTests`;
-the band of 256 × 128 (`baking/band.txt`, 27 MB), read by
-`benches/BakeChartsBench.sb`; the `encoding/` files at 256² (and the box at
-256 × 128; 44 MB), read by `MeshMapEncodingTests`' nightly test; the stairs' `features/` file (0.3 MB), read by
-`FeatureDetectorTests`' nightly test; the 4-subdivision sphere's
-`cluster-dag/` variants (1 MB), read by `MeshletBuilderTests`' nightly test;
-the stairs' `fields/` file (0.4 MB), read by the nightly tests of
-`CurvatureFieldTests`, `CrossFieldSolverTests`, `SingularityPassTests` and
-`DensityFieldTests`; the stairs' `layout/` file, read by
-`PatchLayoutTests`' nightly test; and the larger `uv/flatten/` cases
-(7 MB: the sphere cut open, also with no ARAP, in 48 strips and at
-2^-10, 2^10, 1e-3 and 1e3 times; the torus slit, also in 16 strips and at
-the same scales; the hemisphere, also in 24 strips; the saddle, also in
-four strips of sparse ids and with one of two strips left out; the nearly
-closed sphere; and the closed torus whole and with one face left out),
-read by `UvUnwrapTests`' nightly test; #26's larger `packs/` (2.4 MB: 422
-and 3,000 islands), read by `UvPackTests`' nightly test; #40's `quantize/`
-file, read by `QuantizerTests`' nightly test; #41's `extract/` records
-of every other case (15 MB), read by `PatchExtractorTests`' nightly test.
