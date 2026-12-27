@@ -1,0 +1,165 @@
+module VolumeTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Testing
+import Geometry.Volumes
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn isWhole(_ mesh: EditMesh) -> Bool {
+    let report = mesh.validate()
+    return report.isManifold && report.boundary.isEmpty && !mesh.isEmpty
+}
+
+fn volume(_ mesh: EditMesh) -> F64 {
+    let indices = mesh.triangulate()
+    var sum = 0.0
+    for at in 0..<indices.count / 3 {
+        sum += Vector3D(mesh.positions[indices[at * 3]]).dot(Vector3D(mesh.positions[indices[at * 3 + 1]]).cross(Vector3D(mesh.positions[indices[at * 3 + 2]])))
+    }
+
+    return sum / 6
+}
+
+fn corpus() throws -> (String, Solid)[] {
+    let rough = try Noise(NoiseSettings(feature: 0.5, octaves: 4), seed: Seed(3))
+    let arch = Solid.box(Vector3(4, 3, 1)).difference(Solid.cylinder(radius: 1, height: 3).moved(by: Vector3(0, -1, 0), turned: Quaternion(axis: .unitX, angle: F32.pi / 2)))
+    return [
+        ("sphere", .sphere(radius: 1)), ("box", .box(Vector3(1.3, 0.9, 2.1))), ("round box", .box(Vector3(2, 1, 1), round: 0.2)), ("cylinder", .cylinder(radius: 0.7, height: 1.5)), ("torus", .torus(radius: 1, tube: 0.3)),
+        ("sweep", .sweep([Vector3(-1, 0, 0), Vector3(0, 1, 0), Vector3(1, 0, 1)], radii: [0.2, 0.5, 0.1])), ("arch", arch), ("melted", Solid.sphere(radius: 1).union(Solid.sphere(radius: 0.8).moved(by: Vector3(1.4, 0, 0)), soft: 0.4)),
+        ("rock", Solid.sphere(radius: 1).displaced(by: rough, amount: 0.3)), ("shell", Solid.sphere(radius: 1).hollowed(0.15)), ("cut off", Solid(bounds: BoundingBox(Vector3(-0.5, -0.5, -0.5), Vector3(0.5, 0.5, 0.5))) { $0.length - 0.7 }),
+        ("mesh", .mesh(MeshShapes.create(.Stairs))), ("ground", .ground(Field(FieldGrid(width: 17, depth: 17, spacing: 0.25)) { at in PortableMath.sin(at.x * 2) * 0.4 }, bottom: -1)),
+    ]
+}
+
+@test
+fn everyMeshIsClosedAndManifold() throws {
+    for (name, solid) in try corpus() {
+        for spacing in [0.23 as F32, 0.1] {
+            for isSharp in [true, false] {
+                let mesh = (try Volume(solid, VolumeSettings(spacing: spacing, isSharp: isSharp))).mesh()
+                expect(isWhole(mesh) && volume(mesh) > 0, "\(name) at \(spacing): \(mesh.validate().describe() ?? "")")
+            }
+        }
+    }
+}
+
+@test(tags: ["property"])
+fn noNoiseIsTooTangled() {
+    // Numbers by chance at every sample, as bad as it can be: every way a cell can be cut,
+    // beside every other.
+    forAll(cases: 60) { (number: U32) in
+        let seed = Seed(U64(number))
+        let wild = Solid(bounds: BoundingBox(Vector3(repeating: 0.5), Vector3(repeating: 11.5)), steepness: 1e6) { at in
+            let (x, y, z) = (at.x.rounded(.Down), at.y.rounded(.Down), at.z.rounded(.Down))
+            let (fx, fy, fz) = (at.x - x, at.y - y, at.z - z)
+            var sum: F32 = 0
+            for corner in 0..<8 {
+                let (dx, dy, dz) = (corner % 2, corner / 2 % 2, corner / 4)
+                let weight = (dx == 1 ? fx : 1 - fx) * (dy == 1 ? fy : 1 - fy) * (dz == 1 ? fz : 1 - fz)
+                sum += weight * (seed.unit(Int(x) + dx, Int(y) + dy, Int(z) + dz) - 0.5)
+            }
+
+            return sum
+        }
+
+        let mesh = (try! Volume(wild, VolumeSettings(spacing: 1))).mesh()
+        require(isWhole(mesh), "\(mesh.validate().describe() ?? "")")
+    }
+}
+
+@test
+fn cubesAndBallsAreWhereTheyShouldBe() throws {
+    let cube = Solid.box(Vector3(2, 2, 2))
+    let ball = Solid.sphere(radius: 1.2)
+    for (solid, most, size) in [(cube, 1e-3 as F32, 8.0), (ball, 0.005 as F32, F64.pi * 4 / 3 * 1.728), (cube.union(ball), 0.012 as F32, 8.0)] {
+        let mesh = (try Volume(solid, VolumeSettings(spacing: 0.13))).mesh()
+        var worst: F32 = 0
+        let indices = mesh.triangulate()
+        for at in 0..<indices.count / 3 {
+            let (a, b, c) = (mesh.positions[indices[at * 3]], mesh.positions[indices[at * 3 + 1]], mesh.positions[indices[at * 3 + 2]])
+            for place in [a, (a + b) * 0.5, (a + b + c) / 3] {
+                worst = worst.maximum(solid.distance(place).abs())
+            }
+        }
+
+        expect(worst < most, "\(worst) of \(most)")
+        expect(size == 8 && most > 1e-3 || (volume(mesh) / size - 1).abs() < 0.01, "\(volume(mesh)) of \(size)")
+    }
+
+    // A sharp cube has its corners, and one that is not has them cut off.
+    let corner = Vector3(1, 1, 1)
+    let near = { (isSharp: Bool) in
+        (try! Volume(cube, VolumeSettings(spacing: 0.13, isSharp: isSharp))).mesh().positions.reduce(F32.infinity) { $0.minimum(($1 - corner).length) }
+    }
+
+    expect(near(true) < 1e-3 && near(false) > 0.02, "\(near(true)) \(near(false))")
+}
+
+@test
+fn closedHollowsAreFilled() throws {
+    let shell = Solid.sphere(radius: 1).hollowed(0.2)
+    let made = try Volume(shell, VolumeSettings(spacing: 0.1))
+    let (open, full) = (made.mesh(), made.mesh(isFilled: true))
+    expect(isWhole(full) && (volume(full) / (F64.pi * 4 / 3) - 1).abs() < 0.02 && volume(open) < volume(full) * 0.6)
+    // One with a way in is no hollow.
+    let bowl = try Volume(shell.difference(Solid.cylinder(radius: 0.3, height: 1).moved(by: Vector3(0, 1, 0))), VolumeSettings(spacing: 0.1))
+    expect(bowl.mesh(isFilled: true).faceCount == bowl.mesh().faceCount)
+}
+
+@test
+fn blocksMeetWithoutACrack() throws {
+    let rock = Solid.sphere(radius: 2).displaced(by: try Noise(NoiseSettings(feature: 1, octaves: 3), seed: Seed(1)), amount: 0.4)
+    let whole = try Volume(rock, VolumeSettings(spacing: 0.08))
+    let pieces = whole.blocks()
+    expect(pieces.count > 8)
+    // A corner that two have is in one place, to the bit.
+    var places: [VolumeCorner: Vector3] = [:]
+    var shared = 0
+    for piece in pieces {
+        for at in 0..<piece.positions.count {
+            if let known = places[piece.corners[at]] {
+                shared += 1
+                expect(known.x.bits == piece.positions[at].x.bits && known.y.bits == piece.positions[at].y.bits && known.z.bits == piece.positions[at].z.bits)
+            }
+
+            places[piece.corners[at]] = piece.positions[at]
+        }
+    }
+
+    expect(shared > 100 && pieces.reduce(0) { $0 + $1.faces.count } == whole.mesh().faceCount)
+}
+
+@test
+fn itKeepsAGeneratorsPromises() throws {
+    let rock = Solid.sphere(radius: 1).displaced(by: try Noise(NoiseSettings(feature: 0.6, octaves: 3), seed: Seed(1)), amount: 0.3)
+    fn numbers(_ threads: Int) throws -> F32[] {
+        return (try Volume(rock, VolumeSettings(spacing: 0.1), limits: GeneratorLimits(threads: threads))).mesh(threads: threads).positions.flatMap { [$0.x, $0.y, $0.z] }.toArray()
+    }
+
+    GeneratorChecks.expectSameOnAnyThreads { try numbers($0) }
+    GeneratorChecks.expectSameOnEverySystem(try numbers(0), named: "volume")
+    GeneratorChecks.expectReportsAndStops { progress, cancel in _ = try Volume(rock, VolumeSettings(spacing: 0.03), progress: progress, cancel: cancel) }
+    GeneratorChecks.expectKeepsToMemory { limits in _ = try Volume(rock, VolumeSettings(spacing: 0.03), limits: limits) }
+}
+
+@test
+fn badInputIsHandled() throws {
+    let ball = Solid.sphere(radius: 1)
+    for bad in [0 as F32, -1, .nan, .infinity, 1e-12] {
+        expect((try? Volume(ball, VolumeSettings(spacing: bad))) == none)
+    }
+
+    let blank = Solid(bounds: BoundingBox(Vector3(-1, -1, -1), Vector3(1, 1, 1))) { _ in .nan }
+    for odd in [.nothing, blank, .mesh(EditMesh()), .sweep([], radii: [1]), ball.intersection(ball.moved(by: Vector3(9, 0, 0)))] {
+        let made = try Volume(odd, VolumeSettings(spacing: 0.2))
+        expect(made.mesh().isEmpty && made.blockCount == 0)
+    }
+
+    expect((try? Volume(Solid(bounds: BoundingBox(Vector3(.nan, 0, 0), .zero)) { _ in 1 }, VolumeSettings(spacing: 1))) == none)
+    for error in [VolumeError.InvalidSetting(name: "a", reason: "b"), .TooLarge(bytes: 1, limit: 0), .Canceled] {
+        expect(!error.description().isEmpty)
+    }
+}

@@ -1,0 +1,262 @@
+module Geometry.Volumes
+
+import Geometry
+import Geometry.Fields
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A solid shape as the distance to its surface from any place, in meters, less than 0
+/// inside; and shapes made of others.
+///
+/// ```sable
+/// // A stone with a hole through it, its edges worn round.
+/// let stone = Solid.box(Vector3(2, 1, 1), round: 0.2)
+/// let drilled = stone.difference(.cylinder(radius: 0.3, height: 9), soft: 0.1)
+/// assert(drilled.distance(.zero) > 0 && drilled.distance(Vector3(0.7, 0, 0)) < 0)
+/// ```
+public struct Solid: Sendable {
+    /// A box that has all of it: what is outside is not looked at.
+    public let bounds: BoundingBox
+
+    /// By how much the distance changes for each meter at the most: 1 for a true distance,
+    /// and more for one that is not, as after `displaced`.
+    public let steepness: F32
+
+    private let measure: @Sendable (Vector3) -> F32
+
+    /// A shape by a function: the distance to its surface, or a number that is less than 0
+    /// where that is, is as large as it at the most, and changes by no more than `steepness`
+    /// for each meter. It is called from many threads at once.
+    public init(bounds: BoundingBox, steepness: F32 = 1, _ distance: @escaping @Sendable (Vector3) -> F32) {
+        self.bounds = bounds
+        self.steepness = steepness.maximum(1)
+        measure = distance
+    }
+
+    /// How far a place is from the surface, less than 0 inside. A place that is no number of
+    /// the shape's is outside.
+    public fn distance(_ at: Vector3) -> F32 {
+        let found = measure(at)
+        return found == found ? found : .infinity
+    }
+
+    // MARK: Shapes
+
+    /// A ball about the origin.
+    public static fn sphere(radius: F32) -> Solid => Solid(bounds: around(Vector3(repeating: radius))) { $0.length - radius }
+
+    /// A box about the origin by its whole size, its edges rounded by up to its half.
+    public static fn box(_ size: Vector3, round: F32 = 0) -> Solid {
+        let edge = round.maximum(0).minimum(size.x.minimum(size.y).minimum(size.z) * 0.5)
+        let half = size * 0.5 - Vector3(repeating: edge)
+        return Solid(bounds: around(size * 0.5)) { at in
+            let off = Vector3(at.x.abs(), at.y.abs(), at.z.abs()) - half
+            let outside = Vector3(off.x.maximum(0), off.y.maximum(0), off.z.maximum(0)).length
+            return outside + off.x.maximum(off.y).maximum(off.z).minimum(0) - edge
+        }
+    }
+
+    /// A cylinder about the origin, along y.
+    public static fn cylinder(radius: F32, height: F32) -> Solid {
+        return Solid(bounds: around(Vector3(radius, height * 0.5, radius))) { at in
+            let (side, top) = ((at.x * at.x + at.z * at.z).squareRoot() - radius, at.y.abs() - height * 0.5)
+            return side.maximum(top).minimum(0) + (side.maximum(0) * side.maximum(0) + top.maximum(0) * top.maximum(0)).squareRoot()
+        }
+    }
+
+    /// A ring about the origin, round y: `radius` from its middle to the middle of its tube.
+    public static fn torus(radius: F32, tube: F32) -> Solid {
+        return Solid(bounds: around(Vector3(radius + tube, tube, radius + tube))) { at in
+            let side = (at.x * at.x + at.z * at.z).squareRoot() - radius
+            return (side * side + at.y * at.y).squareRoot() - tube
+        }
+    }
+
+    /// What is within a radius of a line through places: a pipe, a root, a tunnel to be taken
+    /// away. The radius may differ from place to place and is in between, there; one alone
+    /// is for all. Without places or radii it is nothing.
+    public static fn sweep(_ line: Vector3[], radii: F32[]) -> Solid {
+        if line.isEmpty || radii.isEmpty || !line.allSatisfy({ $0.isFinite }) {
+            return .nothing
+        }
+
+        let wide = (0..<line.count).map { radii[$0.min(radii.count - 1)] }.toArray()
+        var (low, high) = (line[0], line[0])
+        for at in 0..<line.count {
+            let r = Vector3(repeating: wide[at])
+            (low, high) = (low.min(line[at] - r), high.max(line[at] + r))
+        }
+
+        // A cone's side is no farther than along its radius, so no more than this off.
+        var steepness: F32 = 1
+        for at in 1..<line.count.max(1) {
+            let long = (line[at] - line[at - 1]).length
+            steepness = steepness.maximum(long > 0 ? 1 + (wide[at] - wide[at - 1]).abs() / long : 1)
+        }
+
+        return Solid(bounds: BoundingBox(low, high), steepness: steepness) { at in
+            var best = (at - line[0]).length - wide[0]
+            for piece in 1..<line.count.max(1) {
+                let (from, way) = (line[piece - 1], line[piece] - line[piece - 1])
+                let long = way.lengthSquared
+                let share = long > 0 ? ((at - from).dot(way) / long).maximum(0).minimum(1) : 0
+                best = best.minimum((at - from - way * share).length - (wide[piece - 1] + (wide[piece] - wide[piece - 1]) * share))
+            }
+
+            return best
+        }
+    }
+
+    /// The solid of a closed mesh. Of one that is not closed, what its faces go round by more
+    /// than half.
+    public static fn mesh(_ mesh: EditMesh) -> Solid {
+        if mesh.isEmpty {
+            return .nothing
+        }
+
+        let tree = TriangleTree(vertices: mesh.positions.toArray(), indices: mesh.triangulate())
+        return Solid(bounds: mesh.bounds) { at in
+            let far = tree.closestPoint(to: at).map { $0.distanceSquared.squareRoot() } ?? .infinity
+            return tree.contains(at) ? -far : far
+        }
+    }
+
+    /// The ground under a field of heights, down to `bottom`.
+    public static fn ground(_ height: Field, bottom: F32) -> Solid {
+        let (low, high) = (height.grid.position(0, 0), height.grid.position((height.width - 1).max(0), (height.depth - 1).max(0)))
+        let steep = height.gradients().lengths().range.maximum
+        let slope = steep.isFinite ? steep : 0
+        let side = Vector3((high.x - low.x) * 0.5, 0, (high.y - low.y) * 0.5)
+        let middle = Vector3((low.x + high.x) * 0.5, 0, (low.y + high.y) * 0.5)
+        return Solid(bounds: BoundingBox(Vector3(low.x, bottom, low.y), Vector3(high.x, height.range.maximum.maximum(bottom), high.y)), steepness: 1 + slope) { at in
+            let over = at.y - height.sample(Vector2(at.x, at.z))
+            return over.maximum(bottom - at.y).maximum((at.x - middle.x).abs() - side.x).maximum((at.z - middle.z).abs() - side.z)
+        }
+    }
+
+    /// Nothing at all.
+    public static var nothing: Solid => Solid(bounds: BoundingBox(.zero, .zero)) { _ in .infinity }
+
+    private static fn around(_ half: Vector3) -> BoundingBox => BoundingBox(half * -1, half)
+
+    // MARK: Moving
+
+    /// It moved, and turned about the origin before.
+    public fn moved(by offset: Vector3, turned: Quaternion = .identity) -> Solid {
+        let back = Quaternion(-turned.x, -turned.y, -turned.z, turned.w)
+        var (low, high) = (Vector3(repeating: .infinity), Vector3(repeating: -F32.infinity))
+        for corner in 0..<8 {
+            let at = turned.transform(Vector3(corner % 2 == 0 ? bounds.minimum.x : bounds.maximum.x, corner / 2 % 2 == 0 ? bounds.minimum.y : bounds.maximum.y, corner / 4 == 0 ? bounds.minimum.z : bounds.maximum.z)) + offset
+            (low, high) = (low.min(at), high.max(at))
+        }
+
+        let own = self
+        return Solid(bounds: BoundingBox(low, high), steepness: steepness) { own.distance(back.transform($0 - offset)) }
+    }
+
+    /// It made larger by a factor, more than 0.
+    public fn scaled(by factor: F32) -> Solid {
+        let own = self
+        return Solid(bounds: BoundingBox(bounds.minimum * factor, bounds.maximum * factor), steepness: steepness) { own.distance($0 / factor) * factor }
+    }
+
+    // MARK: Joining
+
+    /// What is in either. Within `soft` meters of where the two meet they melt into each
+    /// other.
+    public fn union(_ other: Solid, soft: F32 = 0) -> Solid {
+        let own = self
+        let room = Vector3(repeating: soft.maximum(0) * 0.25)
+        return Solid(bounds: BoundingBox(bounds.minimum.min(other.bounds.minimum) - room, bounds.maximum.max(other.bounds.maximum) + room), steepness: steepness.maximum(other.steepness)) { Solid.least(own.distance($0), other.distance($0), soft) }
+    }
+
+    /// What is in both, with its new edges rounded by `soft`.
+    public fn intersection(_ other: Solid, soft: F32 = 0) -> Solid {
+        let own = self
+        let (low, high) = (bounds.minimum.max(other.bounds.minimum), bounds.maximum.min(other.bounds.maximum))
+        return Solid(bounds: BoundingBox(low, high.max(low)), steepness: steepness.maximum(other.steepness)) { -Solid.least(-own.distance($0), -other.distance($0), soft) }
+    }
+
+    /// What is in this and not in the other, with its new edges rounded by `soft`.
+    public fn difference(_ other: Solid, soft: F32 = 0) -> Solid {
+        let own = self
+        return Solid(bounds: bounds, steepness: steepness.maximum(other.steepness)) { -Solid.least(-own.distance($0), other.distance($0), soft) }
+    }
+
+    // The lesser of two, and less than both where they are within `soft` of each other: no
+    // steeper than they are.
+    private static fn least(_ a: F32, _ b: F32, _ soft: F32) -> F32 {
+        if !(soft > 0) || !(a.abs() < 1e30) || !(b.abs() < 1e30) {
+            return a.minimum(b)
+        }
+
+        let near = (1 - (a - b).abs() / soft).maximum(0)
+        return a.minimum(b) - near * near * soft * 0.25
+    }
+
+    // MARK: Changing
+
+    /// It grown by so many meters all round, or shrunk if that is less than 0. Corners that
+    /// stand out get round.
+    public fn offset(by distance: F32) -> Solid {
+        let own = self
+        let room = Vector3(repeating: distance.maximum(0))
+        return Solid(bounds: BoundingBox(bounds.minimum - room, bounds.maximum + room), steepness: steepness) { own.distance($0) - distance }
+    }
+
+    /// Only a shell of it, `thickness` meters inward from its surface.
+    public fn hollowed(_ thickness: F32) -> Solid {
+        let own = self
+        return Solid(bounds: bounds, steepness: steepness) { at in
+            let far = own.distance(at)
+            return far.maximum(-far - thickness)
+        }
+    }
+
+    /// It evened out over `radius` meters: edges get round, and what is much thinner goes.
+    /// Each distance is the mean of those at fourteen places that far away, so it takes
+    /// fourteen times as long to ask.
+    public fn smoothed(_ radius: F32) -> Solid {
+        if !(radius > 0) || !radius.isFinite {
+            return self
+        }
+
+        let own = self
+        let room = Vector3(repeating: radius)
+        // The six sides of a cube and its eight corners, weighed so that a slope of any kind
+        // up to the third power is averaged as over a ball's surface.
+        let corner = radius * 0.57735027
+        return Solid(bounds: BoundingBox(bounds.minimum - room, bounds.maximum + room), steepness: steepness) { at in
+            var sum: F32 = 0
+            for way in [Vector3(radius, 0, 0), Vector3(-radius, 0, 0), Vector3(0, radius, 0), Vector3(0, -radius, 0), Vector3(0, 0, radius), Vector3(0, 0, -radius)] {
+                sum += own.distance(at + way) * 0.066666667
+            }
+
+            for number in 0..<8 {
+                sum += own.distance(at + Vector3(number % 2 == 0 ? corner : -corner, number / 2 % 2 == 0 ? corner : -corner, number / 4 == 0 ? corner : -corner)) * 0.075
+            }
+
+            return sum
+        }
+    }
+
+    /// Its surface moved out by noise times `amount` meters, and in where that is less than
+    /// 0: rock.
+    public fn displaced(by noise: Noise, amount: F32) -> Solid {
+        let own = self
+        let room = Vector3(repeating: amount.abs())
+        // An octave goes from its middle to its most over a quarter of its feature or more, and
+        // the octaves add up to no more than its range.
+        let settings = noise.settings
+        var (slope, whole, share, fine) = (0 as F32, 0 as F32, 1 as F32, 1 as F32)
+        for _ in 0..<settings.octaves {
+            slope += share * fine * 4 / settings.feature
+            whole += share
+            share *= settings.roughness
+            fine *= settings.fineness
+        }
+
+        let most = slope / whole.maximum(1e-6) * (1 + settings.warp.abs() * 4) * settings.stretch.maximum(1) * amount.abs()
+        return Solid(bounds: BoundingBox(bounds.minimum - room, bounds.maximum + room), steepness: steepness + most) { own.distance($0) - noise.value($0) * amount }
+    }
+}

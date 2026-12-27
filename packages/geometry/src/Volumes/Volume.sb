@@ -1,0 +1,166 @@
+module Geometry.Volumes
+
+import Geometry
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A solid's distances on a grid, in blocks of 16 samples a side, kept only where its surface
+/// is; and the mesh of that.
+///
+/// The mesh is closed and manifold, whatever the solid is: every edge has two faces, and the
+/// faces about a corner go once round. It is closed too where the solid is cut off by its
+/// bounds.
+///
+/// Samples lie at whole numbers of the spacing from the origin, so two solids at one spacing
+/// share them, and the mesh of a block hangs on the solid about it alone.
+///
+/// ```sable
+/// let volume = try! Volume(.sphere(radius: 1), VolumeSettings(spacing: 0.1))
+/// let mesh = volume.mesh()
+/// assert(mesh.validate().isManifold && mesh.validate().boundary.isEmpty)
+/// assert(mesh.positions.allSatisfy { ($0.length - 1).abs() < 0.01 })
+/// ```
+public struct Volume: Sendable {
+    // Cells along a block's side; it has one sample more, which the next has as well.
+    static let side = 16
+
+    /// What it was made with.
+    public let settings: VolumeSettings
+
+    let solid: Solid
+
+    // The blocks the surface may go through, by their place, in order of z, y and x.
+    let places: Int3[]
+    let samples: F32[][]
+    let index: [Int3: Int]
+
+    /// Looks at a solid. Throws `InvalidSetting`, for the spacing too if the bounds are no
+    /// place or more than a hundred million samples across, `TooLarge` if there may be more
+    /// blocks near the surface than `limits` have memory for, and `Canceled`.
+    public init(_ solid: Solid, _ settings: VolumeSettings, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(VolumeError) {
+        try settings.validate()
+        self.settings = settings
+        self.solid = solid
+        let spacing = settings.spacing
+        let (low, high) = (solid.bounds.minimum / spacing, solid.bounds.maximum / spacing)
+        if !low.isFinite || !high.isFinite || !(low.length < 1e8) || !(high.length < 1e8) {
+            throw .InvalidSetting(name: "spacing", reason: "must be more than a hundred millionth of how far the solid's bounds are from the origin")
+        }
+
+        let size = F32(Volume.side)
+        fn block(_ at: F32) -> I32 => I32((at / size).rounded(.Down))
+        let first = Int3(block(low.x - 1), block(low.y - 1), block(low.z - 1))
+        let last = Int3(block(high.x + 1), block(high.y + 1), block(high.z + 1))
+        let (across, up, along) = (Int(last.x - first.x) + 1, Int(last.y - first.y) + 1, Int(last.z - first.z) + 1)
+        // Blocks are asked in large ones first: where the surface is farther from a middle
+        // than its corners are there is none in it.
+        if F64(across) * F64(up) * F64(along) > 1e12 {
+            throw .TooLarge(bytes: .max, limit: limits.memory)
+        }
+
+        var widest = 1
+        while widest < across.max(up).max(along) {
+            widest *= 2
+        }
+
+        var open = [(at: first, size: widest)]
+        var found: Int3[] = []
+        while !open.isEmpty {
+            if cancel.isCancellationRequested {
+                throw .Canceled
+            }
+
+            let here = open
+            let isNear = (0..<here.count).parallel.withDegree(limits.threads).map { number in
+                let (at, width) = here[number]
+                let half = F32(width) * size * 0.5
+                let middle = (Vector3(F32(at.x), F32(at.y), F32(at.z)) * size + Vector3(repeating: half)) * spacing
+                // To its corners, and a sample more for rounding.
+                return solid.distance(middle).abs() <= (half + 1) * 1.7320508 * spacing * solid.steepness * 1.001
+            }
+
+            open = []
+            for number in 0..<here.count where isNear[number] {
+                let (at, width) = here[number]
+                if width == 1 {
+                    found.append(at)
+                    continue
+                }
+
+                let half = I32(width / 2)
+                for corner in (0 as I32)..<8 {
+                    let to = Int3(at.x + (corner & 1) * half, at.y + (corner >> 1 & 1) * half, at.z + (corner >> 2) * half)
+                    if to.x <= last.x && to.y <= last.y && to.z <= last.z {
+                        open.append((at: to, size: width / 2))
+                    }
+                }
+            }
+
+            let bytes = (found.count + open.count) * Volume.bytesABlock
+            if !limits.allows(bytes: bytes) {
+                throw .TooLarge(bytes: bytes, limit: limits.memory)
+            }
+        }
+
+        found.sort { $0.z < $1.z || $0.z == $1.z && ($0.y < $1.y || $0.y == $1.y && $0.x < $1.x) }
+        let work = WorkProgress(progress, total: found.count.max(1), cancel: cancel)
+        let all = found
+        let made = (0..<all.count).parallel.withDegree(limits.threads).map { number in
+            if work.isCanceled {
+                return F32[](repeating: 0, count: 0)
+            }
+
+            let at = all[number]
+            let count = Volume.side + 1
+            var values = F32[](repeating: 0, count: count * count * count)
+            var isCrossed = false
+            for z in 0..<count {
+                for y in 0..<count {
+                    for x in 0..<count {
+                        let place = Volume.position(at, x, y, z, spacing)
+                        // Nothing is inside on the bounds or beyond, so that all is closed.
+                        let (least, most) = (solid.bounds.minimum, solid.bounds.maximum)
+                        let inside = (place.x - least.x).minimum(most.x - place.x).minimum(place.y - least.y).minimum(most.y - place.y).minimum(place.z - least.z).minimum(most.z - place.z)
+                        let far = solid.distance(place)
+                        // Never 0, so that a crossing is always between two samples.
+                        let kept = inside <= 0 && far < 0 ? spacing * 1e-3 : far
+                        let value = kept == 0 ? spacing * 1e-6 : kept
+                        values[(z * count + y) * count + x] = value
+                        isCrossed = isCrossed || (value < 0) != (values[0] < 0)
+                    }
+                }
+            }
+
+            work.finish()
+            return isCrossed ? values : F32[](repeating: 0, count: 0)
+        }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        var (places, samples, index): (Int3[], F32[][], [Int3: Int]) = ([], [], [:])
+        for number in 0..<made.count where !made[number].isEmpty {
+            index[all[number]] = places.count
+            places.append(all[number])
+            samples.append(made[number])
+        }
+
+        self.places = places
+        self.samples = samples
+        self.index = index
+        work.done()
+    }
+
+    private static let bytesABlock: Int = 17 * 17 * 17 * 4 + 64
+
+    @inline(always)
+    static fn position(_ block: Int3, _ x: Int, _ y: Int, _ z: Int, _ spacing: F32) -> Vector3 {
+        return Vector3(F32(Int(block.x) * side + x), F32(Int(block.y) * side + y), F32(Int(block.z) * side + z)) * spacing
+    }
+
+    /// How many blocks have a part of the surface.
+    public var blockCount: Int => places.count
+}
