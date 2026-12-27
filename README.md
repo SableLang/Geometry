@@ -85,7 +85,7 @@ sable fmt --check
 Tests run in two tiers: the unit tests on every pull request, with the
 property tests at a tenth of their counts, and every night the tests tagged
 `nightly` — large meshes and the comparisons with Vixen — with the property
-tests at their full counts (`SABLE_TEST_CASES_SCALE=10`).
+tests at fifteen times as many cases, others each night.
 
 The `.glb` benchmark meshes are not in the repository, nor is what Vixen
 made of them, and the tests that need either skip without it

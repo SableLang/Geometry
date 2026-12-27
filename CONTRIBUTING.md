@@ -59,13 +59,24 @@ sable test --coverage
 The unit tests run on every pull request (`.github/workflows/ci.yml`),
 the property tests (tagged `property`) among them at a tenth of Vixen's
 counts. The tests tagged `nightly` — large meshes and the comparisons with
-the C# Vixen's output — and the property tests again, at Vixen's counts
-(`SABLE_TEST_CASES_SCALE=10`, which multiplies every `forAll`'s cases), run
-nightly (`.github/workflows/nightly.yml`), and on a branch on request:
+the C# Vixen's output — and the property tests again, at one and a half times
+Vixen's counts for a commit (`SABLE_TEST_CASES_SCALE=15`, which multiplies
+every `forAll`'s cases), run nightly (`.github/workflows/nightly.yml`), and on
+a branch on request:
 
 ```bash
 gh workflow run nightly.yml --ref <branch>
 ```
+
+The nightly's cases are others every night (`SABLE_TEST_SEED=random`). The
+first line of the run and the failure both name the seed and the scale, and the
+same two make the same cases again, on any machine:
+
+```bash
+sable test --release <TestClass>.<test> --seed <seed> --cases-scale 15
+```
+
+What a night finds becomes a test of its own, with the input the failure prints.
 
 Many of the nightly tests skip, in CI too, and are meant to: what the C#
 Vixen made of the benchmark meshes is too large to commit. With a checkout

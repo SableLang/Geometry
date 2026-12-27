@@ -111,7 +111,8 @@ sable fmt --check
   an oracle comparison over a benchmark mesh — is tagged `nightly`
   (`@test(tags: ["nightly"])`) and runs in `.github/workflows/nightly.yml`.
   A property test is one test tagged `property`, at a tenth of its full
-  count; the nightly tier runs it with `SABLE_TEST_CASES_SCALE=10`.
+  count; the nightly tier runs it with `SABLE_TEST_CASES_SCALE=15` and
+  another seed each night.
 - The toolchain is pinned in `sable-toolchain`. Raising it is a change of its
   own, with the reason in the commit message.
 - Before calling a change done, run the affected tests and doc examples,
