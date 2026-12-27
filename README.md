@@ -27,9 +27,10 @@ sable add geometry --git https://github.com/SableLang/Geometry
 There is no tagged release yet, so this takes the tip of `master`; your lock file
 pins the commit. The API may still change between commits.
 
-> **Sable 0.26.0 cannot build it as a dependency yet.** The compiler stops with "the SIL
-> of a library's copied functions does not parse". It is a bug in Sable, tracked in
-> [Rikarin/Sable#6463](https://github.com/Rikarin/Sable/issues/6463).
+> **Sable 0.26.0 cannot build it as a dependency with `--release` yet.** The compiler
+> stops with "the SIL of a library's copied functions does not parse". It is a bug in
+> Sable, [Rikarin/Sable#6463](https://github.com/Rikarin/Sable/issues/6463), fixed for
+> 0.27.0. A debug build works, and is much slower.
 
 ## A first example
 
@@ -85,6 +86,10 @@ try! quads.setTexCoords(uvs)
 | draw land: ridges, coasts, rivers from their mouths, stamps | `LandSketch`, `RiverGrowth`, `TerrainStamp` | `Geometry.Terrain` |
 | find where water runs, rivers and lakes, whole or in tiles | `Drainage`, `DrainageMap`, `RiverNetwork` | `Geometry.Terrain` |
 | bake a navmesh, whole or in tiles | `NavMeshBaker.bake`, `bakeTiles` | `Geometry.Navigation` |
+
+[`examples/mountain`](examples/mountain/src/main.sb) is a whole program: a mountain range
+from a short file, by uplift, layered rock, rain and slides, with its pictures, masks,
+rivers and mesh.
 
 Every public type has a doc comment, most with an example that the tests run. You
 import only the modules you use: `Geometry.Clusters`, `Geometry.DistanceFields`,

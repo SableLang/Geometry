@@ -5,6 +5,7 @@
 | Where | What |
 |---|---|
 | `workspace.sb` | the workspace: every directory of `packages/` |
+| `examples/` | programs that use the package as any other does, each a package of its own outside the workspace |
 | `sable-toolchain` | the toolchain version this repository is built with |
 | `packages/geometry/` | the package everything here is about; it depends on nothing |
 | `packages/geometry-gpu/` | the kernels that run on a graphics device (#451), once there are any |
