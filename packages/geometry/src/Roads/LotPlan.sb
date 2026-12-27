@@ -1,0 +1,381 @@
+module Geometry.Roads
+
+import Geometry
+import Geometry.Fields
+import Geometry.Planar
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A block divided into lots that can be built on.
+///
+/// The lots cover the block once, but for the street's part of it. In strips and in boxes each
+/// but the courts lies on a street or an alley.
+///
+/// How large lots are, in a town of a hundred or more: the middle one of strips is 0.75 to 1.25
+/// times `LotSettings.frontage` wide, and half of them are 0.7 to 1.35 times; none but at
+/// corners is deeper than 1.35 times `depth`. The middle one of boxes is 0.4 to 1.5 times
+/// `frontage` times `depth`; one is larger than 2.2 times that only where a cut would leave a
+/// part without access. At pointed ends of blocks lots are what is left.
+///
+/// ```sable
+/// let block = [Vector2(0, 0), Vector2(130, 0), Vector2(130, 70), Vector2(0, 70)]
+/// let plan = try! LotPlan(block)
+/// assert(plan.lots.count == 14 && plan.lots.allSatisfy { $0.frontage > 9 })
+/// assert(plan.lots.filter { $0.isCorner }.toArray().count == 4)
+/// ```
+public struct LotPlan: Sendable {
+    /// The lots.
+    public private(set) var lots: Lot[] = []
+
+    private let settings: LotSettings
+
+    /// Lots for a block, by its outline to the middle of its streets. On `land` those that are
+    /// too steep are marked. An outline that crosses itself is taken as `PlanarShape.repaired`
+    /// has it. Throws `InvalidSetting`, also for an outline with places that are no number.
+    public init(_ block: Vector2[], _ settings: LotSettings = LotSettings(), on land: Field? = none) throws(RoadError) {
+        try settings.validate()
+        self.settings = settings
+        guard let clean = try? PlanarShape([block]).repaired(), let inner = settings.road > 0 && !clean.isEmpty ? try? StraightSkeleton(clean).inset(by: settings.road) : clean, let parts = try? inner.parts() else {
+            throw .InvalidSetting(name: "block", reason: "must have places that are numbers, and not too far apart")
+        }
+
+        var made: (piece: LotPiece, kind: LotKind)[] = []
+        for part in parts {
+            for own in part.rings.prefix(1) {
+                let whole = LotPiece(ring: own, access: Bool[](repeating: true, count: own.count))
+                match settings.rule {
+                    case .Whole  => made.append((piece: whole, kind: .Building))
+                    case .Boxes  => boxes(whole, &made)
+                    case .Strips => strips(whole, &made)
+                }
+            }
+        }
+
+        let kinds = settings.seed.branch(1)
+        for at in 0..<made.count {
+            let (piece, given) = made[at]
+            let lot = Lot(outline: piece.ring, access: (0..<piece.ring.count).filter { piece.access[$0] }.toArray(), kind: given)
+            var kind = given
+            if given == .Building {
+                let chance = kinds.unit(at)
+                if chance < settings.parks {
+                    kind = .Park
+                } else if chance < settings.parks + settings.parking {
+                    kind = .Parking
+                } else if let land, lot.steepness(on: land) > settings.steepest {
+                    kind = .Slope
+                }
+            }
+
+            lots.append(kind == given ? lot : Lot(outline: lot.outline, access: lot.access, kind: kind))
+        }
+    }
+
+    /// Where lots meet each other and no street: for hedges, fences and walls. Each once.
+    public fn borders() -> Polyline[] {
+        var lines: Vector2[][] = []
+        for lot in lots {
+            for at in 0..<lot.outline.count where !lot.access.contains(at) {
+                lines.append([lot.outline[at], lot.outline[(at + 1) % lot.outline.count]])
+            }
+        }
+
+        guard let map = try? PlanarArrangement(lines) else {
+            return []
+        }
+
+        return map.edges.map { Polyline([map.nodes[$0.from], map.nodes[$0.to]]) }.toArray()
+    }
+
+    // Halves until all are small enough.
+    private fn boxes(_ whole: LotPiece, _ made: inout (piece: LotPiece, kind: LotKind)[]) {
+        let wanted = settings.frontage * settings.depth
+        let strays = settings.seed.branch(2)
+        var left = [whole]
+        var number = 0
+        while let piece = left.popLast() {
+            number += 1
+            guard F32(piece.area) > wanted * 1.45, let halves = halved(piece, wanted, strays.unit(number) - 0.5) else {
+                made.append((piece: piece, kind: .Building))
+                continue
+            }
+
+            left.append(halves.one)
+            left.append(halves.two)
+            if let alley = halves.alley {
+                made.append((piece: alley, kind: .Alley))
+            }
+        }
+    }
+
+    private fn halved(_ piece: LotPiece, _ wanted: F32, _ stray: F32) -> (one: LotPiece, two: LotPiece, alley: LotPiece?)? {
+        // Along its longest edge.
+        var longest = Vector2(1e-9, 0)
+        for at in 0..<piece.ring.count {
+            let own = piece.ring[(at + 1) % piece.ring.count] - piece.ring[at]
+            if own.length > longest.length * 1.001 {
+                longest = own
+            }
+        }
+
+        let way = longest * (1 / longest.length)
+        let across = Vector2(-way.y, way.x)
+        let middle = StreetPlanner.middle(piece.ring)
+        var (low, high) = (Vector2(repeating: .infinity), Vector2(repeating: -F32.infinity))
+        for at in piece.ring {
+            let own = Vector2((at - middle).dot(way), (at - middle).dot(across))
+            (low, high) = (low.min(own), high.max(own))
+        }
+
+        let size = high - low
+        // A lot's longer side is its depth, so two that are as wide as deep are cut again.
+        let shares = [0.5 + stray * settings.variation * 0.5, 0.5, 0.4, 0.6]
+        let isLong = size.x >= size.y
+        let area = F32(piece.area)
+        for isAcross in isLong ? [true, false] : [false, true] {
+            for share in shares {
+                let through = isAcross ? middle + way * (low.x + size.x * share) : middle + across * (low.y + size.y * share)
+                guard let halves = piece.halved(through, isAcross ? across : way) else {
+                    continue
+                }
+
+                if [halves.left, halves.right].allSatisfy({ F32($0.area) >= (area * 0.3).maximum(wanted * 0.45) && $0.frontage >= settings.frontage * 0.5 && $0.fullness > 0.4 }) {
+                    return (one: halves.left, two: halves.right, alley: none)
+                }
+            }
+        }
+
+        if settings.alley <= 0 || area < wanted * 2.2 {
+            return none
+        }
+
+        // An alley along its length, that starts at a street, or across it.
+        for isAcross in isLong ? [false, true] : [true, false] {
+            let (line, side) = isAcross ? (across, way) : (way, across)
+            let through = isAcross ? middle + way * (low.x + size.x * 0.5) : middle + across * (low.y + size.y * 0.5)
+            let half = side * (settings.alley * 0.5)
+            guard let first = piece.halved(through - half, line, true) else {
+                continue
+            }
+
+            // Of the halves the one the other line is in.
+            let isLeft = Vector2(-line.y, line.x).dot(side) > 0
+            let (outer, rest) = isLeft ? (first.right, first.left) : (first.left, first.right)
+            guard let second = rest.halved(through + half, line, true) else {
+                continue
+            }
+
+            let (strip, other) = isLeft ? (second.right, second.left) : (second.left, second.right)
+            // The strip's own sides are no street: it has one if an end lies on one.
+            var alley = strip
+            for at in 0..<alley.ring.count {
+                let own = alley.ring[(at + 1) % alley.ring.count] - alley.ring[at]
+                if own.dot(line).abs() > own.length * 0.999 && !(own.length < settings.alley * 1.01) {
+                    alley.access[at] = false
+                }
+            }
+
+            let long = size.x.maximum(size.y) * settings.alley
+            if alley.frontage >= settings.alley * 0.5 && F32(alley.area) < long * 1.2 && [outer, other].allSatisfy({ F32($0.area) >= wanted * 0.45 && $0.fullness > 0.3 }) {
+                return (one: outer, two: other, alley: alley)
+            }
+        }
+
+        return none
+    }
+
+    // One strip for each side, cut square to the street.
+    private fn strips(_ whole: LotPiece, _ made: inout (piece: LotPiece, kind: LotKind)[]) {
+        guard let skeleton = try? StraightSkeleton(PlanarShape([whole.ring])), !skeleton.faces.isEmpty else {
+            made.append((piece: whole, kind: .Building))
+            return
+        }
+
+        let ring = skeleton.shape.rings[0]
+        let count = ring.count
+        let top = skeleton.heights.reduce(0 as F32) { $0.maximum($1) }
+        // What is little deeper has no court.
+        let most = top > settings.depth * 1.35 ? settings.depth : .infinity
+        let faces = (0..<count).map { LotPlan.below(skeleton, $0, most) }.toArray()
+        if most < .infinity {
+            for court in (try? skeleton.inset(by: most).rings) ?? [] {
+                made.append((piece: LotPiece(ring: court, access: Bool[](repeating: false, count: court.count)), kind: .Court))
+            }
+        }
+
+        // A side goes on over an edge that turns a little.
+        fn way(_ edge: Int) -> Vector2 {
+            let own = ring[(edge + 1) % count] - ring[edge]
+            return own * (1 / own.length.maximum(1e-9))
+        }
+
+        let ends = (0..<count).filter { way($0).dot(way(($0 + 1) % count)) < 0.8 }.toArray()
+        // Each with what of its street is its own, by how far along it is from the first edge.
+        var sides: (piece: LotPiece, first: Int, last: Int, from: F32, to: F32)[] = []
+        let start = ends.isEmpty ? count - 1 : ends[ends.count - 1]
+        for step in 1..<count + 1 {
+            let edge = (start + step) % count
+            let isNew = step == 1 || ends.contains((edge + count - 1) % count)
+            if !isNew, let joined = sides[sides.count - 1].piece.joined(faces[edge]) {
+                sides[sides.count - 1].piece = joined
+                sides[sides.count - 1].last = edge
+                sides[sides.count - 1].to += (ring[(edge + 1) % count] - ring[edge]).length
+            } else {
+                sides.append((piece: faces[edge], first: edge, last: edge, from: 0, to: (ring[(edge + 1) % count] - ring[edge]).length))
+            }
+        }
+
+        // At a corner the strip's end is slanted: the shorter side gives its tip away.
+        for at in 0..<sides.count where sides.count > 2 {
+            let next = (at + 1) % sides.count
+            let corner = ring[sides[next].first]
+            if way(sides[at].last).x * way(sides[next].first).y - way(sides[at].last).y * way(sides[next].first).x < 0.2 {
+                continue
+            }
+
+            let isGiven = sides[at].to - sides[at].from >= sides[next].to - sides[next].from
+            let (from, to) = isGiven ? (next, at) : (at, next)
+            guard !sides[from].piece.ring.isEmpty, let tip = LotPlan.tip(sides[from].piece, corner, isGiven ? sides[from].first : sides[from].last, way, isGiven), let more = sides[to].piece.joined(tip.tip) else {
+                continue
+            }
+
+            sides[from].piece = tip.rest
+            sides[to].piece = more
+            if isGiven {
+                sides[from].from += tip.long
+            } else {
+                sides[from].to -= tip.long
+            }
+        }
+
+        let strays = settings.seed.branch(3)
+        for at in 0..<sides.count {
+            if sides[at].piece.ring.isEmpty {
+                continue
+            }
+
+            var street = [ring[sides[at].first]]
+            for step in 0..<(sides[at].last - sides[at].first + count) % count + 1 {
+                street.append(ring[(sides[at].first + step + 1) % count])
+            }
+
+            for lot in along(sides[at].piece, street, sides[at].from, sides[at].to, strays.branch(at)) {
+                made.append((piece: lot, kind: .Building))
+            }
+        }
+    }
+
+    // A face as far as it is not higher than so much.
+    private static fn below(_ skeleton: StraightSkeleton, _ face: Int, _ most: F32) -> LotPiece {
+        let walk = skeleton.faces[face]
+        var made = LotPiece(ring: [], access: [])
+        for at in 0..<walk.count {
+            let (a, b) = (walk[at], walk[(at + 1) % walk.count])
+            let (low, high) = (skeleton.heights[a], skeleton.heights[b])
+            if low <= most {
+                made.ring.append(skeleton.places[a])
+                made.access.append(at == 0)
+            }
+
+            if (low <= most) != (high <= most) {
+                // The same from both faces beside it.
+                let (one, two) = (a.min(b), a.max(b))
+                let share = (most - skeleton.heights[one]) / (skeleton.heights[two] - skeleton.heights[one])
+                let place = skeleton.places[one] + (skeleton.places[two] - skeleton.places[one]) * share
+                if made.ring.isEmpty || made.ring[made.ring.count - 1] != place {
+                    made.ring.append(place)
+                    made.access.append(false)
+                }
+            }
+        }
+
+        return made
+    }
+
+    // Cuts the slanted tip off a strip at a corner, square to its street.
+    private static fn tip(_ piece: LotPiece, _ corner: Vector2, _ edge: Int, _ way: (Int) -> Vector2, _ isFirst: Bool) -> (tip: LotPiece, rest: LotPiece, long: F32)? {
+        let count = piece.ring.count
+        guard let at = (0..<count).first(where: { piece.ring[$0] == corner }) else {
+            return none
+        }
+
+        // The slanted edge's other end, and its foot on the street.
+        let far = isFirst ? (at + count - 1) % count : (at + 1) % count
+        let street = isFirst ? at : (at + count - 1) % count
+        let own = way(edge)
+        let along = (piece.ring[far] - corner).dot(own)
+        let long = (piece.ring[(street + 1) % count] - piece.ring[street]).length
+        if !piece.access[street] || along.abs() < long * 1e-3 || along.abs() > long * 1.001 || (along > 0) != isFirst {
+            return none
+        }
+
+        // What is left after the other end went is all of it.
+        if along.abs() > long * 0.999 {
+            return count == 3 ? (tip: piece, rest: LotPiece(ring: [], access: []), long: long) : none
+        }
+
+        // The far end is a corner: its edge is the one that starts there.
+        let foot = corner + own * along
+        guard let halves = piece.cut((edge: street, at: foot), (edge: far, at: piece.ring[far])) else {
+            return none
+        }
+
+        return halves.left.ring.contains(corner) ? (tip: halves.left, rest: halves.right, long: along.abs()) : (tip: halves.right, rest: halves.left, long: along.abs())
+    }
+
+    // Cuts a strip square to its street, of which it has the part between two places, into lots
+    // about as wide as is wanted.
+    private fn along(_ strip: LotPiece, _ street: Vector2[], _ from: F32, _ to: F32, _ seed: Seed) -> LotPiece[] {
+        var lots: LotPiece[] = []
+        var rest = strip
+        let many = Int(((to - from) / settings.frontage).rounded().minimum(1e5)).max(1)
+        let each = (to - from) / F32(many)
+        for number in 1..<many {
+            let stray = (seed.unit(number) - 0.5) * settings.variation * 0.6
+            var left = from + each * (F32(number) + stray)
+            var piece = 0
+            while piece < street.count - 2 && left > (street[piece + 1] - street[piece]).length {
+                left -= (street[piece + 1] - street[piece]).length
+                piece += 1
+            }
+
+            let own = street[piece + 1] - street[piece]
+            let way = own * (1 / own.length.maximum(1e-9))
+            let at = street[piece] + way * left
+            // The edge of what is left that the place is on.
+            let count = rest.ring.count
+            guard let edge = (0..<count).first(where: { corner in
+                let (a, b) = (rest.ring[corner], rest.ring[(corner + 1) % count])
+                return rest.access[corner] && (b - a).dot(way) > 0.99 * (b - a).length && (at - a).dot(way) > 0 && (b - at).dot(way) > 0 && ((at - a).x * way.y - (at - a).y * way.x).abs() < each * 1e-3
+            }) else {
+                continue
+            }
+
+            if let end = rest.across(edge, at, Vector2(-way.y, way.x)), let halves = rest.cut((edge: edge, at: at), end) {
+                // What was before the cut is on its left, seen from the street.
+                lots.append(halves.left)
+                rest = halves.right
+            }
+        }
+
+        lots.append(rest)
+        // One too narrow, or with next to nothing behind it, goes to its neighbor.
+        var at = 0
+        let usual = F32(strip.area) / F32(many)
+        while at < lots.count && lots.count > 1 {
+            if lots[at].frontage < settings.frontage * 0.4 || F32(lots[at].area) < usual * 0.35 {
+                let other = at == 0 ? 1 : at - 1
+                if let both = lots[other].joined(lots[at]) {
+                    lots[other] = both
+                    lots.remove(at: at)
+                    at = 0
+                    continue
+                }
+            }
+
+            at += 1
+        }
+
+        return lots
+    }
+}
