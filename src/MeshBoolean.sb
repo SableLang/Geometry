@@ -39,8 +39,11 @@ import Sable.Math.Geometry
 /// `twoTwoHundredFiftySixSidedCylindersAreVixens`). A face with a corner
 /// that is not finite, or none of whose corners span an area, is dropped as
 /// the operands are read; Vixen let a NaN through to an unspecified weld.
-/// Far from the origin F32 is coarse: at a kilometer, shapes of some meters
-/// with small faces can still come out with an open edge.
+/// Far from the origin F32 is coarse, and the weld can open a slit between
+/// two faces, or lose a piece as small: `apply` fills such a hole with a face,
+/// up to 16 times as wide as the weld reaches where both operands are closed and
+/// once where one is not. So two closed solids give one with no open edge at a
+/// kilometer too, though more than two faces may meet at an edge there.
 /// Coordinates of 1e18 hold (`hugeOperandsAreCombinedWithoutOverflow`).
 ///
 /// Ported from Vixen's `MeshBoolean` (`MeshBoolean.cs:68`).
@@ -69,6 +72,11 @@ public enum MeshBoolean {
     // about what F32 rounds by. Less than `rounding`: the more a corner may be
     // moved, the further that moves where two faces at a shallow angle meet.
     private static let onPlane: F64 = 1e-7
+
+    // How wide a hole between two closed solids' faces is filled, in reaches of
+    // the weld: the widest seen in 46,000 results was 6.5. One wider is a fault
+    // that is not to be hidden.
+    private static let widestSlit: F32 = 16
 
     // What `split` did with a face: in the plane facing its way, in it
     // facing the other way, wholly in front, wholly behind, or across it.
@@ -129,7 +137,15 @@ public enum MeshBoolean {
 
         let faces = everyFace ? MeshBoolean.throughWholeTrees(table, first, second, operation) : MeshBoolean.combined(table, first, second, operation)
         let assigned = left.groupSource == .Assigned || right.groupSource == .Assigned
-        return MeshBoolean.assemble(faces, WeldedCorners(faces), assigned ? .Assigned : .Coplanarity)
+        let welded = WeldedCorners(faces)
+        let made = MeshBoolean.assemble(faces, welded, assigned ? .Assigned : .Coplanarity)
+        if let mesh = made {
+            // A hole in what two closed solids make is the boolean's own.
+            let isOwn = MeshBoolean.isBalanced(left) && MeshBoolean.isBalanced(right)
+            MeshBoolean.closeSlits(mesh, narrower: isOwn ? welded.reach * MeshBoolean.widestSlit : welded.reach)
+        }
+
+        return made
     }
 
     // What is left of two solids' faces. Each is cut by the part of the other
@@ -955,6 +971,134 @@ public enum MeshBoolean {
             _ = MeshOperations.replace(mesh, table)
         }
     }
+
+    // Fills each hole narrower than `reach` with a face, of the group of the face
+    // along its longest edge. Where one corner is within the weld's reach of
+    // another and the next along the edge is just out of it, the weld opens a
+    // slit about as wide as it moves a corner by, or a piece of that size is lost;
+    // far from the origin the cuts leave such pieces (#105).
+    private static fn closeSlits(_ mesh: EditMesh, narrower reach: F32) {
+        if MeshBoolean.isBalanced(mesh) {
+            return
+        }
+
+        for rim in MeshBoolean.rims(MeshBoolean.openSteps(mesh)) {
+            var normal = Vector3D.zero
+            var around: F64 = 0
+            var longest: F64 = -1
+            var beside = rim[0].face
+            let origin = Vector3D(mesh.positions[rim[0].from])
+            for step in rim {
+                let (from, to) = (Vector3D(mesh.positions[step.from]) - origin, Vector3D(mesh.positions[step.to]) - origin)
+                let length = (to - from).length
+                normal = normal + from.cross(to)
+                around += length
+                if length > longest {
+                    longest = length
+                    beside = step.face
+                }
+            }
+
+            // Twice the area over the way round is the width of what is long
+            // and thin.
+            if normal.length < F64(reach) * around {
+                var loop = rim.map { $0.from }.toArray()
+                loop.reverse()
+                let entry = mesh.faces[beside]
+                _ = try? mesh.addFace(loop, group: entry.group, smoothing: entry.smoothing)
+            }
+        }
+    }
+
+    // Whether every step of a face is taken back by another, by a sum that is 0
+    // then and for hardly anything else: the common case, told without a table.
+    private static fn isBalanced(_ mesh: EditMesh) -> Bool {
+        var sum: U64 = 0
+        for face in 0..<mesh.faceCount {
+            let loop = mesh.corners(of: face)
+            var from = loop[loop.count - 1]
+            for to in loop {
+                var key = (U64(from.min(to)) << 32 | U64(from.max(to))) &* 0x9E3779B97F4A7C15
+                key = (key ^ (key >> 29)) &* 0xBF58476D1CE4E5B9
+                key ^= key >> 32
+                sum = from < to ? sum &+ key : sum &- key
+                from = to
+            }
+        }
+
+        return sum == 0
+    }
+
+    // The steps left when each is struck out against one the other way, in the
+    // order of the faces.
+    private static fn openSteps(_ mesh: EditMesh) -> OpenStep[] {
+        var waiting: [RimKey: Int[]] = [:]
+        var steps: OpenStep[] = []
+        var isOpen: Bool[] = []
+        for face in 0..<mesh.faceCount {
+            let loop = mesh.corners(of: face)
+            var from = loop[loop.count - 1]
+            for to in loop {
+                var back = waiting[RimKey(from: to, to: from)] ?? []
+                if let other = back.popLast() {
+                    isOpen[other] = false
+                    isOpen.append(false)
+                    waiting[RimKey(from: to, to: from)] = back
+                } else {
+                    waiting[RimKey(from: from, to: to), default: []].append(steps.count)
+                    isOpen.append(true)
+                }
+
+                steps.append(OpenStep(from: from, to: to, face: face))
+                from = to
+            }
+        }
+
+        return (0..<steps.count).filter { isOpen[$0] }.map { steps[$0] }.toArray()
+    }
+
+    // The open steps as loops that pass no position twice. As many arrive at a
+    // position as leave it, so a walk always goes on, and whatever it comes back
+    // to closes a loop: rims that touch at a position come apart there.
+    private static fn rims(_ steps: OpenStep[]) -> OpenStep[][] {
+        var leaving: [Int: Int[]] = [:]
+        for at in 0..<steps.count {
+            leaving[steps[at].from, default: []].append(at)
+        }
+
+        var rims: OpenStep[][] = []
+        for start in 0..<steps.count {
+            var path: OpenStep[] = []
+            var passed: [Int: Int] = [:]
+            var at = steps[start].from
+            while var next = leaving[at], let taken = next.popLast() {
+                leaving[at] = next
+                passed[at] = path.count
+                path.append(steps[taken])
+                at = steps[taken].to
+                if let since = passed[at] {
+                    let rim = path[since..<path.count].toArray()
+                    for step in rim {
+                        passed[step.from] = none
+                    }
+
+                    path.removeLast(rim.count)
+                    if rim.count >= 3 {
+                        rims.append(rim)
+                    }
+                }
+            }
+        }
+
+        return rims
+    }
+}
+
+// A step of a face from one position to the next that no face takes back.
+private struct OpenStep {
+    let from: Int
+    let to: Int
+    let face: Int
 }
 
 // A rim edge by the welded positions of its ends, in order.
