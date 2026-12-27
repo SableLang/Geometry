@@ -82,6 +82,7 @@ try! quads.setTexCoords(uvs)
 | wear ground down with rain: gullies, fans and valley floors | `Erosion` | `Geometry.Terrain` |
 | let loose ground slide, rock break up and slopes fail | `LooseGround`, `Landslide` | `Geometry.Terrain` |
 | lay rock in beds with folds, faults and cracks | `RockLayers`, `RockCracks` | `Geometry.Terrain` |
+| draw land: ridges, coasts, rivers from their mouths, stamps | `LandSketch`, `RiverGrowth`, `TerrainStamp` | `Geometry.Terrain` |
 | find where water runs, rivers and lakes, whole or in tiles | `Drainage`, `DrainageMap`, `RiverNetwork` | `Geometry.Terrain` |
 | bake a navmesh, whole or in tiles | `NavMeshBaker.bake`, `bakeTiles` | `Geometry.Navigation` |
 

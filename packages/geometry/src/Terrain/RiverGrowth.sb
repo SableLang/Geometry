@@ -1,0 +1,319 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Rivers grown from their mouths inward over a piece of land, and the land built round
+/// them so that all of it drains into them.
+///
+/// ```sable
+/// let island = Field(FieldGrid(width: 81, depth: 81, spacing: 50)) { at in (at - Vector2(2000, 2000)).length < 1700 ? 1 : 0 }
+/// let growth = RiverGrowth(spacing: 300)
+/// let rivers = try! growth.grow(on: island, from: [Vector3(300, 0, 2000)], seed: Seed(2))
+/// let land = try! growth.land(on: island, round: rivers)
+/// assert(rivers.rivers.count > 5 && land.range.maximum > 50)
+/// ```
+@derive(Equatable, Hashable, Debug, Serializable)
+public struct RiverGrowth: Sendable {
+    /// How many meters one river is from the next; more than 0.
+    public var spacing: F32
+
+    /// How unevenly they grow: 0 straight inland, 1 with many bends; 0 to 4.
+    public var winding: F32
+
+    /// How steep a river is that drains a square kilometer, in meters for each meter; 0 or
+    /// more. One that drains more is gentler.
+    public var steepness: F32
+
+    /// How steep the land rises from a river, in meters for each meter; more than 0.
+    public var hillsides: F32
+
+    /// How wide the rivers are and how much they carry. Its `source` and `smoothing` are not
+    /// used.
+    public var size: RiverSettings
+
+    /// Rivers half a kilometer apart, in hills.
+    public init(spacing: F32 = 500, winding: F32 = 1, steepness: F32 = 0.03, hillsides: F32 = 0.25, size: RiverSettings = RiverSettings()) {
+        self.spacing = spacing
+        self.winding = winding
+        self.steepness = steepness
+        self.hillsides = hillsides
+        self.size = size
+    }
+
+    /// Throws `FieldError.InvalidSetting` for the first setting that is out of its range.
+    public fn validate() throws(FieldError) {
+        try size.validate()
+        for (name, value) in [("spacing", spacing), ("hillsides", hillsides)] where !(value > 0) || !value.isFinite {
+            throw .InvalidSetting(name: name, reason: "must be more than 0")
+        }
+
+        if !(winding >= 0) || winding > 4 {
+            throw .InvalidSetting(name: "winding", reason: "must be 0 to 4")
+        }
+
+        if !(steepness >= 0) || !steepness.isFinite {
+            throw .InvalidSetting(name: "steepness", reason: "must be 0 or more")
+        }
+    }
+
+    /// Rivers over the land, where the mask is a half or more, to the mouths, each a place
+    /// with its height as y. Every part of the land that can be reached from a mouth without
+    /// leaving it has one. A mouth off the land begins at the nearest of it within two
+    /// spacings; one farther off has no river.
+    ///
+    /// Throws `InvalidSetting`, for the mouths too if one is no place.
+    public fn grow(on land: Field, from mouths: Vector3[], seed: Seed = Seed()) throws(FieldError) -> RiverNetwork {
+        try validate()
+        if !mouths.allSatisfy({ $0.isFinite }) {
+            throw .InvalidSetting(name: "mouths", reason: "must be places")
+        }
+
+        let grid = land.grid
+        // One place in every cell of a coarse grid, a little off its middle.
+        let (low, size) = (grid.position(0, 0), grid.size)
+        let (columns, rows) = (size.x / spacing + 1, size.y / spacing + 1)
+        if !(columns * rows < 1e7) {
+            throw .InvalidSetting(name: "spacing", reason: "must leave fewer than ten million places")
+        }
+
+        if grid.isEmpty {
+            return RiverNetwork(rivers: [])
+        }
+
+        let (width, depth) = (Int(columns), Int(rows))
+        let places = (0..<width * depth).map { at in
+            let (x, z) = (at % width, at / width)
+            return low + Vector2(F32(x) + 0.5 + (seed.unit(x, z, 0) - 0.5) * 0.7, F32(z) + 0.5 + (seed.unit(x, z, 1) - 0.5) * 0.7) * spacing
+        }.toArray()
+
+        fn isLand(_ at: Vector2) -> Bool => at.x <= low.x + size.x && at.y <= low.y + size.y && land.sample(at) >= 0.5
+        let isIn = places.map { isLand($0) }.toArray()
+
+        // The cheapest ways to a mouth, each step by its length and by chance.
+        var (cost, next) = (F32[](repeating: .infinity, count: places.count), Int[](repeating: -1, count: places.count))
+        let waiting = PriorityQueue<GrowthStep>()
+        for (number, mouth) in mouths.enumerated() {
+            var nearest = -1
+            for at in 0..<places.count where isIn[at] && (nearest < 0 || (places[at] - plan(mouth)).lengthSquared < (places[nearest] - plan(mouth)).lengthSquared) {
+                nearest = at
+            }
+
+            if nearest >= 0 && (places[nearest] - plan(mouth)).length <= spacing * 2 && next[nearest] < 0 {
+                cost[nearest] = 0
+                next[nearest] = places.count + number
+                waiting.push(GrowthStep(cost: 0, at: nearest))
+            }
+        }
+
+        var order: Int[] = []
+        var isDone = Bool[](repeating: false, count: places.count)
+        while let step = waiting.pop() {
+            let at = step.at
+            if isDone[at] {
+                continue
+            }
+
+            isDone[at] = true
+            order.append(at)
+            for (dx, dz) in Drainage.directions {
+                let (column, row) = (at % width + dx, at / width + dz)
+                let other = row * width + column
+                if column < 0 || row < 0 || column >= width || row >= depth || !isIn[other] || isDone[other] {
+                    continue
+                }
+
+                // The river between must not leave the land.
+                if !isLand((places[at] + places[other]) * 0.5) {
+                    continue
+                }
+
+                // The same for both ends, whichever is first.
+                let chance = seed.unit(at.min(other), at.max(other), 2)
+                let long = (places[at] - places[other]).length * (1 + winding * chance)
+                if cost[at] + long < cost[other] {
+                    cost[other] = cost[at] + long
+                    next[other] = at
+                    waiting.push(GrowthStep(cost: cost[other], at: other))
+                }
+            }
+        }
+
+        return made(places, next, order, mouths)
+    }
+
+    // The pieces between where rivers meet.
+    private fn made(_ places: Vector2[], _ next: Int[], _ order: Int[], _ mouths: Vector3[]) -> RiverNetwork {
+        var (drained, givers) = (F32[](repeating: 0, count: places.count), Int[](repeating: 0, count: places.count))
+        for back in 0..<order.count {
+            let at = order[order.count - 1 - back]
+            drained[at] += spacing * spacing
+            if next[at] < places.count {
+                drained[next[at]] += drained[at]
+                givers[next[at]] += 1
+            }
+        }
+
+        // Upward from the mouths: steeper where less runs.
+        var heights = F32[](repeating: 0, count: places.count)
+        for at in order {
+            let isMouth = next[at] >= places.count
+            let to = isMouth ? mouths[next[at] - places.count] : Vector3(places[next[at]].x, heights[next[at]], places[next[at]].y)
+            let slope = steepness * PortableMath.pow(drained[at] * 1e-6, -0.45)
+            heights[at] = to.y + slope.minimum(hillsides) * (places[at] - plan(to)).length
+        }
+
+        // A piece starts at each source and meeting.
+        var pieceAt = Int[](repeating: -1, count: places.count)
+        var starts: Int[] = []
+        for at in order.sorted() where givers[at] != 1 {
+            pieceAt[at] = starts.count
+            starts.append(at)
+        }
+
+        var ways: Int[][] = []
+        for start in starts {
+            var way = [start]
+            while next[way[way.count - 1]] < places.count {
+                way.append(next[way[way.count - 1]])
+                if givers[way[way.count - 1]] > 1 {
+                    break
+                }
+            }
+
+            ways.append(way)
+        }
+
+        // Orders, those farthest up first.
+        var (orders, highest, ties) = (Int[](repeating: 1, count: starts.count), Int[](repeating: 0, count: starts.count), Int[](repeating: 0, count: starts.count))
+        for back in 0..<order.count {
+            let piece = pieceAt[order[order.count - 1 - back]]
+            if piece < 0 {
+                continue
+            }
+
+            orders[piece] = highest[piece] == 0 ? 1 : (ties[piece] > 1 ? highest[piece] + 1 : highest[piece])
+            let last = ways[piece][ways[piece].count - 1]
+            let into = pieceAt[last]
+            if into >= 0 && into != piece {
+                ties[into] = orders[piece] > highest[into] ? 1 : ties[into] + (orders[piece] == highest[into] ? 1 : 0)
+                highest[into] = highest[into].max(orders[piece])
+            }
+        }
+
+        let rivers = (0..<starts.count).map { piece in
+            let way = ways[piece]
+            let last = way[way.count - 1]
+            var points = way.map { Vector3(places[$0].x, heights[$0], places[$0].y) }.toArray()
+            var amounts = way.map { drained[$0] }.toArray()
+            let isEnd = next[last] >= places.count && (way.count == 1 || givers[last] <= 1)
+            if isEnd {
+                points.append(mouths[next[last] - places.count])
+                amounts.append(drained[last])
+            } else {
+                amounts[way.count - 1] = amounts[way.count - 2]
+            }
+
+            return River(points: points, drained: amounts, order: orders[piece], into: isEnd ? none : pieceAt[last], settings: size)
+        }.toArray()
+
+        return RiverNetwork(rivers: rivers)
+    }
+
+    /// The land round rivers: every place as high as the nearest of them that is lowest from
+    /// there, and `hillsides` for each meter to it. So each place has a way down to a river,
+    /// and there are ridges halfway between. Where the mask is less than a half the ground
+    /// falls as steeply from the lowest mouth on: a sea's floor.
+    ///
+    /// Where a river runs between two samples the ground there is cut through, so that the
+    /// samples drain as the rivers do.
+    ///
+    /// Throws as `grow`, and `InvalidSetting` if there is no river.
+    public fn land(on land: Field, round network: RiverNetwork, threads: Int = 0) throws(FieldError) -> Field {
+        try validate()
+        if network.rivers.isEmpty {
+            throw .InvalidSetting(name: "network", reason: "must have a river")
+        }
+
+        let grid = land.grid
+        var pieces: (from: Vector3, to: Vector3)[] = []
+        var lowest = F32.infinity
+        for river in network.rivers {
+            for at in 1..<river.points.count {
+                pieces.append((from: river.points[at - 1], to: river.points[at]))
+            }
+
+            lowest = lowest.minimum(river.points[river.points.count - 1].y)
+        }
+
+        // By how far down each piece's first row is, so that a row asks only those near it.
+        let rows = pieces.map { (low: $0.from.z.minimum($0.to.z), high: $0.from.z.maximum($0.to.z)) }.toArray()
+        let sea = land.map(threads: threads) { $0 >= 0.5 ? 1 : 0 }.distances(threads: threads)
+        let all = pieces
+        let bottom = lowest
+        let made = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                row[x] = .infinity
+            }
+
+            let depth = grid.position(0, z).y
+            // First those close by, and the farther ones only where they could be lower.
+            for reach in [spacing * 2, .infinity] {
+                var most = -F32.infinity
+                for x in 0..<row.count {
+                    most = most.maximum(row[x])
+                }
+
+                for at in 0..<all.count {
+                    let off = (rows[at].low - depth).maximum(depth - rows[at].high).maximum(0)
+                    let isNear = off <= spacing * 2
+                    if isNear != (reach < .infinity) || !isNear && all[at].from.y.minimum(all[at].to.y) + hillsides * off >= most {
+                        continue
+                    }
+
+                    lower(&row, all[at], depth, grid)
+                }
+            }
+
+            for x in 0..<row.count where land[x, z] < 0.5 {
+                row[x] = bottom - hillsides * sea[x, z]
+            }
+        }
+
+        return try Drainage(made, lakes: land.map(threads: threads) { $0 >= 0.5 ? 0 : 1 }, threads: threads).carved
+    }
+
+    // Lowers a row to a piece's cone where that is lower.
+    private fn lower(_ row: inout F32[], _ piece: (from: Vector3, to: Vector3), _ depth: F32, _ grid: FieldGrid) {
+        let long = plan(piece.to) - plan(piece.from)
+        let whole = long.lengthSquared
+        let slope = whole > 0 ? (piece.to.y - piece.from.y) / whole.squareRoot() : 0
+        // The lowest from a place is not over the nearest point, but a little down the river.
+        // As steep as the hillsides, it is the river's lower end.
+        let ahead = slope.abs() < hillsides ? -slope / (hillsides * hillsides - slope * slope).squareRoot() : (slope < 0 ? 1e6 : -1e6)
+        for x in 0..<row.count {
+            let off = Vector2(grid.position(x, 0).x, depth) - plan(piece.from)
+            let along = whole > 0 ? off.dot(long) / whole : 0
+            let away = (off - long * along).length
+            let share = whole > 0 ? (along + ahead * away / whole.squareRoot()).maximum(0).minimum(1) : 0
+            let height = piece.from.y + (piece.to.y - piece.from.y) * share + hillsides * (off - long * share).length
+            row[x] = row[x].minimum(height)
+        }
+    }
+}
+
+private struct GrowthStep: Comparable {
+    let cost: F32
+    let at: Int
+
+    static operator < (lhs: GrowthStep, rhs: GrowthStep) -> Bool => lhs.cost < rhs.cost || lhs.cost == rhs.cost && lhs.at < rhs.at
+
+    static operator == (lhs: GrowthStep, rhs: GrowthStep) -> Bool => lhs.cost == rhs.cost && lhs.at == rhs.at
+}
+
+// A place from above.
+@inline(always)
+private fn plan(_ at: Vector3) -> Vector2 => Vector2(at.x, at.z)

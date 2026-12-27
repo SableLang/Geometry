@@ -1,0 +1,243 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Land from what someone says of it: where the ridge is, the coast and the lake, and how
+/// high. The rest of the ground follows, smoothly.
+///
+/// Every place of the ground is a mean of what the features about it say, each weighed by
+/// how near it is, without end where it is on it and by nothing at its reach. So the
+/// ground goes through every height that is given, and a feature that is changed changes
+/// nothing beyond its reach. Where two say different heights of one place it is between.
+///
+/// ```sable
+/// let sketch = LandSketch([SketchFeature([Vector3(50, 30, 50)], reach: 40, left: -0.5, right: -0.5)])
+/// let land = try! sketch.land(over: Field(FieldGrid(width: 101, depth: 101)))
+/// assert(land[50, 50] == 30 && land[60, 50] < 26 && land[95, 50] == 0)
+/// ```
+@derive(Equatable, Debug, Serializable)
+public struct LandSketch: Sendable {
+    /// What is said.
+    public var features: SketchFeature[]
+
+    /// A sketch.
+    public init(_ features: SketchFeature[] = []) {
+        self.features = features
+    }
+
+    /// The ground with the sketch drawn into it. At a sample on a feature it is as high as
+    /// the feature is, to what the feature rises in half a sample.
+    ///
+    /// Throws `InvalidSetting` if a feature has no point, one that is no number, or a reach
+    /// that is not more than 0.
+    public fn land(over ground: Field, threads: Int = 0) throws(FieldError) -> Field {
+        let grid = ground.grid
+        let marks = try features.map { (feature) throws(FieldError) in try SketchMarks(feature, spacing: grid.spacing) }.toArray()
+        return .byRows(grid, threads: threads) { z, row in
+            let depth = grid.position(0, z).y
+            // The sums over all features, of the weights and of the heights by them.
+            var (weights, heights) = (F32[](repeating: 1, count: row.count), F32[](repeating: 0, count: row.count))
+            var fixed = F32[](repeating: .nan, count: row.count)
+            for x in 0..<row.count {
+                heights[x] = ground[x, z]
+            }
+
+            for mark in marks {
+                mark.add(depth, grid, &weights, &heights, &fixed)
+            }
+
+            for x in 0..<row.count {
+                row[x] = fixed[x].isNaN ? (weights[x] > 1 ? heights[x] / weights[x] : ground[x, z]) : fixed[x]
+            }
+        }
+    }
+
+    /// 1 at the samples that are on a feature or within `width` meters of it, and 0 farther
+    /// off: what later passes must keep, as `Uplift.raise` does with `held`. Throws as
+    /// `land`.
+    ///
+    /// ```sable
+    /// let sketch = LandSketch([SketchFeature([Vector3(2, 9, 0), Vector3(2, 9, 8)], reach: 5)])
+    /// assert(try! sketch.held(on: FieldGrid(width: 5, depth: 3)).values[0...] == [0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0])
+    /// ```
+    public fn held(on grid: FieldGrid, within width: F32 = 0, threads: Int = 0) throws(FieldError) -> Field {
+        let reach = width.maximum(grid.spacing * 0.5)
+        var made = Field(grid)
+        for feature in features {
+            let mark = try SketchMarks(feature, spacing: grid.spacing)
+            let line = feature.points.map { Vector2($0.x, $0.z) }.toArray()
+            let far = Field(distanceTo: line, isClosed: feature.isArea, on: grid, threads: threads)
+            let before = made
+            made = .byRows(grid, threads: threads) { z, row in
+                for x in 0..<row.count {
+                    row[x] = before[x, z] > 0 || far[x, z] <= reach * 0.9999 || mark.isInside(grid.position(x, z)) ? 1 : 0
+                }
+            }
+        }
+
+        return made
+    }
+
+    /// How much of the wear of `Erosion` each place takes, so that what is drawn stays: 0 on
+    /// the features and up to `width` meters from them, and 1 from twice that on. Throws as
+    /// `land`.
+    public fn wear(on grid: FieldGrid, within width: F32, threads: Int = 0) throws(FieldError) -> Field {
+        let kept = try held(on: grid, within: width, threads: threads)
+        let far = kept.distances(threads: threads)
+        let reach = width.maximum(grid.spacing)
+        return .byRows(grid, threads: threads) { z, row in
+            for x in 0..<row.count {
+                let share = (far[x, z] / reach).maximum(0).minimum(1)
+                row[x] = kept[x, z] > 0 ? 0 : share * share * (3 - 2 * share)
+            }
+        }
+    }
+}
+
+// A feature as places close enough together that its line is told by them.
+private struct SketchMarks: Sendable {
+    let places: Vector3[]
+    let ways: Vector2[]
+    let corners: Vector2[]
+    let step: F32
+    let feature: SketchFeature
+    let low: Vector2
+    let high: Vector2
+
+    init(_ feature: SketchFeature, spacing: F32) throws(FieldError) {
+        if feature.points.isEmpty || !feature.points.allSatisfy({ $0.isFinite }) {
+            throw .InvalidSetting(name: "points", reason: "must be one or more, each a place")
+        }
+
+        if !(feature.reach > 0) || !feature.reach.isFinite || !feature.left.isFinite || !feature.right.isFinite {
+            throw .InvalidSetting(name: "reach", reason: "must be more than 0, and the slopes numbers")
+        }
+
+        self.feature = feature
+        let points = feature.points
+        corners = feature.isArea ? points.map { Vector2($0.x, $0.z) }.toArray() : []
+        var (places, ways): (Vector3[], Vector2[]) = ([], [])
+        let ends = feature.isArea ? points.count : points.count - 1
+        // Half a sample apart, but no more than a hundred thousand for all of it.
+        var whole: F32 = 0
+        for at in 0..<ends {
+            whole += Vector2(points[(at + 1) % points.count].x - points[at].x, points[(at + 1) % points.count].z - points[at].z).length
+        }
+
+        if !(whole < 1e30) {
+            throw .InvalidSetting(name: "points", reason: "must be places near each other")
+        }
+
+        step = (spacing * 0.5).maximum(whole * 1e-5)
+        for at in 0..<ends {
+            let (from, to) = (points[at], points[(at + 1) % points.count])
+            let across = Vector2(to.x - from.x, to.z - from.z)
+            let long = across.length
+            let count = Int((long / step).rounded(.Up)).max(1)
+            for part in 0..<count {
+                places.append(from + (to - from) * (F32(part) / F32(count)))
+                ways.append(long > 0 ? across / long : .zero)
+            }
+        }
+
+        if !feature.isArea || ends == 0 {
+            places.append(points[points.count - 1])
+            ways.append(ways.isEmpty ? .zero : ways[ways.count - 1])
+        }
+
+        self.places = places
+        self.ways = ways
+        let reach = Vector2(feature.reach, feature.reach)
+        low = places.reduce(Vector2(.infinity, .infinity)) { Vector2($0.x.minimum($1.x), $0.y.minimum($1.z)) } - reach
+        high = places.reduce(Vector2(-F32.infinity, -F32.infinity)) { Vector2($0.x.maximum($1.x), $0.y.maximum($1.z)) } + reach
+    }
+
+    // By how often the edge is crossed on the way out.
+    fn isInside(_ at: Vector2) -> Bool {
+        var isIn = false
+        for number in 0..<corners.count {
+            let (a, b) = (corners[number], corners[(number + 1) % corners.count])
+            if (a.y > at.y) != (b.y > at.y) && at.x < (b.x - a.x) * ((at.y - a.y) / (b.y - a.y)) + a.x {
+                isIn = !isIn
+            }
+        }
+
+        return isIn
+    }
+
+    // Adds the feature's weights and heights to a row of samples.
+    fn add(_ depth: F32, _ grid: FieldGrid, _ weights: inout F32[], _ heights: inout F32[], _ fixed: inout F32[]) {
+        if depth < low.y || depth > high.y {
+            return
+        }
+
+        let reach = feature.reach
+        let start = grid.position(0, 0).x
+        // By the weights, the places of a line are 4/π times as far as the line is.
+        let mean = (feature.left + feature.right) * (places.count == 1 ? 0.5 : F32.pi / 8)
+        let lean = (feature.right - feature.left) * 0.5
+        // A place's part of the whole line: of a point all of it.
+        let share = places.count == 1 ? 1 : step / reach
+        // Nearer than this it is on the feature.
+        let touch = grid.spacing * 1e-3
+        // Of an area, all it says of what is within it.
+        let count = weights.count
+        var (own, level) = (F32[](repeating: 0, count: feature.isArea ? count : 0), F32[](repeating: 0, count: feature.isArea ? count : 0))
+        let lanesFrom = (0..<8).map { F32($0) }.toArray()
+        let ramp = Lanes.load(from: lanesFrom[0...], at: 0) * grid.spacing
+        for number in 0..<places.count {
+            let place = places[number]
+            let down = depth - place.z
+            let isWide = !feature.isArea
+            if down.abs() >= reach && isWide {
+                continue
+            }
+
+            // An area's own places tell what is within it however far that is.
+            let half = isWide ? (reach * reach - down * down).squareRoot() : high.x - low.x
+            let first = Int(((place.x - half - start) / grid.spacing).maximum(0).minimum(F32(count))) / 8 * 8
+            let last = Int(((place.x + half - start) / grid.spacing).maximum(-1).minimum(F32(count - 1)))
+            let way = ways[number]
+            var x = first
+            while x <= last {
+                let across = Lanes(repeating: start + F32(x) * grid.spacing - place.x) + ramp
+                let far = (across * across + down * down).squareRoot()
+                let near = far.maximum(Lanes(repeating: touch))
+                let inside = Lanes(repeating: 1) - (far * (1 / reach)).minimum(Lanes(repeating: 1))
+                let over = Lanes(repeating: reach) / near
+                // Without end at the place by the fourth power, so that a line's own heights
+                // are told by what is nearest; to nothing at the reach with no edge.
+                let weight = inside * inside * over * over * over * over * share
+                // Smoothly from one side's slope to the other's round the ends.
+                let side = (across * -way.y + way.x * down) / near
+                let height = far * (side * lean + mean) + place.y
+                for lane in 0..<8 where x + lane < count {
+                    let at = x + lane
+                    if far[lane] <= touch {
+                        fixed[at] = place.y
+                    }
+
+                    weights[at] += weight[lane]
+                    heights[at] += weight[lane] * height[lane]
+                    if !isWide {
+                        let pull = share * over[lane] * over[lane] * over[lane] * over[lane]
+                        own[at] += pull
+                        level[at] += pull * (place.y - places[0].y)
+                    }
+                }
+
+                x += 8
+            }
+        }
+
+        if feature.isArea {
+            for x in 0..<count where fixed[x].isNaN && isInside(Vector2(start + F32(x) * grid.spacing, depth)) {
+                fixed[x] = places[0].y + level[x] / own[x]
+            }
+        }
+    }
+}
