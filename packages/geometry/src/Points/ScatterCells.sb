@@ -1,0 +1,192 @@
+module Geometry.Points
+
+import Geometry
+import Geometry.Fields
+import Sable.Math
+import Sable.Math.Geometry
+
+// One candidate in every cell of a grid of half the least distance. A candidate becomes a
+// point unless a stronger one that does is too near: which it is hangs on those about it
+// alone, and on those about them, for as long as each is stronger than the last. By chance
+// that is a few steps, so a block asks a few cells more on every side, and more if it must.
+struct ScatterCells: Sendable {
+    static let block = 64
+
+    let side: F32
+    private let settings: ScatterSettings
+    private let distances: Field?
+    private let within: Field?
+    private let seed: Seed
+    private let reach: Int
+
+    init(_ settings: ScatterSettings, _ distances: Field?, _ within: Field?, _ seed: Seed) {
+        self.settings = settings
+        self.distances = distances
+        self.within = within
+        self.seed = seed
+        side = settings.distance * 0.5
+        // Two cells with this many between them are the farthest distance apart.
+        reach = Int((settings.farthest / side).rounded(.Up))
+    }
+
+    @inline(always)
+    fn cell(_ at: F32) -> Int => Int((at / side).rounded(.Down))
+
+    // By chance, of a point and one use.
+    @inline(always)
+    fn chance(_ point: ScatterPoint, _ use: Int) -> F32 => seed.unit(point.x, point.z, use)
+
+    // Gives the points of a window of cells.
+    fn points(_ window: (x: Int, z: Int, width: Int, depth: Int), _ take: (ScatterPoint) -> Void) {
+        var apron = reach * 4
+        while true {
+            var part = ScatterPart(x: window.x - apron, z: window.z - apron, width: window.width + 2 * apron, depth: window.depth + 2 * apron)
+            part.far = F32[](repeating: settings.distance, count: part.width * part.depth)
+            fill(&part)
+            if decide(&part, apron) {
+                for z in apron..<apron + window.depth {
+                    for x in apron..<apron + window.width {
+                        let at = z * part.width + x
+                        if part.state[at] == ScatterPart.isPoint {
+                            take(ScatterPoint(x: part.x + x, z: part.z + z, at: Vector2(part.placesX[at], part.placesZ[at]), id: part.strength[at]))
+                        }
+                    }
+                }
+
+                return
+            }
+
+            apron *= 2
+        }
+    }
+
+    private fn fill(_ part: inout ScatterPart) {
+        let isVaried = distances != none && settings.farthest > settings.distance
+        for z in 0..<part.depth {
+            for x in 0..<part.width {
+                let at = z * part.width + x
+                let (cellX, cellZ) = (part.x + x, part.z + z)
+                let bits = seed.bits(cellX, cellZ, 0)
+                // Its place from bits of its own, a cell's width and no more.
+                let more = Seed.mixed(bits)
+                let place = Vector2((F32(cellX) + F32(more >> 40) * 5.9604645e-8) * side, (F32(cellZ) + F32((more >> 16) & 0xFFFFFF) * 5.9604645e-8) * side)
+                part.placesX[at] = place.x
+                part.placesZ[at] = place.y
+                part.strength[at] = bits
+                if let within, !(within.sample(place) >= 0.5) {
+                    part.state[at] = ScatterPart.isNone
+                }
+
+                if isVaried {
+                    let far = distances!.sample(place)
+                    part.far[at] = far.isFinite ? far.maximum(settings.distance).minimum(settings.farthest) : settings.farthest
+                }
+            }
+        }
+    }
+
+    // Decides every cell of the window; false if that hangs on a cell outside the part.
+    private fn decide(_ part: inout ScatterPart, _ apron: Int) -> Bool {
+        var waiting: Int[] = []
+        for z in apron..<part.depth - apron {
+            for x in apron..<part.width - apron {
+                if part.state[z * part.width + x] != ScatterPart.isOpen {
+                    continue
+                }
+
+                waiting.append(z * part.width + x)
+                while let at = waiting.last {
+                    if part.state[at] != ScatterPart.isOpen {
+                        waiting.removeLast()
+                        continue
+                    }
+
+                    let (column, row) = (at % part.width, at / part.width)
+                    if column < reach || row < reach || column >= part.width - reach || row >= part.depth - reach {
+                        return false
+                    }
+
+                    // Whether a stronger point is too near, or one that is not decided yet.
+                    var open = -1
+                    var isTaken = false
+                    let (own, ownX, ownZ, ownFar) = (part.strength[at], part.placesX[at], part.placesZ[at], part.far[at])
+                    var down = -reach
+                    while down <= reach && !isTaken {
+                        var other = at + down * part.width - reach
+                        let last = other + 2 * reach
+                        while other <= last {
+                            let state = part.state[other]
+                            if state != ScatterPart.isNone && part.strength[other] > own {
+                                let (offX, offZ) = (part.placesX[other] - ownX, part.placesZ[other] - ownZ)
+                                let far = ownFar.maximum(part.far[other])
+                                if offX * offX + offZ * offZ < far * far {
+                                    if state == ScatterPart.isPoint {
+                                        isTaken = true
+                                        break
+                                    }
+
+                                    open = other
+                                }
+                            }
+
+                            other += 1
+                        }
+
+                        down += 1
+                    }
+
+                    if isTaken {
+                        part.state[at] = ScatterPart.isNone
+                    } else if open >= 0 {
+                        waiting.append(open)
+                        continue
+                    } else {
+                        part.state[at] = ScatterPart.isPoint
+                    }
+
+                    waiting.removeLast()
+                }
+            }
+        }
+
+        return true
+    }
+}
+
+// A point, by its cell.
+struct ScatterPoint: Sendable {
+    let x: Int
+    let z: Int
+    let at: Vector2
+    let id: U64
+}
+
+// A window of cells while it is decided.
+private struct ScatterPart {
+    static let isOpen: U8 = 0
+    static let isPoint: U8 = 1
+    static let isNone: U8 = 2
+
+    let x: Int
+    let z: Int
+    let width: Int
+    let depth: Int
+    var placesX: F32[]
+    var placesZ: F32[]
+    var far: F32[]
+    var strength: U64[]
+    var state: U8[]
+
+    init(x: Int, z: Int, width: Int, depth: Int) {
+        self.x = x
+        self.z = z
+        self.width = width
+        self.depth = depth
+        let count = width * depth
+        placesX = F32[](repeating: 0, count: count)
+        placesZ = F32[](repeating: 0, count: count)
+        far = []
+        strength = U64[](repeating: 0, count: count)
+        state = U8[](repeating: ScatterPart.isOpen, count: count)
+    }
+}

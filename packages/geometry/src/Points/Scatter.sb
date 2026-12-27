@@ -1,0 +1,115 @@
+module Geometry.Points
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Points put down by chance: over ground, meshes, volumes and curves.
+///
+/// Every one is worked out from the seed and its place. So a region scattered alone has
+/// the points it has in the whole, to the bit, at any number of threads, and an edit
+/// elsewhere changes none of them, nor their ids.
+public enum Scatter {
+    /// Points over the ground between two corners, x and z, no two nearer than the distance:
+    /// where it varies, than the larger of theirs. There is no room for one more: every
+    /// place is within the distance and three quarters of it of a point, where the distance
+    /// is the same and nothing is left out.
+    ///
+    /// - `distances` says how far apart they are from place to place, held to what the
+    ///   settings allow; without it `distance` everywhere.
+    /// - `within` leaves out every place where it is less than a half.
+    /// - `density` then keeps each point by chance, as often as it says, 0 to 1.
+    /// - `ground` gives the heights; without it they are 0.
+    ///
+    /// What a field says outside its grid is what it says at its border. Points come row by
+    /// row, in cells of half the distance.
+    ///
+    /// Throws `InvalidSetting`, for a region too that is no place or has more than 2³¹ cells
+    /// along a side, `TooLarge` and `Canceled`.
+    ///
+    /// ```sable
+    /// let points = try! Scatter.over(Vector2(0, 0), Vector2(100, 50), ScatterSettings(distance: 5), seed: Seed(1))
+    /// assert(points.count > 100 && points.count < 200)
+    /// let part = try! Scatter.over(Vector2(20, 10), Vector2(60, 40), ScatterSettings(distance: 5), seed: Seed(1))
+    /// assert(part.ids.allSatisfy { points.ids.contains($0) })
+    /// ```
+    public static fn over(_ low: Vector2, _ high: Vector2, _ settings: ScatterSettings, distances: Field? = none, within: Field? = none, density: Field? = none, ground: Field? = none, seed: Seed, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(PointError) -> PointSet {
+        try settings.validate()
+        let cells = ScatterCells(settings, distances, within, seed)
+        if !low.isFinite || !high.isFinite || !((low / cells.side).length < 1e9) || !((high / cells.side).length < 1e9) {
+            throw .InvalidSetting(name: "region", reason: "must be between two places, less than 2³¹ half distances apart")
+        }
+
+        if !(high.x > low.x) || !(high.y > low.y) {
+            return PointSet(made: [], ids: [])
+        }
+
+        // The cells the region has a part of, in blocks for each thread to take.
+        let (firstX, firstZ) = (cells.cell(low.x), cells.cell(low.y))
+        let (columns, rows) = (cells.cell(high.x) - firstX + 1, cells.cell(high.y) - firstZ + 1)
+        let size = ScatterCells.block
+        let (across, along) = ((columns + size - 1) / size, (rows + size - 1) / size)
+        // Fewer than one cell in five has a point, of 24 bytes twice over.
+        let bytes = Int((F64(columns) * F64(rows) * 0.2 * 48).minimum(1e18)) + 1_000_000
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        let work = WorkProgress(progress, total: along, cancel: cancel)
+        // A row of blocks is done at once and put in the order of its cells, so the order
+        // does not depend on the blocks.
+        let bands = (0..<along).parallel.withDegree(limits.threads).map { band in
+            if work.isCanceled {
+                return ScatterBand()
+            }
+
+            var found: ScatterPoint[] = []
+            for block in 0..<across {
+                let window = (x: firstX + block * size, z: firstZ + band * size, width: size.min(columns - block * size), depth: size.min(rows - band * size))
+                cells.points(window) { point in
+                    if point.at.x >= low.x && point.at.x < high.x && point.at.y >= low.y && point.at.y < high.y {
+                        found.append(point)
+                    }
+                }
+            }
+
+            found.sort { $0.z < $1.z || $0.z == $1.z && $0.x < $1.x }
+            var made = ScatterBand()
+            for point in found {
+                if let density, !(cells.chance(point, 3) < density.sample(point.at)) {
+                    continue
+                }
+
+                let height = ground?.sample(point.at) ?? 0
+                made.positions.append(Vector3(point.at.x, height.isFinite ? height : 0, point.at.y))
+                made.ids.append(point.id)
+            }
+
+            work.finish()
+            return made
+        }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        let count = bands.reduce(0) { $0 + $1.positions.count }
+        var (positions, ids): (Vector3[], U64[]) = ([], [])
+        positions.reserveCapacity(count)
+        ids.reserveCapacity(count)
+        for band in bands {
+            positions.append(contentsOf: band.positions)
+            ids.append(contentsOf: band.ids)
+        }
+
+        work.done()
+        return PointSet(made: positions, ids: ids)
+    }
+}
+
+private struct ScatterBand: Sendable {
+    var positions: Vector3[] = []
+    var ids: U64[] = []
+}
