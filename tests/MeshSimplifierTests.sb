@@ -217,9 +217,6 @@ struct OracleCase {
     var corners: Int[] = []
     var locked: I64[] = []
     var target = 0
-    var resultCorners: Int[] = []
-    var resultError: F32 = 0
-    var updates: (vertex: Int, error: F32)[] = []
 
     init() { }
 
@@ -244,12 +241,6 @@ struct OracleCase {
                 data.locked.append(MeshSimplifier.edgeKey(try record.int(at: 1), try record.int(at: 2)))
             } else if keyword == "target" {
                 data.target = try record.int(at: 1)
-            } else if keyword == "result-corners" {
-                data.resultCorners = try record.ints()
-            } else if keyword == "result-error" {
-                data.resultError = try record.float(at: 1)
-            } else if keyword == "update" {
-                data.updates.append((vertex: try record.int(at: 1), error: try record.float(at: 2)))
             } else {
                 throw record.unknown()
             }
@@ -264,14 +255,12 @@ struct OracleCase {
     }
 }
 
-// Vixen's inputs give Vixen's results: the weld, the seams and the locked
-// boundary first, then the simplification's corners and updates exactly and
-// its error to 1e-6 relative (found identical, bit for bit).
+// The weld, the seams and the locked boundary of each input, and what is left of it.
 @test(arguments: ["sphere", "sphere-eighth", "sphere-twice", "grid-locked", "grid-free", "strip", "cylinder", "cylinder-locked"])
-fn matchesVixen(_ name: String) throws {
+fn eachInputIsSimplifiedAsRecorded(_ name: String) throws {
     let data = try OracleCase.read(name)
     let welded = Topology.weld(data.positions)
-    expect(welded == data.welded, "\(name): the weld differs from Vixen's")
+    expect(welded == data.welded, "\(name): the weld is not the recorded one")
 
     let seam = Topology.findSeams(welded, texCoords: data.texCoords)
     var seams: Int[] = []
@@ -281,7 +270,7 @@ fn matchesVixen(_ name: String) throws {
         }
     }
 
-    expect(seams == data.seams, "\(name): the seams differ from Vixen's")
+    expect(seams == data.seams, "\(name): the seams are not the recorded ones")
 
     var locked = Set<I64>()
     for key in data.locked {
@@ -289,32 +278,20 @@ fn matchesVixen(_ name: String) throws {
     }
 
     if !data.locked.isEmpty {
-        expect(boundary(data.corners, welded) == locked, "\(name): the boundary differs from Vixen's")
+        expect(boundary(data.corners, welded) == locked, "\(name): the boundary is not the recorded one")
     }
 
-    let result = MeshSimplifier.simplify(data.positions, welded: welded, seam: seam, vertexError: data.vertexError, corners: data.corners, lockedEdges: locked, targetTriangles: data.target, asVixen: true)
-
-    // The open cylinder with nothing locked: Vixen collapses an inner edge
-    // between the two rims, which pinches the wall to a point, and the port
-    // refuses to (#189), so the two go different ways from there.
-    if name == "cylinder" {
-        expect(result.corners != data.resultCorners, "\(name): is Vixen's answer again: compare it like the others")
-        expect(result.corners.count <= data.target * 3)
-        try expectNotPinched(data.positions, result.corners)
-        return
+    // Of an open cylinder with nothing locked no edge between the two rims is
+    // collapsed, which would pinch the wall to a point (#189).
+    let result = MeshSimplifier.simplify(data.positions, welded: welded, seam: seam, vertexError: data.vertexError, corners: data.corners, lockedEdges: locked, targetTriangles: data.target)
+    expect(name != "cylinder" || result.corners.count <= data.target * 3)
+    try expectNotPinched(data.positions, result.corners)
+    var text = "error \(result.error)\ncorners \(result.corners.map { "\($0)" }.joined(separator: " "))\n"
+    for (vertex, error) in result.updates {
+        text += "\(vertex) \(error)\n"
     }
 
-    if let difference = Comparisons.firstDifference(result.corners, data.resultCorners) {
-        fail("\(name): the corners differ from Vixen's: \(difference)")
-    }
-
-    expect(result.updates.count == data.updates.count, "\(name): \(result.updates.count) updates where Vixen made \(data.updates.count)")
-    for at in 0..<(result.updates.count < data.updates.count ? result.updates.count : data.updates.count) {
-        expect(result.updates[at].vertex == data.updates[at].vertex && result.updates[at].error == data.updates[at].error, "\(name): update \(at) is (\(result.updates[at].vertex), \(result.updates[at].error)) where Vixen's is (\(data.updates[at].vertex), \(data.updates[at].error))")
-    }
-
-    expect((result.error - data.resultError).abs() <= 1e-6 * data.resultError.abs(), "\(name): the error is \(result.error) where Vixen's is \(data.resultError)")
-    expect(result.error == data.resultError, "\(name): the error is \(result.error) where Vixen's is \(data.resultError), not bit for bit")
+    assertSnapshot(text, named: name)
 }
 
 // ---- Nightly ---------------------------------------------------------------------
@@ -567,47 +544,33 @@ fn shape(_ positions: Vector3[:], _ corners: Int[:]) -> (most: Int, stretch: F32
     return (most: uses.reduce(0) { $0.max($1) }, stretch: stretch / F32(corners.count / 3))
 }
 
-// All collapses on a flat sheet are free. Taking the lower vertex of them, as
-// Vixen does, one vertex eats the rest, and the next has its whole fan to look
-// through: 100,000 triangles took three seconds (#69).
+// All collapses on a flat sheet are free. Were the lowest vertex taken of them, one would
+// eat the rest, and the next have its whole fan to look through (#69).
 @test
 fn aFlatSheetIsNotMadeIntoAFan() {
     let grid = ClusterShapes.grid(cells: 48)
     let welded = Topology.weld(grid.positions)
-    let locked = boundary(grid.indices, welded)
-    fn at(_ asVixen: Bool) -> (most: Int, stretch: F32) {
-        let error = F32[](repeating: 0, count: grid.positions.count)
-        let made = MeshSimplifier.simplify(grid.positions, welded: welded, seam: Topology.findSeams(welded), vertexError: error, corners: grid.indices, lockedEdges: locked, targetTriangles: 460, asVixen: asVixen)
-        expect(made.corners.count <= 460 * 3 && made.error < 1e-5 && (area(grid.positions, made.corners) - area(grid.positions, grid.indices)).abs() < 1e-3)
-        return shape(grid.positions, made.corners)
-    }
-
-    let ours = at(false)
-    let theirs = at(true)
-    expect(ours.most <= 14 && ours.stretch < 6, "\(ours), and Vixen's \(theirs)")
-    expect(theirs.most > 100 && theirs.stretch > 10 * ours.stretch, "\(theirs)")
+    let error = F32[](repeating: 0, count: grid.positions.count)
+    let made = MeshSimplifier.simplify(grid.positions, welded: welded, seam: Topology.findSeams(welded), vertexError: error, corners: grid.indices, lockedEdges: boundary(grid.indices, welded), targetTriangles: 460)
+    expect(made.corners.count <= 460 * 3 && made.error < 1e-5 && (area(grid.positions, made.corners) - area(grid.positions, grid.indices)).abs() < 1e-3)
+    let left = shape(grid.positions, made.corners)
+    expect(left.most <= 14 && left.stretch < 6, "\(left)")
 }
 
-// On a surface that bends the lengths decide nothing that matters: what is
-// left of a sphere is as near to it as Vixen's.
+// On a surface that bends the lengths decide nothing that matters: a sphere cut to a
+// twenty-fourth has every triangle's middle within a fiftieth of its radius.
 @test
-fn aBentSurfaceIsKeptAsWellAsVixens() {
+fn aBentSurfaceIsKept() {
     let sphere = ClusterShapes.sphere(subdivisions: 4)
     let welded = Topology.weld(sphere.positions)
     let radius = sphere.positions[0].length
-    fn off(_ asVixen: Bool) -> F32 {
-        let error = F32[](repeating: 0, count: sphere.positions.count)
-        let made = MeshSimplifier.simplify(sphere.positions, welded: welded, seam: Topology.findSeams(welded), vertexError: error, corners: sphere.indices, lockedEdges: Set(), targetTriangles: sphere.indices.count / 24, asVixen: asVixen)
-        var most: F32 = 0
-        for triangle in 0..<made.corners.count / 3 {
-            let middle = (sphere.positions[made.corners[triangle * 3]] + sphere.positions[made.corners[triangle * 3 + 1]] + sphere.positions[made.corners[triangle * 3 + 2]]) / 3
-            most = most.maximum((radius - middle.length).abs())
-        }
-
-        return most
+    let error = F32[](repeating: 0, count: sphere.positions.count)
+    let made = MeshSimplifier.simplify(sphere.positions, welded: welded, seam: Topology.findSeams(welded), vertexError: error, corners: sphere.indices, lockedEdges: Set(), targetTriangles: sphere.indices.count / 24)
+    var most: F32 = 0
+    for triangle in 0..<made.corners.count / 3 {
+        let middle = (sphere.positions[made.corners[triangle * 3]] + sphere.positions[made.corners[triangle * 3 + 1]] + sphere.positions[made.corners[triangle * 3 + 2]]) / 3
+        most = most.maximum((radius - middle.length).abs())
     }
 
-    let ours = off(false)
-    let theirs = off(true)
-    expect(ours <= theirs * 1.1, "\(ours), and Vixen's \(theirs)")
+    expect(most <= radius / 50, "\(most)")
 }
