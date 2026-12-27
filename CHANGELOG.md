@@ -214,6 +214,9 @@ user of Vixen's output would notice.
 
 ### `Geometry.Remeshing`: the quad counts
 
+- **A patch that cannot be given quads leaves a hole of its own only** (#400): with
+  one such, Vixen left out every patch that had come to nothing. A flight of 48 steps
+  in 100 quads has one patch missing, not 104, and 797 quads.
 - **A part of the surface that cannot be laid out no longer takes seconds** (#396):
   it is given up once, and the parts that share no side are solved each alone.
 - **A patch with very uneven sides is laid out** (#379), where Vixen refused 10
