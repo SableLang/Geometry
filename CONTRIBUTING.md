@@ -14,7 +14,6 @@
 | `tests/data/` | what the C# Vixen made of the test inputs, written by `tools/oracle` (its `README.md` says from which commit) |
 | `tools/oracle/` | the C# exporter that writes `tests/data` (`export.sh --vixen PATH`), and, git-ignored, the data too large to commit |
 | `benches/` | `@bench` programs and their targets, where `sable bench` finds them |
-| `tools/bench-vixen/` | the C# BenchmarkDotNet project that times Vixen on the same inputs (`run.sh --vixen PATH`), and `Compare.sb`, which holds a Sable run to it |
 
 A module's directory name is the part of its name after `Geometry.`, dots and
 all: `Geometry.Uv` is `src/Uv/`, whose index file is `Uv.sb`.
@@ -89,23 +88,19 @@ tools/oracle/export.sh --vixen PATH
 
 Where a file is missing, the test that reads it skips and names it.
 
-## The benchmarks against Vixen
+## The benchmarks
 
-Vixen has no benchmarks for its geometry, so both sides are measured here
-(#51), on the same machine, and the port is held to within 1.2× of Vixen's
-median time and of the bytes an operation allocates. Nightly CI runs both and
-compares them; on a machine of your own, with a Vixen checkout:
+A change that is meant to be faster, or might be slower, is measured against the
+code it started from. Both are built and run in turn on your machine:
 
 ```bash
-tools/bench-vixen/run.sh --vixen ~/Projects/Vixen --csv target/bench-vixen/vixen.csv
-sable bench --csv target/bench-vixen/sable.csv
-sable run tools/bench-vixen/Compare.sb -- target/bench-vixen/sable.csv target/bench-vixen/vixen.csv tools/bench-vixen/gaps.csv
+sable bench MapBakerBench --compare origin/master
 ```
 
-A miss is a finding: it is listed in `tools/bench-vixen/gaps.csv` with the
-open issue that says why, never tuned away from the port's behavior. A new
-benchmark lands on both sides with the same name and the same inputs
-(`Geometry.Testing`'s `BenchMeshes`, and `tools/bench-vixen/Inputs.cs`).
+The nightly run compares every benchmark with the day before in the same way, and
+fails where one is more than 15 % slower. The machine has to be quiet for the numbers
+to mean anything. A time or a memory target belongs in `benches/`, never in a test. The
+inputs are built in code (`Geometry.Testing`'s `BenchMeshes`).
 
 ## Adding a module
 
