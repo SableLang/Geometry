@@ -76,6 +76,8 @@ try! quads.setTexCoords(uvs)
 | build cluster levels of detail | `MeshletBuilder.build` | `Geometry.Clusters` |
 | bake a signed distance field | `MeshDistanceFieldBaker.bake` | `Geometry.DistanceFields` |
 | work on heights and masks over the ground, whole or in tiles | `Field`, `FieldTiling` | `Geometry.Fields` |
+| make noise and patterns, on the ground or in space | `Noise`, `FieldPattern` | `Geometry.Fields` |
+| find ridges, valleys, sun, shelter and distances | `Field.forms`, `sunlight`, `distances` | `Geometry.Fields` |
 | bake a navmesh, whole or in tiles | `NavMeshBaker.bake`, `bakeTiles` | `Geometry.Navigation` |
 
 Every public type has a doc comment, most with an example that the tests run. You
