@@ -1,0 +1,344 @@
+module Geometry.Planar
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A line through places in the plane: a road's middle, a fence, a river's bank.
+///
+/// Places on it are told by how far along it they are, in meters. A line of no length has all
+/// of them at its first place, and one without places has none: what asks for one gives
+/// `zero`. Places that are no number are left out when it is made.
+///
+/// ```sable
+/// let line = Polyline([Vector2(0, 0), Vector2(10, 0), Vector2(10, 10)])
+/// assert(line.length == 20 && line.point(at: 15) == Vector2(10, 5) && line.nearest(to: Vector2(4, 3)).along == 4)
+/// ```
+@derive(Equatable, Debug)
+public struct Polyline: Sendable {
+    /// The places it goes through.
+    public let points: Vector2[]
+
+    /// Whether it goes on from the last place to the first.
+    public let isClosed: Bool
+
+    // How far along each place is, and for a closed one the way round.
+    private let far: F64[]
+
+    /// A line through places.
+    public init(_ points: Vector2[], isClosed: Bool = false) {
+        self.points = points.filter { $0.isFinite }.toArray()
+        self.isClosed = isClosed && self.points.count > 2
+        var far = [0 as F64]
+        for at in 1..<self.points.count.max(1) {
+            far.append(far[at - 1] + Polyline.gap(self.points[at - 1], self.points[at]))
+        }
+
+        if self.isClosed {
+            far.append(far[far.count - 1] + Polyline.gap(self.points[self.points.count - 1], self.points[0]))
+        }
+
+        self.far = far
+    }
+
+    private static fn gap(_ a: Vector2, _ b: Vector2) -> F64 {
+        let (x, y) = (F64(b.x) - F64(a.x), F64(b.y) - F64(a.y))
+        return (x * x + y * y).squareRoot()
+    }
+
+    /// How long it is.
+    public var length: F32 => F32(far[far.count - 1])
+
+    // The place in the points of the end of a piece.
+    private fn end(_ at: Int) -> Vector2 => points[at % points.count]
+
+    // The piece a place is on, and how far along that.
+    private fn piece(_ along: F64) -> (at: Int, share: F64) {
+        let place = along.maximum(0).minimum(far[far.count - 1])
+        var (low, high) = (0, far.count - 1)
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if far[middle] <= place {
+                low = middle
+            } else {
+                high = middle
+            }
+        }
+
+        let long = far.count > 1 ? far[low + 1] - far[low] : 0
+        return (at: low, share: long > 0 ? (place - far[low]) / long : 0)
+    }
+
+    /// The place so many meters along it, at an end if that is beyond it.
+    public fn point(at along: F32) -> Vector2 {
+        if points.count < 2 {
+            return points.first ?? .zero
+        }
+
+        let (at, share) = piece(along == along ? F64(along) : 0)
+        return end(at) + (end(at + 1) - end(at)) * F32(share)
+    }
+
+    /// Which way it runs there, of length 1; `zero` if it has no length.
+    public fn direction(at along: F32) -> Vector2 {
+        if points.count < 2 {
+            return .zero
+        }
+
+        // A piece without length has no way: the next that has one, or the last before.
+        let first = piece(along == along ? F64(along) : 0).at
+        let count = far.count - 1
+        for number in 0..<count {
+            let at = first + number < count ? first + number : count - 1 - number
+            let way = end(at + 1) - end(at)
+            let most = way.x.abs().maximum(way.y.abs())
+            if most > 0 {
+                return (way / most) / (way / most).length
+            }
+        }
+
+        return .zero
+    }
+
+    /// The place on it nearest to another, how far along that is and how far away. Of several
+    /// as near, the first.
+    public fn nearest(to at: Vector2) -> (point: Vector2, along: F32, distance: F32) {
+        if points.isEmpty || !at.isFinite {
+            return (point: points.first ?? .zero, along: 0, distance: .infinity)
+        }
+
+        var (best, place) = ((points[0] - at).length, 0.0)
+        var point = points[0]
+        for piece in 0..<far.count - 1 {
+            let way = end(piece + 1) - end(piece)
+            let long = way.lengthSquared
+            let share = long > 0 ? ((at - end(piece)).dot(way) / long).maximum(0).minimum(1) : 0
+            let here = end(piece) + way * share
+            let away = (here - at).length
+            if away < best {
+                (best, place, point) = (away, far[piece] + (far[piece + 1] - far[piece]) * F64(share), here)
+            }
+        }
+
+        return (point: point, along: F32(place), distance: best)
+    }
+
+    /// The same line with a place about every `spacing` meters, evenly: its ends stay, and its
+    /// corners are cut. Throws `InvalidSetting` if the spacing is not more than 0 or would
+    /// leave more than a hundred million.
+    public fn resampled(spacing: F32) throws(PlanarError) -> Polyline {
+        let whole = far[far.count - 1]
+        if !(spacing > 0) || !(whole / F64(spacing) < 1e8) {
+            throw .InvalidSetting(name: "spacing", reason: "must be more than 0, and leave fewer than a hundred million places")
+        }
+
+        if whole == 0 {
+            return self
+        }
+
+        let count = Int((whole / F64(spacing)).rounded()).max(isClosed ? 3 : 1)
+        return Polyline((0..<count + (isClosed ? 0 : 1)).map { point(at: F32(whole * F64($0) / F64(count))) }.toArray(), isClosed: isClosed)
+    }
+
+    /// The line with fewer places, none of which it leaves by more than `tolerance`: many
+    /// where it bends and few where it is straight (Douglas and Peucker, 1973). Its ends
+    /// stay. What did not cross itself may do so after.
+    public fn simplified(tolerance: F32) -> Polyline {
+        if points.count < 3 || !(tolerance > 0) {
+            return self
+        }
+
+        var isKept = Bool[](repeating: false, count: points.count)
+        isKept[0] = true
+        var work: (Int, Int)[] = []
+        if isClosed {
+            // From its first place to the farthest and back.
+            var most = 0
+            for at in 1..<points.count where (points[at] - points[0]).lengthSquared > (points[most] - points[0]).lengthSquared {
+                most = at
+            }
+
+            isKept[most] = true
+            work = [(0, most), (most, points.count)]
+        } else {
+            isKept[points.count - 1] = true
+            work = [(0, points.count - 1)]
+        }
+
+        while let (from, to) = work.popLast() {
+            let (a, b) = (points[from], points[to % points.count])
+            var (most, at) = (tolerance, -1)
+            for middle in from + 1..<to.max(from + 1) {
+                let way = b - a
+                let long = way.lengthSquared
+                let share = long > 0 ? ((points[middle] - a).dot(way) / long).maximum(0).minimum(1) : 0
+                let away = (points[middle] - a - way * share).length
+                if away > most {
+                    (most, at) = (away, middle)
+                }
+            }
+
+            if at >= 0 {
+                isKept[at] = true
+                work.append((from, at))
+                work.append((at, to))
+            }
+        }
+
+        return Polyline((0..<points.count).filter { isKept[$0] }.map { points[$0] }.toArray(), isClosed: isClosed)
+    }
+
+    /// The line evened out: at each round every place but the ends moves half the way to the
+    /// middle of its neighbors, and then back out by a little more, so that bends soften and
+    /// the whole does not shrink (Taubin, 1995).
+    public fn faired(rounds: Int = 10) -> Polyline {
+        var places = points
+        if points.count < 3 {
+            return self
+        }
+
+        for round in 0..<rounds.max(0) * 2 {
+            let old = places
+            let share: F32 = round % 2 == 0 ? 0.5 : -0.53
+            for at in (isClosed ? 0 : 1)..<(isClosed ? points.count : points.count - 1) {
+                let middle = (old[(at + points.count - 1) % points.count] + old[(at + 1) % points.count]) * 0.5
+                places[at] = old[at] + (middle - old[at]) * share
+            }
+        }
+
+        return Polyline(places, isClosed: isClosed)
+    }
+
+    /// The line `distance` meters to its left with y up, or to its right if that is less than
+    /// 0: a curb, the other lane. Where it bends more than the distance allows the line
+    /// loops; `PlanarShape(along:width:)` gives an area that does not. A corner sharper than
+    /// four times the distance is cut to that.
+    public fn beside(_ distance: F32) -> Polyline {
+        if points.count < 2 || !distance.isFinite {
+            return self
+        }
+
+        var clean: Vector2[] = []
+        for at in points where clean.isEmpty || clean[clean.count - 1] != at {
+            clean.append(at)
+        }
+
+        if isClosed && clean.count > 1 && clean[0] == clean[clean.count - 1] {
+            clean.removeLast()
+        }
+
+        if clean.count < 2 {
+            return self
+        }
+
+        let last = clean.count - 1
+        fn side(_ at: Int) -> Vector2 {
+            let way = clean[(at + 1) % clean.count] - clean[at]
+            return Vector2(-way.y, way.x) / way.length
+        }
+
+        let made = (0..<clean.count).map { at in
+            let before = at > 0 ? side(at - 1) : (isClosed ? side(last) : side(0))
+            let after = at < last ? side(at) : (isClosed ? side(last) : side(last - 1))
+            let middle = before + after
+            let share = (middle.lengthSquared * 0.5).maximum(0.125)
+            // Straight back there is no middle.
+            return clean[at] + (middle == .zero ? before : middle / share) * distance
+        }.toArray()
+
+        return Polyline(made, isClosed: isClosed)
+    }
+
+    /// The part between two places along it. Of a closed line, on past its first place if the
+    /// end is before the start.
+    public fn part(from: F32, to: F32) -> Polyline {
+        if points.count < 2 || from != from || to != to {
+            return Polyline([])
+        }
+
+        let whole = far[far.count - 1]
+        let (start, stop) = (F64(from).maximum(0).minimum(whole), F64(to).maximum(0).minimum(whole))
+        if stop < start {
+            return isClosed ? Polyline([part(from: from, to: F32(whole)).points, part(from: 0, to: to).points[1...].toArray()].flatMap { $0 }.toArray()) : Polyline([])
+        }
+
+        var made = [point(at: F32(start))]
+        for at in 0..<far.count where far[at] > start && far[at] < stop {
+            made.append(end(at))
+        }
+
+        made.append(point(at: F32(stop)))
+        return Polyline(made)
+    }
+
+    /// Where it crosses or touches another: how far along each, in order along this one.
+    /// Where the two run along each other, the ends of that stretch.
+    public fn crossings(with other: Polyline) -> (along: F32, other: F32)[] {
+        var found: (F64, F64)[] = []
+        for one in 0..<far.count - 1 {
+            let (a, b) = (end(one), end(one + 1))
+            let (lowX, highX, lowY, highY) = (a.x.minimum(b.x), a.x.maximum(b.x), a.y.minimum(b.y), a.y.maximum(b.y))
+            for two in 0..<other.far.count - 1 {
+                let (c, d) = (other.end(two), other.end(two + 1))
+                if c.x.minimum(d.x) > highX || c.x.maximum(d.x) < lowX || c.y.minimum(d.y) > highY || c.y.maximum(d.y) < lowY {
+                    continue
+                }
+
+                for (share, theirs) in Polyline.meeting(a, b, c, d) {
+                    found.append((far[one] + (far[one + 1] - far[one]) * share, other.far[two] + (other.far[two + 1] - other.far[two]) * theirs))
+                }
+            }
+        }
+
+        found.sort { $0.0 < $1.0 || $0.0 == $1.0 && $0.1 < $1.1 }
+        // A place where pieces join is found by each.
+        let near = (far[far.count - 1] + other.far[other.far.count - 1]) * 1e-7
+        var made: (along: F32, other: F32)[] = []
+        for at in 0..<found.count {
+            if at > 0 && (found[at].0 - found[at - 1].0).abs() <= near && (found[at].1 - found[at - 1].1).abs() <= near {
+                continue
+            }
+
+            made.append((along: F32(found[at].0), other: F32(found[at].1)))
+        }
+
+        return made
+    }
+
+    // Where two pieces meet, as shares of each.
+    private static fn meeting(_ a: Vector2, _ b: Vector2, _ c: Vector2, _ d: Vector2) -> (F64, F64)[] {
+        fn at(_ v: Vector2) -> (F64, F64) => (F64(v.x), F64(v.y))
+        let (one, two) = (orient2D(at(c), at(d), at(a)), orient2D(at(c), at(d), at(b)))
+        let (three, four) = (orient2D(at(a), at(b), at(c)), orient2D(at(a), at(b), at(d)))
+        if one > 0 && two > 0 || one < 0 && two < 0 || three > 0 && four > 0 || three < 0 && four < 0 {
+            return []
+        }
+
+        if one != two && three != four {
+            return [(one / (one - two), three / (three - four))]
+        }
+
+        // Along each other: each end that lies in the other.
+        fn share(_ p: Vector2, _ from: Vector2, _ to: Vector2) -> F64? {
+            let (x, y) = (F64(to.x) - F64(from.x), F64(to.y) - F64(from.y))
+            let long = x * x + y * y
+            let place = long > 0 ? ((F64(p.x) - F64(from.x)) * x + (F64(p.y) - F64(from.y)) * y) / long : (p == from ? 0 : -1)
+            return place >= 0 && place <= 1 ? place : none
+        }
+
+        var found: (F64, F64)[] = []
+        for (mine, end) in [(0.0, a), (1.0, b)] {
+            if let theirs = share(end, c, d) {
+                found.append((mine, theirs))
+            }
+        }
+
+        for (theirs, end) in [(0.0, c), (1.0, d)] {
+            if let mine = share(end, a, b), !found.contains(where: { $0.0 == mine && $0.1 == theirs }) {
+                found.append((mine, theirs))
+            }
+        }
+
+        return found
+    }
+}

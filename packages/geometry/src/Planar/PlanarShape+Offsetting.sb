@@ -1,0 +1,135 @@
+module Geometry.Planar
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+extension PlanarShape {
+    /// The shape grown by so many meters all round, or shrunk by them if it is less than 0:
+    /// setbacks, pavements, the water's edge. What is narrower than twice the distance goes
+    /// when it shrinks, and holes close when it grows.
+    ///
+    /// Round corners have as many edges as keep them within `tolerance` of the arc, a
+    /// hundredth of the distance if it is 0. Throws `InvalidSetting` too, for a distance or
+    /// a tolerance that is no number.
+    ///
+    /// ```sable
+    /// let lot = PlanarShape(box: Vector2(0, 0), Vector2(20, 30))
+    /// assert(try! lot.offset(by: -3).area == 14 * 24 && lot.offset(by: 1, join: .Miter).area == 22 * 32)
+    /// ```
+    public fn offset(by distance: F32, join: PlanarJoin = .Round, tolerance: F32 = 0) throws(PlanarError) -> PlanarShape {
+        try PlanarShape.check(distance, tolerance)
+        let clean = try repaired()
+        if distance == 0 || clean.isEmpty {
+            return clean
+        }
+
+        let strips = clean.rings.flatMap { PlanarShape.strips($0, distance.abs(), join, tolerance, isClosed: true) }.toArray()
+        return try .resolved(clean.rings, strips) { isInside, isNear in distance > 0 ? isInside || isNear : isInside && !isNear }
+    }
+
+    /// The area within half of `width` of a line: a road, a wall, a ditch. Its ends are cut
+    /// square off, or are round if `isRound`. A line of one place is a disk if it is round,
+    /// and else nothing. Corners and errors as `offset`.
+    ///
+    /// ```sable
+    /// let road = try! PlanarShape(along: [Vector2(0, 0), Vector2(100, 0)], width: 6)
+    /// assert(road.area == 600 && road.contains(Vector2(50, 2.9)))
+    /// ```
+    public init(along line: Vector2[], isClosed: Bool = false, width: F32, join: PlanarJoin = .Round, isRound: Bool = false, tolerance: F32 = 0) throws(PlanarError) {
+        try PlanarShape.check(width, tolerance)
+        if !(width > 0) {
+            throw .InvalidSetting(name: "width", reason: "must be more than 0")
+        }
+
+        if !line.allSatisfy({ $0.isFinite }) {
+            throw .NotFinite
+        }
+
+        var strips = PlanarShape.strips(line, width * 0.5, join, tolerance, isClosed: isClosed)
+        if isRound && !isClosed && !line.isEmpty {
+            strips.append(PlanarShape.disk(line[0], width * 0.5, tolerance))
+            strips.append(PlanarShape.disk(line[line.count - 1], width * 0.5, tolerance))
+        }
+
+        self = try .resolved([], strips) { _, isNear in isNear }
+    }
+
+    private static fn check(_ distance: F32, _ tolerance: F32) throws(PlanarError) {
+        if !distance.isFinite || !(tolerance >= 0) || !tolerance.isFinite {
+            throw .InvalidSetting(name: "distance", reason: "must be a number, and tolerance 0 or more")
+        }
+    }
+
+    // The faces of rings and of strips, a place being in the strips where any is.
+    private static fn resolved(_ rings: Vector2[][], _ strips: Vector2[][], _ isKept: (Bool, Bool) -> Bool) throws(PlanarError) -> PlanarShape {
+        let grid = try PlaneGrid([rings, strips].flatMap { $0 }.toArray())
+        let map = PlaneMap(PlaneNodes.noded([pieces(rings, grid, isFirst: true), pieces(strips, grid, isFirst: false)].flatMap { $0 }.toArray()))
+        let (first, second) = map.windings()
+        return shape(map, grid, (0..<map.rings.count).map { $0 > 0 && isKept(first[$0] % 2 != 0, second[$0] != 0) }.toArray())
+    }
+
+    // A box along each edge, as far to either side, and what fills the corners between, all
+    // counterclockwise.
+    private static fn strips(_ line: Vector2[], _ far: F32, _ join: PlanarJoin, _ tolerance: F32, isClosed: Bool) -> Vector2[][] {
+        // Places twice in a row are one.
+        var places: Vector2[] = []
+        for at in line where places.isEmpty || places[places.count - 1] != at {
+            places.append(at)
+        }
+
+        if isClosed && places.count > 1 && places[0] == places[places.count - 1] {
+            places.removeLast()
+        }
+
+        let isRing = isClosed && places.count > 2
+        let edges = isRing ? places.count : places.count - 1
+        var made: Vector2[][] = []
+        fn side(_ edge: Int) -> Vector2 {
+            let way = places[(edge + 1) % places.count] - places[edge]
+            let long = way.length
+            return Vector2(-way.y, way.x) * (far / long)
+        }
+
+        for edge in 0..<edges.max(0) {
+            let (a, b, wide) = (places[edge], places[(edge + 1) % places.count], side(edge))
+            made.append([a - wide, b - wide, b + wide, a + wide])
+        }
+
+        for corner in (isRing ? 0 : 1)..<(isRing ? places.count : edges).max(isRing ? 0 : 1) {
+            let at = places[corner]
+            if join == .Round {
+                made.append(disk(at, far, tolerance))
+                continue
+            }
+
+            // The side the corner opens to, where the boxes leave a gap.
+            var (before, after) = (side((corner + edges - 1) % edges), side(corner % edges))
+            let turn = before.x * after.y - before.y * after.x
+            if turn > 0 {
+                (before, after) = (before * -1, after * -1)
+            }
+
+            var fill = [at, at + before, at + after]
+            let middle = before + after
+            // How far the tip is, over the distance: one over the cosine of half the turn.
+            let share = middle.lengthSquared / (2 * far * far)
+            if join == .Miter && share > 0.0625 {
+                fill = [at, at + before, at + middle / share, at + after]
+            }
+
+            made.append(area(fill) < 0 ? fill.reversed().toArray() : fill)
+        }
+
+        return made
+    }
+
+    private static fn disk(_ at: Vector2, _ far: F32, _ tolerance: F32) -> Vector2[] {
+        let slack = (tolerance > 0 ? tolerance / far : 0.01).minimum(0.5).maximum(1e-6)
+        let count = Int((F32.pi / PortableMath.acos(1 - slack)).rounded(.Up)).max(8)
+        return (0..<count).map { number in
+            let (sin, cos) = PortableMath.sinCos(F32(number) / F32(count) * F32.tau)
+            return at + Vector2(cos, sin) * far
+        }.toArray()
+    }
+}

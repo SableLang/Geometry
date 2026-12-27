@@ -1,0 +1,185 @@
+module Geometry.Planar
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A piece of the plane, or several: an area bounded by rings. A place is in it where a line
+/// from there crosses the rings an odd number of times, so a ring in another is a hole, and
+/// it does not matter which way a ring runs.
+///
+/// What an operation gives has rings that do not cross themselves or each other, outer ones
+/// counterclockwise with y up and holes clockwise. What is given may be anything: rings that
+/// cross, corners twice, rings with no area. Every operation throws `NotFinite` for a corner
+/// that is no place.
+///
+/// Corners are put on a grid first, a power of two that has at least 8 million steps across
+/// all of what an operation is given. So corners nearer than that are one, and a line may
+/// be bent by up to a step where another crosses it.
+///
+/// ```sable
+/// let one = PlanarShape(box: Vector2(0, 0), Vector2(4, 4))
+/// let two = PlanarShape(box: Vector2(2, 2), Vector2(6, 6))
+/// assert(try! one.union(two).area == 28 && one.intersection(two).area == 4 && one.difference(two).area == 12)
+/// ```
+@derive(Equatable, Debug, Serializable)
+public struct PlanarShape: Sendable {
+    /// The rings, each from corner to corner and back to its first.
+    public var rings: Vector2[][]
+
+    /// An area bounded by rings; none for nothing.
+    public init(_ rings: Vector2[][] = []) {
+        self.rings = rings
+    }
+
+    /// A rectangle between two corners.
+    public init(box low: Vector2, _ high: Vector2) {
+        rings = [[low, Vector2(high.x, low.y), high, Vector2(low.x, high.y)]]
+    }
+
+    /// Whether it has no ring.
+    public var isEmpty: Bool => rings.isEmpty
+
+    /// How large it is: of rings as an operation gives them, the outer ones' less the
+    /// holes'. For any others ask what `repaired` gives.
+    public var area: F64 {
+        get {
+            var sum = 0.0
+            for ring in rings {
+                sum += PlanarShape.area(ring)
+            }
+
+            return sum
+        }
+    }
+
+    /// The area of one ring: more than 0 counterclockwise, less clockwise.
+    public static fn area(_ ring: Vector2[]) -> F64 {
+        if ring.isEmpty {
+            return 0
+        }
+
+        // From its first corner, so that how far away it is costs no digits.
+        let (x, y) = (F64(ring[0].x), F64(ring[0].y))
+        var sum = 0.0
+        for at in 0..<ring.count {
+            let (a, b) = (ring[at], ring[(at + 1) % ring.count])
+            sum += (F64(a.x) - x) * (F64(b.y) - y) - (F64(a.y) - y) * (F64(b.x) - x)
+        }
+
+        return sum * 0.5
+    }
+
+    /// Whether a place is in it.
+    public fn contains(_ at: Vector2) -> Bool {
+        var isInside = false
+        for ring in rings {
+            for corner in 0..<ring.count {
+                let (a, b) = (ring[corner], ring[(corner + 1) % ring.count])
+                if (a.y > at.y) != (b.y > at.y) && F64(at.x) < F64(b.x - a.x) * (F64(at.y - a.y) / F64(b.y - a.y)) + F64(a.x) {
+                    isInside = !isInside
+                }
+            }
+        }
+
+        return isInside
+    }
+
+    /// The same area with rings that cross nothing, and none that has no area.
+    ///
+    /// ```sable
+    /// // An hourglass is two triangles.
+    /// let glass = PlanarShape([[Vector2(0, 0), Vector2(2, 2), Vector2(2, 0), Vector2(0, 2)]])
+    /// assert(try! glass.repaired().rings.count == 2 && glass.repaired().area == 2)
+    /// ```
+    public fn repaired() throws(PlanarError) -> PlanarShape => try self.union(PlanarShape())
+
+    /// What is in either.
+    public fn union(_ other: PlanarShape) throws(PlanarError) -> PlanarShape => try .made(self, other) { $0 || $1 }
+
+    /// What is in both.
+    public fn intersection(_ other: PlanarShape) throws(PlanarError) -> PlanarShape => try .made(self, other) { $0 && $1 }
+
+    /// What is in this and not in the other.
+    public fn difference(_ other: PlanarShape) throws(PlanarError) -> PlanarShape => try .made(self, other) { $0 && !$1 }
+
+    /// What is in one of them and not in both.
+    public fn exclusion(_ other: PlanarShape) throws(PlanarError) -> PlanarShape => try .made(self, other) { $0 != $1 }
+
+    /// The pieces that do not hang together, each a shape with its outer ring first and then
+    /// its holes. Pieces that touch in a corner are apart.
+    public fn parts() throws(PlanarError) -> PlanarShape[] {
+        let clean = try repaired().rings
+        let outer = clean.filter { PlanarShape.area($0) > 0 }.toArray()
+        var parts = outer.map { [$0] }.toArray()
+        for hole in clean where PlanarShape.area(hole) <= 0 {
+            // In the smallest outer ring that has a place just inside the hole's edge.
+            var (best, least) = (-1, F64.infinity)
+            let middle = (hole[0] + hole[1]) * 0.5
+            for at in 0..<outer.count where PlanarShape.area(outer[at]) < least && PlanarShape([outer[at]]).contains(middle) {
+                (best, least) = (at, PlanarShape.area(outer[at]))
+            }
+
+            if best >= 0 {
+                parts[best].append(hole)
+            }
+        }
+
+        return parts.map { PlanarShape($0) }.toArray()
+    }
+
+    /// It cut along lines: every piece of it the lines leave, each a shape of its own. A line
+    /// that ends inside cuts nothing off.
+    ///
+    /// ```sable
+    /// let block = PlanarShape(box: Vector2(0, 0), Vector2(30, 10))
+    /// let lots = try! block.cut(by: [[Vector2(10, -1), Vector2(10, 11)], [Vector2(20, -1), Vector2(20, 11)], [Vector2(5, 0), Vector2(5, 5)]])
+    /// assert(lots.count == 3 && lots.allSatisfy { $0.area == 100 })
+    /// ```
+    public fn cut(by lines: Vector2[][]) throws(PlanarError) -> PlanarShape[] {
+        let grid = try PlaneGrid([rings, lines].flatMap { $0 }.toArray())
+        var pieces = PlanarShape.pieces(rings, grid, isFirst: true)
+        for line in lines {
+            for at in 1..<line.count.max(1) {
+                pieces.append(PlanePiece(from: grid.place(line[at - 1]), to: grid.place(line[at]), one: 0, other: 0, source: 0))
+            }
+        }
+
+        let map = PlaneMap(PlaneNodes.noded(pieces))
+        let (inside, _) = map.windings()
+        var found: PlanarShape[] = []
+        for face in 1..<map.rings.count.max(1) where inside[face] % 2 != 0 {
+            var isWanted = Bool[](repeating: false, count: map.rings.count)
+            isWanted[face] = true
+            let shape = PlanarShape(map.outline(isWanted, only: map.rings[face]).map { ring in
+                ring.map { grid.point(map.nodes[$0]) }.toArray()
+            }.toArray())
+
+            if !shape.isEmpty {
+                found.append(shape)
+            }
+        }
+
+        return found
+    }
+
+    // The faces of the two together that are kept.
+    private static fn made(_ one: PlanarShape, _ other: PlanarShape, _ isKept: (Bool, Bool) -> Bool) throws(PlanarError) -> PlanarShape {
+        let grid = try PlaneGrid([one.rings, other.rings].flatMap { $0 }.toArray())
+        let map = PlaneMap(PlaneNodes.noded([pieces(one.rings, grid, isFirst: true), pieces(other.rings, grid, isFirst: false)].flatMap { $0 }.toArray()))
+        let (first, second) = map.windings()
+        return shape(map, grid, (0..<map.rings.count).map { $0 > 0 && isKept(first[$0] % 2 != 0, second[$0] % 2 != 0) }.toArray())
+    }
+
+    static fn shape(_ map: PlaneMap, _ grid: PlaneGrid, _ isWanted: Bool[]) -> PlanarShape {
+        return PlanarShape(map.outline(isWanted).map { ring in
+            ring.map { grid.point(map.nodes[$0]) }.toArray()
+        }.toArray())
+    }
+
+    static fn pieces(_ rings: Vector2[][], _ grid: PlaneGrid, isFirst: Bool) -> PlanePiece[] {
+        return rings.flatMap { ring in
+            (0..<ring.count).map { at in PlanePiece(from: grid.place(ring[at]), to: grid.place(ring[(at + 1) % ring.count]), one: isFirst ? 1 : 0, other: isFirst ? 0 : 1, source: 0) }
+        }.toArray()
+    }
+}

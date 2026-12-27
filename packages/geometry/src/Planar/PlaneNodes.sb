@@ -1,0 +1,273 @@
+module Geometry.Planar
+
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+// A corner on the grid.
+@derive(Equatable, Hashable)
+struct PlanePlace: Sendable {
+    let x: I64
+    let y: I64
+
+    @inline(always)
+    fn cross(_ a: PlanePlace, _ b: PlanePlace) -> I64 => (a.x - x) * (b.y - y) - (a.y - y) * (b.x - x)
+}
+
+// Where the grid is, and how fine: a power of two, so that the same corner is at the same
+// place of it whatever else there is.
+struct PlaneGrid: Sendable {
+    let originX: F64
+    let originY: F64
+    let step: F64
+
+    // For corners in a box. 2²⁴ steps across, which is what an F32 tells apart; twice that
+    // and their products fit whole numbers of 64 bits.
+    init(_ rings: Vector2[][]) throws(PlanarError) {
+        var (lowX, lowY, highX, highY) = (F64.infinity, F64.infinity, -F64.infinity, -F64.infinity)
+        for ring in rings {
+            for corner in ring {
+                if !corner.isFinite {
+                    throw .NotFinite
+                }
+
+                lowX = lowX.minimum(F64(corner.x))
+                lowY = lowY.minimum(F64(corner.y))
+                highX = highX.maximum(F64(corner.x))
+                highY = highY.maximum(F64(corner.y))
+            }
+        }
+
+        let size = (highX - lowX).maximum(highY - lowY).maximum(1e-30)
+        if size == .infinity || size > 1e29 {
+            if lowX <= highX {
+                throw .TooFarApart
+            }
+
+            (originX, originY, step) = (0, 0, 1)
+            return
+        }
+
+        var made = 1.0
+        while made * 16_777_216 < size {
+            made *= 2
+        }
+
+        while made * 8_388_608 >= size {
+            made *= 0.5
+        }
+
+        step = made
+        originX = ((lowX + highX) * 0.5 / made).rounded() * made
+        originY = ((lowY + highY) * 0.5 / made).rounded() * made
+    }
+
+    fn place(_ at: Vector2) -> PlanePlace => PlanePlace(x: I64(((F64(at.x) - originX) / step).rounded()), y: I64(((F64(at.y) - originY) / step).rounded()))
+
+    fn point(_ at: PlanePlace) -> Vector2 => Vector2(F32(originX + F64(at.x) * step), F32(originY + F64(at.y) * step))
+}
+
+// A straight piece of an input: how often it is wound round by each of two, and which it is.
+struct PlanePiece: Sendable {
+    var from: PlanePlace
+    var to: PlanePlace
+    var one: Int
+    var other: Int
+    var source: Int
+}
+
+// Snap rounding (Hobby, 1999): every corner and every crossing, rounded to the grid, is a
+// node, and a piece goes through each node whose square it passes. What comes of it meets
+// at nodes and nowhere else.
+enum PlaneNodes {
+    static fn noded(_ input: PlanePiece[]) -> PlanePiece[] {
+        // Once is enough but for a crossing that rounding took to the square beside, and the
+        // second time finds none. The bound is for what was not thought of: a map that is
+        // not done then has crossings left, and no more is done about them.
+        var pieces = input.filter { $0.from != $0.to }.toArray()
+        for _ in 0..<32 {
+            let (made, isDone) = pass(pieces)
+            pieces = made
+            if isDone {
+                break
+            }
+        }
+
+        return pieces
+    }
+
+    private static fn pass(_ pieces: PlanePiece[]) -> (PlanePiece[], Bool) {
+        if pieces.isEmpty {
+            return ([], true)
+        }
+
+        let index = PieceIndex(pieces)
+        // The nodes each piece goes through, those it must first.
+        var through = PlanePlace[][](repeating: [], count: pieces.count)
+        var nodes: PlanePlace[] = []
+        var known = Set<PlanePlace>()
+        fn add(_ node: PlanePlace) {
+            if known.insert(node) {
+                nodes.append(node)
+            }
+        }
+
+        for piece in pieces {
+            add(piece.from)
+            add(piece.to)
+        }
+
+        var isDone = true
+        for at in 0..<pieces.count {
+            let own = pieces[at]
+            index.near(own) { other in
+                if other <= at {
+                    return
+                }
+
+                if let node = PlaneNodes.crossing(own, pieces[other]) {
+                    add(node)
+                    if node != own.from && node != own.to {
+                        through[at].append(node)
+                    }
+
+                    if node != pieces[other].from && node != pieces[other].to {
+                        through[other].append(node)
+                    }
+                }
+            }
+        }
+
+        for node in nodes {
+            let spot = PlanePiece(from: node, to: node, one: 0, other: 0, source: 0)
+            index.near(spot) { other in
+                let piece = pieces[other]
+                if node != piece.from && node != piece.to && PlaneNodes.passes(piece, node) {
+                    through[other].append(node)
+                }
+            }
+        }
+
+        var made: PlanePiece[] = []
+        for at in 0..<pieces.count {
+            let piece = pieces[at]
+            if through[at].isEmpty {
+                made.append(piece)
+                continue
+            }
+
+            isDone = false
+            let (x, y) = (piece.to.x - piece.from.x, piece.to.y - piece.from.y)
+            let order = through[at].sorted { one, two in
+                let (a, b) = ((one.x - piece.from.x) * x + (one.y - piece.from.y) * y, (two.x - piece.from.x) * x + (two.y - piece.from.y) * y)
+                return a != b ? a < b : (one.x != two.x ? one.x < two.x : one.y < two.y)
+            }
+
+            var last = piece.from
+            let stops = [order, [piece.to]].flatMap { $0 }.toArray()
+            for node in stops where node != last {
+                made.append(PlanePiece(from: last, to: node, one: piece.one, other: piece.other, source: piece.source))
+                last = node
+            }
+        }
+
+        return (made, isDone)
+    }
+
+    // Where two pieces cross within both, rounded to the grid. Pieces that only touch are
+    // told by their ends, and those along each other too.
+    private static fn crossing(_ a: PlanePiece, _ b: PlanePiece) -> PlanePlace? {
+        let (one, two) = (a.from.cross(a.to, b.from), a.from.cross(a.to, b.to))
+        if one > 0 && two > 0 || one < 0 && two < 0 || one == 0 || two == 0 {
+            return none
+        }
+
+        let (three, four) = (b.from.cross(b.to, a.from), b.from.cross(b.to, a.to))
+        if three > 0 && four > 0 || three < 0 && four < 0 || three == 0 || four == 0 {
+            return none
+        }
+
+        let share = F64(three) / (F64(three) - F64(four))
+        return PlanePlace(x: a.from.x + I64((share * F64(a.to.x - a.from.x)).rounded()), y: a.from.y + I64((share * F64(a.to.y - a.from.y)).rounded()))
+    }
+
+    // Whether a piece goes through the inside of a node's square: all in halves of a step.
+    // One that only touches a corner does not: two that cross where four squares meet would
+    // bend to a corner each, and cross again beside it, without an end.
+    private static fn passes(_ piece: PlanePiece, _ node: PlanePlace) -> Bool {
+        let (fromX, fromY) = ((piece.from.x - node.x) * 2, (piece.from.y - node.y) * 2)
+        let (toX, toY) = ((piece.to.x - node.x) * 2, (piece.to.y - node.y) * 2)
+        if fromX.min(toX) >= 1 || fromX.max(toX) <= -1 || fromY.min(toY) >= 1 || fromY.max(toY) <= -1 {
+            return false
+        }
+
+        // On which side of the line each corner of the square is.
+        let (x, y) = (toX - fromX, toY - fromY)
+        let middle = x * (0 - fromY) - y * (0 - fromX)
+        return middle.abs() < x.abs() + y.abs()
+    }
+}
+
+// Which pieces come near another, by squares of the plane.
+struct PieceIndex {
+    private let side: I64
+    private let cells: [PlanePlace: Int[]]
+
+    init(_ pieces: PlanePiece[]) {
+        // About as large as a piece is long, and no smaller than keeps the squares to some
+        // for each piece.
+        var sum = 0.0
+        for piece in pieces {
+            sum += F64((piece.to.x - piece.from.x).abs() + (piece.to.y - piece.from.y).abs())
+        }
+
+        let side = I64(sum / F64(pieces.count.max(1))).max(4)
+        var cells: [PlanePlace: Int[]] = [:]
+        for at in 0..<pieces.count {
+            PieceIndex.visit(pieces[at], side) { cell in
+                cells[cell, default: []].append(at)
+            }
+        }
+
+        self.side = side
+        self.cells = cells
+    }
+
+    // Every piece that shares a square with one, each once, the lowest first.
+    fn near(_ piece: PlanePiece, _ body: (Int) -> Void) {
+        var found: Int[] = []
+        PieceIndex.visit(piece, side) { cell in
+            if let here = cells[cell] {
+                found.append(contentsOf: here)
+            }
+        }
+
+        found.sort()
+        for at in 0..<found.count where at == 0 || found[at] != found[at - 1] {
+            body(found[at])
+        }
+    }
+
+    // The squares a piece goes through, with a step's room on every side.
+    private static fn visit(_ piece: PlanePiece, _ side: I64, _ body: (PlanePlace) -> Void) {
+        fn cell(_ value: I64) -> I64 => value >= 0 ? value / side : (value + 1) / side - 1
+        let (low, high) = (piece.from.y <= piece.to.y ? piece.from : piece.to, piece.from.y <= piece.to.y ? piece.to : piece.from)
+        for row in cell(low.y - 1)..<cell(high.y + 1) + 1 {
+            // How far across it goes between the row's two edges.
+            var (left, right) = (low.x.min(high.x), low.x.max(high.x))
+            if high.y != low.y {
+                let slope = F64(high.x - low.x) / F64(high.y - low.y)
+                let one = F64(low.x) + (F64(row * side - 1) - F64(low.y)) * slope
+                let two = F64(low.x) + (F64((row + 1) * side + 1) - F64(low.y)) * slope
+                left = left.max(I64(one.minimum(two).maximum(-1e15).rounded(.Down)))
+                right = right.min(I64(one.maximum(two).minimum(1e15).rounded(.Up)))
+            }
+
+            if left <= right {
+                for column in cell(left - 1)..<cell(right + 1) + 1 {
+                    body(PlanePlace(x: column, y: row))
+                }
+            }
+        }
+    }
+}
