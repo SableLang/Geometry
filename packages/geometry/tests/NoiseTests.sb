@@ -1,0 +1,238 @@
+module NoiseTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+let kinds: NoiseKind[] = [.Perlin, .Simplex, .Value, .Nearest, .SecondNearest, .NearestDifference]
+
+let styles: NoiseStyle[] = [.Plain, .Ridged, .Billowed]
+
+fn everySetting() -> NoiseSettings[] {
+    var all: NoiseSettings[] = []
+    for kind in kinds {
+        for style in styles {
+            all.append(NoiseSettings(kind: kind, style: style, feature: 9, octaves: 4, fineness: 2.03))
+        }
+
+        all.append(NoiseSettings(kind: kind, feature: 9, octaves: 3, slopeDamping: 1, heightDamping: 0.7, warp: 0.6, stretch: 3, direction: 0.8))
+        if kind != .Simplex {
+            all.append(NoiseSettings(kind: kind, feature: 9, octaves: 3, warp: 0.3, repeats: 5))
+        }
+    }
+
+    return all
+}
+
+@test(arguments: everySetting())
+fn aFieldIsWhatEachPlaceIs(_ settings: NoiseSettings) throws {
+    let noise = try Noise(settings, seed: Seed(11))
+    let grid = FieldGrid(width: 21, depth: 9, spacing: 1.7, origin: Vector2(-13, 5))
+    let field = noise.field(grid)
+    for z in 0..<9 {
+        for x in 0..<21 {
+            expect(field[x, z] == noise.value(grid.position(x, z)))
+        }
+    }
+
+    GeneratorChecks.expectSameOnAnyThreads { noise.field(Hills.uneven, threads: $0).values }
+    GeneratorChecks.expectSeedMatters { (try Noise(settings, seed: $0)).field(grid).values }
+}
+
+@test
+fn theBitsAreTheSameOnEverySystem() throws {
+    var values: F32[] = []
+    for settings in everySetting() {
+        let noise = try Noise(settings, seed: Seed(5))
+        for at in 0..<60 {
+            let x = F32(at) * 3.7 - 90
+            values.append(noise.value(Vector2(x, F32(at % 7) * 11.3)))
+            values.append(noise.value(Vector3(x, F32(at % 5) * 2.9, F32(at % 7) * 11.3)))
+            values.append(noise.slope(Vector2(x, 4)).x)
+        }
+    }
+
+    GeneratorChecks.expectSameOnEverySystem(values, named: "noise")
+}
+
+@test(tags: ["property"])
+fn theRangeIsNeverLeft() {
+    forAll(cases: 300) { (number: U32) in
+        let seed = Seed(U64(number))
+        let settings = everySetting()[seed.index(below: everySetting().count, 1)]
+        let noise = try! Noise(settings, seed: seed)
+        for at in 0..<200 {
+            let place = Vector3(seed.unit(at, 2) * 4000 - 2000, seed.unit(at, 3) * 4000 - 2000, seed.unit(at, 4) * 4000 - 2000)
+            let (flat, deep) = (noise.value(Vector2(place.x, place.z)), noise.value(place))
+            expect(flat >= -1 && flat <= 1 && deep >= -1 && deep <= 1, "\(settings) at \(place): \(flat) and \(deep)")
+        }
+    }
+}
+
+// One octave straight from the lattice, before it is held to -1 and 1: what is stated is
+// what the sum can be, and not only what it is cut to.
+@test
+fn theRangeIsReachedAndNotCut() throws {
+    for kind in kinds {
+        let range = (try Noise(NoiseSettings(kind: kind, feature: 7), seed: Seed(1))).field(FieldGrid(width: 1500, depth: 1500)).range
+        expect(range.maximum > 0.6 && range.minimum < -0.6, "\(kind): \(range)")
+        // Cut values would gather at the ends.
+        let field = (try Noise(NoiseSettings(kind: kind, feature: 7), seed: Seed(1))).field(FieldGrid(width: 1500, depth: 1500))
+        let ends = field.values.filter { $0 == 1 || $0 == -1 }.count
+        expect(ends < 40, "\(kind): \(ends) at the ends")
+    }
+}
+
+@test(tags: ["property"])
+fn aSlopeAgreesWithDifferences() {
+    forAll(cases: 300) { (number: U32) in
+        let seed = Seed(U64(number))
+        // Plain, as a fold has no slope of its own, and smooth kinds: at a line between
+        // cells the others have none either.
+        let kind = kinds[seed.index(below: 3, 1)]
+        let noise = try! Noise(NoiseSettings(kind: kind, feature: 5, octaves: 3, stretch: 2, direction: 0.5), seed: seed)
+        let at = Vector3(seed.unit(2) * 60 - 30, seed.unit(3) * 60 - 30, seed.unit(4) * 60 - 30)
+        let step: F32 = 0.02
+        let slope = noise.slope(at)
+        let flat = noise.slope(Vector2(at.x, at.z))
+        let measured = Vector3(
+            noise.value(at + Vector3(step, 0, 0)) - noise.value(at - Vector3(step, 0, 0)),
+            noise.value(at + Vector3(0, step, 0)) - noise.value(at - Vector3(0, step, 0)),
+            noise.value(at + Vector3(0, 0, step)) - noise.value(at - Vector3(0, 0, step))) / (2 * step)
+        let measuredFlat = Vector2(
+            noise.value(Vector2(at.x + step, at.z)) - noise.value(Vector2(at.x - step, at.z)),
+            noise.value(Vector2(at.x, at.z + step)) - noise.value(Vector2(at.x, at.z - step))) / (2 * step)
+        // Rounding over so short a step, and the curve in it.
+        expect((slope - measured).length < 0.01, "\(kind) at \(at): \(slope) for \(measured)")
+        expect((flat - measuredFlat).length < 0.01, "\(kind) at \(at): \(flat) for \(measuredFlat)")
+    }
+}
+
+@test
+fn aCellularSlopeIsTowardItsPoint() throws {
+    for kind in [.Nearest, .SecondNearest, .NearestDifference] as NoiseKind[] {
+        let noise = try Noise(NoiseSettings(kind: kind, feature: 10), seed: Seed(2))
+        var near = 0
+        for at in 0..<200 {
+            let place = Vector2(F32(at) * 1.37, F32(at % 13) * 3.1)
+            let step: F32 = 0.01
+            let measured = Vector2(noise.value(place + Vector2(step, 0)) - noise.value(place - Vector2(step, 0)), noise.value(place + Vector2(0, step)) - noise.value(place - Vector2(0, step))) / (2 * step)
+            near += (measured - noise.slope(place)).length < 0.01 ? 1 : 0
+        }
+
+        // All but where a line between cells is within the step.
+        expect(near > 190, "\(kind): \(near) of 200")
+    }
+}
+
+// How far the nearest point is, and the second nearest, never changes faster than one
+// goes. Where a point were left out until its cell comes near, there would be a jump.
+@test(arguments: [(NoiseKind.Nearest, F32(1.4142135)), (.SecondNearest, 1.5811388)])
+fn noPointIsLeftOut(_ kind: NoiseKind, _ farthest: F32) throws {
+    let field = (try Noise(NoiseSettings(kind: kind, feature: 1), seed: Seed(9))).field(FieldGrid(width: 1200, depth: 1200, spacing: 0.01))
+    var worst: F32 = 0
+    for z in 0..<1199 {
+        for x in 0..<1199 {
+            worst = worst.maximum((field[x + 1, z] - field[x, z]).abs()).maximum((field[x, z + 1] - field[x, z]).abs())
+        }
+    }
+
+    // A place is as much as 270 cells out, where an F32 is good to 2e-5.
+    expect(worst * farthest / 2 < 0.01 + 4e-5, "\(worst * farthest / 2)")
+}
+
+@test
+fn aNoiseThatRepeatsFitsItself() throws {
+    for kind in kinds where kind != .Simplex {
+        let noise = try Noise(NoiseSettings(kind: kind, feature: 8, octaves: 3, warp: 0.5, repeats: 4), seed: Seed(3))
+        for at in 0..<100 {
+            let place = Vector3(F32(at) * 0.25, F32(at % 9), F32(at % 17) * 0.5)
+            expect((noise.value(place) - noise.value(place + Vector3(32, -32, 64))).abs() < 1e-4)
+            expect((noise.value(Vector2(place.x, place.z)) - noise.value(Vector2(place.x - 32, place.z + 32))).abs() < 1e-4)
+        }
+    }
+}
+
+@test
+fn curlNeitherGathersNorThinsOut() throws {
+    let noise = try Noise(NoiseSettings(feature: 10, octaves: 2), seed: Seed(4))
+    for at in 0..<50 {
+        let (x, z) = (F32(at) * 1.9, F32(at % 11) * 2.3)
+        let step: F32 = 0.05
+        let spread = noise.curl(Vector2(x + step, z)).x - noise.curl(Vector2(x - step, z)).x + noise.curl(Vector2(x, z + step)).y - noise.curl(Vector2(x, z - step)).y
+        expect((spread / (2 * step)).abs() < 2e-3)
+    }
+}
+
+@test
+fn stretchingDrawsOutAlongTheDirection() throws {
+    let noise = try Noise(NoiseSettings(feature: 5, stretch: 8), seed: Seed(6))
+    let slopes = noise.field(FieldGrid(width: 200, depth: 200)).gradients()
+    expect(slopes.x.map { $0 * $0 }.mean * 20 < slopes.z.map { $0 * $0 }.mean)
+}
+
+@test
+fn dampingQuietensWhereItSays() throws {
+    let grid = FieldGrid(width: 300, depth: 300)
+    let rough = NoiseSettings(feature: 60, octaves: 6, roughness: 0.7)
+    var calm = rough
+    calm.heightDamping = 1
+    let (plain, damped) = ((try Noise(rough, seed: Seed(8))).field(grid), (try Noise(calm, seed: Seed(8))).field(grid))
+    expect(damped.gradients().lengths().mean < plain.gradients().lengths().mean * 0.8)
+}
+
+@test
+fn aPlaceThatIsNoNumberIsHeld() throws {
+    for settings in everySetting() {
+        let noise = try Noise(settings)
+        for bad in [.nan, .infinity, -.infinity, 1e30] as F32[] {
+            expect(noise.value(Vector2(bad, 1)).isFinite && noise.value(Vector3(1, bad, 2)).isFinite && noise.value(Vector3(bad, bad, bad)).isFinite)
+        }
+    }
+}
+
+@test
+fn badSettingsAreRefused() {
+    let bad = [
+        NoiseSettings(feature: 0), NoiseSettings(feature: .nan), NoiseSettings(octaves: 0), NoiseSettings(octaves: 25), NoiseSettings(fineness: 0.5),
+        NoiseSettings(roughness: 2), NoiseSettings(slopeDamping: -1), NoiseSettings(heightDamping: 1.1), NoiseSettings(warp: .infinity), NoiseSettings(stretch: 0),
+        NoiseSettings(direction: .nan), NoiseSettings(repeats: -1), NoiseSettings(kind: .Simplex, repeats: 3), NoiseSettings(fineness: 2.5, repeats: 3), NoiseSettings(stretch: 2, repeats: 3),
+    ]
+    for settings in bad {
+        expect((try? Noise(settings)) == none, "\(settings)")
+    }
+}
+
+/// Each kind side by side, at features of 40, 10 and 3 samples, and eight octaves: for a
+/// person to see that no lattice shows, and nothing comes again.
+@test
+fn picturesOfEveryKind() throws {
+    var pictures: GroundPicture[] = []
+    for (feature, octaves) in [(F32(40), 1), (F32(10), 1), (F32(3), 1), (F32(60), 8)] {
+        for kind in kinds {
+            pictures.append(GroundPicture(values: (try Noise(NoiseSettings(kind: kind, feature: feature, octaves: octaves), seed: Seed(3))).field(FieldGrid(width: 128, depth: 128)), from: -1, to: 1))
+        }
+    }
+
+    GroundPicture.sheet(pictures, columns: kinds.count).expectLooksLike(named: "noise-kinds")
+    let grid = FieldGrid(width: 192, depth: 192)
+    let styles = [
+        NoiseSettings(style: .Ridged, feature: 90, octaves: 7), NoiseSettings(style: .Billowed, feature: 90, octaves: 7),
+        NoiseSettings(feature: 90, octaves: 8, slopeDamping: 1), NoiseSettings(feature: 90, octaves: 8, heightDamping: 1),
+        NoiseSettings(feature: 90, octaves: 7, warp: 0.6), NoiseSettings(feature: 40, octaves: 6, stretch: 5, direction: 0.6),
+    ]
+    let shaded = try styles.map { GroundPicture(shading: (try Noise($0, seed: Seed(4))).field(grid), scale: 25) }.toArray()
+    GroundPicture.sheet(shaded, columns: 3).expectLooksLike(named: "noise-styles")
+}
+
+// A sum of noise alone has hollows everywhere and streams that run no gentler for what
+// they drain, which is why there is erosion.
+@test
+fn noiseAloneIsNotLand() throws {
+    let noise = try Noise(NoiseSettings(feature: 2000, octaves: 8), seed: Seed(1))
+    let measures = GroundMeasures(noise.field(FieldGrid(width: 257, depth: 257, spacing: 30)).scaled(by: 500))
+    expect(!measures.problems.isEmpty && measures.hollow > 0.05)
+}

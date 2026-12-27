@@ -1,0 +1,405 @@
+module Geometry.Fields
+
+import Sable.Math
+
+// One octave of each kind of noise, over a lattice of cells one across, for N places at
+// once. A place gives the same bits in any lane of any width, as each step is one lane's
+// alone. Every kernel gives its value, from -1 to 1, and how fast it rises along each
+// axis.
+//
+// `repeats` is the number of cells after which it repeats, 0 for never.
+
+struct NoiseLanes<N: Int> {
+    var value: SIMD<F32, N>
+    var x: SIMD<F32, N>
+    var y: SIMD<F32, N>
+    var z: SIMD<F32, N>
+}
+
+enum LatticeNoise {
+    // The largest a sum of simplex noise's corners can be, one over: every corner's
+    // gradient pointing at the place, at the worst place there is.
+    static let simplexScale: F32 = 99.20433
+
+    static let simplexScale3: F32 = 107.65521
+
+    // Farther than this a cell's number would not fit; the place is held to 0 then, as is
+    // one that is no number.
+    static let farthest: F32 = 1e9
+
+    @inline(always)
+    static fn held<N: Int>(_ x: SIMD<F32, N>) -> SIMD<F32, N> => .select(x.abs().lanesLess(than: SIMD(repeating: farthest)), x, SIMD(repeating: 0))
+
+    @inline(always)
+    static fn wrapped<N: Int>(_ cell: SIMD<I32, N>, _ repeats: Int) -> SIMD<U32, N> {
+        if repeats == 0 {
+            return .reinterpreting(cell)
+        }
+
+        let count = SIMD<I32, N>(repeating: .truncating(repeats))
+        return .reinterpreting((cell % count + count) % count)
+    }
+
+    @inline(always)
+    static fn mixed<N: Int>(_ value: SIMD<U32, N>) -> SIMD<U32, N> {
+        var h = value
+        h = (h ^ (h >> SIMD(repeating: 16))) &* SIMD(repeating: 0x7FEB352D)
+        h = (h ^ (h >> SIMD(repeating: 15))) &* SIMD(repeating: 0x846CA68B)
+        return h ^ (h >> SIMD(repeating: 16))
+    }
+
+    @inline(always)
+    static fn hash<N: Int>(_ x: SIMD<U32, N>, _ z: SIMD<U32, N>, _ key: U32) -> SIMD<U32, N> {
+        return mixed(mixed(x &* SIMD(repeating: 0x9E3779B1) ^ SIMD(repeating: key)) &+ z &* SIMD(repeating: 0x85EBCA77))
+    }
+
+    @inline(always)
+    static fn hash<N: Int>(_ x: SIMD<U32, N>, _ y: SIMD<U32, N>, _ z: SIMD<U32, N>, _ key: U32) -> SIMD<U32, N> {
+        return mixed(hash(x, z, key) &+ y &* SIMD(repeating: 0xC2B2AE3D))
+    }
+
+    // From -1 to 1, of a hash's upper 24 bits.
+    @inline(always)
+    static fn signed<N: Int>(_ hash: SIMD<U32, N>) -> SIMD<F32, N> => SIMD.converting(hash >> SIMD(repeating: 8)) * 1.1920929e-7 - 1
+
+    // `to` with the sign of `of`.
+    @inline(always)
+    static fn withSign<N: Int>(_ to: SIMD<F32, N>, _ of: SIMD<F32, N>) -> SIMD<F32, N> => .select(of.lanesLess(than: SIMD(repeating: 0)), -to, to)
+
+    // A direction on the ground: a place on the rim of a diamond, brought to length one.
+    @inline(always)
+    static fn direction<N: Int>(_ hash: SIMD<U32, N>) -> (x: SIMD<F32, N>, z: SIMD<F32, N>) {
+        let t = signed(hash)
+        let one = SIMD<F32, N>(repeating: 1)
+        let x = t.abs() * 2 - 1
+        let z = withSign(one - x.abs(), t)
+        let scale = one / (x * x + z * z).squareRoot()
+        return (x: x * scale, z: z * scale)
+    }
+
+    // A direction in space, from an octahedron's faces.
+    @inline(always)
+    static fn direction3<N: Int>(_ hash: SIMD<U32, N>) -> (x: SIMD<F32, N>, y: SIMD<F32, N>, z: SIMD<F32, N>) {
+        let one = SIMD<F32, N>(repeating: 1)
+        let u = SIMD<F32, N>.converting(hash >> SIMD(repeating: 16)) * 3.0517578e-5 - 1
+        let v = SIMD<F32, N>.converting(hash & SIMD(repeating: 0xFFFF)) * 3.0517578e-5 - 1
+        let y = one - u.abs() - v.abs()
+        let isBelow = y.lanesLess(than: SIMD(repeating: 0))
+        let x = SIMD.select(isBelow, withSign(one - v.abs(), u), u)
+        let z = SIMD.select(isBelow, withSign(one - u.abs(), v), v)
+        let scale = one / (x * x + y * y + z * z).squareRoot()
+        return (x: x * scale, y: y * scale, z: z * scale)
+    }
+
+    // The share of the farther point, level and even at both ends, and how fast it rises.
+    @inline(always)
+    static fn eased<N: Int>(_ t: SIMD<F32, N>) -> (share: SIMD<F32, N>, rise: SIMD<F32, N>) {
+        let square = t * t
+        return (share: square * t * (t * (t * 6 - 15) + 10), rise: square * (t * (t - 2) + 1) * 30)
+    }
+
+    // Four corners' values as a surface: those at z, and those at z + 1.
+    @inline(always)
+    static fn mix<N: Int>(_ a: SIMD<F32, N>, _ b: SIMD<F32, N>, _ share: SIMD<F32, N>) -> SIMD<F32, N> => a + (b - a) * share
+
+    @inline(always)
+    static fn heldToOne<N: Int>(_ value: SIMD<F32, N>) -> SIMD<F32, N> => value.max(SIMD(repeating: -1)).min(SIMD(repeating: 1))
+
+    // MARK: On the ground
+
+    @inline(always)
+    static fn perlin<N: Int>(_ px: SIMD<F32, N>, _ pz: SIMD<F32, N>, _ key: U32, _ repeats: Int) -> NoiseLanes<N> {
+        let (x, z) = (held(px), held(pz))
+        let (cx, cz) = (x.floor(), z.floor())
+        let (fx, fz) = (x - cx, z - cz)
+        let (ix, iz) = (SIMD<I32, N>.converting(cx), SIMD<I32, N>.converting(cz))
+        let one = SIMD<I32, N>(repeating: 1)
+        let (x0, x1) = (wrapped(ix, repeats), wrapped(ix &+ one, repeats))
+        let (z0, z1) = (wrapped(iz, repeats), wrapped(iz &+ one, repeats))
+        let a = direction(hash(x0, z0, key))
+        let b = direction(hash(x1, z0, key))
+        let c = direction(hash(x0, z1, key))
+        let d = direction(hash(x1, z1, key))
+        let (gx, gz) = (fx - 1, fz - 1)
+        let na = a.x * fx + a.z * fz
+        let nb = b.x * gx + b.z * fz
+        let nc = c.x * fx + c.z * gz
+        let nd = d.x * gx + d.z * gz
+        let (u, du) = eased(fx)
+        let (v, dv) = eased(fz)
+        let near = mix(na, nb, u)
+        let far = mix(nc, nd, u)
+        let root: F32 = 1.4142135
+        return NoiseLanes(
+            value: heldToOne(mix(near, far, v) * root),
+            x: (mix(mix(a.x, b.x, u), mix(c.x, d.x, u), v) + du * mix(nb - na, nd - nc, v)) * root,
+            y: SIMD(repeating: 0),
+            z: (mix(mix(a.z, b.z, u), mix(c.z, d.z, u), v) + dv * (far - near)) * root)
+    }
+
+    @inline(always)
+    static fn value<N: Int>(_ px: SIMD<F32, N>, _ pz: SIMD<F32, N>, _ key: U32, _ repeats: Int) -> NoiseLanes<N> {
+        let (x, z) = (held(px), held(pz))
+        let (cx, cz) = (x.floor(), z.floor())
+        let (ix, iz) = (SIMD<I32, N>.converting(cx), SIMD<I32, N>.converting(cz))
+        let one = SIMD<I32, N>(repeating: 1)
+        let (x0, x1) = (wrapped(ix, repeats), wrapped(ix &+ one, repeats))
+        let (z0, z1) = (wrapped(iz, repeats), wrapped(iz &+ one, repeats))
+        let a = signed(hash(x0, z0, key))
+        let b = signed(hash(x1, z0, key))
+        let c = signed(hash(x0, z1, key))
+        let d = signed(hash(x1, z1, key))
+        let (u, du) = eased(x - cx)
+        let (v, dv) = eased(z - cz)
+        let near = mix(a, b, u)
+        let far = mix(c, d, u)
+        return NoiseLanes(value: heldToOne(mix(near, far, v)), x: du * mix(b - a, d - c, v), y: SIMD(repeating: 0), z: dv * (far - near))
+    }
+
+    @inline(always)
+    static fn simplex<N: Int>(_ px: SIMD<F32, N>, _ pz: SIMD<F32, N>, _ key: U32) -> NoiseLanes<N> {
+        let (x, z) = (held(px), held(pz))
+        let skew = (x + z) * 0.36602542
+        let (cx, cz) = ((x + skew).floor(), (z + skew).floor())
+        let back = (cx + cz) * 0.21132487
+        // Told apart before they are taken from each other: both are large far out.
+        let (ax, az) = ((x - cx) + back, (z - cz) + back)
+        let isLower = az.lanesLess(than: ax)
+        let (zero, one) = (SIMD<F32, N>(repeating: 0), SIMD<F32, N>(repeating: 1))
+        let (mx, mz) = (SIMD.select(isLower, one, zero), SIMD.select(isLower, zero, one))
+        let (ix, iz) = (SIMD<I32, N>.converting(cx), SIMD<I32, N>.converting(cz))
+        var sum = NoiseLanes(value: zero, x: zero, y: zero, z: zero)
+        corner(ax, az, ix, iz, key, &sum)
+        corner(ax - mx + 0.21132487, az - mz + 0.21132487, ix &+ SIMD.converting(mx), iz &+ SIMD.converting(mz), key, &sum)
+        corner(ax - 0.57735026, az - 0.57735026, ix &+ SIMD(repeating: 1), iz &+ SIMD(repeating: 1), key, &sum)
+        return NoiseLanes(value: heldToOne(sum.value * simplexScale), x: sum.x * simplexScale, y: zero, z: sum.z * simplexScale)
+    }
+
+    @inline(always)
+    static fn corner<N: Int>(_ x: SIMD<F32, N>, _ z: SIMD<F32, N>, _ ix: SIMD<I32, N>, _ iz: SIMD<I32, N>, _ key: U32, _ sum: inout NoiseLanes<N>) {
+        let g = direction(hash(SIMD<U32, N>.reinterpreting(ix), SIMD<U32, N>.reinterpreting(iz), key))
+        let t = (SIMD<F32, N>(repeating: 0.5) - x * x - z * z).max(SIMD(repeating: 0))
+        let square = t * t
+        let along = g.x * x + g.z * z
+        let fall = square * t * along * 8
+        sum.value = sum.value + square * square * along
+        sum.x = sum.x + square * square * g.x - fall * x
+        sum.z = sum.z + square * square * g.z - fall * z
+    }
+
+    // The nearest and second nearest of points strewn one to a cell, exactly.
+    @inline(always)
+    static fn cellular<N: Int>(_ px: SIMD<F32, N>, _ pz: SIMD<F32, N>, _ key: U32, _ repeats: Int) -> CellLanes<N> {
+        let (x, z) = (held(px), held(pz))
+        let (cx, cz) = (x.floor(), z.floor())
+        let (fx, fz) = (x - cx, z - cz)
+        let (ix, iz) = (SIMD<I32, N>.converting(cx), SIMD<I32, N>.converting(cz))
+        var found = CellLanes<N>()
+        for dz in -1...1 {
+            for dx in -1...1 {
+                cell(dx, dz, fx, fz, ix, iz, key, repeats, &found)
+            }
+        }
+
+        // The next ring is one cell away and more. It is looked at only where it could
+        // have a nearer point, which is seldom.
+        let one = SIMD<F32, N>(repeating: 1)
+        let gap = fx.min(one - fx).min(fz.min(one - fz)) + 1
+        if (found.second - gap * gap).reduceMax() > 0 {
+            for dz in -2...2 {
+                for dx in -2...2 where dx.abs() == 2 || dz.abs() == 2 {
+                    cell(dx, dz, fx, fz, ix, iz, key, repeats, &found)
+                }
+            }
+        }
+
+        return found
+    }
+
+    @inline(always)
+    static fn cell<N: Int>(_ dx: Int, _ dz: Int, _ fx: SIMD<F32, N>, _ fz: SIMD<F32, N>, _ ix: SIMD<I32, N>, _ iz: SIMD<I32, N>, _ key: U32, _ repeats: Int, _ found: inout CellLanes<N>) {
+        let h = hash(wrapped(ix &+ SIMD(repeating: .truncating(dx)), repeats), wrapped(iz &+ SIMD(repeating: .truncating(dz)), repeats), key)
+        let x = fx - F32(dx) - SIMD.converting(h >> SIMD(repeating: 16)) * 1.5258789e-5
+        let z = fz - F32(dz) - SIMD.converting(h & SIMD(repeating: 0xFFFF)) * 1.5258789e-5
+        found.add(x * x + z * z, x, SIMD(repeating: 0), z, h)
+    }
+
+    // MARK: In space
+
+    @inline(always)
+    static fn perlin<N: Int>(_ px: SIMD<F32, N>, _ py: SIMD<F32, N>, _ pz: SIMD<F32, N>, _ key: U32, _ repeats: Int) -> NoiseLanes<N> {
+        let (x, y, z) = (held(px), held(py), held(pz))
+        let (cx, cy, cz) = (x.floor(), y.floor(), z.floor())
+        let (fx, fy, fz) = (x - cx, y - cy, z - cz)
+        let (ix, iy, iz) = (SIMD<I32, N>.converting(cx), SIMD<I32, N>.converting(cy), SIMD<I32, N>.converting(cz))
+        let (u, du) = eased(fx)
+        let (v, dv) = eased(fy)
+        let (w, dw) = eased(fz)
+        let zero = SIMD<F32, N>(repeating: 0)
+        var sum = NoiseLanes(value: zero, x: zero, y: zero, z: zero)
+        for corner in 0..<8 {
+            let (ox, oy, oz) = (corner & 1, (corner >> 1) & 1, corner >> 2)
+            let h = hash(wrapped(ix &+ SIMD(repeating: .truncating(ox)), repeats), wrapped(iy &+ SIMD(repeating: .truncating(oy)), repeats), wrapped(iz &+ SIMD(repeating: .truncating(oz)), repeats), key)
+            let g = direction3(h)
+            let n = g.x * (fx - F32(ox)) + g.y * (fy - F32(oy)) + g.z * (fz - F32(oz))
+            weigh(n, g, side(u, du, ox), side(v, dv, oy), side(w, dw, oz), &sum)
+        }
+
+        let root: F32 = 1.1547005
+        return NoiseLanes(value: heldToOne(sum.value * root), x: sum.x * root, y: sum.y * root, z: sum.z * root)
+    }
+
+    @inline(always)
+    static fn value<N: Int>(_ px: SIMD<F32, N>, _ py: SIMD<F32, N>, _ pz: SIMD<F32, N>, _ key: U32, _ repeats: Int) -> NoiseLanes<N> {
+        let (x, y, z) = (held(px), held(py), held(pz))
+        let (cx, cy, cz) = (x.floor(), y.floor(), z.floor())
+        let (ix, iy, iz) = (SIMD<I32, N>.converting(cx), SIMD<I32, N>.converting(cy), SIMD<I32, N>.converting(cz))
+        let (u, du) = eased(x - cx)
+        let (v, dv) = eased(y - cy)
+        let (w, dw) = eased(z - cz)
+        let zero = SIMD<F32, N>(repeating: 0)
+        var sum = NoiseLanes(value: zero, x: zero, y: zero, z: zero)
+        for corner in 0..<8 {
+            let (ox, oy, oz) = (corner & 1, (corner >> 1) & 1, corner >> 2)
+            let h = hash(wrapped(ix &+ SIMD(repeating: .truncating(ox)), repeats), wrapped(iy &+ SIMD(repeating: .truncating(oy)), repeats), wrapped(iz &+ SIMD(repeating: .truncating(oz)), repeats), key)
+            weigh(signed(h), (x: zero, y: zero, z: zero), side(u, du, ox), side(v, dv, oy), side(w, dw, oz), &sum)
+        }
+
+        return NoiseLanes(value: heldToOne(sum.value), x: sum.x, y: sum.y, z: sum.z)
+    }
+
+    // A corner's share along an axis, and how fast it rises.
+    @inline(always)
+    static fn side<N: Int>(_ share: SIMD<F32, N>, _ rise: SIMD<F32, N>, _ isFar: Int) -> (share: SIMD<F32, N>, rise: SIMD<F32, N>) {
+        return isFar == 1 ? (share: share, rise: rise) : (share: SIMD(repeating: 1) - share, rise: -rise)
+    }
+
+    @inline(always)
+    static fn weigh<N: Int>(_ n: SIMD<F32, N>, _ g: (x: SIMD<F32, N>, y: SIMD<F32, N>, z: SIMD<F32, N>), _ u: (share: SIMD<F32, N>, rise: SIMD<F32, N>), _ v: (share: SIMD<F32, N>, rise: SIMD<F32, N>), _ w: (share: SIMD<F32, N>, rise: SIMD<F32, N>), _ sum: inout NoiseLanes<N>) {
+        let share = u.share * v.share * w.share
+        sum.value = sum.value + share * n
+        sum.x = sum.x + share * g.x + u.rise * v.share * w.share * n
+        sum.y = sum.y + share * g.y + u.share * v.rise * w.share * n
+        sum.z = sum.z + share * g.z + u.share * v.share * w.rise * n
+    }
+
+    @inline(always)
+    static fn simplex<N: Int>(_ px: SIMD<F32, N>, _ py: SIMD<F32, N>, _ pz: SIMD<F32, N>, _ key: U32) -> NoiseLanes<N> {
+        let (x, y, z) = (held(px), held(py), held(pz))
+        let skew = (x + y + z) * 0.33333334
+        let (cx, cy, cz) = ((x + skew).floor(), (y + skew).floor(), (z + skew).floor())
+        let back = (cx + cy + cz) * 0.16666667
+        let (ax, ay, az) = ((x - cx) + back, (y - cy) + back, (z - cz) + back)
+        let (zero, one) = (SIMD<F32, N>(repeating: 0), SIMD<F32, N>(repeating: 1))
+        // Which axes come first and which last, by how far along each the place is.
+        let xy = SIMD.select(ay.lanesLessOrEqual(to: ax), one, zero)
+        let yz = SIMD.select(az.lanesLessOrEqual(to: ay), one, zero)
+        let zx = SIMD.select(ax.lanesLess(than: az), one, zero)
+        let (bx, by, bz) = (xy * (one - zx), yz * (one - xy), zx * (one - yz))
+        let (ex, ey, ez) = (xy.max(one - zx), yz.max(one - xy), zx.max(one - yz))
+        let (ix, iy, iz) = (SIMD<I32, N>.converting(cx), SIMD<I32, N>.converting(cy), SIMD<I32, N>.converting(cz))
+        var sum = NoiseLanes(value: zero, x: zero, y: zero, z: zero)
+        corner(ax, ay, az, ix, iy, iz, key, &sum)
+        corner(ax - bx + 0.16666667, ay - by + 0.16666667, az - bz + 0.16666667, ix &+ SIMD.converting(bx), iy &+ SIMD.converting(by), iz &+ SIMD.converting(bz), key, &sum)
+        corner(ax - ex + 0.33333334, ay - ey + 0.33333334, az - ez + 0.33333334, ix &+ SIMD.converting(ex), iy &+ SIMD.converting(ey), iz &+ SIMD.converting(ez), key, &sum)
+        let next = SIMD<I32, N>(repeating: 1)
+        corner(ax - 0.5, ay - 0.5, az - 0.5, ix &+ next, iy &+ next, iz &+ next, key, &sum)
+        return NoiseLanes(value: heldToOne(sum.value * simplexScale3), x: sum.x * simplexScale3, y: sum.y * simplexScale3, z: sum.z * simplexScale3)
+    }
+
+    @inline(always)
+    static fn corner<N: Int>(_ x: SIMD<F32, N>, _ y: SIMD<F32, N>, _ z: SIMD<F32, N>, _ ix: SIMD<I32, N>, _ iy: SIMD<I32, N>, _ iz: SIMD<I32, N>, _ key: U32, _ sum: inout NoiseLanes<N>) {
+        let g = direction3(hash(SIMD<U32, N>.reinterpreting(ix), SIMD<U32, N>.reinterpreting(iy), SIMD<U32, N>.reinterpreting(iz), key))
+        let t = (SIMD<F32, N>(repeating: 0.5) - x * x - y * y - z * z).max(SIMD(repeating: 0))
+        let square = t * t
+        let along = g.x * x + g.y * y + g.z * z
+        let fall = square * t * along * 8
+        sum.value = sum.value + square * square * along
+        sum.x = sum.x + square * square * g.x - fall * x
+        sum.y = sum.y + square * square * g.y - fall * y
+        sum.z = sum.z + square * square * g.z - fall * z
+    }
+
+    @inline(always)
+    static fn cellular<N: Int>(_ px: SIMD<F32, N>, _ py: SIMD<F32, N>, _ pz: SIMD<F32, N>, _ key: U32, _ repeats: Int) -> CellLanes<N> {
+        let (x, y, z) = (held(px), held(py), held(pz))
+        let (cx, cy, cz) = (x.floor(), y.floor(), z.floor())
+        let (fx, fy, fz) = (x - cx, y - cy, z - cz)
+        let (ix, iy, iz) = (SIMD<I32, N>.converting(cx), SIMD<I32, N>.converting(cy), SIMD<I32, N>.converting(cz))
+        var found = CellLanes<N>()
+        for dz in -1...1 {
+            for dy in -1...1 {
+                for dx in -1...1 {
+                    cell(dx, dy, dz, fx, fy, fz, ix, iy, iz, key, repeats, &found)
+                }
+            }
+        }
+
+        let one = SIMD<F32, N>(repeating: 1)
+        let gap = fx.min(one - fx).min(fy.min(one - fy)).min(fz.min(one - fz)) + 1
+        if (found.second - gap * gap).reduceMax() > 0 {
+            for dz in -2...2 {
+                for dy in -2...2 {
+                    for dx in -2...2 where dx.abs() == 2 || dy.abs() == 2 || dz.abs() == 2 {
+                        cell(dx, dy, dz, fx, fy, fz, ix, iy, iz, key, repeats, &found)
+                    }
+                }
+            }
+        }
+
+        return found
+    }
+
+    @inline(always)
+    static fn cell<N: Int>(_ dx: Int, _ dy: Int, _ dz: Int, _ fx: SIMD<F32, N>, _ fy: SIMD<F32, N>, _ fz: SIMD<F32, N>, _ ix: SIMD<I32, N>, _ iy: SIMD<I32, N>, _ iz: SIMD<I32, N>, _ key: U32, _ repeats: Int, _ found: inout CellLanes<N>) {
+        let h = hash(wrapped(ix &+ SIMD(repeating: .truncating(dx)), repeats), wrapped(iy &+ SIMD(repeating: .truncating(dy)), repeats), wrapped(iz &+ SIMD(repeating: .truncating(dz)), repeats), key)
+        // Ten bits each, and two to spare.
+        let ten = SIMD<U32, N>(repeating: 0x3FF)
+        let x = fx - F32(dx) - SIMD.converting(h & ten) * 0.0009765625
+        let y = fy - F32(dy) - SIMD.converting((h >> SIMD(repeating: 10)) & ten) * 0.0009765625
+        let z = fz - F32(dz) - SIMD.converting((h >> SIMD(repeating: 20)) & ten) * 0.0009765625
+        found.add(x * x + y * y + z * z, x, y, z, h)
+    }
+}
+
+// The two nearest points, as squares of distances and how far off along each axis.
+struct CellLanes<N: Int> {
+    var first: SIMD<F32, N> = SIMD(repeating: 1e30)
+    var second: SIMD<F32, N> = SIMD(repeating: 1e30)
+    var x: SIMD<F32, N> = SIMD(repeating: 0)
+    var y: SIMD<F32, N> = SIMD(repeating: 0)
+    var z: SIMD<F32, N> = SIMD(repeating: 0)
+    var x2: SIMD<F32, N> = SIMD(repeating: 0)
+    var y2: SIMD<F32, N> = SIMD(repeating: 0)
+    var z2: SIMD<F32, N> = SIMD(repeating: 0)
+    var hash: SIMD<U32, N> = SIMD(repeating: 0)
+
+    @inline(always)
+    mutating fn add(_ square: SIMD<F32, N>, _ px: SIMD<F32, N>, _ py: SIMD<F32, N>, _ pz: SIMD<F32, N>, _ h: SIMD<U32, N>) {
+        let isFirst = square.lanesLess(than: first)
+        let isSecond = square.lanesLess(than: second)
+        x2 = .select(isFirst, x, .select(isSecond, px, x2))
+        y2 = .select(isFirst, y, .select(isSecond, py, y2))
+        z2 = .select(isFirst, z, .select(isSecond, pz, z2))
+        second = .select(isFirst, first, .select(isSecond, square, second))
+        x = .select(isFirst, px, x)
+        y = .select(isFirst, py, y)
+        z = .select(isFirst, pz, z)
+        hash = .select(isFirst, h, hash)
+        first = .select(isFirst, square, first)
+    }
+
+    // One of the three kinds, from -1 to 1. `farthest` is the most the nearest and the
+    // second nearest can be.
+    @inline(always)
+    fn noise(_ kind: NoiseKind, _ farthest: F32, _ farthestSecond: F32) -> NoiseLanes<N> {
+        let one = first.squareRoot()
+        let two = second.squareRoot()
+        // At a point itself there is no way up.
+        let least = SIMD<F32, N>(repeating: 1e-20)
+        let a = SIMD<F32, N>(repeating: kind == .Nearest ? 2 / farthest : (kind == .NearestDifference ? -2 / farthestSecond : 0))
+        let b = SIMD<F32, N>(repeating: kind == .Nearest ? 0 : 2 / farthestSecond)
+        let (oneOver, twoOver) = (a / one.max(least), b / two.max(least))
+        return NoiseLanes(value: LatticeNoise.heldToOne(one * a + two * b - 1), x: x * oneOver + x2 * twoOver, y: y * oneOver + y2 * twoOver, z: z * oneOver + z2 * twoOver)
+    }
+}

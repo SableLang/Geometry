@@ -1,0 +1,311 @@
+module Geometry.Fields
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A value for every place on the ground or in space, without order but smooth: what
+/// hills, stains and gusts begin as. One seed and one place give the same bits on every
+/// system, alone or in a field.
+///
+/// **It is from -1 to 1,** whatever the settings, and about 0 in the mean unless folded
+/// or cellular. Its slope is a rise for each meter.
+///
+/// The noise of the ground is not a slice of that of space. Beyond 1e9 features from the
+/// origin, and at a place that is no number, there is nothing but the value at 0; from
+/// some thousands of features out the places an F32 can tell apart grow coarse.
+///
+/// ```sable
+/// let noise = try! Noise(NoiseSettings(feature: 50, octaves: 5), seed: Seed(7))
+/// let ground = noise.field(FieldGrid(width: 64, depth: 64))
+/// assert(ground[3, 9] == noise.value(Vector2(3, 9)))
+/// assert(ground.range.maximum <= 1 && ground.range.minimum >= -1)
+/// ```
+public struct Noise: Sendable {
+    /// What it is like.
+    public let settings: NoiseSettings
+
+    private let octaves: NoiseOctave[]
+
+    // Two or three noises of one octave that push the place about, or none.
+    private let warps: NoiseOctave[]
+
+    /// The noise of these settings and a seed. Throws `InvalidSetting` as
+    /// `NoiseSettings.validate` does.
+    public init(_ settings: NoiseSettings = NoiseSettings(), seed: Seed = Seed()) throws(FieldError) {
+        try settings.validate()
+        self.settings = settings
+        var octaves: NoiseOctave[] = []
+        var strength = 1.0
+        var total = 0.0
+        for octave in 0..<settings.octaves {
+            octaves.append(NoiseOctave(settings, octave, seed.branch(octave), F32(strength)))
+            total += strength
+            strength *= F64(settings.roughness)
+        }
+
+        for at in 0..<octaves.count {
+            octaves[at].strength = F32(F64(octaves[at].strength) / total)
+        }
+
+        self.octaves = octaves
+        let isWarped = settings.warp > 0
+        warps = isWarped ? (0..<3).map { NoiseOctave(settings, 0, seed.branch(100 + $0), settings.warp * settings.feature) }.toArray() : []
+    }
+
+    /// The value at a place on the ground.
+    public fn value(_ at: Vector2) -> F32 => lanes(SIMD<F32, 2>(repeating: at.x), SIMD(repeating: at.y)).value[0]
+
+    /// The value at a place in space.
+    public fn value(_ at: Vector3) -> F32 => lanes(SIMD<F32, 2>(repeating: at.x), SIMD(repeating: at.y), SIMD(repeating: at.z)).value[0]
+
+    /// How fast the value rises for each meter along x and z. Exact but for rounding,
+    /// other than of a noise that is warped or damped: that is measured, over a
+    /// two-hundredth of the finest octave's features. On a fold it is that of one side.
+    ///
+    /// ```sable
+    /// let noise = try! Noise(NoiseSettings(feature: 10))
+    /// let rise = (noise.value(Vector2(3.01, 4)) - noise.value(Vector2(2.99, 4))) / 0.02
+    /// assert((noise.slope(Vector2(3, 4)).x - rise).abs() < 1e-3)
+    /// ```
+    public fn slope(_ at: Vector2) -> Vector2 {
+        if isMeasured {
+            let step = measure
+            let x = value(Vector2(at.x + step, at.y)) - value(Vector2(at.x - step, at.y))
+            let z = value(Vector2(at.x, at.y + step)) - value(Vector2(at.x, at.y - step))
+            return Vector2(x, z) / (2 * step)
+        }
+
+        let found = lanes(SIMD<F32, 2>(repeating: at.x), SIMD(repeating: at.y))
+        return Vector2(found.x[0], found.z[0])
+    }
+
+    /// How fast the value rises for each meter along x, y and z, as on the ground.
+    public fn slope(_ at: Vector3) -> Vector3 {
+        if isMeasured {
+            let step = measure
+            let x = value(at + Vector3(step, 0, 0)) - value(at - Vector3(step, 0, 0))
+            let y = value(at + Vector3(0, step, 0)) - value(at - Vector3(0, step, 0))
+            let z = value(at + Vector3(0, 0, step)) - value(at - Vector3(0, 0, step))
+            return Vector3(x, y, z) / (2 * step)
+        }
+
+        let found = lanes(SIMD<F32, 2>(repeating: at.x), SIMD(repeating: at.y), SIMD(repeating: at.z))
+        return Vector3(found.x[0], found.y[0], found.z[0])
+    }
+
+    /// Which way something carried along the noise's own contours goes: the slope, a
+    /// quarter turn round. Nothing gathers and nothing thins out in it, so it does for
+    /// wind and water that must neither make nor lose any.
+    ///
+    /// ```sable
+    /// let noise = try! Noise(NoiseSettings(feature: 10))
+    /// assert(noise.curl(Vector2(3, 4)).dot(noise.slope(Vector2(3, 4))).abs() < 1e-6)
+    /// ```
+    public fn curl(_ at: Vector2) -> Vector2 {
+        let rise = slope(at)
+        return Vector2(rise.y, -rise.x)
+    }
+
+    /// The noise at every sample of a grid.
+    public fn field(_ grid: FieldGrid, threads: Int = 0) -> Field {
+        let noise = self
+        return .byRows(grid, threads: threads) { z, row in
+            let up = SIMD<F32, 8>(repeating: grid.position(0, z).y)
+            var places = F32[](repeating: 0, count: 8)
+            var x = 0
+            while x < row.count {
+                for lane in 0..<8 {
+                    places[lane] = grid.position(x + lane, z).x
+                }
+
+                Field.put(noise.lanes(SIMD<F32, 8>.load(from: places, at: 0), up).value, &row, x)
+                x += 8
+            }
+        }
+    }
+
+    // Whether the slope is measured, as there is zero in closed form.
+    private var isMeasured: Bool => !warps.isEmpty || settings.slopeDamping > 0 || settings.heightDamping > 0
+
+    private var measure: F32 => settings.feature * settings.stretch.minimum(1) / PortableMath.pow(settings.fineness, F32(settings.octaves - 1)) * 0.005
+
+    fn lanes<N: Int>(_ atX: SIMD<F32, N>, _ atZ: SIMD<F32, N>) -> NoiseLanes<N> {
+        var (x, z) = (atX, atZ)
+        if !warps.isEmpty {
+            let a = warps[0].warp(atX, atZ)
+            let b = warps[2].warp(atX, atZ)
+            x = x + a
+            z = z + b
+        }
+
+        let zero = SIMD<F32, N>(repeating: 0)
+        var sum = NoiseLanes(value: zero, x: zero, y: zero, z: zero)
+        var weight = SIMD<F32, N>(repeating: 1)
+        for at in 0..<octaves.count {
+            let octave = octaves[at]
+            var part = octave.styled(octave.lanes(x, z, settings.kind), settings.style)
+            octave.turnBack(&part)
+            sum.value = sum.value + part.value * weight * octave.strength
+            sum.x = sum.x + part.x * weight * octave.strength
+            sum.z = sum.z + part.z * weight * octave.strength
+            weight = damped(sum)
+        }
+
+        return sum
+    }
+
+    fn lanes<N: Int>(_ atX: SIMD<F32, N>, _ atY: SIMD<F32, N>, _ atZ: SIMD<F32, N>) -> NoiseLanes<N> {
+        var (x, y, z) = (atX, atY, atZ)
+        if !warps.isEmpty {
+            x = x + warps[0].warp(atX, atY, atZ)
+            y = y + warps[1].warp(atX, atY, atZ)
+            z = z + warps[2].warp(atX, atY, atZ)
+        }
+
+        let zero = SIMD<F32, N>(repeating: 0)
+        var sum = NoiseLanes(value: zero, x: zero, y: zero, z: zero)
+        var weight = SIMD<F32, N>(repeating: 1)
+        for at in 0..<octaves.count {
+            let octave = octaves[at]
+            var part = octave.styled(octave.lanes(x, y, z, settings.kind), settings.style)
+            octave.turnBack3(&part)
+            sum.value = sum.value + part.value * weight * octave.strength
+            sum.x = sum.x + part.x * weight * octave.strength
+            sum.y = sum.y + part.y * weight * octave.strength
+            sum.z = sum.z + part.z * weight * octave.strength
+            weight = damped(sum)
+        }
+
+        return sum
+    }
+
+    // How much the next octave counts, given those so far: 0 to 1, so the sum's range
+    // stays.
+    @inline(always)
+    private fn damped<N: Int>(_ sum: NoiseLanes<N>) -> SIMD<F32, N> {
+        let one = SIMD<F32, N>(repeating: 1)
+        var weight = one
+        if settings.slopeDamping > 0 {
+            let steep = (sum.x * sum.x + sum.y * sum.y + sum.z * sum.z) * (settings.feature * settings.feature * settings.slopeDamping)
+            weight = one / (one + steep)
+        }
+
+        if settings.heightDamping > 0 {
+            weight = weight * (one - (one - sum.value) * (0.5 * settings.heightDamping))
+        }
+
+        return weight
+    }
+}
+
+// One octave: how a place in meters becomes one in cells, and how strong it is.
+private struct NoiseOctave: Sendable {
+    // Rows of the turn and scale, on the ground and in space.
+    let xx: F32
+    let xz: F32
+    let zx: F32
+    let zz: F32
+    let space: F32[]
+    let offX: F32
+    let offY: F32
+    let offZ: F32
+    let key: U32
+    let repeats: Int
+    var strength: F32
+
+    init(_ settings: NoiseSettings, _ octave: Int, _ seed: Seed, _ strength: F32) {
+        let finer = PortableMath.pow(F64(settings.fineness), F64(octave))
+        let scale = finer / F64(settings.feature)
+        let isRepeating = settings.repeats > 0
+        // Along the direction, and drawn out there.
+        let (sin, cos) = PortableMath.sinCos(F64(settings.direction))
+        let long = 1 / F64(settings.stretch)
+        // Each octave is turned from the one before, so that their lattices never lie on
+        // each other: by about 37° on the ground, and in space about another axis too.
+        let (turnSin, turnCos) = isRepeating ? (0.0, 1.0) : PortableMath.sinCos(0.6435 * F64(octave))
+        let (tiltSin, tiltCos) = isRepeating ? (0.0, 1.0) : PortableMath.sinCos(0.7854 * F64(octave) + 0.4)
+        // Drawn out first: x is along and z across.
+        let (ax, az) = (cos * long, sin * long)
+        let (bx, bz) = (-sin, cos)
+        let (cx, cz) = (turnCos * ax - turnSin * bx, turnCos * az - turnSin * bz)
+        let (dx, dz) = (turnSin * ax + turnCos * bx, turnSin * az + turnCos * bz)
+        xx = F32(cx * scale)
+        xz = F32(cz * scale)
+        zx = F32(dx * scale)
+        zz = F32(dz * scale)
+        // The same, then tilted about x.
+        space = [
+            cx, 0, cz,
+            -tiltSin * dx, tiltCos, -tiltSin * dz,
+            tiltCos * dx, tiltSin, tiltCos * dz,
+        ].map { F32($0 * scale) }.toArray()
+        // Somewhere within the lattice's cell, so that no octave is 0 where another is.
+        offX = seed.unit(1) * 256
+        offY = seed.unit(2) * 256
+        offZ = seed.unit(3) * 256
+        key = .truncating(seed.bits(4))
+        repeats = isRepeating ? settings.repeats * Int(finer.rounded()) : 0
+        self.strength = strength
+    }
+
+    @inline(always)
+    fn lanes<N: Int>(_ x: SIMD<F32, N>, _ z: SIMD<F32, N>, _ kind: NoiseKind) -> NoiseLanes<N> {
+        let px = x * xx + z * xz + offX
+        let pz = x * zx + z * zz + offZ
+        return match kind {
+            case .Perlin  => LatticeNoise.perlin(px, pz, key, repeats)
+            case .Simplex => LatticeNoise.simplex(px, pz, key)
+            case .Value   => LatticeNoise.value(px, pz, key, repeats)
+            case _        => LatticeNoise.cellular(px, pz, key, repeats).noise(kind, 1.4142135, 1.5811388)
+        }
+    }
+
+    @inline(always)
+    fn lanes<N: Int>(_ x: SIMD<F32, N>, _ y: SIMD<F32, N>, _ z: SIMD<F32, N>, _ kind: NoiseKind) -> NoiseLanes<N> {
+        let px = x * space[0] + y * space[1] + z * space[2] + offX
+        let py = x * space[3] + y * space[4] + z * space[5] + offY
+        let pz = x * space[6] + y * space[7] + z * space[8] + offZ
+        return match kind {
+            case .Perlin  => LatticeNoise.perlin(px, py, pz, key, repeats)
+            case .Simplex => LatticeNoise.simplex(px, py, pz, key)
+            case .Value   => LatticeNoise.value(px, py, pz, key, repeats)
+            case _        => LatticeNoise.cellular(px, py, pz, key, repeats).noise(kind, 1.7320508, 1.7320508)
+        }
+    }
+
+    // How far to push a place, in meters. Perlin's, which can repeat.
+    @inline(always)
+    fn warp<N: Int>(_ x: SIMD<F32, N>, _ z: SIMD<F32, N>) -> SIMD<F32, N> => lanes(x, z, .Perlin).value * strength
+
+    @inline(always)
+    fn warp<N: Int>(_ x: SIMD<F32, N>, _ y: SIMD<F32, N>, _ z: SIMD<F32, N>) -> SIMD<F32, N> => lanes(x, y, z, .Perlin).value * strength
+
+    @inline(always)
+    fn styled<N: Int>(_ noise: NoiseLanes<N>, _ style: NoiseStyle) -> NoiseLanes<N> {
+        if style == .Plain {
+            return noise
+        }
+
+        // 2|n| - 1, or 1 - 2|n|.
+        let up: F32 = style == .Billowed ? 1 : -1
+        let two = LatticeNoise.withSign(SIMD(repeating: 2 * up), noise.value)
+        return NoiseLanes(value: noise.value * two - up, x: noise.x * two, y: noise.y * two, z: noise.z * two)
+    }
+
+    // A slope for each cell as one for each meter.
+    @inline(always)
+    fn turnBack<N: Int>(_ noise: inout NoiseLanes<N>) {
+        let (x, z) = (noise.x, noise.z)
+        noise.x = x * xx + z * zx
+        noise.z = x * xz + z * zz
+    }
+
+    @inline(always)
+    fn turnBack3<N: Int>(_ noise: inout NoiseLanes<N>) {
+        let (x, y, z) = (noise.x, noise.y, noise.z)
+        noise.x = x * space[0] + y * space[3] + z * space[6]
+        noise.y = x * space[1] + y * space[4] + z * space[7]
+        noise.z = x * space[2] + y * space[5] + z * space[8]
+    }
+}
