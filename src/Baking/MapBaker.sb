@@ -84,9 +84,8 @@ import Sable.Math.Geometry
 /// Ported from Vixen's `MapBaker` (`Core/Vixen.Geometry.Remeshing/
 /// Transfer/MapBaker.cs:982–1500, 1562–1616, 1781–2056`): `Bake` (both
 /// overloads, one function here), `Reach`, `Leans`, `Leaned` and the rest.
-/// Vixen's rows wrote every channel in place from `Parallel.For`; here a
-/// batch of rows is baked in parallel into rows of their own and copied in
-/// row order (#7). The gutter's rounds grow each channel in place.
+/// The rows are baked in parallel, each written in place in every channel
+/// (`TexelChannels`), and the gutter's rounds grow each in place.
 ///
 /// ```sable
 /// // A square sheet baked onto one 0.02 above it, with a whole-atlas chart.
@@ -377,53 +376,35 @@ public enum MapBaker {
         return true
     }
 
-    // The rows, a batch at a time: each batch's rows baked in parallel into
-    // rows of their own, then copied in, in row order (#7). A batch is
-    // about an eighth of a million texels, so the copies cost little memory.
+    // The rows, on as many threads as asked for, each written in place in every
+    // channel (`TexelChannels`). What a row adds to the totals is a sum and two
+    // maximums, which come out the same whichever row is first.
     private static fn cast(_ bake: TexelBake, _ charts: BakeCharts, _ buffers: BakeBuffers, _ settings: BakeSettings, _ casting: WorkProgress) throws(BakeError) {
-        let rows = settings.rows
-        let resolution = settings.resolution
-        let degree = settings.threads
-        let channels = TexelChannels(buffers)
-        let batch = (131_072 / resolution).max(1).min(rows)
-        // The same arrays for every batch.
-        let empty = TexelRow(-1, 0, channels)
-        var made = TexelRow[](repeating: empty, count: batch)
-        var start = 0
-        while start < rows {
-            let end = (start + batch).min(rows)
-            let first = start
-            made.parallelModifyChunks(of: 1, degree: degree) { chunk in
-                let row = first + chunk.startIndex
-                if row >= end || casting.isCanceled || charts.rowIsEmpty(row) {
-                    return
-                }
-
-                // Taken out and put back, so that its arrays are not shared
-                // while they are written, and not copied.
-                var baked = chunk[0]
-                chunk[0] = empty
-                if baked.normals.isEmpty {
-                    baked = TexelRow(row, resolution, channels)
-                } else {
-                    baked.begin(row)
-                }
-
-                bake.bake(&baked, charts)
-                chunk[0] = baked
-                casting.finish()
+        let channels = TexelChannels(taking: buffers)
+        let totals = Mutex((missed: 0, displacement: 0 as F32, curvature: 0 as F32))
+        parallelModifyChunks(of: settings.resolution, in: channels.all, degree: settings.threads) { run in
+            if casting.isCanceled || charts.rowIsEmpty(run.startIndex / run.count) {
+                return
             }
 
-            if casting.isCanceled {
-                throw .Canceled
+            var row = channels.row(run)
+            bake.bake(&row, charts)
+            totals.withLock { (sum: inout (missed: Int, displacement: F32, curvature: F32)) in
+                sum.missed += row.missed
+                sum.displacement = sum.displacement.maximum(row.displacementRange)
+                sum.curvature = sum.curvature.maximum(row.sharpestCurvature)
             }
 
-            for row in start..<end where !charts.rowIsEmpty(row) {
-                made[row - start].write(into: buffers)
-            }
-
-            start = end
+            casting.finish()
         }
+
+        channels.giveBack(to: buffers)
+        if casting.isCanceled {
+            throw .Canceled
+        }
+
+        let sum = totals.withLock { $0 }
+        buffers.merge(missed: sum.missed, displacement: sum.displacement, curvature: sum.curvature)
     }
 
     // Divides a channel by its largest covered value, so that one reads
