@@ -1,0 +1,107 @@
+module GpuBlurTests
+
+import Geometry.Fields
+import Geometry.Gpu
+import Geometry.Gpu.Testing
+import Platform.Graphics
+import Platform.Graphics.Null
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestDevices
+
+fn hills(_ width: Int, _ depth: Int, spacing: F32 = 1) -> Field {
+    return Field(FieldGrid(width: width, depth: depth, spacing: spacing)) { at in
+        (at.x * 0.37).squareRoot() * 40 + ((at.x * 7 + at.y * 13) % 11) - ((at.y * 3 + at.x) % 5) * 20
+    }
+}
+
+@test(arguments: Backend.all)
+fn aBlurAgreesWithTheProcessor(_ backend: Backend) throws {
+    try backend.run { kernels in
+        for (width, depth, spacing, radius) in [(200, 131, 1, 4), (8, 8, 1, 1), (1, 1, 1, 3), (3, 90, 2, 40), (513, 7, 0.5, 6), (64, 64, 1, 0)] as (Int, Int, F32, F32)[] {
+            let field = hills(width, depth, spacing: spacing)
+            let made = try kernels.blurred(field, radius: radius)
+            let most = GpuBlur.tolerance(radius: radius, spacing: spacing, largest: field.range.maximum.abs().max(field.range.minimum.abs()))
+            let wrong = KernelCheck.difference(made, field.blurred(radius: radius), within: most)
+            expect(wrong == none, "\(width) by \(depth), radius \(radius): \(wrong ?? "")")
+        }
+
+        expect(kernels.held == 0, "\(kernels.held) bytes were left on the device")
+    }
+}
+
+@test(arguments: Backend.all, tags: ["property"])
+fn anyFieldBlurredAgrees(_ backend: Backend) throws {
+    try backend.run { kernels in
+        forAll(cases: 20) { (number: U32) in
+            let (width, depth) = (Int(number % 70) + 1, Int(number / 70 % 70) + 1)
+            let radius = F32(number / 4900 % 300) / 10
+            let field = hills(width, depth)
+            let made = field.blurred(radius: radius, on: kernels)
+            let most = GpuBlur.tolerance(radius: radius, spacing: 1, largest: 200)
+            let wrong = KernelCheck.difference(made.value, field.blurred(radius: radius), within: most)
+            expect(made.isFromDevice && wrong == none, "\(made.fellBack?.description() ?? "") \(wrong ?? "")")
+        }
+    }
+}
+
+// In the caller's frame, a slice at a time over several, into a third of the blocks.
+@test(arguments: Backend.all)
+fn slicesGoIntoTheCallersFrames(_ backend: Backend) throws {
+    try backend.run { kernels in
+        let field = hills(100, 60)
+        let device = kernels.device
+        let from = try GpuField(kernels, field)
+        let to = try GpuField(kernels, field.grid)
+        let blur = try GpuBlur(kernels, from, to, radius: 3, workASlice: 19 * 1000)
+        expect(blur.slices == 16)
+        var slice = 0
+        while slice < blur.slices {
+            device.beginFrame()
+            let list = device.beginCommandList(.Graphics, name: "the caller's")
+            for _ in 0..<3 where slice < blur.slices {
+                blur.record(slice, into: list)
+                slice += 1
+            }
+
+            list.finish()
+            device.graphicsQueue.submit([list])
+            expect(field.blurred(radius: 3, on: kernels).fellBack == .FrameOpen)
+            device.endFrame()
+        }
+
+        device.waitIdle()
+        let wrong = KernelCheck.difference(try to.read(), field.blurred(radius: 3), within: GpuBlur.tolerance(radius: 3, spacing: 1, largest: 200))
+        expect(wrong == none, wrong ?? "")
+        blur.dispose()
+        blur.dispose()
+        from.dispose()
+        to.dispose()
+    }
+}
+
+@test
+fn blocksCoverTheFieldOnceAndAreShort() {
+    for (width, depth, samples) in [(100, 60, 1000), (100, 60, 100), (100, 60, 1), (5, 3, 1 << 20), (600_000, 2, 1 << 30), (4096, 4096, 1 << 22)] {
+        let blocks = GpuBlur.blocks(FieldGrid(width: width, depth: depth), samples: samples)
+        expect(blocks.reduce(0) { $0 + $1.count } == width * depth)
+        for block in blocks {
+            expect(block.count <= samples.max(64) && block.width <= 524_280 && block.x % 8 == 0 && block.z % 8 == 0)
+            expect(block.x + block.width <= width && block.z + block.depth <= depth)
+        }
+    }
+}
+
+@test
+fn whatDoesNotFitIsRefused() throws {
+    let device = TestDevices.null()
+    let kernels = try GpuKernels(device)
+    let from = try GpuField(kernels, FieldGrid(width: 8, depth: 8))
+    let other = try GpuField(kernels, FieldGrid(width: 8, depth: 9))
+    expectThrows(GpuError.Unsuitable("A blur goes from one field into another with as many samples.")) { _ = try GpuBlur(kernels, from, other, radius: 1) }
+    expectThrows(GpuError.Unsuitable("A blur goes from one field into another with as many samples.")) { _ = try GpuBlur(kernels, from, from, radius: 1) }
+    from.dispose()
+    other.dispose()
+    expect(kernels.held == 0)
+}

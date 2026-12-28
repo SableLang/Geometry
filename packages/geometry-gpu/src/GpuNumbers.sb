@@ -1,0 +1,99 @@
+module Geometry.Gpu
+
+import Platform.Graphics
+
+// Numbers in a buffer on the device, and what the buffer was last used for.
+final class GpuNumbers {
+    let kernels: GpuKernels
+    let buffer: BufferHandle
+    let count: Int
+    private var state: ResourceState = .Undefined
+    private var isDisposed: Bool = false
+
+    init(_ kernels: GpuKernels, count: Int, name: String) throws(GpuError) {
+        let size = count * 4
+        let most = kernels.device.features.maxStorageBufferRange
+        if size > most {
+            throw .OutOfMemory("The \(name) takes \(size) bytes, and the device lets a kernel see \(most) of a buffer.")
+        }
+
+        self.kernels = kernels
+        self.count = count
+        buffer = try kernels.buffer(size, [.Storage, .CopySource, .CopyDestination], .DeviceLocal, name)
+    }
+
+    fn dispose() {
+        if !isDisposed {
+            isDisposed = true
+            kernels.release(buffer, count * 4)
+        }
+    }
+
+    // Says what the buffer is used for next. A write waits for the write before it.
+    fn use(_ list: any CommandList, for next: ResourceState) {
+        if state != next || next == .ShaderWrite || next == .CopyDestination {
+            list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: buffer, before: state, after: next)]))
+            state = next
+        }
+    }
+
+    fn upload(_ values: F32[]) throws(GpuError) {
+        assert(values.count == count)
+        let piece = (count * 4).min(GpuKernels.bytesAPiece)
+        let staging = try kernels.buffer(piece, .CopySource, .HostUpload, "staging of an upload")
+        defer {
+            kernels.release(staging, piece)
+        }
+
+        let bytes = values[0...].bytes
+        var at = 0
+        while at < bytes.count {
+            let size = piece.min(bytes.count - at)
+            do {
+                try kernels.device.write(staging, offset: 0, bytes[at..<at + size])
+            } catch {
+                throw GpuError(error)
+            }
+
+            try kernels.alone("upload") { list in
+                use(list, for: .CopyDestination)
+                list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: staging, before: .HostAccess, after: .CopySource)]))
+                list.copyBuffer(staging, sourceOffset: 0, to: buffer, destinationOffset: at, size: size)
+            }
+
+            at += size
+        }
+    }
+
+    fn read() throws(GpuError) -> F32[] {
+        let piece = (count * 4).min(GpuKernels.bytesAPiece)
+        let staging = try kernels.buffer(piece, .CopyDestination, .HostReadback, "staging of a reading")
+        defer {
+            kernels.release(staging, piece)
+        }
+
+        var bytes = U8[](repeating: 0, count: piece)
+        var values: F32[] = []
+        values.reserveCapacity(count)
+        var at = 0
+        while at < count * 4 {
+            let size = piece.min(count * 4 - at)
+            try kernels.alone("read back") { list in
+                use(list, for: .CopySource)
+                list.copyBuffer(buffer, sourceOffset: at, to: staging, destinationOffset: 0, size: size)
+                list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: staging, before: .CopyDestination, after: .HostAccess)]))
+            }
+
+            do {
+                try kernels.device.read(staging, offset: 0, into: &bytes[0..<size])
+            } catch {
+                throw GpuError(error)
+            }
+
+            values.append(contentsOf: bytes[0..<size].reinterpreted(as: F32.self))
+            at += size
+        }
+
+        return values
+    }
+}

@@ -1,0 +1,131 @@
+module GpuKernelsTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Gpu
+import Platform.Graphics
+import Platform.Graphics.Null
+import Platform.Graphics.Vulkan
+import Platform.Graphics.Vulkan.Testing
+import Sable.Math
+import Sable.Testing
+import TestDevices
+
+fn ramp(_ side: Int = 32) -> Field => Field(FieldGrid(width: side, depth: side)) { at in at.x + at.y }
+
+@test
+fn aLostDeviceIsAnErrorAndTheProcessorGoesOn() throws {
+    let device = TestDevices.null()
+    let kernels = try GpuKernels(device)
+    let field = ramp()
+    let there = try GpuField(kernels, field)
+    device.loseDevice("unplugged")
+    expectThrows(GpuError.Lost("unplugged")) { _ = try there.read() }
+    let made = field.blurred(radius: 2, on: kernels)
+    if case .Lost(_)? = made.fellBack { } else {
+        expect(false, "\(made.fellBack?.description() ?? "")")
+    }
+
+    expect(made.value == field.blurred(radius: 2))
+    expectThrows(GpuError.Lost("unplugged")) { _ = try GpuKernels(device) }
+    there.dispose()
+    kernels.dispose()
+}
+
+@test(arguments: Backend.all)
+fn tooLittleMemoryIsAnErrorAndTheProcessorGoesOn(_ backend: Backend) throws {
+    // Room for two fields and their staging, and not for the third.
+    try backend.run(limits: GeneratorLimits(memory: 32 * 32 * 4 * 2 + 100)) { kernels in
+        let field = ramp()
+        let made = field.blurred(radius: 2, on: kernels)
+        if case .OutOfMemory(_)? = made.fellBack { } else {
+            expect(false, "\(made.fellBack?.description() ?? "")")
+        }
+
+        expect(made.value == field.blurred(radius: 2) && kernels.held == 0)
+        // And the device is as good as it was.
+        expect(ramp(8).blurred(radius: 1, on: kernels).isFromDevice)
+    }
+}
+
+// The driver itself refuses the memory, or is lost at the first submission.
+@test(arguments: ["vkBindBufferMemory", "vkQueueSubmit"])
+fn aDriverThatFailsIsAnError(_ call: String) throws {
+    try VulkanTestDevice.run(VulkanDeviceOptions(refusedCall: call)) { device in
+        let kernels = try GpuKernels(device)
+        defer {
+            kernels.dispose()
+        }
+
+        let field = ramp()
+        let made = field.blurred(radius: 2, on: kernels)
+        expect(!made.isFromDevice && made.value == field.blurred(radius: 2) && kernels.held == 0)
+        if call == "vkQueueSubmit" {
+            if case .Lost(_)? = made.fellBack { } else {
+                expect(false, made.fellBack?.description() ?? "")
+            }
+        }
+    }
+}
+
+@test
+fn aDeviceThatCannotIsRefused() throws {
+    var features = NullDevice.everything
+    features.hasCompute = false
+    if case .Unsupported(_)? = refusal(features) { } else {
+        expect(false)
+    }
+
+    // A browser's.
+    features.hasCompute = true
+    features.shaderDialects = .Wgsl
+    if case .Unsupported(_)? = refusal(features) { } else {
+        expect(false)
+    }
+
+    features.shaderDialects = .Msl
+    expect(refusal(features) == none)
+}
+
+fn refusal(_ features: GraphicsDeviceFeatures) -> GpuError? {
+    do {
+        try GpuKernels(NullDevice(NullDeviceOptions(features: features))).dispose()
+        return none
+    } catch {
+        return error
+    }
+}
+
+@test
+fn whatIsNoNumberIsTheProcessors() throws {
+    let kernels = try GpuKernels(TestDevices.null())
+    var field = ramp()
+    field[3, 3] = .infinity
+    let made = field.blurred(radius: 1, on: kernels)
+    if case .Unsuitable(_)? = made.fellBack { } else {
+        expect(false, "\(made.fellBack?.description() ?? "")")
+    }
+
+    expect(Field(FieldGrid(width: 0, depth: 0)).blurred(radius: 1, on: kernels).fellBack == .Unsuitable("The field has no samples."))
+}
+
+@test
+fn aBufferLargerThanAKernelSeesIsRefused() throws {
+    var features = NullDevice.everything
+    features.maxStorageBufferRange = 1000
+    let kernels = try GpuKernels(NullDevice(NullDeviceOptions(features: features)))
+    if case .OutOfMemory(_)? = ramp().blurred(radius: 1, on: kernels).fellBack { } else {
+        expect(false)
+    }
+}
+
+@test
+fn eachErrorOfADeviceHasItsOwn() {
+    expect(GpuError(GraphicsError.DeviceLost("a")) == .Lost("a") && GpuError(GraphicsError.OutOfMemory("a")) == .OutOfMemory("a"))
+    expect(GpuError(GraphicsError.Unsupported("a")) == .Unsupported("a") && GpuError(GraphicsError.Invalid("a")) == .Refused("a"))
+    for error in [.Lost("why"), .OutOfMemory("why"), .Unsupported("why"), .Refused("why"), .Unsuitable("why")] as GpuError[] {
+        expect(error.description() == "why")
+    }
+
+    expect(GpuError.FrameOpen.description().contains("frame is open"))
+}

@@ -1,0 +1,95 @@
+module Geometry.Gpu
+
+import Geometry.Fields
+import Platform.Graphics
+import Sable.Math.Geometry
+
+/// A field's values in a buffer on the device: 32-bit floats row by row, nothing between
+/// the rows, as `Field.values` has them.
+///
+/// It is held on the device until `dispose`, which is not called while a frame that
+/// uses it is on its way.
+///
+/// ```sable
+/// fn there(_ heights: Field, _ kernels: GpuKernels) throws(GpuError) -> Field {
+///     let field = try GpuField(kernels, heights)
+///     defer { field.dispose() }
+///     return try field.read()
+/// }
+/// ```
+public final class GpuField {
+    /// Where the samples are.
+    public let grid: FieldGrid
+
+    let numbers: GpuNumbers
+
+    /// Room for a field on the device, its values not set. Throws `OutOfMemory` where
+    /// there is too little, and `Unsuitable` for a grid with no samples.
+    public init(_ kernels: GpuKernels, _ grid: FieldGrid) throws(GpuError) {
+        if grid.isEmpty {
+            throw .Unsuitable("The field has no samples.")
+        }
+
+        self.grid = grid
+        numbers = try GpuNumbers(kernels, count: grid.count, name: "field of \(grid.width) by \(grid.depth)")
+    }
+
+    /// A field sent to the device, in frames of its own.
+    public convenience init(_ kernels: GpuKernels, _ field: Field) throws(GpuError) {
+        try self.init(kernels, field.grid)
+        do {
+            try numbers.upload(field.values)
+        } catch {
+            numbers.dispose()
+            throw error
+        }
+    }
+
+    /// The buffer, for the caller's own shaders: a storage buffer they may read once
+    /// `use` has been recorded.
+    public var buffer: BufferHandle => numbers.buffer
+
+    /// Records that what comes next in the caller's list uses the buffer so: reads it in
+    /// a shader, or copies it. The lists are submitted in the order this is called in.
+    public fn use(_ list: any CommandList, for state: ResourceState) {
+        numbers.use(list, for: state)
+    }
+
+    /// Records a copy into a texture of the caller's: `R32Float`, as wide and as deep as
+    /// the field, made to be copied to, and in the state `before`. It is in the state
+    /// `ShaderRead` after. `room` is a buffer of `textureRoom` bytes that may be copied
+    /// from and to, kept until the frame is done; a row of a texture's copy begins at a
+    /// multiple of 256 bytes, so a field's rows are laid out in it first.
+    public fn copy(_ list: any CommandList, to texture: TextureHandle, before: ResourceState = .Undefined, room: BufferHandle) {
+        let layout = GpuField.layout(grid)
+        numbers.use(list, for: .CopySource)
+        list.barrier(BarrierGroup(buffers: [BufferBarrier(buffer: room, before: .Undefined, after: .CopyDestination)]))
+        for z in 0..<grid.depth {
+            list.copyBuffer(buffer, sourceOffset: z * grid.width * 4, to: room, destinationOffset: layout.offset(x: 0, y: z), size: grid.width * 4)
+        }
+
+        list.barrier(BarrierGroup(
+            buffers: [BufferBarrier(buffer: room, before: .CopyDestination, after: .CopySource)],
+            textures: [TextureBarrier(texture: texture, before: before, after: .CopyDestination)],
+        ))
+        list.copyBufferToTexture(room, sourceOffset: 0, to: TextureRegion(texture: texture), size: Int3(I32(grid.width), I32(grid.depth), 1))
+        list.barrier(BarrierGroup(textures: [TextureBarrier(texture: texture, before: .CopyDestination, after: .ShaderRead)]))
+    }
+
+    /// How many bytes `copy` needs beside the texture.
+    public var textureRoom: Int => GpuField.layout(grid).byteCount
+
+    /// The values again, once the device has done what was submitted; in frames of its
+    /// own. Throws `FrameOpen` in the caller's frame.
+    public fn read() throws(GpuError) -> Field {
+        let values = try numbers.read()
+        return try! Field(grid, values: values)
+    }
+
+    /// Gives the buffer back.
+    public fn dispose() {
+        numbers.dispose()
+    }
+
+    private static fn layout(_ grid: FieldGrid) -> TextureCopyLayout => PixelFormat.R32Float.copyLayout(width: grid.width, height: grid.depth)
+}

@@ -15,8 +15,9 @@ libraries and no dependency but the toolchain.
   transfer of UVs, colors and skin weights.
 - **For engines.** Cluster level of detail, mesh distance fields, navmeshes.
 
-Meshes and settings go in and arrays come out. Nothing here knows about a GPU, a
-renderer or a file format, so it fits in a build tool, an editor or a game alike.
+Meshes and settings go in and arrays come out. The package knows of no GPU, no renderer
+and no file format, so it fits in a build tool, an editor or a game alike. A second one,
+[`geometry-gpu`](#on-a-graphics-device), runs some of it on a graphics device.
 
 ## Install
 
@@ -120,6 +121,31 @@ import only the modules you use: `Geometry.Clusters`, `Geometry.DistanceFields`,
 only `Geometry`, and `Geometry.Remeshing` needs the last two as well.
 `Geometry.Terrain` needs
 `Geometry.Fields`. `Geometry.Testing` holds test meshes and comparisons, for tests of your own.
+
+## On a graphics device
+
+The package `geometry-gpu` makes some of the same results on a device of
+[Platform](https://github.com/SableLang/Platform)'s, which you open and own. So far that
+is one kernel: the blur of a field. Ask for the result, and the CPU makes it wherever the
+device cannot:
+
+```sable
+let kernels = try GpuKernels(device)
+let soft = heights.blurred(radius: 20, on: kernels)
+if let why = soft.fellBack {
+    print("made on the CPU: \(why.description())")
+}
+```
+
+`GpuBlur` records the same work into a frame of your own, in slices, and `GpuField` and
+`GpuPoints` hold fields and points in buffers your shaders can read.
+
+- **Close, not equal.** A device agrees with the CPU within a tolerance that each kernel
+  states (`GpuBlur.tolerance`). Where machines must agree to the bit, use the CPU.
+- **Faster on a real graphics card, perhaps not on a small one.** The CPU's versions use
+  every core. Measure yours with `sable bench` in `packages/geometry-gpu`.
+- **Vulkan and Metal.** With WebGPU in a browser the CPU makes everything: the kernels are
+  not compiled for it, and a page cannot wait for a buffer to be read back.
 
 ## What you can rely on
 

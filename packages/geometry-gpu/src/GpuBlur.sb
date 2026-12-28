@@ -1,0 +1,156 @@
+module Geometry.Gpu
+
+import Geometry.Fields
+import Platform.Graphics
+
+/// `Field.blurred` on the device, in slices: each a dispatch short enough that no driver
+/// takes the device for stuck. Record them in order, all into one frame or a few into
+/// each; the target has the result once the last is done.
+///
+/// ```sable
+/// fn soften(_ from: GpuField, _ to: GpuField, _ kernels: GpuKernels, _ list: any CommandList) throws(GpuError) -> GpuBlur {
+///     let blur = try GpuBlur(kernels, from, to, radius: 12)
+///     for slice in 0..<blur.slices {
+///         blur.record(slice, into: list)
+///     }
+///     // Disposed of once the frame is done.
+///     return blur
+/// }
+/// ```
+public final class GpuBlur {
+    /// How many slices there are.
+    public var slices: Int => across.count * 2
+
+    private let kernels: GpuKernels
+    private let kernel: Kernel
+    private let from: GpuField
+    private let to: GpuField
+    private let between: GpuNumbers
+    private let bell: GpuNumbers
+    private let reach: Int
+    private let sets: DescriptorSetHandle[]
+    private let across: FieldGrid[]
+    private var isDisposed: Bool = false
+
+    /// A blur from one field into another of as many samples, which must not be the
+    /// same. `workASlice` is the most samples times what is read for each that a slice
+    /// does. Throws `Unsuitable` where the two do not fit, and `OutOfMemory` where
+    /// there is too little for a third field and the bell. The bell is sent in a frame of
+    /// its own, so a blur is made before the caller's frame begins.
+    public init(_ kernels: GpuKernels, _ from: GpuField, _ to: GpuField, radius: F32, workASlice: Int = GpuKernels.workASlice) throws(GpuError) {
+        if from.grid.width != to.grid.width || from.grid.depth != to.grid.depth || from.buffer == to.buffer {
+            throw .Unsuitable("A blur goes from one field into another with as many samples.")
+        }
+
+        let shares = Field.blurBell(radius: radius, spacing: from.grid.spacing)
+        self.kernels = kernels
+        self.from = from
+        self.to = to
+        reach = shares.count - 1
+        across = GpuBlur.blocks(from.grid, samples: workASlice / (2 * reach + 1))
+        kernel = try kernels.blurKernel()
+        let between = try GpuNumbers(kernels, count: from.grid.count, name: "field between a blur's halves")
+        var bell: GpuNumbers? = none
+        var sets: DescriptorSetHandle[] = []
+        do {
+            let weights = try GpuNumbers(kernels, count: shares.count, name: "bell of a blur")
+            bell = weights
+            try weights.upload(shares)
+            for (source, target) in [(from.buffer, between.buffer), (between.buffer, to.buffer)] {
+                let descriptors = try GpuBlur.descriptors(kernels.device, kernel, [source, weights.buffer, target])
+                sets.append(descriptors)
+            }
+        } catch {
+            for descriptors in sets {
+                kernels.device.destroy(descriptors)
+            }
+
+            bell?.dispose()
+            between.dispose()
+            throw error
+        }
+
+        self.between = between
+        self.bell = bell!
+        self.sets = sets
+    }
+
+    /// Records one slice, outside a render pass, into a list that may dispatch. The
+    /// target is left as a shader wrote it: `GpuField.use` says what is next.
+    public fn record(_ slice: Int, into list: any CommandList) {
+        precondition(slice >= 0 && slice < slices, "A blur of \(slices) slices was asked for slice \(slice).")
+        let half = slice / across.count
+        let block = across[slice % across.count]
+        let source = half == 0 ? from.numbers : between
+        let target = half == 0 ? between : to.numbers
+        source.use(list, for: .ShaderRead)
+        bell.use(list, for: .ShaderRead)
+        target.use(list, for: .ShaderWrite)
+        let grid = from.grid
+        let constants = [grid.width, grid.depth, block.x, block.z, block.width, block.depth, reach, half].map { I32($0) }.toArray()
+        list.bindPipeline(kernel.pipeline)
+        list.bindDescriptorSet(.PerFrame, sets[half])
+        list.pushConstants(.Compute, offset: 0, constants[0...].bytes)
+        list.dispatch((block.width + 7) / 8, (block.depth + 7) / 8)
+    }
+
+    /// Gives back what the blur holds beside the two fields, once no frame uses it.
+    public fn dispose() {
+        if isDisposed {
+            return
+        }
+
+        isDisposed = true
+        for descriptors in sets {
+            kernels.device.destroy(descriptors)
+        }
+
+        bell.dispose()
+        between.dispose()
+    }
+
+    /// How far a value may be from the CPU's: the two add the same numbers up, and a
+    /// device may round each step another way. `largest` is the field's value farthest
+    /// from 0. Heights to 1,000 m, blurred over 60 samples, are within 1.5 cm at the
+    /// very most, and in practice within a hundredth of that.
+    ///
+    /// ```sable
+    /// assert(GpuBlur.tolerance(radius: 20, spacing: 1, largest: 1000) < 0.016)
+    /// ```
+    public static fn tolerance(radius: F32, spacing: F32, largest: F32) -> F32 {
+        // Half a step in the last place for each of the terms, on both sides, twice.
+        return F32(Field.blurReach(radius: radius, spacing: spacing) + 3) * largest.abs() / 4_194_304
+    }
+
+    // The field cut into blocks of no more than so many samples, or of one group.
+    package static fn blocks(_ grid: FieldGrid, samples: Int) -> FieldGrid[] {
+        // The most groups a dispatch may have along a side, 65,535, in samples.
+        let most = 524_280
+        var rows = samples / grid.width / 8 * 8
+        var columns = grid.width.min(most)
+        if rows < 8 {
+            rows = 8
+            columns = (samples / 64 * 8).max(8).min(columns)
+        }
+
+        rows = rows.min(most)
+        var blocks: FieldGrid[] = []
+        for z in stride(from: 0, to: grid.depth, by: rows) {
+            for x in stride(from: 0, to: grid.width, by: columns) {
+                blocks.append(FieldGrid(width: columns.min(grid.width - x), depth: rows.min(grid.depth - z), x: x, z: z))
+            }
+        }
+
+        return blocks
+    }
+
+    private static fn descriptors(_ device: any GraphicsDevice, _ kernel: Kernel, _ buffers: BufferHandle[]) throws(GpuError) -> DescriptorSetHandle {
+        do {
+            let made = try device.createDescriptorSet(kernel.setLayout, name: kernel.code.name)
+            try device.updateDescriptorSet(made, (0..<buffers.count).map { at in DescriptorWrite.storage(U32(at), buffers[at]) }.toArray())
+            return made
+        } catch {
+            throw GpuError(error)
+        }
+    }
+}

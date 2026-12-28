@@ -8,7 +8,7 @@
 | `examples/` | programs that use the package as any other does, each a package of its own outside the workspace |
 | `sable-toolchain` | the toolchain version this repository is built with |
 | `packages/geometry/` | the package everything here is about; it depends on nothing |
-| `packages/geometry-gpu/` | the kernels that run on a graphics device (#451), once there are any |
+| `packages/geometry-gpu/` | the kernels that run on a graphics device; it depends on `geometry` and on Platform |
 
 In a package:
 
@@ -24,8 +24,8 @@ In a package:
 | `benches/` | `@bench` programs and their targets, where `sable bench` finds them |
 
 `sable check` and `sable fmt` work on every package from the root. **Tests and
-benchmarks are run from their package's directory,** `packages/geometry`: they find
-their files from there.
+benchmarks are run from their package's directory,** `packages/geometry` or
+`packages/geometry-gpu`: they find their files from there.
 
 A generator has no recorded result to be compared with, so its tests check what must be
 true: `GeneratorChecks` has the seeds, threads, tiles, limits and bits, and
@@ -35,6 +35,29 @@ is one with all its checks, to copy. A `GroundPicture` in `tests/data/pictures` 
 person to judge: record it with `SABLE_UPDATE_SNAPSHOTS=1 sable test NAME`, look at it, and
 say in the commit what it shows. Each generator has a benchmark under `benches/`, which
 the nightly compares with the day before.
+
+## The kernels
+
+A kernel is a Raven file in `packages/geometry-gpu/shaders`. What it compiles to, for
+Vulkan and for Metal, is checked in beside it, so a user of the package needs no compiler.
+After changing one, from `packages/geometry-gpu`:
+
+```bash
+tools/compile-shaders.sh
+```
+
+Metal's form needs SPIRV-Cross's C library (`libspirv-cross-c-shared0` on Ubuntu, or
+`brew install spirv-cross`). CI compiles Vulkan's again and fails where it differs; Metal's
+depends on the library's version, so it is not compared: compile both.
+
+Every kernel has a test that runs it and the CPU's version on the same input and compares
+them (`KernelCheck`), on each of `Backend.all`. The tests skip a backend your system has
+not. On Linux without a graphics card, `mesa-vulkan-drivers` has a software device, and
+`vulkan-validationlayers` makes a wrong use of Vulkan fail the test:
+
+```bash
+cd packages/geometry-gpu && PLATFORM_REQUIRE_VULKAN=1 sable test --doc
+```
 
 A module's directory name is the part of its name after `Geometry.`, dots and
 all: `Geometry.Uv` is `src/Uv/`, whose index file is `Uv.sb`.

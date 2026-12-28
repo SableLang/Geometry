@@ -1,0 +1,124 @@
+module Geometry.Gpu
+
+import Geometry
+import Platform.Graphics
+
+/// The kernels on one graphics device, which the caller owns and keeps until `dispose`.
+///
+/// They are used from the thread the device is. A kernel is made ready when it is first
+/// used. Work is run alone, in frames of its own that are waited for, or recorded into
+/// the caller's frame (`GpuBlur.record`).
+///
+/// ```sable
+/// import Geometry.Fields
+///
+/// fn soften(_ heights: Field, _ device: any GraphicsDevice) throws -> Field {
+///     let kernels = try GpuKernels(device)
+///     defer { kernels.dispose() }
+///     return heights.blurred(radius: 20, on: kernels).value
+/// }
+/// ```
+public final class GpuKernels {
+    /// The most samples times what is read for each that one submission does: a few
+    /// hundredths of a second on a small graphics chip, where a driver gives up after
+    /// about two seconds.
+    public static let workASlice: Int = 1 << 28
+
+    // The most bytes sent to the device, or fetched, at a time.
+    static let bytesAPiece: Int = 1 << 26
+
+    /// The device.
+    public let device: any GraphicsDevice
+
+    /// How many bytes the kernels may hold on the device at once, or 0 for as many as
+    /// it has.
+    public let memory: Int
+
+    /// How many bytes they hold there now.
+    public private(set) var held: Int = 0
+
+    private var blurField: Kernel? = none
+
+    /// The kernels on a device, held to `limits.memory` bytes there. Throws
+    /// `Unsupported` where the device runs no compute shaders or takes none of the forms
+    /// they are in, and `Lost` where it is lost.
+    public init(_ device: any GraphicsDevice, limits: GeneratorLimits = GeneratorLimits()) throws(GpuError) {
+        if let reason = device.lossReason {
+            throw .Lost(reason)
+        }
+
+        if !device.features.hasCompute {
+            throw .Unsupported("The device '\(device.adapter.name)' runs no compute shaders.")
+        }
+
+        if KernelCode.blurField.bytes(for: device.features.shaderDialects) == none {
+            throw .Unsupported("The kernels are compiled for Vulkan and for Metal, and the device '\(device.adapter.name)' takes neither form.")
+        }
+
+        self.device = device
+        memory = limits.memory
+    }
+
+    /// Gives back what the kernels hold on the device. Fields and blurs are disposed of
+    /// before it.
+    public fn dispose() {
+        blurField?.dispose(on: device)
+        blurField = none
+    }
+
+    fn blurKernel() throws(GpuError) -> Kernel {
+        if let ready = blurField {
+            return ready
+        }
+
+        do {
+            let made = try Kernel(.blurField, on: device)
+            blurField = made
+            return made
+        } catch {
+            throw GpuError(error)
+        }
+    }
+
+    // A buffer of so many bytes, counted.
+    fn buffer(_ size: Int, _ usage: BufferUsage, _ access: MemoryAccess, _ name: String) throws(GpuError) -> BufferHandle {
+        if memory > 0 && held + size > memory {
+            throw .OutOfMemory("The \(name) takes \(size) bytes on the device beside the \(held) held there, and \(memory) are allowed.")
+        }
+
+        do {
+            let made = try device.createBuffer(BufferDescription(size: size, usage: usage, access: access, name: name))
+            held += size
+            return made
+        } catch {
+            throw GpuError(error)
+        }
+    }
+
+    fn release(_ buffer: BufferHandle, _ size: Int) {
+        device.destroy(buffer)
+        held -= size
+    }
+
+    // Runs what `body` records in a frame of its own, and waits for it.
+    fn alone(_ name: String, _ body: (any CommandList) -> Void) throws(GpuError) {
+        if let reason = device.lossReason {
+            throw .Lost(reason)
+        }
+
+        if device.isFrameOpen {
+            throw .FrameOpen
+        }
+
+        device.beginFrame()
+        let list = device.beginCommandList(.Graphics, name: name)
+        body(list)
+        list.finish()
+        device.graphicsQueue.submit([list])
+        device.endFrame()
+        device.waitIdle()
+        if let reason = device.lossReason {
+            throw .Lost(reason)
+        }
+    }
+}
