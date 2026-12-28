@@ -10,8 +10,9 @@ import Sable.Math.Geometry
 // there is some already, and always where something stands before the wind. What gets too
 // steep slides. Dunes of every kind come of nothing else (Werner 1995).
 //
-// Wherever the mask is 0 the material neither leaves nor comes down. What is blown over one
-// border comes in at the other, so there is as much at the end as at the beginning.
+// Wherever the mask is 0 the material neither leaves nor comes down. What is blown over a
+// border is gone, and as much comes in as `inflow` says; or, where the edges wrap, it comes in
+// at the other, and there is as much at the end as at the beginning.
 struct Drift {
     // The meters a slab goes at a time, and how thick it is.
     let hop: F32
@@ -26,6 +27,23 @@ struct Drift {
     // How steeply the shelter behind something falls, in meters for each meter.
     let shelter: F32 = 0.26
 
+    let edges: DriftEdges
+
+    // How much comes in over an open border, as a share of what a wind brings over a line on
+    // open sand; and the samples at the border where any does.
+    let inflow: F32
+    private let supply: Field
+
+    // Whether it comes in heaps, as dunes would: an even stream of sand lies down as a sheet,
+    // which pushes the dunes that are there before it. How deep it lies at each side's border,
+    // on average where any does, tells how long a dune takes to come in.
+    private let inHeaps: Bool
+    private let depths: F32[]
+
+    // How many meters came and went, over all samples.
+    private(set) var blownIn: F64 = 0
+    private(set) var blownOut: F64 = 0
+
     let mask: Field?
     let seed: Seed
     let threads: Int
@@ -35,7 +53,22 @@ struct Drift {
     private(set) var ground: LooseGround
     private var count: Int = 0
 
-    init(_ firm: Field, loose: Field, mask: Field?, rest: F32, hop: F32, slab: F32, lift: F32, onBare: F32, onLoose: F32, seed: Seed, threads: Int) {
+    init(_ firm: Field, loose: Field, mask: Field?, rest: F32, hop: F32, slab: F32, lift: F32, onBare: F32, onLoose: F32, edges: DriftEdges, inflow: F32, supply: Field, inHeaps: Bool, seed: Seed, threads: Int) {
+        self.inHeaps = inHeaps
+        depths = (0..<4).map { side in
+            var (total, count) = (0 as F32, 0)
+            for along in 0..<(side < 2 ? firm.depth : firm.width) {
+                let there = supply.values[Drift.border(firm.grid, side, along)]
+                total += there > 0 ? there : 0
+                count += there > 0 ? 1 : 0
+            }
+
+            return total / F32(count.max(1))
+        }.toArray()
+
+        self.edges = edges
+        self.inflow = inflow
+        self.supply = supply
         self.hop = hop
         self.slab = slab
         self.lift = lift
@@ -53,13 +86,16 @@ struct Drift {
     // open sand.
     var carriedAStep: F32 => lift * slab * hop / onLoose
 
+    // Cubic meters, of meters over all samples.
+    fn volume(_ meters: F64) -> F32 => F32(meters * F64(firm.grid.spacing) * F64(firm.grid.spacing))
+
     // A step of a wind toward this way.
     mutating fn blow(_ way: Vector2) {
         let grid = firm.grid
         let (width, depth) = (grid.width, grid.depth)
         let loose = ground.loose
         let height = try! firm.combined(with: loose, threads: threads) { $0 + $1 }
-        let shade = Drift.shades(height, over: firm, way, shelter)
+        let shade = Drift.shades(height, over: firm, way, shelter, edges)
         // How far it stands out: the wind is faster there and takes more, so a dune's top wears
         // before its foot, and its side toward the wind is gentle.
         let wide = height.blurred(radius: hop * 5, threads: threads)
@@ -74,6 +110,30 @@ struct Drift {
         let step = way * (hop / grid.spacing)
         let wander: F32 = 0.3
         let (mask, lift, slab, onBare, onLoose) = (self.mask, self.lift, self.slab, self.onBare, self.onLoose)
+        let isOpen = edges == .Open
+        // Where a slab comes down that is first over `start`: at a sample, off the map (-1), or
+        // nowhere (-2).
+        fn landing(_ start: Vector2, _ leap: Vector2, _ chances: Seed, _ i: Int, _ j: Int) -> Int {
+            var at = start
+            for hops in 0..<64 {
+                if isOpen && !(at.x >= 0 && at.y >= 0 && at.x < F32(width) && at.y < F32(depth)) {
+                    return -1
+                }
+
+                let to = Drift.wrapped(at.y, depth) * width + Drift.wrapped(at.x, width)
+                at = at + leap
+                if !(Drift.held(mask, to) > 0) || !height.values[to].isFinite {
+                    continue
+                }
+
+                if shade[to] > height.values[to] + slab * 0.5 || chances.unit(i, j, 3 + hops) < (loose.values[to] > slab * 0.5 ? onLoose : onBare) * (1 - climb(to)).maximum(0) {
+                    return to
+                }
+            }
+
+            return -2
+        }
+
         // Where each row's slabs go.
         let flights = (0..<depth).parallel.withDegree(threads).map { z in
             var flights: (from: Int, to: Int, amount: F32)[] = []
@@ -92,19 +152,10 @@ struct Drift {
                 // From anywhere in the sample.
                 let astray = (own.unit(x, z, 100) - 0.5) * wander
                 let leap = step + Vector2(-step.y, step.x) * astray
-                var at = Vector2(F32(x) + own.unit(x, z, 1), F32(z) + own.unit(x, z, 2))
-                for hops in 0..<64 {
-                    at = at + leap
-                    let (column, row) = (Drift.wrapped(at.x, width), Drift.wrapped(at.y, depth))
-                    let to = row * width + column
-                    if !(Drift.held(mask, to) > 0) || !height.values[to].isFinite {
-                        continue
-                    }
-
-                    if shade[to] > height.values[to] + slab * 0.5 || own.unit(x, z, 3 + hops) < (loose.values[to] > slab * 0.5 ? onLoose : onBare) * (1 - climb(to)).maximum(0) {
-                        flights.append((from: from, to: to, amount: there.minimum(slab)))
-                        break
-                    }
+                let start = Vector2(F32(x) + own.unit(x, z, 1), F32(z) + own.unit(x, z, 2))
+                let to = landing(start + leap, leap, own, x, z)
+                if to != -2 {
+                    flights.append((from: from, to: to, amount: there.minimum(slab)))
                 }
             }
 
@@ -115,7 +166,54 @@ struct Drift {
         for row in flights {
             for flight in row {
                 change[flight.from] -= flight.amount
-                change[flight.to] += flight.amount
+                if flight.to >= 0 {
+                    change[flight.to] += flight.amount
+                } else {
+                    blownOut += F64(flight.amount)
+                }
+            }
+        }
+
+        // What comes in: as many slabs as a land like open sand would send over each meter of
+        // the border, first over the map within one leap of it.
+        if isOpen && inflow > 0 {
+            for side in 0..<4 {
+                let isX = side < 2
+                let (isNear, long) = (side % 2 == 0, isX ? depth : width)
+                let entering = own.branch(side)
+                let falling = entering.branch(1)
+                let share = inflow * lift / onLoose
+                // Half of the length from dune to dune, along the border and in steps.
+                let heap = hop * 6
+                let (samples, steps) = (heap / grid.spacing, (depths[side] * heap / (inflow * carriedAStep)).maximum(1))
+                for along in 0..<long {
+                    if !(supply.values[Drift.border(grid, side, along)] > 0) {
+                        continue
+                    }
+
+                    let astray = (entering.unit(along, 0) - 0.5) * wander
+                    let leap = step + Vector2(-step.y, step.x) * astray
+                    let inward = (isX ? leap.x : leap.y) * (isNear ? 1 : -1)
+                    if !(inward > 0) {
+                        continue
+                    }
+
+                    let much = inHeaps ? Drift.heaps(seed.branch(side), F32(along) / samples, F32(count) / steps) : 1
+                    for each in 0..<Int(share * much * inward + entering.unit(along, 1)) {
+                        let (beside, deep) = (F32(along) + entering.unit(along, 2, each), entering.unit(along, 3, each) * inward)
+                        let (x, z) = isX ? (isNear ? deep : F32(width) - deep, beside) : (beside, isNear ? deep : F32(depth) - deep)
+                        // The corner is the first two sides'.
+                        if !isX && (step.x > 0 ? x < step.x : x > F32(width) + step.x) {
+                            continue
+                        }
+
+                        let to = landing(Vector2(x, z), leap, falling, along, each)
+                        if to >= 0 {
+                            change[to] += slab
+                            blownIn += F64(slab)
+                        }
+                    }
+                }
             }
         }
 
@@ -183,8 +281,9 @@ struct Drift {
 
     // The height below which a place is sheltered from the wind by what stands before it. The
     // material at the border the wind comes in by is sheltered by what lies at the other, as
-    // that is where it comes from; the firm ground there is not.
-    static fn shades(_ height: Field, over firm: Field, _ way: Vector2, _ shelter: F32) -> F32[] {
+    // that is where it comes from; the firm ground there is not. An open border has nothing
+    // before it.
+    static fn shades(_ height: Field, over firm: Field, _ way: Vector2, _ shelter: F32, _ edges: DriftEdges) -> F32[] {
         let (width, depth) = (height.width, height.depth)
         var shade = F32[](repeating: -F32.infinity, count: width * depth)
         // Line after line across the way the wind goes most.
@@ -195,7 +294,8 @@ struct Drift {
         let fall = shelter * height.grid.spacing / major.abs()
         let (aside, share) = (lean > 0 ? -1 : 1, lean.abs())
         let values = height.values
-        for turn in lines - (Int(200 / fall) + 1).min(lines - 1)..<lines * 2 {
+        let turns = edges == .Open ? 1..<lines : lines - (Int(200 / fall) + 1).min(lines - 1)..<lines * 2
+        for turn in turns {
             let line = turn % lines
             let here = major > 0 ? line : lines - 1 - line
             let before = major > 0 ? (here + lines - 1) % lines : (here + 1) % lines
@@ -213,6 +313,25 @@ struct Drift {
         }
 
         return shade
+    }
+
+    // The sample at a place along the border: at the least x, the most, the least z, the most.
+    private static fn border(_ grid: FieldGrid, _ side: Int, _ along: Int) -> Int {
+        if side < 2 {
+            return along * grid.width + (side == 0 ? 0 : grid.width - 1)
+        }
+
+        return (side == 2 ? 0 : grid.depth - 1) * grid.width + along
+    }
+
+    // From 0 between two heaps to 2 in one, and 1 on average.
+    private static fn heaps(_ seed: Seed, _ along: F32, _ time: F32) -> F32 {
+        let (i, j) = (Int(along), Int(time))
+        fn ease(_ at: F32) -> F32 => at * at * (3 - 2 * at)
+        let (u, v) = (ease(along - F32(i)), ease(time - F32(j)))
+        let before = seed.unit(i, j) * (1 - u) + seed.unit(i + 1, j) * u
+        let after = seed.unit(i, j + 1) * (1 - u) + seed.unit(i + 1, j + 1) * u
+        return ((before * (1 - v) + after * v - 0.5) * 4 + 0.5).maximum(0).minimum(1) * 2
     }
 
     // How much of the work is done at a sample, from 0 to 1.
