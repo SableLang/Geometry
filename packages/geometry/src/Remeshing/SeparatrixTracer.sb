@@ -1,6 +1,7 @@
 module Geometry.Remeshing
 
 import Geometry
+import Sable.Collections
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -46,6 +47,14 @@ import Sable.Math.Geometry
 /// skipped; a vertex with no ring, or a direction that charts to nothing,
 /// stops the walk (`Stalled`).
 ///
+/// **As many as there are** (`isExact`, #471): four walks leave a singularity whatever its
+/// index, where the field has four less the index (`leaving`); and a walk goes from edge to
+/// edge, so one that was to end in another singularity goes past it, and leaves a patch as
+/// narrow as the gap. Asked for, a seed emits what `leaving` finds, and a walk that comes
+/// nearer to a later seed than a quarter of its own length ends there instead, by the shortest
+/// way, for which that seed emits one less. It is an extra way for `LayoutChoice`, and not how
+/// all are traced, as it is not better on every surface.
+///
 /// **Corners seed walks too** (`cornersOf`, #405): a field that is right at the corner
 /// of a hole has no singularity there.
 ///
@@ -68,8 +77,8 @@ package enum SeparatrixTracer {
     /// `cornersOf`), one along each edge given that is not cut. `cut` is per half-edge, read and written:
     /// a walk stops on what is there, and a kept curve's edges are added to
     /// it. The curves that ended, in seed order then direction order, and
-    /// how many walks were exhausted and discarded.
-    package static fn trace(_ mesh: ManifoldMesh, _ field: CrossField, _ features: FeatureGraph, seeds: Int[:], corners: (vertex: Int, toward: Int)[:] = [], cut: inout Bool[]) -> (curves: TracedCurve[], exhausted: Int) {
+    /// how many walks were exhausted and discarded. `isExact` is said above.
+    package static fn trace(_ mesh: ManifoldMesh, _ field: CrossField, _ features: FeatureGraph, seeds: Int[:], corners: (vertex: Int, toward: Int)[:] = [], isExact: Bool = false, cut: inout Bool[]) -> (curves: TracedCurve[], exhausted: Int) {
         var curves: TracedCurve[] = []
         let count = mesh.vertexCount
         var singular = Bool[](repeating: false, count: count)
@@ -82,6 +91,8 @@ package enum SeparatrixTracer {
 
         var exhausted = 0
         var walk = 0
+        // By a singular vertex: the neighbors that lines of others came to it by.
+        var arrived: [Int: Int[]] = [:]
         var chart: Vector2[] = []
         for seed in seeds {
             let start = SeparatrixTracer.direction(mesh, field, seed)
@@ -90,9 +101,30 @@ package enum SeparatrixTracer {
             }
 
             let normal = mesh.vertexNormal(seed)
-            for quarter in 0..<4 {
+            var leaving = isExact ? SeparatrixTracer.leaving(mesh, field, seed) : []
+            let isPlain = leaving.isEmpty
+            for neighbor in arrived[seed] ?? [] where !leaving.isEmpty {
+                let way = (mesh.positions[neighbor] - mesh.positions[seed]).normalized()
+                let ahead = leaving.map { (mesh.positions[$0] - mesh.positions[seed]).normalized().dot(way) }.toArray()
+                leaving.remove(at: (0..<ahead.count).max(by: { ahead[$0] < ahead[$1] })!)
+            }
+
+            for quarter in 0..<(isPlain ? 4 : leaving.count) {
                 let direction = SeparatrixTracer.turn(start, normal, quarter)
-                let curve = SeparatrixTracer.walk(mesh, field, features, singular, cut, &visited, &chart, walk, seed, direction)
+                let first = isPlain ? -1 : leaving[quarter]
+                if first >= 0 && cut[mesh.half(from: seed, to: first)] {
+                    continue
+                }
+
+                var curve = SeparatrixTracer.walk(mesh, field, features, singular, cut, &visited, &chart, walk, seed, direction, first: first)
+                if first >= 0, let joined = SeparatrixTracer.joined(mesh, features, seeds, cut, curve.vertices) {
+                    curve = TracedCurve(vertices: joined, stop: .Singularity)
+                }
+
+                if first >= 0 && curve.stop == .Singularity {
+                    arrived[curve.vertices[curve.vertices.count - 1], default: []].append(curve.vertices[curve.vertices.count - 2])
+                }
+
                 walk += 1
                 if curve.stop == .Exhausted {
                     exhausted += 1
@@ -256,6 +288,121 @@ package enum SeparatrixTracer {
 
         seeds.sort()
         return seeds
+    }
+
+    /// The ring neighbors that the separatrices of a singularity at a vertex go through: where,
+    /// on the way round it, the way out comes to lie along the field. They are four less the
+    /// index of what the ring holds, four at a vertex that is not singular, and fewer where two
+    /// go through one neighbor. None at a rim.
+    ///
+    /// ```sable
+    /// // Out along the axes, in a field that lies along them.
+    /// let points = [Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0, 1, 0), Vector3(-1, 0, 0), Vector3(0, -1, 0)]
+    /// let view = ManifoldMesh.build(points: points, indices: [0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1])
+    /// let field = CrossField(Vector3[](repeating: .unitX, count: 5))
+    /// assert(SeparatrixTracer.leaving(view, field, 0).sorted() == [1, 2, 3, 4])
+    /// assert(SeparatrixTracer.leaving(view, field, 1).isEmpty)
+    /// ```
+    package static fn leaving(_ mesh: ManifoldMesh, _ field: CrossField, _ vertex: Int) -> Int[] {
+        let ring = mesh.ring(vertex)
+        if mesh.isBoundary(vertex) || ring.count < 3 {
+            return []
+        }
+
+        let (frame, normal, origin) = (mesh.frame(vertex), mesh.vertexNormal(vertex), mesh.positions[vertex])
+        let quarter = F32.pi / 2
+        fn angle(_ way: Vector3) -> F32 {
+            let flat = SeparatrixTracer.chart(frame, way)
+            return PortableMath.atan2(y: flat.y, x: flat.x)
+        }
+
+        let ways = ring.map { angle(mesh.positions[$0] - origin) }.toArray()
+        let crosses = ring.map { angle(CrossField.transport(SeparatrixTracer.direction(mesh, field, $0), from: mesh.vertexNormal($0), to: normal)) }.toArray()
+        fn wrapped(_ angle: F32, _ turn: F32) -> F32 => angle - turn * (angle / turn).rounded()
+        let start = wrapped(ways[0] - crosses[0], quarter)
+        var (off, found) = (start, [] as Int[])
+        for at in 0..<ring.count {
+            let next = (at + 1) % ring.count
+            let to = off + wrapped(ways[next] - ways[at], 2 * F32.pi) - wrapped(crosses[next] - crosses[at], quarter)
+            let (before, after) = ((off / quarter).rounded(.Down), (to / quarter).rounded(.Down))
+            if after > before {
+                let line = after * quarter
+                found.append(line - off < to - line ? ring[at] : ring[next])
+            } else if after < before && !found.isEmpty {
+                found.removeLast()
+            }
+
+            off = to
+        }
+
+        var once: Int[] = []
+        for one in found where !once.contains(one) {
+            once.append(one)
+        }
+
+        return once
+    }
+
+    // How far aside a singularity may lie from a line that was to end in it, as a share of the
+    // line's length to there.
+    private static let aside: F32 = 0.25
+
+    // The way from a line's start to a later singularity that it goes past, if it does.
+    private static fn joined(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ seeds: Int[:], _ cut: Bool[:], _ line: Int[]) -> Int[]? {
+        let start = line[0]
+        var (best, least, long) = (-1, SeparatrixTracer.aside, 0 as F32)
+        for at in 1..<line.count {
+            let here = mesh.positions[line[at]]
+            long += here.distance(to: mesh.positions[line[at - 1]])
+            for seed in seeds where seed > start {
+                let share = here.distance(to: mesh.positions[seed]) / long
+                if share < least {
+                    (best, least) = (seed, share)
+                }
+            }
+        }
+
+        if best < 0 {
+            return none
+        }
+
+        // Straight there, over nothing else.
+        let most = mesh.positions[start].distance(to: mesh.positions[best]) * 1.5
+        var cost: [Int: F32] = [start: 0]
+        var from: [Int: Int] = [:]
+        var queue = PriorityQueue<DistanceEntry>()
+        queue.push(DistanceEntry(distance: 0, vertex: start))
+        while let entry = queue.pop() {
+            let here = entry.vertex
+            if here == best {
+                var back = [best]
+                while let before = from[back[back.count - 1]] {
+                    back.append(before)
+                }
+
+                return back.reversed().toArray()
+            }
+
+            if entry.distance > (cost[here] ?? F32.infinity) {
+                continue
+            }
+
+            for next in mesh.ring(here) {
+                let there = entry.distance + mesh.positions[here].distance(to: mesh.positions[next])
+                if there > most || next != best && (seeds.contains(next) || features.isFeatureVertex(next) || mesh.isBoundary(next) || SeparatrixTracer.onCut(mesh, cut, next)) {
+                    continue
+                }
+
+                let known = cost[next] ?? F32.infinity
+                if there < known || there == known && here < (from[next] ?? -1) {
+                    cost[next] = there
+                    from[next] = here
+                    queue.push(DistanceEntry(distance: there, vertex: next))
+                }
+            }
+        }
+
+        return none
     }
 
     // One walk, from a vertex along a direction, until it stops. The edges are not
