@@ -1,0 +1,177 @@
+module Geometry.Layout
+
+import Sable.Collections
+import Sable.Math.Geometry
+
+/// Tiles, and which may stand beside which: given by the labels of their sides, or learned from an
+/// example.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// // Beside land is land or shore, and beside water shore or water.
+/// let coast = try! TileSet(learnedFrom: ["land", "shore", "water", "water"], size: Int3(4, 1, 1))
+/// assert(coast.mayStand("land", beside: "shore", on: .Left) && !coast.mayStand("land", beside: "water", on: .Left))
+/// ```
+public struct TileSet: Sendable {
+    /// The tiles.
+    public let tiles: Tile[]
+
+    // Each tile in each way it may be turned, by weight.
+    let kinds: (tile: Int, turn: Int, weight: F32)[]
+
+    // How many words a set of kinds takes.
+    let words: Int
+
+    // For a side, a kind: the set of those that may be there. By side, then kind, then word.
+    let fitting: U64[]
+
+    // For a side: the set of kinds that are open there.
+    let opening: U64[]
+
+    /// Tiles whose labels say what fits. Throws `InvalidSetting` where there are none, two have one
+    /// name, or one has a weight or a number of turns it cannot.
+    public init(_ tiles: Tile[]) throws(LayoutError) {
+        try TileSet.check(tiles)
+        self = TileSet(tiles) { side, one, other in
+            Tile.fits(tiles[one.tile].label(side, turn: one.turn), tiles[other.tile].label(LayoutSide.all[side.index ^ 1], turn: other.turn))
+        }
+    }
+
+    /// What stands beside what in an example, a name for each cell: along x first, then z, then y.
+    /// A tile is wanted as often as it is there.
+    ///
+    /// With `anyWay`, what was seen side by side may be so in all four ways round. One can go from
+    /// one tile named in `open` to the next. Throws `InvalidSetting` where the example is empty or
+    /// not of that size.
+    public init(learnedFrom example: String[], size: Int3, anyWay: Bool = false, open: String[] = []) throws(LayoutError) {
+        let settings = TileSettings(size: size)
+        try settings.validate()
+        if example.count != settings.count {
+            throw .InvalidSetting(name: "example", reason: "must have a name for each of \(settings.count) cells, and has \(example.count)")
+        }
+
+        var numbers: [String: Int] = [:]
+        var tiles: Tile[] = []
+        let cells = example.map { name in
+            if let known = numbers[name] {
+                tiles[known].weight += 1
+                return known
+            }
+
+            numbers[name] = tiles.count
+            tiles.append(Tile(name, open: open.contains(name) ? LayoutSide.all : []))
+            return tiles.count - 1
+        }.toArray()
+
+        var seen = Set<Int>()
+        for index in 0..<cells.count {
+            let at = settings.cell(index)
+            for (side, next) in [(0, at + Int3(0, 0, 1)), (2, at + Int3(1, 0, 0)), (4, at + Int3(0, 1, 0))] as (Int, Int3)[] {
+                if !settings.contains(next) {
+                    continue
+                }
+
+                let (one, other) = (cells[index], cells[settings.index(next)])
+                for way in side == 4 ? [4] : anyWay ? [0, 1, 2, 3] : [side] {
+                    seen.insert((one * tiles.count + other) * 6 + way)
+                    seen.insert((other * tiles.count + one) * 6 + (way ^ 1))
+                }
+            }
+        }
+
+        let count = tiles.count
+        self = TileSet(tiles) { side, one, other in seen.contains((one.tile * count + other.tile) * 6 + side.index) }
+    }
+
+    private init(_ tiles: Tile[], _ fits: (LayoutSide, (tile: Int, turn: Int), (tile: Int, turn: Int)) -> Bool) {
+        self.tiles = tiles
+        // As often as its weight says, however many ways it can be turned.
+        let kinds = (0..<tiles.count).flatMap { tile in
+            (0..<tiles[tile].turns).map { (tile: tile, turn: $0, weight: tiles[tile].weight / F32(tiles[tile].turns)) }
+        }.toArray()
+
+        let words = (kinds.count + 63) / 64
+        var fitting = U64[](repeating: 0, count: 6 * kinds.count * words)
+        var opening = U64[](repeating: 0, count: 6 * words)
+        for side in LayoutSide.all {
+            for one in 0..<kinds.count {
+                let kind = kinds[one]
+                if tiles[kind.tile].isOpen(side, turn: kind.turn) {
+                    opening[side.index * words + one / 64] |= 1 << U64(one % 64)
+                }
+
+                for other in 0..<kinds.count {
+                    if fits(side, (tile: kind.tile, turn: kind.turn), (tile: kinds[other].tile, turn: kinds[other].turn)) {
+                        fitting[(side.index * kinds.count + one) * words + other / 64] |= 1 << U64(other % 64)
+                    }
+                }
+            }
+        }
+
+        self.kinds = kinds
+        self.words = words
+        self.fitting = fitting
+        self.opening = opening
+    }
+
+    /// Whether a tile may stand on a side of another, each turned so far.
+    public fn mayStand(_ name: String, turn: Int = 0, beside other: String, turn otherTurn: Int = 0, on side: LayoutSide) -> Bool {
+        guard let one = kind(name, turn), let two = kind(other, otherTurn) else {
+            return false
+        }
+
+        return ((fitting[(side.index * kinds.count + two) * words + one / 64] >> U64(one % 64)) & 1) == 1
+    }
+
+    // The number of a tile turned so far.
+    fn kind(_ name: String, _ turn: Int) -> Int? => kinds.firstIndex { tiles[$0.tile].name == name && $0.turn == turn }
+
+    // The set of kinds that have one of these names, and are turned so far if that is given.
+    fn named(_ names: String[], _ turn: Int?) -> U64[] {
+        var made = U64[](repeating: 0, count: words)
+        for at in 0..<kinds.count {
+            if names.contains(tiles[kinds[at].tile].name) && (turn == none || turn == kinds[at].turn) {
+                made[at / 64] |= 1 << U64(at % 64)
+            }
+        }
+
+        return made
+    }
+
+    // The set of kinds that fit on a side of one of a set.
+    fn beside(_ all: U64[], _ side: Int) -> U64[] {
+        var made = U64[](repeating: 0, count: words)
+        for at in 0..<kinds.count {
+            if ((all[at / 64] >> U64(at % 64)) & 1) == 1 {
+                for word in 0..<words {
+                    made[word] |= fitting[(side * kinds.count + at) * words + word]
+                }
+            }
+        }
+
+        return made
+    }
+
+    private static fn check(_ tiles: Tile[]) throws(LayoutError) {
+        if tiles.isEmpty {
+            throw .InvalidSetting(name: "tiles", reason: "must be one or more")
+        }
+
+        var names = Set<String>()
+        for tile in tiles {
+            if !names.insert(tile.name) {
+                throw .InvalidSetting(name: "tiles", reason: "has `\(tile.name)` twice")
+            }
+
+            if tile.labels.count != 6 {
+                throw .InvalidSetting(name: "labels", reason: "must be six")
+            }
+
+            try LayoutError.check("weight", tile.weight, to: 1e6)
+            if ![1, 2, 4].contains(tile.turns) {
+                throw .InvalidSetting(name: "turns", reason: "must be 1, 2 or 4")
+            }
+        }
+    }
+}

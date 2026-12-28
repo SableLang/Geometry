@@ -105,6 +105,8 @@ try! quads.setTexCoords(uvs)
 | divide a length, a wall or a box by rules written as text | `Grammar` | `Geometry.Layout` |
 | lay fences along a line, and bend meshes to it | `LineLayout`, `LinePath` | `Geometry.Layout` |
 | hang cables and chains, run pipes, lay stone walls and stairs | `Cable`, `PipeRun`, `StoneWall`, `StairPath` | `Geometry.Layout` |
+| fill a grid with tiles that fit, by their labels or as in an example, with a way through | `TileSet`, `TileGrid` | `Geometry.Layout` |
+| pack bays in rows with aisles, and strew parts that do not overlap | `ShapePacking` | `Geometry.Layout` |
 | join, cut and widen polygons, and lines into areas | `PlanarShape`, `PlanarArrangement` | `Geometry.Planar` |
 | work on lines in the plane, and find the cheapest way | `Polyline`, `ShortestPaths` | `Geometry.Planar` |
 | scatter points on ground, meshes, in space and along lines | `Scatter`, `PointSet` | `Geometry.Points` |

@@ -1,0 +1,252 @@
+module TileGridTests
+
+import Geometry
+import Geometry.Layout
+import Geometry.Testing
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// Ways through rock: every shape a way can have.
+private fn ways() -> Tile[] => [
+    Tile("rock", weight: 4),
+    Tile("straight", front: "way", back: "way", weight: 3, turns: 2, open: [.Front, .Back]),
+    Tile("bend", front: "way", right: "way", weight: 2, turns: 4, open: [.Front, .Right]),
+    Tile("fork", front: "way", back: "way", right: "way", turns: 4, open: [.Front, .Back, .Right]),
+    Tile("end", front: "way", weight: 0.5, turns: 4, open: [.Front]),
+]
+
+private fn cells(_ size: Int3) -> Int3[] {
+    var all: Int3[] = []
+    for y in 0..<size.y {
+        for z in 0..<size.z {
+            for x in 0..<size.x {
+                all.append(Int3(x, y, z))
+            }
+        }
+    }
+
+    return all
+}
+
+private let sides: (LayoutSide, LayoutSide, Int3)[] = [(.Front, .Back, Int3(0, 0, 1)), (.Right, .Left, Int3(1, 0, 0)), (.Top, .Bottom, Int3(0, 1, 0))]
+
+// The sides that do not fit, asked of the labels and not of what the search used.
+private fn misfits(_ grid: TileGrid) -> String[] {
+    var found: String[] = []
+    for at in cells(grid.size) {
+        for (side, across, step) in sides {
+            let next = at + step
+            if next.x < grid.size.x && next.y < grid.size.y && next.z < grid.size.z {
+                let one = grid.tile(at: at).label(side, turn: grid.turn(at: at))
+                let other = grid.tile(at: next).label(across, turn: grid.turn(at: next))
+                if !Tile.fits(one, other) {
+                    found.append("\(at) \(side): `\(one)` by `\(other)`")
+                }
+            }
+        }
+    }
+
+    return found
+}
+
+// The cells that can be reached from one.
+private fn reached(_ grid: TileGrid, _ from: Int3) -> Set<Int3> {
+    var seen = Set([from])
+    var waiting = [from]
+    let steps: (LayoutSide, Int3)[] = [(.Front, Int3(0, 0, 1)), (.Back, Int3(0, 0, -1)), (.Right, Int3(1, 0, 0)), (.Left, Int3(-1, 0, 0)), (.Top, Int3(0, 1, 0)), (.Bottom, Int3(0, -1, 0))]
+    while let at = waiting.popLast() {
+        for (side, step) in steps {
+            if grid.isOpen(at, side) && seen.insert(at + step) {
+                waiting.append(at + step)
+            }
+        }
+    }
+
+    return seen
+}
+
+private fn values(_ grid: TileGrid) -> F32[] => cells(grid.size).map { at in
+    F32(grid.tiles.tiles.firstIndex { $0.name == grid.tile(at: at).name }! * 4 + grid.turn(at: at))
+}.toArray()
+
+private fn conflict(_ tiles: TileSet, _ settings: TileSettings) -> TileConflict? {
+    do {
+        _ = try TileGrid(tiles, settings, seed: Seed(1))
+        return none
+    } catch {
+        if case .Impossible(let conflict) = error {
+            return conflict
+        }
+
+        return none
+    }
+}
+
+@test(tags: ["property"])
+fn everySideFitsAndTheWayIsThere() {
+    let set = try! TileSet(ways())
+    forAll(cases: 60) { (value: U32) in
+        let seed = Seed(U64(value))
+        let size = Int3(I32(2 + seed.index(below: 24, 0)), 1, I32(2 + seed.index(below: 24, 1)))
+        let ends = [Int3(0, 0, 0), size - Int3(1, 1, 1), Int3(size.x / 2, 0, size.z / 2)]
+        let grid = try! TileGrid(set, TileSettings(size: size, outside: "rock", ways: ends), seed: seed)
+        expect(misfits(grid).isEmpty, "\(value): \(misfits(grid))")
+        let found = reached(grid, ends[0])
+        expect(ends.allSatisfy { found.contains($0) }, "\(value)")
+        // No way leads out.
+        for x in 0..<size.x {
+            expect(grid.tile(at: Int3(x, 0, 0)).label(.Back, turn: grid.turn(at: Int3(x, 0, 0))) == "", "\(value)")
+        }
+    }
+}
+
+@test
+fn itFillsStoriesToo() throws {
+    // Pillars stand on pillars or on the ground, and a roof is on everything.
+    let set = try TileSet([
+        Tile("air"), Tile("pillar", top: "load", bottom: "load", weight: 3), Tile("roof", top: "", bottom: "load"),
+        Tile("ground", top: "load", bottom: "ground"), Tile("earth", top: "ground", bottom: "ground"),
+    ])
+    let size = Int3(5, 6, 5)
+    let grid = try TileGrid(set, TileSettings(size: size, above: "air", below: "earth"), seed: Seed(4))
+    expect(misfits(grid).isEmpty)
+    for at in cells(size) {
+        if grid.tile(at: at).name == "pillar" {
+            expect(at.y > 0 && at.y < 5)
+            expect(["pillar", "ground"].contains(grid.tile(at: at - Int3(0, 1, 0)).name))
+        }
+    }
+}
+
+@test
+fn whatIsLearnedHasOnlyWhatWasSeen() throws {
+    // Land, a shore, and water with a boat now and then.
+    let rows = ["LLLSWW", "LLSSWW", "LSSWWB", "SSWWWW", "SWWBWW", "WWWWWW"]
+    let example = rows.flatMap { row in
+        row.map { "\($0)" }
+    }.toArray()
+
+    let set = try TileSet(learnedFrom: example, size: Int3(6, 1, 6), anyWay: true, open: ["W", "B"])
+    var pairs = Set<String>()
+    for at in cells(Int3(6, 1, 6)) {
+        let here = example[Int(at.z * 6 + at.x)]
+        for step in [Int3(1, 0, 0), Int3(0, 0, 1)] {
+            let next = at + step
+            if next.x < 6 && next.z < 6 {
+                let there = example[Int(next.z * 6 + next.x)]
+                pairs.insert(here + there)
+                pairs.insert(there + here)
+            }
+        }
+    }
+
+    expect(!pairs.contains("LW") && set.tiles.first { $0.name == "B" }!.weight == 2)
+    let size = Int3(20, 1, 20)
+    let grid = try TileGrid(set, TileSettings(size: size, fixed: [FixedTile(Int3(0, 0, 0), ["L"]), FixedTile(Int3(19, 0, 19), ["B"])]), seed: Seed(3))
+    var names = Set<String>()
+    for at in cells(size) {
+        names.insert(grid.tile(at: at).name)
+        for step in [Int3(1, 0, 0), Int3(0, 0, 1)] {
+            let next = at + step
+            if next.x < 20 && next.z < 20 {
+                expect(pairs.contains(grid.tile(at: at).name + grid.tile(at: next).name))
+            }
+        }
+    }
+
+    expect(names.count == 4 && grid.tile(at: .zero).name == "L" && grid.tile(at: Int3(19, 0, 19)).name == "B")
+}
+
+@test
+fn whatIsImpossibleIsNamed() throws {
+    let set = try TileSet(ways())
+    // A way that leads against a rock, and others that have nothing to do with it.
+    let facing = conflict(set, TileSettings(size: Int3(6, 1, 6), fixed: [
+        FixedTile(Int3(5, 0, 5), ["rock"]), FixedTile(Int3(2, 0, 2), ["straight"], turn: 0), FixedTile(Int3(0, 0, 0), ["bend"]), FixedTile(Int3(2, 0, 3), ["rock"]),
+    ]))
+    expect(facing?.fixed == [Int3(2, 0, 2), Int3(2, 0, 3)] && facing?.edges == [] && facing?.isWay == false)
+    // A way out where there is rock.
+    let edge = conflict(set, TileSettings(size: Int3(6, 1, 6), fixed: [FixedTile(Int3(3, 0, 5), ["end"], turn: 0)], outside: "rock"))
+    expect(edge?.fixed == [Int3(3, 0, 5)] && edge?.edges == ["outside"])
+    // A wall across the way: found by what may be, before anything is tried.
+    let wall = (0..<5).map { FixedTile(Int3(I32($0), 0, 2), ["rock"]) }.toArray()
+    let cut = conflict(set, TileSettings(size: Int3(5, 1, 5), fixed: wall, ways: [Int3(1, 0, 0), Int3(1, 0, 4)]))
+    expect(cut?.fixed.count == 5 && cut?.isWay == true)
+    // One tile that fits nothing.
+    let alone = conflict(try TileSet([Tile("odd", front: "a", back: "b")]), TileSettings(size: Int3(1, 1, 2)))
+    expect(alone?.fixed == [] && alone?.edges == [] && alone!.description().contains("the tiles cannot fill"))
+    // Two that never meet.
+    let two = try TileSet([Tile("a", front: "x>", back: "x<", right: "x>", left: "x<"), Tile("b", front: "y", back: "y", right: "y", left: "y")])
+    let both = conflict(two, TileSettings(size: Int3(3, 1, 3), fixed: [FixedTile(Int3(0, 0, 0), ["a"]), FixedTile(Int3(2, 0, 2), ["b"])]))
+    expect(both?.fixed.count == 2)
+}
+
+@test
+fn itGoesBackWhenItIsStuck() throws {
+    // Many ends and bends that are fixed, whose ways all have to come out somewhere.
+    var tiles = ways()
+    tiles.append(Tile("cross", front: "way", back: "way", right: "way", left: "way", open: [.Front, .Back, .Right, .Left]))
+    let set = try TileSet(tiles)
+    for number in 0..<20 {
+        let fixed = (0..<12).map { at in
+            FixedTile(Int3(I32(at % 4 * 4 + 1), 0, I32(at / 4 * 5 + 1)), [at % 2 == 0 ? "end" : "bend"], turn: Seed(U64(number)).index(below: 4, at))
+        }.toArray()
+
+        let grid = try TileGrid(set, TileSettings(size: Int3(16, 1, 16), fixed: fixed, outside: "rock", ways: [Int3(1, 0, 1), Int3(13, 0, 11)]), seed: Seed(U64(number)))
+        expect(misfits(grid).isEmpty, "\(number)")
+        expect(reached(grid, Int3(1, 0, 1)).contains(Int3(13, 0, 11)), "\(number)")
+    }
+}
+
+@test
+fn itEndsWhereNothingIsFound() throws {
+    let set = try TileSet(ways())
+    expectThrows(LayoutError.Stuck(steps: 5)) { _ = try TileGrid(set, TileSettings(size: Int3(20, 1, 20), steps: 5), seed: Seed(1)) }
+}
+
+@test
+fn itKeepsAGeneratorsPromises() throws {
+    let set = try TileSet(ways())
+    let settings = TileSettings(size: Int3(24, 1, 24), outside: "rock", ways: [.zero, Int3(23, 0, 23)])
+    GeneratorChecks.expectSameOnAnyThreads { threads in values(try TileGrid(set, settings, seed: Seed(7), limits: GeneratorLimits(threads: threads))) }
+    GeneratorChecks.expectSeedMatters { seed in values(try TileGrid(set, settings, seed: seed)) }
+    GeneratorChecks.expectSameOnEverySystem(values(try TileGrid(set, settings, seed: Seed(7))), named: "tiles")
+    GeneratorChecks.expectReportsAndStops { progress, cancel in _ = try TileGrid(set, settings, seed: Seed(7), progress: progress, cancel: cancel) }
+    GeneratorChecks.expectKeepsToMemory { limits in _ = try TileGrid(set, settings, seed: Seed(7), limits: limits) }
+}
+
+@test
+fn badInputIsRefused() throws {
+    fn refuses(_ name: String, _ make: () throws -> Void) {
+        do {
+            try make()
+            expect(false, name)
+        } catch let error as LayoutError {
+            if case .InvalidSetting(let found, _) = error {
+                expect(found == name, "\(found), not \(name)")
+            } else {
+                expect(false, "\(error)")
+            }
+        } catch {
+            expect(false, "\(error)")
+        }
+    }
+
+    refuses("tiles") { _ = try TileSet([]) }
+    refuses("tiles") { _ = try TileSet([Tile("a"), Tile("a")]) }
+    refuses("weight") { _ = try TileSet([Tile("a", weight: 0)]) }
+    refuses("weight") { _ = try TileSet([Tile("a", weight: .nan)]) }
+    refuses("turns") { _ = try TileSet([Tile("a", turns: 3)]) }
+    refuses("example") { _ = try TileSet(learnedFrom: ["a"], size: Int3(2, 1, 1)) }
+    refuses("size") { _ = try TileSet(learnedFrom: [], size: .zero) }
+    let set = try TileSet(ways())
+    refuses("size") { _ = try TileGrid(set, TileSettings(size: Int3(0, 1, 1)), seed: Seed(1)) }
+    refuses("size") { _ = try TileGrid(set, TileSettings(size: Int3(repeating: .max)), seed: Seed(1)) }
+    refuses("fixed") { _ = try TileGrid(set, TileSettings(size: Int3(1, 1, 1), fixed: [FixedTile(Int3(1, 0, 0), ["rock"])]), seed: Seed(1)) }
+    refuses("ways") { _ = try TileGrid(set, TileSettings(size: Int3(1, 1, 1), ways: [Int3(0, -1, 0)]), seed: Seed(1)) }
+    refuses("steps") { _ = try TileGrid(set, TileSettings(size: Int3(1, 1, 1), steps: 0), seed: Seed(1)) }
+    refuses("settings") { _ = try TileGrid(set, TileSettings(size: Int3(1, 1, 1), outside: "sea"), seed: Seed(1)) }
+}

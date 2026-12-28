@@ -1,0 +1,690 @@
+module Geometry.Layout
+
+import Geometry
+import Sable.Collections
+import Sable.Math.Geometry
+
+// Fills a grid with tiles: keeps for each cell the set of kinds that may be there, and narrows
+// them by their neighbors (arc consistency, as Mackworth described in 1977) after every choice.
+// What a choice took away is noted, so that it can be given back.
+struct TileSearch {
+    // From a cell to the next on each side, in the order of `LayoutSide`.
+    static let steps: Int3[] = [Int3(0, 0, 1), Int3(0, 0, -1), Int3(1, 0, 0), Int3(-1, 0, 0), Int3(0, 1, 0), Int3(0, -1, 0)]
+
+    // How often it goes back before it starts anew, the first time; then twice as often each time.
+    private static let patience: Int = 256
+
+    private let set: TileSet
+    private let settings: TileSettings
+    private let seed: Seed
+    private let work: WorkProgress
+    private let words: Int
+
+    // The kinds left for each cell, and how many.
+    private var left: U64[] = []
+    private var counts: I32[] = []
+
+    // What cells had before they were narrowed, the last on top.
+    private var trail: Int[] = []
+    private var had: U64[] = []
+
+    // The cells whose neighbors are to be looked at.
+    private var waiting: Int[] = []
+    private var isWaiting: Bool[] = []
+
+    // The cells that are not decided, those with the fewest kinds first. One that has changed
+    // since it was put in is in again.
+    private var queue: PriorityQueue<TileTurn> = PriorityQueue()
+
+    // For each cell the sides, as bits, by which the ways found last go through it.
+    private var paths: U8[] = []
+
+    // For `detour`: by which side a cell was come to, and in which search, twice its number and
+    // one more from the other end.
+    private var cameBy: U8[] = []
+    private var cameIn: Int[] = []
+    private var detours: Int = 0
+
+    // How many cells are decided, the most there were, and how many tiles were tried.
+    private var decided: Int = 0
+    private var reported: Int = 0
+    private var tried: Int = 0
+
+    init(_ set: TileSet, _ settings: TileSettings, _ seed: Seed, _ work: WorkProgress) {
+        self.set = set
+        self.settings = settings
+        self.seed = seed
+        self.work = work
+        self.words = set.words
+    }
+
+    // The kind of each cell.
+    mutating fn run() throws(LayoutError) -> Int[] {
+        if let at = start() {
+            throw .Impossible(conflict(at) { search in search.start() != none })
+        }
+
+        let (first, firstCounts) = (left, counts)
+        var patience = TileSearch.patience
+        var round = 0
+        while true {
+            match try fill(seed.branch(round), patience) {
+                case .Filled:
+                    return (0..<settings.count).map { kind($0) }.toArray()
+                case .Impossible(let at):
+                    // Asked again without each of them, for a while: what takes longer stays.
+                    throw .Impossible(conflict(at) { search in
+                        if search.start() != none {
+                            return true
+                        }
+
+                        if case .Impossible(_) = (try? search.fill(search.seed, TileSearch.patience)) ?? .Tired {
+                            return true
+                        }
+
+                        return false
+                    })
+                case .Tired:
+                    round += 1
+                    patience = patience.min(1 << 30) * 2
+                    (left, counts) = (first, firstCounts)
+                    reset()
+            }
+        }
+    }
+
+    // Sets every cell to what it may be by the settings alone. Gives the cell for which nothing is
+    // left, if there is one.
+    private mutating fn start() -> Int? {
+        let count = settings.count
+        var all = U64[](repeating: 0, count: words)
+        for at in 0..<set.kinds.count {
+            all[at / 64] |= 1 << U64(at % 64)
+        }
+
+        left = U64[](repeating: 0, count: count * words)
+        for at in 0..<left.count {
+            left[at] = all[at % words]
+        }
+
+        counts = I32[](repeating: I32(set.kinds.count), count: count)
+        isWaiting = Bool[](repeating: false, count: count)
+        paths = U8[](repeating: 0, count: count)
+        cameBy = U8[](repeating: 0, count: count)
+        cameIn = Int[](repeating: 0, count: count)
+        reset()
+        for fixed in settings.fixed {
+            if !narrow(settings.index(fixed.at), set.named(fixed.names, fixed.turn)) {
+                return settings.index(fixed.at)
+            }
+        }
+
+        for side in 0..<6 {
+            let around = side < 4 ? settings.outside : side == 4 ? settings.above : settings.below
+            guard let name = around else {
+                continue
+            }
+
+            // Turned in any way: it is what is there, not one tile.
+            let fitting = set.beside(set.named([name], none), side ^ 1)
+            for cell in 0..<count {
+                if !settings.contains(settings.cell(cell) + TileSearch.steps[side]) && !narrow(cell, fitting) {
+                    return cell
+                }
+            }
+        }
+
+        // Also what no neighbor of any kind fits, which nothing narrowed would show.
+        for cell in 0..<count {
+            wait(cell)
+        }
+
+        return spread()
+    }
+
+    // Forgets what was tried, and puts every cell in the queue that is not decided.
+    private mutating fn reset() {
+        trail.removeAll()
+        had.removeAll()
+        for cell in waiting {
+            isWaiting[cell] = false
+        }
+
+        waiting.removeAll()
+        queue = PriorityQueue()
+        decided = 0
+        for cell in 0..<counts.count {
+            if counts[cell] == 1 {
+                decided += 1
+            } else {
+                enqueue(cell)
+            }
+        }
+    }
+
+    // Decides cell after cell until all are, nothing is left to try, or it went back too often.
+    private mutating fn fill(_ seed: Seed, _ patience: Int) throws(LayoutError) -> TileOutcome {
+        // The cell and the kind of each choice, and how much was noted before it.
+        var choices: (cell: Int, kind: Int, noted: Int)[] = []
+        var back = 0
+        if let at = findWays() {
+            return .Impossible(at)
+        }
+
+        while let next = queue.pop() {
+            let cell = next.cell
+            if counts[cell] != next.count || counts[cell] == 1 {
+                continue
+            }
+
+            if tried >= settings.steps {
+                throw .Stuck(steps: tried)
+            }
+
+            if tried % 64 == 0 && work.isCanceled {
+                throw .Canceled
+            }
+
+            let kind = pick(cell, seed.unit(tried, cell))
+            tried += 1
+            choices.append((cell: cell, kind: kind, noted: trail.count))
+            var failed = decide(cell, kind)
+            while let at = failed {
+                guard let last = choices.popLast() else {
+                    return .Impossible(at)
+                }
+
+                back += 1
+                if back > patience {
+                    return .Tired
+                }
+
+                if back % 64 == 0 && work.isCanceled {
+                    throw .Canceled
+                }
+
+                // Not that one: which holds as long as the choices before it.
+                undo(to: last.noted)
+                failed = exclude(last.cell, last.kind)
+            }
+
+            if decided > reported {
+                work.finish(decided - reported)
+                reported = decided
+            }
+        }
+
+        return .Filled
+    }
+
+    // One of a cell's kinds, each as likely as it is heavy.
+    private fn pick(_ cell: Int, _ share: F32) -> Int {
+        var sum: F32 = 0
+        for at in 0..<set.kinds.count where isLeft(cell, at) {
+            sum += set.kinds[at].weight
+        }
+
+        var rest = share * sum
+        var last = 0
+        for at in 0..<set.kinds.count where isLeft(cell, at) {
+            rest -= set.kinds[at].weight
+            last = at
+            if rest < 0 {
+                break
+            }
+        }
+
+        return last
+    }
+
+    private fn isLeft(_ cell: Int, _ kind: Int) -> Bool => ((left[cell * words + kind / 64] >> U64(kind % 64)) & 1) == 1
+
+    // The one kind of a cell that is decided.
+    private fn kind(_ cell: Int) -> Int {
+        for word in 0..<words {
+            let bits = left[cell * words + word]
+            if bits != 0 {
+                return word * 64 + Int(bits.trailingZeroCount)
+            }
+        }
+
+        return 0
+    }
+
+    // Leaves a cell one kind. Gives a cell for which nothing is left then, if there is one.
+    private mutating fn decide(_ cell: Int, _ kind: Int) -> Int? {
+        var only = U64[](repeating: 0, count: words)
+        only[kind / 64] = 1 << U64(kind % 64)
+        return narrowed(cell, only)
+    }
+
+    // Takes one kind from a cell.
+    private mutating fn exclude(_ cell: Int, _ kind: Int) -> Int? {
+        var others = U64[](repeating: .max, count: words)
+        others[kind / 64] ^= 1 << U64(kind % 64)
+        return narrowed(cell, others)
+    }
+
+    private mutating fn narrowed(_ cell: Int, _ to: U64[]) -> Int? {
+        let from = trail.count
+        if !narrow(cell, to) {
+            return cell
+        }
+
+        if let at = spread() {
+            return at
+        }
+
+        return settings.ways.count > 1 ? mend(from) : none
+    }
+
+    // Leaves a cell only what is in a set. False where that is nothing.
+    private mutating fn narrow(_ cell: Int, _ to: U64[]) -> Bool {
+        let base = cell * words
+        var isLess = false
+        for word in 0..<words {
+            isLess = isLess || (left[base + word] & ~to[word]) != 0
+        }
+
+        if !isLess {
+            return true
+        }
+
+        trail.append(cell)
+        var count = 0
+        for word in 0..<words {
+            had.append(left[base + word])
+            left[base + word] &= to[word]
+            count += Int(left[base + word].popCount)
+        }
+
+        if count == 1 {
+            decided += 1
+        }
+
+        counts[cell] = I32(count)
+        if count == 0 {
+            return false
+        }
+
+        if count > 1 {
+            enqueue(cell)
+        }
+
+        wait(cell)
+        return true
+    }
+
+    private mutating fn enqueue(_ cell: Int) {
+        // Among as many, in an order that is the seed's.
+        queue.push(TileTurn(cell: cell, count: counts[cell], order: seed.bits(cell)))
+    }
+
+    private mutating fn wait(_ cell: Int) {
+        if !isWaiting[cell] {
+            isWaiting[cell] = true
+            waiting.append(cell)
+        }
+    }
+
+    // Narrows the neighbors of all cells that wait, theirs, and so on. Gives a cell for which
+    // nothing is left, if there is one.
+    private mutating fn spread() -> Int? {
+        var fitting = U64[](repeating: 0, count: words)
+        let kinds = set.kinds.count
+        while let cell = waiting.popLast() {
+            isWaiting[cell] = false
+            let at = settings.cell(cell)
+            for side in 0..<6 {
+                let next = at + TileSearch.steps[side]
+                if !settings.contains(next) {
+                    continue
+                }
+
+                for word in 0..<words {
+                    fitting[word] = 0
+                }
+
+                for word in 0..<words {
+                    var bits = left[cell * words + word]
+                    while bits != 0 {
+                        let base = (side * kinds + word * 64 + Int(bits.trailingZeroCount)) * words
+                        for one in 0..<words {
+                            fitting[one] |= set.fitting[base + one]
+                        }
+
+                        bits &= bits - 1
+                    }
+                }
+
+                let other = settings.index(next)
+                if !narrow(other, fitting) {
+                    for cell in waiting {
+                        isWaiting[cell] = false
+                    }
+
+                    waiting.removeAll()
+                    return other
+                }
+            }
+        }
+
+        return none
+    }
+
+    // Gives back all that was taken since so much was noted.
+    private mutating fn undo(to noted: Int) {
+        while trail.count > noted {
+            let cell = trail.removeLast()
+            if counts[cell] == 1 {
+                decided -= 1
+            }
+
+            var count = 0
+            for word in 0..<words {
+                let was = had[had.count - words + word]
+                left[cell * words + word] = was
+                count += Int(was.popCount)
+            }
+
+            had.removeLast(words)
+            counts[cell] = I32(count)
+            if count == 1 {
+                decided += 1
+            } else {
+                enqueue(cell)
+            }
+        }
+    }
+
+    // Whether one may still go from a cell through a side, by the kinds that are left.
+    private fn mayPass(_ cell: Int, _ side: Int, _ next: Int) -> Bool {
+        var (here, there) = (false, false)
+        for word in 0..<words {
+            here = here || (left[cell * words + word] & set.opening[side * words + word]) != 0
+            there = there || (left[next * words + word] & set.opening[(side ^ 1) * words + word]) != 0
+        }
+
+        return here && there
+    }
+
+    // Leads the ways round where what was narrowed since then cut them. Gives a cell that cannot
+    // be reached, if there is one.
+    //
+    // Only sides that may be open are added, so all of them hold too once more is given back.
+    private mutating fn mend(_ from: Int) -> Int? {
+        var lost: (cell: Int, side: Int, next: Int)[] = []
+        // The ends of those that are not shut in.
+        var outer: Int[] = []
+        for at in from..<trail.count {
+            let cell = trail[at]
+            for side in 0..<6 {
+                if ((paths[cell] >> U8(side)) & 1) == 0 {
+                    continue
+                }
+
+                let next = settings.index(settings.cell(cell) + TileSearch.steps[side])
+                if mayPass(cell, side, next) {
+                    continue
+                }
+
+                if let end = detour(cell, next) {
+                    if isParted(end) {
+                        restore(lost)
+                        return end == 0 ? cell : next
+                    }
+
+                    lost.append((cell: cell, side: side, next: next))
+                    outer.append(end == 0 ? next : cell)
+                }
+
+                paths[cell] &= ~(1 << U8(side))
+                paths[next] &= ~(1 << U8(side ^ 1))
+            }
+        }
+
+        // What is lost may be the rest of an old way, that none needs.
+        if lost.isEmpty || isJoined() {
+            return none
+        }
+
+        // Or a way went through what is shut in now: then from one end of it to the next.
+        var start = outer[0]
+        for at in 1..<outer.count {
+            if let end = detour(start, outer[at]) {
+                if isParted(end) {
+                    restore(lost)
+                    return end == 0 ? start : outer[at]
+                }
+
+                // Shut in too, with nothing in it.
+                start = end == 0 ? outer[at] : start
+            }
+        }
+
+        if isJoined() {
+            return none
+        }
+
+        let failed = findWays()
+        if failed != none {
+            restore(lost)
+        }
+
+        return failed
+    }
+
+    // Whether the end that `detour` found shut in has some of `ways` in it and not all: then they
+    // cannot all be reached.
+    private fn isParted(_ end: Int) -> Bool {
+        let inside = settings.ways.count { cameIn[settings.index($0)] == detours * 2 + end }
+        return inside > 0 && inside < settings.ways.count
+    }
+
+    // Adds to `paths` what is open again once what failed is undone.
+    private mutating fn restore(_ lost: (cell: Int, side: Int, next: Int)[]) {
+        for one in lost {
+            paths[one.cell] |= 1 << U8(one.side)
+            paths[one.next] |= 1 << U8(one.side ^ 1)
+        }
+    }
+
+    // Whether the ways that are noted reach every one of `ways`.
+    private mutating fn isJoined() -> Bool {
+        detours += 1
+        let first = settings.index(settings.ways[0])
+        var found = [first]
+        cameIn[first] = detours * 2
+        while let cell = found.popLast() {
+            for side in 0..<6 {
+                if ((paths[cell] >> U8(side)) & 1) == 1 {
+                    let next = settings.index(settings.cell(cell) + TileSearch.steps[side])
+                    if cameIn[next] != detours * 2 {
+                        cameIn[next] = detours * 2
+                        found.append(next)
+                    }
+                }
+            }
+        }
+
+        return settings.ways.allSatisfy { cameIn[settings.index($0)] == detours * 2 }
+    }
+
+    // Adds a way from one cell to another to `paths`, looked for from both ends by turns, so that
+    // it ends soon where either is shut in. Where there is none, gives which end that is: all that
+    // can be reached from it has `cameIn` of this search and this end.
+    private mutating fn detour(_ one: Int, _ other: Int) -> Int? {
+        detours += 1
+        var ends = [[one], [other]]
+        var at = [0, 0]
+        cameBy[one] = 6
+        cameBy[other] = 6
+        cameIn[one] = detours * 2
+        cameIn[other] = detours * 2 + 1
+        while true {
+            for end in 0..<2 {
+                if at[end] == ends[end].count {
+                    return end
+                }
+
+                let cell = ends[end][at[end]]
+                at[end] += 1
+                for side in 0..<6 {
+                    let step = settings.cell(cell) + TileSearch.steps[side]
+                    if !settings.contains(step) {
+                        continue
+                    }
+
+                    let next = settings.index(step)
+                    if cameIn[next] == detours * 2 + end || !mayPass(cell, side, next) {
+                        continue
+                    }
+
+                    if cameIn[next] == detours * 2 + 1 - end {
+                        // They meet.
+                        paths[cell] |= 1 << U8(side)
+                        paths[next] |= 1 << U8(side ^ 1)
+                        trace(cell)
+                        trace(next)
+                        return none
+                    }
+
+                    cameIn[next] = detours * 2 + end
+                    cameBy[next] = U8(side)
+                    ends[end].append(next)
+                }
+            }
+        }
+    }
+
+    // Adds to `paths` how a cell was come to.
+    private mutating fn trace(_ from: Int) {
+        var cell = from
+        while cameBy[cell] < 6 {
+            let side = Int(cameBy[cell])
+            let before = settings.index(settings.cell(cell) + TileSearch.steps[side ^ 1])
+            paths[cell] |= 1 << U8(side ^ 1)
+            paths[before] |= 1 << U8(side)
+            cell = before
+        }
+    }
+
+    // Finds the shortest ways there may still be from the first of `ways` to the others, and
+    // notes them. Gives one that cannot be reached, if there is one. When every cell is decided
+    // what may be is what is.
+    private mutating fn findWays() -> Int? {
+        if settings.ways.count < 2 {
+            return none
+        }
+
+        let first = settings.index(settings.ways[0])
+        // By which side a cell was come to, or -1.
+        var by = Int[](repeating: -1, count: paths.count)
+        by[first] = 6
+        var found = [first]
+        var at = 0
+        while at < found.count {
+            let cell = found[at]
+            at += 1
+            for side in 0..<6 {
+                let next = settings.cell(cell) + TileSearch.steps[side]
+                if settings.contains(next) {
+                    let other = settings.index(next)
+                    if by[other] < 0 && mayPass(cell, side, other) {
+                        by[other] = side
+                        found.append(other)
+                    }
+                }
+            }
+        }
+
+        // Those noted before stay where one is cut off: they hold again once that is undone.
+        for way in settings.ways {
+            if by[settings.index(way)] < 0 {
+                return settings.index(way)
+            }
+        }
+
+        for cell in 0..<paths.count {
+            paths[cell] = 0
+        }
+
+        for way in settings.ways {
+            var cell = settings.index(way)
+            while by[cell] < 6 {
+                let side = by[cell]
+                let before = settings.index(settings.cell(cell) + TileSearch.steps[side ^ 1])
+                paths[cell] |= 1 << U8(side ^ 1)
+                paths[before] |= 1 << U8(side)
+                cell = before
+            }
+        }
+
+        return none
+    }
+
+    // The fewest conditions that cannot be met together: each is left out, and stays out if it is
+    // still impossible. Many fixed cells are left out by halves first.
+    private fn conflict(_ at: Int, _ isImpossible: @escaping (inout TileSearch) -> Bool) -> TileConflict {
+        var kept = settings
+        fn without(_ change: (inout TileSettings) -> Void) {
+            var tried = kept
+            change(&tried)
+            tried.steps = TileSearch.patience * 64
+            var search = TileSearch(set, tried, seed, WorkProgress({ _ in }))
+            if isImpossible(&search) {
+                kept = tried
+            }
+        }
+
+        without { $0.ways = [] }
+        without { $0.outside = none }
+        without { $0.above = none }
+        without { $0.below = none }
+        var share = kept.fixed.count
+        while share > 0 {
+            var from = 0
+            while from < kept.fixed.count {
+                let count = kept.fixed.count
+                let to = (from + share).min(count)
+                without { less in
+                    let all = less.fixed
+                    less.fixed = all[0..<from].toArray()
+                    less.fixed.append(contentsOf: all[to..<all.count])
+                }
+
+                if kept.fixed.count == count {
+                    from = to
+                }
+            }
+
+            share /= 2
+        }
+
+        var edges: String[] = []
+        for (name, value) in [("outside", kept.outside), ("above", kept.above), ("below", kept.below)] as (String, String?)[] {
+            if value != none {
+                edges.append(name)
+            }
+        }
+
+        return TileConflict(at: settings.cell(at), fixed: kept.fixed.map { $0.at }.toArray(), edges: edges, isWay: !kept.ways.isEmpty)
+    }
+}
+
+// How a search ended: with tiles, with a cell that none can be in, or after going back too often.
+private union TileOutcome {
+    Filled
+    Impossible(Int)
+    Tired
+}
+
+// A cell in the queue: when it had so many kinds.
+private struct TileTurn: Comparable {
+    let cell: Int
+    let count: I32
+    let order: U64
+
+    static operator < (a: TileTurn, b: TileTurn) -> Bool => a.count != b.count ? a.count < b.count : a.order != b.order ? a.order < b.order : a.cell < b.cell
+    static operator == (a: TileTurn, b: TileTurn) -> Bool => a.cell == b.cell && a.count == b.count
+}

@@ -1,0 +1,282 @@
+module Geometry.Layout
+
+import Geometry
+import Geometry.Planar
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Shapes placed in another so that none overlap: bays in rows, or parts strewn about.
+public enum ShapePacking {
+    // The most bays or rows there may be.
+    private static let most: Int = 1 << 22
+
+    // How many places of the first row are tried, over the width of a row and its aisle.
+    private static let phases: Int = 16
+
+    /// Bays in rows, each wholly in the shape with the aisle in front of it: as many as fit, of
+    /// the ways and places tried. Whether the aisles meet each other and a way out is not asked.
+    ///
+    /// The shape is taken by the even-odd rule, as `PlanarShape.contains` does. An empty one, or
+    /// one with a corner that is not finite, has no bays. Throws `InvalidSetting`, also for bays
+    /// so small that there would be millions.
+    ///
+    /// ```sable
+    /// import Geometry.Planar
+    /// import Sable.Math.Geometry
+    ///
+    /// // An aisle with a row on each side.
+    /// let bays = try! ShapePacking.rows(in: PlanarShape(box: .zero, Vector2(25, 16)), RowSettings())
+    /// assert(bays.count == 20)
+    /// ```
+    public static fn rows(in shape: PlanarShape, _ settings: RowSettings = RowSettings()) throws(LayoutError) -> PackedShape[] {
+        try settings.validate()
+        let corners = shape.rings.flatMap { $0 }.toArray()
+        if corners.isEmpty || !corners.allSatisfy({ $0.isFinite }) {
+            return []
+        }
+
+        let size = (corners.reduce(corners[0]) { $0.max($1) } - corners.reduce(corners[0]) { $0.min($1) }).length
+        let period = settings.aisle + settings.depth * (settings.isDouble ? 2 : 1)
+        if !(size / period * (size / settings.width) < F32(ShapePacking.most)) {
+            throw .InvalidSetting(name: "width", reason: "or depth is too small for the shape: there would be more than \(ShapePacking.most) bays")
+        }
+
+        var best: PackedShape[] = []
+        for turn in settings.turn.map({ [$0] }) ?? ShapePacking.ways(shape) {
+            let (sine, cosine) = PortableMath.sinCos(turn * F32.pi / 180)
+            let along = Vector2(cosine, sine)
+            let across = Vector2(-sine, cosine)
+            let lines = shape.rings.flatMap { ring in
+                (0..<ring.count).map { at in
+                    let (a, b) = (ring[at], ring[(at + 1) % ring.count])
+                    return (from: Vector2(a.dot(along), a.dot(across)), to: Vector2(b.dot(along), b.dot(across)))
+                }
+            }.toArray()
+
+            let low = lines.reduce(F32.infinity) { $0.minimum($1.from.y) }
+            let high = lines.reduce(-F32.infinity) { $0.maximum($1.from.y) }
+            for phase in 0..<ShapePacking.phases {
+                // The first aisle starts here, or a row does where it is below.
+                let start = low - period * F32(phase) / F32(ShapePacking.phases)
+                var found: (middle: Vector2, isTurned: Bool)[] = []
+                for number in 0..<Int((high - start) / period) + 1 {
+                    let aisle = start + period * F32(number)
+                    // Above the aisle, with its front to it; and below the next one.
+                    let row = aisle + settings.aisle
+                    found.append(contentsOf: ShapePacking.bays(lines, aisle, row + settings.depth, size, settings).map { (middle: Vector2($0, row + settings.depth * 0.5), isTurned: false) })
+                    if settings.isDouble {
+                        let back = aisle - settings.depth
+                        found.append(contentsOf: ShapePacking.bays(lines, back, aisle + settings.aisle, size, settings).map { (middle: Vector2($0, back + settings.depth * 0.5), isTurned: true) })
+                    }
+                }
+
+                if found.count > best.count {
+                    let (x, y) = (along * (settings.width * 0.5), across * (settings.depth * 0.5))
+                    best = found.map { bay in
+                        let at = along * bay.middle.x + across * bay.middle.y
+                        let (right, up) = bay.isTurned ? (x * -1, y * -1) : (x, y)
+                        return PackedShape(part: 0, at: at, turn: turn + (bay.isTurned ? 180 : 0), outline: [at - right - up, at + right - up, at + right + up, at - right + up])
+                    }.toArray()
+                }
+            }
+        }
+
+        return best
+    }
+
+    // The ways the sides of a shape run, the longest first, 16 at the most.
+    private static fn ways(_ shape: PlanarShape) -> F32[] {
+        var sides = shape.rings.flatMap { ring in
+            (0..<ring.count).map { ring[($0 + 1) % ring.count] - ring[$0] }
+        }.filter { $0.length > 0 }.toArray()
+
+        sides = sides.sorted { $0.lengthSquared > $1.lengthSquared }
+        var made: Vector2[] = []
+        for side in sides {
+            let way = side.normalized()
+            if made.count < 16 && !made.contains(where: { $0.cross(way).abs() < 1e-3 }) {
+                made.append(way)
+            }
+        }
+
+        return made.map { PortableMath.atan2($0.y, $0.x) * 180 / F32.pi }.toArray()
+    }
+
+    // Where the middles of the bays are along a row, whose bays and aisle are from `low` to `high`
+    // together.
+    private static fn bays(_ lines: (from: Vector2, to: Vector2)[], _ low: F32, _ high: F32, _ size: F32, _ settings: RowSettings) -> F32[] {
+        // What touches it is not in it.
+        let near = size * 1e-5
+        let (bottom, top) = (low + near, high - near)
+        // What of the row a side of the shape goes through.
+        var taken: Vector2[] = []
+        var crossed: F32[] = []
+        for (from, to) in lines {
+            let middle = (low + high) * 0.5
+            if (from.y <= middle) != (to.y <= middle) {
+                crossed.append(from.x + (to.x - from.x) * ((middle - from.y) / (to.y - from.y)))
+            }
+
+            if from.y.maximum(to.y) <= bottom || from.y.minimum(to.y) >= top {
+                continue
+            }
+
+            fn at(_ y: F32) -> F32 => from.x + (to.x - from.x) * ((y - from.y) / (to.y - from.y)).clamped(to: 0...1)
+            let (a, b) = from.y == to.y ? (from.x, to.x) : (at(from.y.clamped(to: bottom...top)), at(to.y.clamped(to: bottom...top)))
+            taken.append(Vector2(a.minimum(b), a.maximum(b)))
+        }
+
+        taken = taken.sorted { $0.x != $1.x ? $0.x < $1.x : $0.y < $1.y }
+        var made: F32[] = []
+        for at in 0..<taken.count {
+            if at + 1 == taken.count {
+                break
+            }
+
+            // From the farthest so far to the next.
+            taken[at + 1].y = taken[at + 1].y.maximum(taken[at].y)
+            let (from, to) = (taken[at].y, taken[at + 1].x)
+            let middle = (from + to) * 0.5
+            if to - from + near < settings.width || crossed.count(where: { $0 < middle }) % 2 == 0 {
+                continue
+            }
+
+            let step = settings.width + settings.gap
+            let count = Int((to - from + near + settings.gap) / step)
+            // In the middle of what is free.
+            let first = middle - (F32(count) * step - settings.gap) * 0.5 + settings.width * 0.5
+            made.append(contentsOf: (0..<count).map { first + step * F32($0) })
+        }
+
+        return made
+    }
+
+    /// Parts strewn in a shape, each wholly in it and none in another. Each try takes one part by
+    /// weight, a place and a turn, and keeps it where it is free.
+    ///
+    /// The shape is taken as by `rows`; parts whose outlines cross themselves too. Throws
+    /// `InvalidSetting`, for a part too, and `Canceled`.
+    ///
+    /// ```sable
+    /// import Geometry
+    /// import Geometry.Planar
+    /// import Sable.Math.Geometry
+    ///
+    /// let crate = StrewnPart([Vector2(-1, -1), Vector2(1, -1), Vector2(1, 1), Vector2(-1, 1)])
+    /// let crates = try! ShapePacking.strewn(in: PlanarShape(box: .zero, Vector2(10, 10)), [crate], StrewSettings(most: 5), seed: Seed(1))
+    /// assert(crates.count == 5)
+    /// ```
+    public static fn strewn(in shape: PlanarShape, _ parts: StrewnPart[], _ settings: StrewSettings = StrewSettings(), seed: Seed, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(LayoutError) -> PackedShape[] {
+        try settings.validate()
+        for part in parts {
+            try part.validate()
+        }
+
+        let corners = shape.rings.flatMap { $0 }.toArray()
+        if parts.isEmpty || corners.isEmpty || !corners.allSatisfy({ $0.isFinite }) {
+            return []
+        }
+
+        let (low, high) = (corners.reduce(corners[0]) { $0.min($1) }, corners.reduce(corners[0]) { $0.max($1) })
+        // What is farther apart than this cannot touch.
+        let reach = parts.reduce(0 as F32) { most, part in
+            part.outline.reduce(most) { $0.maximum($1.length) }
+        } * 2 + settings.gap
+
+        let cell = reach.maximum((high - low).length * 1e-4).maximum(.leastNormalMagnitude)
+        let weights = parts.reduce(0 as F32) { $0 + $1.weight }
+        var made: PackedShape[] = []
+        var near: [Int2: Int[]] = [:]
+        let work = WorkProgress(progress, total: settings.tries, cancel: cancel)
+        for number in 0..<settings.tries {
+            if made.count >= settings.most {
+                break
+            }
+
+            work.finish()
+            if number % 64 == 0 && work.isCanceled {
+                throw .Canceled
+            }
+
+            var part = 0
+            var rest = seed.unit(number, 0) * weights - parts[0].weight
+            while rest >= 0 && part + 1 < parts.count {
+                part += 1
+                rest -= parts[part].weight
+            }
+
+            let at = low + (high - low) * Vector2(seed.unit(number, 1), seed.unit(number, 2))
+            let step = parts[part].step
+            let turn = step == 0 ? seed.unit(number, 3) * 360 : F32(seed.index(below: Int(360 / step).max(1), number, 3)) * step
+            let (sine, cosine) = PortableMath.sinCos(turn * F32.pi / 180)
+            let outline = parts[part].outline.map { at + Vector2($0.x * cosine - $0.y * sine, $0.x * sine + $0.y * cosine) }.toArray()
+            if !outline.allSatisfy({ shape.contains($0) }) || !shape.rings.allSatisfy({ ShapePacking.areApart(outline, $0, settings.margin) }) {
+                continue
+            }
+
+            // A hole that is wholly in it.
+            if shape.rings.contains(where: { !$0.isEmpty && PlanarShape([outline]).contains($0[0]) }) {
+                continue
+            }
+
+            let place = Int2(I32((at.x - low.x) / cell), I32((at.y - low.y) / cell))
+            var isFree = true
+            for y in place.y - 1...place.y + 1 {
+                for x in place.x - 1...place.x + 1 {
+                    for other in near[Int2(x, y)] ?? [] where isFree {
+                        let there = made[other].outline
+                        isFree = ShapePacking.areApart(outline, there, settings.gap) && !PlanarShape([outline]).contains(there[0]) && !PlanarShape([there]).contains(outline[0])
+                    }
+                }
+            }
+
+            if isFree {
+                near[place, default: []].append(made.count)
+                made.append(PackedShape(part: part, at: at, turn: turn, outline: outline))
+            }
+        }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
+        return made
+    }
+
+    // Whether no side of one ring is nearer to one of another than so far, and none cross.
+    private static fn areApart(_ one: Vector2[], _ other: Vector2[], _ gap: F32) -> Bool {
+        for at in 0..<one.count {
+            let (a, b) = (one[at], one[(at + 1) % one.count])
+            for to in 0..<other.count {
+                let (c, d) = (other[to], other[(to + 1) % other.count])
+                if ShapePacking.areCrossing(a, b, c, d) {
+                    return false
+                }
+
+                let least = ShapePacking.distance(a, c, d).minimum(ShapePacking.distance(b, c, d)).minimum(ShapePacking.distance(c, a, b)).minimum(ShapePacking.distance(d, a, b))
+                if least < gap {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    private static fn areCrossing(_ a: Vector2, _ b: Vector2, _ c: Vector2, _ d: Vector2) -> Bool {
+        let (one, other) = ((b - a).cross(c - a), (b - a).cross(d - a))
+        let (third, last) = ((d - c).cross(a - c), (d - c).cross(b - c))
+        return (one > 0) != (other > 0) && (third > 0) != (last > 0)
+    }
+
+    // How far a place is from a line between two.
+    private static fn distance(_ at: Vector2, _ from: Vector2, _ to: Vector2) -> F32 {
+        let way = to - from
+        let length = way.lengthSquared
+        let share = length > 0 ? ((at - from).dot(way) / length).clamped(to: 0...1) : 0
+        return (at - from - way * share).length
+    }
+}
