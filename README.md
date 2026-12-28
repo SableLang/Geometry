@@ -89,6 +89,7 @@ try! quads.setTexCoords(uvs)
 | make convex hulls, and split a solid into convex parts for physics | `ConvexHull`, `ConvexParts` | `Geometry` |
 | build solids from shapes that melt together, and mesh them | `Solid`, `Volume` | `Geometry.Volumes` |
 | break a solid into pieces that fit, and find which touch | `Fracture` | `Geometry.Fracture` |
+| break rock, concrete, glass, wood or sheet metal the way each does, with rough faces that still fit | `BreakSettings`, `BreakMaterial` | `Geometry.Fracture` |
 | make cliffs with ledges and cracks, boulders, and scree to lay them on | `Cliffs`, `Rock`, `Scree` | `Geometry.Terrain` |
 | grow trees that make room for walls, rocks and each other | `TreeSkeleton`, `TreePreset` | `Geometry.Plants` |
 | give a tree bark, twigs, wind data, hulls and levels of detail | `TreeMesh`, `TwigSettings` | `Geometry.Plants` |

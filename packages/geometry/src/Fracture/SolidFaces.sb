@@ -1,6 +1,7 @@
 module Geometry.Fracture
 
 import Geometry
+import Sable.Collections
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -158,6 +159,135 @@ struct SolidFaces: Sendable {
         return made
     }
 
+    // It in up to three by where a strip of it breaks: what is behind the first plane, of the
+    // rest what is behind the second, and what is left. A cut's group is `cutBase` and the
+    // number of the part beyond: three times the strip's, and 0, 1 or 2.
+    //
+    // It comes as `cell` cuts it, by strips; and what of it lies on another strip is parted
+    // where that one breaks, so that both have the same faces there.
+    fn broken(_ strip: Int, _ breaks: Plane[][]) -> SolidFaces[] {
+        // Numbers of parts lie above those of strips while there are both.
+        let parts = SolidFaces.cutBase + breaks.count
+        fn part(_ strip: Int, _ number: Int) -> Int => parts + strip * 3 + number
+        var whole = self
+        for other in Set(groups.filter { $0 >= SolidFaces.cutBase }).sorted() {
+            whole = whole.parted(other, breaks[other - SolidFaces.cutBase]) { part(other - SolidFaces.cutBase, $0) }
+        }
+
+        let own = breaks[strip]
+        // Behind the first is the lower half; its cut may lie on both of the others.
+        let mark = SolidFaces.cutBase
+        var low = whole.cut(own[0], keepFront: false, cap: mark)
+        low = low.parted(mark, own[1..<own.count].toArray()) { part(strip, own.count > 1 && $0 == 0 ? 1 : 2) }
+        let rest = whole.cut(own[0], keepFront: true, cap: part(strip, 0))
+        var made = [low, SolidFaces(), rest]
+        if own.count > 1 {
+            made[1] = rest.cut(own[1], keepFront: false, cap: part(strip, 2))
+            made[2] = rest.cut(own[1], keepFront: true, cap: part(strip, 1))
+        }
+
+        for at in 0..<3 {
+            made[at].groups = made[at].groups.map { $0 >= parts ? $0 - breaks.count : $0 }.toArray()
+        }
+
+        return made
+    }
+
+    // The faces of one group parted by planes, each what is behind it of what is left: `to`
+    // gives the group of what is behind the first, 0, and so on, and with one plane alone that
+    // of what is before it is 2.
+    private fn parted(_ group: Int, _ planes: Plane[], _ to: (Int) -> Int) -> SolidFaces {
+        if !groups.contains(group) {
+            return self
+        }
+
+        // By triangles, as only of those is what is cut off one face.
+        var made = self
+        (made.loops, made.groups, made.smoothing) = ([], [], [])
+        let whole = mesh()
+        for face in 0..<loops.count {
+            let isOwn = groups[face] == group
+            for loop in isOwn && loops[face].count > 3 ? SolidFaces.triangles(whole, face) : [loops[face]] {
+                made.loops.append(loop)
+                made.groups.append(isOwn && planes.isEmpty ? to(0) : groups[face])
+                made.smoothing.append(smoothing[face])
+            }
+        }
+
+        let near = bounds.size.length * RoughFaces.weld
+        for number in 0..<planes.count {
+            let far = made.positions.map { at in
+                let value = planes[number].normal.dot(at) + planes[number].d
+                return value.abs() <= near ? 0 as F32 : value
+            }.toArray()
+
+            var middles: [Int2: Int] = [:]
+            var parts: (loop: Int[], group: Int, smoothing: Int)[] = []
+            for face in 0..<made.loops.count {
+                let loop = made.loops[face]
+                if made.groups[face] != group {
+                    parts.append((loop: loop, group: made.groups[face], smoothing: made.smoothing[face]))
+                    continue
+                }
+
+                var (behind, before): (Int[], Int[]) = ([], [])
+                for at in 0..<loop.count {
+                    let (a, b) = (loop[at], loop[(at + 1) % loop.count])
+                    if far[a] <= 0 {
+                        behind.append(a)
+                    }
+
+                    if far[a] >= 0 {
+                        before.append(a)
+                    }
+
+                    if far[a] * far[b] < 0 {
+                        // From the lower, so that both sides of the edge have the same.
+                        let key = Int2(I32(a.min(b)), I32(a.max(b)))
+                        if middles[key] == none {
+                            let (one, two) = (a.min(b), a.max(b))
+                            middles[key] = made.positions.count
+                            made.positions.append(made.positions[one] + (made.positions[two] - made.positions[one]) * (far[one] / (far[one] - far[two])))
+                        }
+
+                        behind.append(middles[key]!)
+                        before.append(middles[key]!)
+                    }
+                }
+
+                let isBehind = loop.contains { far[$0] < 0 }
+                let isBefore = loop.contains { far[$0] > 0 }
+                if isBehind || !isBefore {
+                    parts.append((loop: behind, group: to(number), smoothing: made.smoothing[face]))
+                }
+
+                if isBefore {
+                    // What is left is asked by the next plane.
+                    parts.append((loop: before, group: number + 1 < planes.count ? group : to(2), smoothing: made.smoothing[face]))
+                }
+            }
+
+            // The faces next to those have the new corners on their edges too.
+            made.loops = parts.map { part in
+                var loop: Int[] = []
+                for at in 0..<part.loop.count {
+                    let (a, b) = (part.loop[at], part.loop[(at + 1) % part.loop.count])
+                    loop.append(a)
+                    if let middle = middles[Int2(I32(a.min(b)), I32(a.max(b)))] {
+                        loop.append(middle)
+                    }
+                }
+
+                return loop
+            }.toArray()
+
+            made.groups = parts.map { $0.group }.toArray()
+            made.smoothing = parts.map { $0.smoothing }.toArray()
+        }
+
+        return made
+    }
+
     // What is on one side of a plane, closed again by faces in it, whose group is `cap`.
     //
     // `MeshBoolean.planeCut` does the cutting, but only for the faces the plane touches: the
@@ -259,7 +389,7 @@ struct SolidFaces: Sendable {
     }
 
     // The part of the solid that is nearest to one of some points.
-    fn cell(_ points: Vector3[], _ own: Int) -> SolidFaces {
+    fn cell(_ points: Vector3[], _ weights: F32[], _ own: Int) -> SolidFaces {
         let at = points[own]
         let far = points.map { ($0 - at).lengthSquared }.toArray()
         let order = (0..<points.count).toArray().sorted { far[$0] < far[$1] || far[$0] == far[$1] && $0 < $1 }
@@ -275,15 +405,17 @@ struct SolidFaces: Sendable {
                 continue
             }
 
-            // The rest is farther than twice the farthest corner: it cuts nothing off.
-            if far[other] > reach * reach * 4.0001 {
+            // The rest is farther than twice the farthest corner: it cuts nothing off. With a
+            // weight of its own, which is never more than 0, a cell's planes are nearer.
+            if weights.isEmpty ? far[other] > reach * reach * 4.0001 : far[other] + weights[own] > far[other].squareRoot() * reach * 2.0001 {
                 break
             }
 
             // The same plane for both sides, seen from the lower.
             let (low, high) = (points[own.min(other)], points[own.max(other)])
             let normal = ScaleSafe.unit(high - low)
-            made = made.cut(Plane(normal, -normal.dot((low + high) * 0.5)), keepFront: own > other, cap: SolidFaces.cutBase + other)
+            let aside = weights.isEmpty ? 0 as F32 : (weights[own.min(other)] - weights[own.max(other)]) / (2 * far[other].squareRoot())
+            made = made.cut(Plane(normal, -normal.dot((low + high) * 0.5) - aside), keepFront: own > other, cap: SolidFaces.cutBase + other)
             if made.loops.isEmpty {
                 return SolidFaces()
             }

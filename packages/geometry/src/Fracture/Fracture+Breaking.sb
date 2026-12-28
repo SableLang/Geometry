@@ -1,0 +1,152 @@
+module Geometry.Fracture
+
+import Geometry
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+extension Fracture {
+    /// Breaks a closed solid as its material does.
+    ///
+    /// Rock and concrete come apart in blocks, smaller toward the hit, with chips off corners
+    /// at the surface. Wood snaps in two halves that end in splinters, with loose ones between
+    /// them. Glass and metal are taken for sheets, and
+    /// break along rays from the hit: glass with rings between them, metal in tongues that are
+    /// bent away from the blow.
+    ///
+    /// The faces of the breaks are uneven, and both sides of one are the same surface to the
+    /// bit: put together, the pieces have no gap between them and fill the solid. All faces
+    /// have texture coordinates in meters, those of the breaks the group
+    /// `Fracture.innerGroup`, for a material of their own. A `cell` is a number of the
+    /// break's. The bonds have the areas from before the faces were made uneven.
+    ///
+    /// A broken face goes no farther than `roughness` and `splinters` say, but where pieces are
+    /// not much larger than that it may go through one of the others.
+    ///
+    /// Throws `NotClosed`, `InvalidSetting` for one out of its range or if there would be more
+    /// than 4096 pieces or eight million triangles, and `Canceled`. A mesh without faces has no
+    /// pieces.
+    ///
+    /// ```sable
+    /// let box = MeshShapes.create(.Box)
+    /// let broken = try! Fracture(box, breaking: BreakSettings(.Rock, size: 1), seed: Seed(1))
+    /// assert(broken.pieces.count > 4)
+    /// assert((broken.pieces.reduce(0.0) { $0 + $1.volume } - 8).abs() < 1e-3)
+    /// ```
+    public init(_ mesh: EditMesh, breaking settings: BreakSettings, seed: Seed, threads: Int = 0, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FractureError) {
+        try settings.validate()
+        let solid = try SolidFaces.checked(mesh)
+        if solid.loops.isEmpty {
+            self = Fracture(pieces: [], bonds: [])
+            return
+        }
+
+        let way = settings.way(solid.bounds)
+        let squeeze = 1 / settings.stretch - 1
+        let isWood = settings.material == .Wood
+        // With a grain it is cut as if it were as short as its pieces are thick.
+        let isShort = settings.stretch != 1 && !isWood
+        let short = EditMesh(copying: mesh)
+        if isShort {
+            for at in 0..<mesh.positionCount {
+                short.movePosition(at, to: mesh.positions[at] + way * (way.dot(mesh.positions[at]) * squeeze))
+            }
+        }
+
+        let hit = settings.hit.map { $0 + way * (way.dot($0) * squeeze) }
+        let own = isShort ? try SolidFaces.checked(short) : solid
+        let strips = isWood ? try BreakSites.strips(solid, way, settings, seed.branch(1)) : (sites: [], breaks: [])
+        var sites = isWood ? strips.sites : settings.isSheet ? try BreakSites.rings(solid.bounds, way, settings, seed.branch(1)) : try BreakSites.blocks(own, short.triangulate(), settings, seed.branch(1), hit)
+        let work = WorkProgress(progress, total: sites.count * (settings.chips > 0 ? 2 : 1) + 4, cancel: cancel)
+        var made = isWood ? try Fracture(solid, strips: strips.sites, breaks: strips.breaks, threads: threads, work: work) : try Fracture(short, sites: sites, weights: [], threads: threads, work: work)
+        let chips = isWood ? [] : BreakSites.chips(made.pieces, sites, settings, seed.branch(2))
+        if !chips.isEmpty {
+            var weights = F32[](repeating: 0, count: sites.count)
+            weights.append(contentsOf: chips.map { $0.weight })
+            sites.append(contentsOf: chips.map { $0.site })
+            made = try Fracture(short, sites: sites, weights: weights, threads: threads, work: work)
+        }
+
+        if isShort {
+            let long = settings.stretch - 1
+            made = Fracture(pieces: made.pieces.map { $0.moved { $0 + way * (way.dot($0) * long) } }.toArray())
+        }
+
+        let tongues = settings.material == .Metal && settings.bend > 0 ? sites.count / 2 : 0
+        var rough = RoughFaces(made.pieces, along: way, squeeze: squeeze, halves: made.pieces.map { isWood && $0.cell % 3 != 1 ? $0.cell % 3 : -1 }.toArray()) { made.pieces[$0].cell < tongues }
+        if !(rough.estimate(settings.detail) < 8e6) {
+            throw .InvalidSetting(name: "detail", reason: "is too small for the breaks: there would be more than eight million triangles")
+        }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        rough.refine(settings.detail)
+        let flat = rough.corners
+        if settings.roughness > 0 || settings.splinters > 0 {
+            let tree = TriangleTree(vertices: mesh.positions.toArray(), indices: mesh.triangulate())
+            rough.displace(tree, 0.97, try Unevenness(settings, way, seed.branch(3)))
+        }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        var pieces = rough.pieces(made.pieces, flat: flat)
+        if tongues > 0 {
+            let middle = settings.hit ?? solid.bounds.center
+            pieces = pieces.map { piece in
+                if piece.cell >= tongues {
+                    return piece
+                }
+
+                let toward = ScaleSafe.unit(sites[piece.cell] - middle)
+                return piece.moved { Fracture.bent($0, middle, toward, way, settings) }
+            }.toArray()
+        }
+
+        self = Fracture(pieces: pieces, bonds: rough.bonds(made.bonds))
+        work.done()
+    }
+
+    // A place on a tongue, rolled back from the line it hangs on, which is `reach` from the hit.
+    private static fn bent(_ at: Vector3, _ hit: Vector3, _ toward: Vector3, _ way: Vector3, _ settings: BreakSettings) -> Vector3 {
+        let along = (at - hit).dot(toward)
+        let inward = settings.reach - along
+        if inward <= 0 {
+            return at
+        }
+
+        let deep = (at - hit).dot(way)
+        let curve = settings.bend * (F32.pi / 180) / settings.reach
+        let (sine, cosine) = PortableMath.sinCos(curve * inward)
+        // From the line, along the arc, and as far off it as it was off the sheet's middle.
+        let line = at - toward * along - way * deep + toward * settings.reach
+        return line - toward * (sine / curve) + way * ((1 - cosine) / curve) + (way * cosine + toward * sine) * deep
+    }
+
+    /// About how many newtons each bond holds before it gives, pulled apart: its area by what
+    /// the material holds, across the grain or along it. For wood `axis` is the way of the
+    /// grain; zero is the longest side of the box round all pieces.
+    ///
+    /// ```sable
+    /// let box = MeshShapes.create(.Box)
+    /// let halves = try! Fracture(box, sites: [Vector3(-0.5, 0, 0), Vector3(0.5, 0, 0)])
+    /// assert((halves.strengths(of: .Concrete)[0] / 12e6 - 1).abs() < 1e-3)
+    /// ```
+    public fn strengths(of material: BreakMaterial, axis: Vector3 = .zero) -> F32[] {
+        var box = BoundingBox.empty
+        for piece in pieces {
+            box = BoundingBox(box.minimum.min(piece.mesh.bounds.minimum), box.maximum.max(piece.mesh.bounds.maximum))
+        }
+
+        var settings = BreakSettings(material)
+        settings.axis = axis
+        let way = settings.way(box)
+        return bonds.map { bond in
+            let along = bond.normal.dot(way).abs()
+            return bond.area * (material.strengthAcross + (material.strength - material.strengthAcross) * along * along)
+        }.toArray()
+    }
+}

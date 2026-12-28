@@ -1,0 +1,581 @@
+module Geometry.Fracture
+
+import Geometry
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+// The faces of a break made rough, so that the two sides still are one surface.
+//
+// The corners of all pieces get numbers of their own, one for each place. The faces two
+// pieces share are taken from the first and turned round for the other. Then edges are cut
+// in two, the longest first, each for all the triangles and outlines that have it, and each
+// corner is moved by a function of where it is. So both sides have the same corners at the
+// same places, to the bit, and there is no gap.
+struct RoughFaces {
+    // Corners nearer than this share of the solid's size are one: cutting rounds more finely.
+    static let weld: F32 = 1e-5
+
+    private var places: Vector3[] = []
+
+    // Triangles by three numbers each, and the sheet of them each is of.
+    private var triangles: Int[] = []
+    private var sheets: Int[] = []
+
+    // The outlines of the faces that are left whole, as numbers.
+    private var outlines: (piece: Int, face: Int, loop: Int[])[] = []
+
+    // Whose sheets are whose: a sheet's normal, the piece, whether it is turned round there,
+    // and what its faces have there.
+    private var normals: Vector3[] = []
+
+    // Which piece each piece is made part of.
+    private var wholes: Int[] = []
+    private var users: (sheet: Int, piece: Int, isTurned: Bool, cut: Int, group: Int, smoothing: Int)[] = []
+
+    // The corner in the middle of an edge that was cut in two.
+    private var middles: [Int2: Int] = [:]
+
+    // The way edges count for less, and what is taken off of that part of them.
+    private let way: Vector3
+    private let squeeze: F32
+
+    // Pieces that touch and have the same number in `halves` are made one, but for -1.
+    // `isFine` tells the pieces whose outer faces are cut finely too, so that they can bend.
+    // Along `way` an edge counts as `1 + squeeze` times as long as it is.
+    init(_ pieces: FracturePiece[], along way: Vector3, squeeze: F32, halves: Int[], isFine: (Int) -> Bool) {
+        self.way = way
+        self.squeeze = squeeze
+        var positions: Vector3[] = []
+        for piece in pieces {
+            positions.append(contentsOf: piece.mesh.positions)
+        }
+
+        let size = BoundingBox(containing: positions).size.length
+        let ids = RoughFaces.joined(positions, size * RoughFaces.weld, &places)
+        part(pieces, ids, size * RoughFaces.weld)
+        var known: [Int2: (sheet: Int, rim: Int2[])[]] = [:]
+        var first = 0
+        for number in 0..<pieces.count {
+            let piece = pieces[number]
+            let corners = piece.mesh.triangulate()
+            var at = 0
+            // The triangles of its cuts, by the cell beyond.
+            var parts: (beyond: Int, normal: Vector3, corners: Int[])[] = []
+            var heaps: [Int: Int] = [:]
+            for face in 0..<piece.mesh.faceCount {
+                let loop = piece.mesh.corners(of: face)
+                let count = (loop.count - 2) * 3
+                let own = corners[at..<at + count].map { ids[first + $0] }.toArray()
+                at += count
+                if piece.cuts[face] >= 0 {
+                    if heaps[piece.cuts[face]] == none {
+                        heaps[piece.cuts[face]] = parts.count
+                        parts.append((beyond: piece.cuts[face], normal: piece.mesh.normal(face), corners: []))
+                    }
+
+                    parts[heaps[piece.cuts[face]]!].corners.append(contentsOf: own)
+                } else if isFine(number) {
+                    users.append((sheet: normals.count, piece: number, isTurned: false, cut: -1, group: piece.mesh.faces[face].group, smoothing: piece.mesh.faces[face].smoothing))
+                    add(own, piece.mesh.normal(face))
+                } else {
+                    let outline = expanded(loop.map { ids[first + $0] }.toArray())
+                    if outline.count > 2 {
+                        outlines.append((piece: number, face: face, loop: outline))
+                    }
+                }
+            }
+
+            for part in parts {
+                // Patch by patch: one patch is of one piece on either side, where a cell may be
+                // in several.
+                for patch in RoughFaces.patches(part.corners) {
+                    let rim = rim(patch)
+                    let turned = rim.map { Int2($0.y, $0.x) }.toArray().sorted(by: RoughFaces.isBefore)
+                    let other = known[Int2(I32(part.beyond), I32(piece.cell))]?.first { $0.rim == turned }
+                    users.append((sheet: other?.sheet ?? normals.count, piece: number, isTurned: other != none, cut: part.beyond, group: Fracture.innerGroup, smoothing: 0))
+                    if other == none {
+                        known[Int2(I32(piece.cell), I32(part.beyond)), default: []].append((sheet: normals.count, rim: rim))
+                        add(patch, part.normal)
+                    }
+                }
+            }
+
+            first += piece.mesh.positionCount
+        }
+
+        // From here on only what is cut in two by `refine`.
+        middles = [:]
+        join(pieces.count, halves)
+    }
+
+    // Takes out the faces between pieces of one half, and numbers what is left.
+    private mutating fn join(_ count: Int, _ halves: Int[]) {
+        var sets = DisjointSet(count: count)
+        var firsts = Int[](repeating: -1, count: normals.count)
+        var isGone = Bool[](repeating: false, count: normals.count)
+        for user in users {
+            let first = firsts[user.sheet]
+            if first < 0 {
+                firsts[user.sheet] = user.piece
+            } else if halves[first] >= 0 && halves[first] == halves[user.piece] {
+                sets.join(first, user.piece)
+                isGone[user.sheet] = true
+            }
+        }
+
+        wholes = sets.numbered().numbers
+        users = users.filter { !isGone[$0.sheet] }.toArray()
+        let (all, of) = (triangles, sheets)
+        (triangles, sheets) = ([], [])
+        for triangle in 0..<of.count where !isGone[of[triangle]] {
+            triangles.append(contentsOf: all[triangle * 3..<triangle * 3 + 3])
+            sheets.append(of[triangle])
+        }
+    }
+
+    // The bonds between the pieces there are now, of those between the ones it was given.
+    fn bonds(_ given: FractureBond[]) -> FractureBond[] {
+        var sums: [Int2: (area: F32, center: Vector3, normal: Vector3)] = [:]
+        for bond in given {
+            let (one, other) = (wholes[bond.one], wholes[bond.other])
+            if one != other {
+                let key = Int2(I32(one.min(other)), I32(one.max(other)))
+                let known = sums[key] ?? (area: 0, center: .zero, normal: .zero)
+                sums[key] = (area: known.area + bond.area, center: known.center + bond.center * bond.area, normal: known.normal + bond.normal * (one < other ? bond.area : -bond.area))
+            }
+        }
+
+        return sums.keys.toArray().sorted(by: RoughFaces.isBefore).map { key in
+            let sum = sums[key]!
+            return FractureBond(one: Int(key.x), other: Int(key.y), area: sum.area, center: sum.center / sum.area.maximum(.leastNonzeroMagnitude), normal: ScaleSafe.unit(sum.normal))
+        }.toArray()
+    }
+
+    // Numbers for places, one for all that hang together in steps of `near`: that way two that
+    // differ by a rounding never get two.
+    static fn joined(_ positions: Vector3[], _ near: F32, _ places: inout Vector3[]) -> Int[] {
+        let tree = PositionTree(positions)
+        var sets = DisjointSet(count: positions.count)
+        let room = Vector3(repeating: near)
+        for at in 0..<positions.count {
+            tree.visit(positions, from: positions[at] - room, to: positions[at] + room) { other in
+                if other < at && (positions[other] - positions[at]).length <= near {
+                    sets.join(at, other)
+                }
+            }
+        }
+
+        var ids = Int[](repeating: -1, count: positions.count)
+        for at in 0..<positions.count {
+            let root = sets.root(of: at)
+            if ids[root] < 0 {
+                ids[root] = places.count
+                places.append(positions[root])
+            }
+
+            ids[at] = ids[root]
+        }
+
+        return ids
+    }
+
+    // Triangles by what of them hangs together over their sides.
+    private static fn patches(_ corners: Int[]) -> Int[][] {
+        var sets = DisjointSet(count: corners.count / 3)
+        var sides: [Int2: Int] = [:]
+        for at in 0..<corners.count {
+            let side = RoughFaces.key(corners[at], corners[at % 3 == 2 ? at - 2 : at + 1])
+            if let other = sides[side] {
+                sets.join(at / 3, other)
+            } else {
+                sides[side] = at / 3
+            }
+        }
+
+        var places: [Int: Int] = [:]
+        var found: Int[][] = []
+        for triangle in 0..<corners.count / 3 {
+            let root = sets.root(of: triangle)
+            if places[root] == none {
+                places[root] = found.count
+                found.append([])
+            }
+
+            found[places[root]!].append(contentsOf: corners[triangle * 3..<triangle * 3 + 3])
+        }
+
+        return found
+    }
+
+    private mutating fn add(_ corners: Int[], _ normal: Vector3) {
+        for at in 0..<corners.count / 3 {
+            var loop = expanded(corners[at * 3..<at * 3 + 3].toArray())
+            // With corners on its sides it is more than one: the best shaped first.
+            while loop.count >= 3 {
+                var (best, most) = (0, -1 as F32)
+                for ear in 0..<loop.count {
+                    let (a, b, c) = (places[loop[ear]], places[loop[(ear + 1) % loop.count]], places[loop[(ear + 2) % loop.count]])
+                    let shape = (b - a).cross(c - a).length / (b - a).lengthSquared.maximum((c - b).lengthSquared).maximum((a - c).lengthSquared)
+                    if shape > most {
+                        (best, most) = (ear, shape)
+                    }
+                }
+
+                triangles.append(contentsOf: [loop[best], loop[(best + 1) % loop.count], loop[(best + 2) % loop.count]])
+                sheets.append(normals.count)
+                loop.remove(at: (best + 1) % loop.count)
+            }
+        }
+
+        normals.append(normal)
+    }
+
+    // Where a corner lies on a side that ends elsewhere, as a side of one piece may be two of
+    // another, the side is cut in two there.
+    private mutating fn part(_ pieces: FracturePiece[], _ ids: Int[], _ near: F32) {
+        let tree = PositionTree(places)
+        var sides: Int2[] = []
+        var first = 0
+        for piece in pieces {
+            for face in 0..<piece.mesh.faceCount {
+                let loop = piece.mesh.corners(of: face)
+                for at in 0..<loop.count {
+                    sides.append(RoughFaces.key(ids[first + loop[at]], ids[first + loop[(at + 1) % loop.count]]))
+                }
+            }
+
+            first += piece.mesh.positionCount
+        }
+
+        var seen = Set<Int2>()
+        while let side = sides.popLast() {
+            if side.x == side.y || !seen.insert(side) {
+                continue
+            }
+
+            let (a, b) = (places[Int(side.x)], places[Int(side.y)])
+            let along = b - a
+            let long = along.lengthSquared
+            var (best, middle) = (0.5 as F32, -1)
+            let room = Vector3(repeating: near)
+            tree.visit(places, from: a.min(b) - room, to: a.max(b) + room) { corner in
+                // Nearer to both ends than they are to each other, so that parts only get shorter.
+                if (self.places[corner] - a).lengthSquared >= long || (self.places[corner] - b).lengthSquared >= long {
+                    return
+                }
+
+                let share = (self.places[corner] - a).dot(along) / long
+                let off = (share - 0.5).abs()
+                if corner != Int(side.x) && corner != Int(side.y) && (off < best || off == best && corner < middle) && (self.places[corner] - a - along * share).length <= near {
+                    (best, middle) = (off, corner)
+                }
+            }
+
+            if middle >= 0 {
+                middles[side] = middle
+                sides.append(RoughFaces.key(Int(side.x), middle))
+                sides.append(RoughFaces.key(middle, Int(side.y)))
+            }
+        }
+    }
+
+    private static fn isBefore(_ one: Int2, _ other: Int2) -> Bool => one.x != other.x ? one.x < other.x : one.y < other.y
+
+    // The sides that triangles have only one way, each in the parts it is cut in, in order.
+    private fn rim(_ corners: Int[]) -> Int2[] {
+        var sides: Int2[] = []
+        for at in 0..<corners.count {
+            let ends = walk(corners[at], corners[at % 3 == 2 ? at - 2 : at + 1])
+            for step in 1..<ends.count {
+                sides.append(Int2(I32(ends[step - 1]), I32(ends[step])))
+            }
+        }
+
+        var count: [Int2: Int] = [:]
+        for side in sides {
+            count[side, default: 0] += 1
+        }
+
+        // As many of each as it is there more often than the other way.
+        var found: Int2[] = []
+        for side in Set(sides).sorted(by: RoughFaces.isBefore) where side.x != side.y {
+            let more = count[side]! - (count[Int2(side.y, side.x)] ?? 0)
+            found.append(contentsOf: Int2[](repeating: side, count: more.max(0)))
+        }
+
+        return found
+    }
+
+    // The corners along a side, from one end to the other, with those in between.
+    private fn walk(_ a: Int, _ b: Int) -> Int[] {
+        guard let middle = middles[RoughFaces.key(a, b)] else {
+            return [a, b]
+        }
+
+        var made = walk(a, middle)
+        made.append(contentsOf: walk(middle, b).dropFirst(1))
+        return made
+    }
+
+    private fn squeezed(_ side: Vector3) -> Vector3 => side + way * (way.dot(side) * squeeze)
+
+    private static fn key(_ a: Int, _ b: Int) -> Int2 => Int2(I32(a.min(b)), I32(a.max(b)))
+
+    // How many corners and triangles there will be at most, about, at this spacing.
+    fn estimate(_ spacing: F32) -> F32 {
+        var sum: F32 = 0
+        for at in 0..<sheets.count {
+            let (a, b, c) = (places[triangles[at * 3]], places[triangles[at * 3 + 1]], places[triangles[at * 3 + 2]])
+            sum += squeezed(b - a).cross(squeezed(c - a)).length * 0.5 / (spacing * spacing) * 5 + 1
+        }
+
+        return sum
+    }
+
+    // Notes a triangle with its edges, and those of them that are too long and not known yet.
+    private fn note(_ triangle: Int, _ spacing: F32, _ around: inout [Int2: Int[]], _ queue: inout PriorityQueue<LongEdge>) {
+        for side in 0..<3 {
+            let (a, b) = (triangles[triangle * 3 + side], triangles[triangle * 3 + (side + 1) % 3])
+            let edge = RoughFaces.key(a, b)
+            let long = squeezed(places[a] - places[b]).length
+            if around[edge] == none && long > spacing {
+                queue.push(LongEdge(length: long, edge: edge))
+            }
+
+            around[edge, default: []].append(triangle)
+        }
+    }
+
+    // Cuts edges in two until none of a triangle is longer than `spacing`.
+    mutating fn refine(_ spacing: F32) {
+        var around: [Int2: Int[]] = [:]
+        var queue = PriorityQueue<LongEdge>()
+        for triangle in 0..<sheets.count {
+            note(triangle, spacing, &around, &queue)
+        }
+
+        while let longest = queue.pop() {
+            guard let shared = around[longest.edge] else {
+                continue
+            }
+
+            let (a, b) = (Int(longest.edge.x), Int(longest.edge.y))
+            let middle = places.count
+            places.append((places[a] + places[b]) * 0.5)
+            middles[longest.edge] = middle
+            around[longest.edge] = none
+            for triangle in shared {
+                let own = triangles[triangle * 3..<triangle * 3 + 3].toArray()
+                // Turned so that the edge is its first side.
+                var turn = 0
+                while RoughFaces.key(own[turn], own[(turn + 1) % 3]) != longest.edge {
+                    turn += 1
+                }
+
+                let (p, q, r) = (own[turn], own[(turn + 1) % 3], own[(turn + 2) % 3])
+                for edge in [RoughFaces.key(q, r), RoughFaces.key(r, p)] {
+                    around[edge] = around[edge]!.filter { $0 != triangle }.toArray()
+                }
+
+                (triangles[triangle * 3], triangles[triangle * 3 + 1], triangles[triangle * 3 + 2]) = (p, middle, r)
+                let made = sheets.count
+                triangles.append(contentsOf: [middle, q, r])
+                sheets.append(sheets[triangle])
+                note(triangle, spacing, &around, &queue)
+                note(made, spacing, &around, &queue)
+            }
+        }
+    }
+
+    // Each corner on a break moved by a function of where it is. Those on the solid's surface
+    // stay on it, those on a sharp edge of it on that, and its corners where they are; the
+    // surface's own corners near a break make way, so that its faces do not fold.
+    mutating fn displace(_ solid: TriangleTree, _ sharp: F32, _ unevenness: Unevenness) {
+        var isInner = Bool[](repeating: false, count: places.count)
+        // The ways the solid's surface looks at each corner, those that are nearly one as one.
+        var faces = Vector3[][](repeating: [], count: places.count)
+        var isCut = Bool[](repeating: false, count: normals.count)
+        for user in users where user.cut >= 0 {
+            isCut[user.sheet] = true
+        }
+
+        fn meet(_ corner: Int, _ normal: Vector3) {
+            for at in 0..<faces[corner].count {
+                if ScaleSafe.unit(faces[corner][at]).dot(normal) > sharp {
+                    faces[corner][at] = faces[corner][at] + normal
+                    return
+                }
+            }
+
+            faces[corner].append(normal)
+        }
+
+        for triangle in 0..<sheets.count {
+            for corner in triangles[triangle * 3..<triangle * 3 + 3] {
+                if isCut[sheets[triangle]] {
+                    isInner[corner] = true
+                } else {
+                    meet(corner, normals[sheets[triangle]])
+                }
+            }
+        }
+
+        for outline in outlines {
+            let loop = expanded(outline.loop)
+            // Newell's normal, as an outline may have corners in a line.
+            var normal = Vector3.zero
+            for at in 0..<loop.count {
+                normal = normal + (places[loop[at]] - places[loop[0]]).cross(places[loop[(at + 1) % loop.count]] - places[loop[0]])
+            }
+
+            normal = ScaleSafe.unit(normal)
+            for corner in loop {
+                meet(corner, normal)
+            }
+        }
+
+        let (from, inner, ways) = (places, isInner, faces)
+        let rims = (0..<from.count).filter { inner[$0] && !ways[$0].isEmpty }.map { from[$0] }.toArray()
+        let near = PositionTree(rims)
+        places = (0..<from.count).parallel.map { corner in
+            let at = from[corner]
+            var by = unevenness.offset(at)
+            if ways[corner].isEmpty {
+                // Under the surface: not through it.
+                guard let hit = solid.closestPoint(to: at, within: by.length + 1e-6) else {
+                    return at + by
+                }
+
+                let deep = hit.distanceSquared.squareRoot()
+                if deep > 0 {
+                    let up = (hit.point - at) * (1 / deep)
+                    let rise = by.dot(up)
+                    by = by + up * (rise.minimum(deep * 0.7).maximum(-deep) - rise)
+                }
+
+                let made = at + by
+                guard let last = solid.closestPoint(to: made, within: by.length + 1e-6) else {
+                    return made
+                }
+
+                let (a, b, c) = solid.triangle(last.triangle)
+                let normal = ScaleSafe.unit((b - a).cross(c - a))
+                return (made - last.point).dot(normal) > 0 ? last.point : made
+            }
+
+            if !inner[corner] {
+                // How near a break is, by the nearest of its corners.
+                let reach = by.length * 4
+                var best = reach
+                near.visit(rims, from: at - Vector3(repeating: reach), to: at + Vector3(repeating: reach)) { best = best.minimum((rims[$0] - at).length) }
+                if best >= reach {
+                    return at
+                }
+
+                by = by * (1 - best / reach)
+            }
+
+            let normals = ways[corner].map { ScaleSafe.unit($0) }.toArray()
+            if normals.count == 1 {
+                by = by - normals[0] * by.dot(normals[0])
+            } else if normals.count == 2 {
+                let along = ScaleSafe.unit(normals[0].cross(normals[1]))
+                by = along * by.dot(along)
+            } else {
+                return at
+            }
+
+            return solid.closestPoint(to: at + by).map { $0.point } ?? at
+        }.toArray()
+    }
+
+    // An outline with the corners that its edges have got, less what goes out and back.
+    private fn expanded(_ loop: Int[]) -> Int[] {
+        var made: Int[] = []
+        for at in 0..<loop.count {
+            for corner in walk(loop[at], loop[(at + 1) % loop.count]).dropFirst(1) {
+                if made.count > 1 && made[made.count - 2] == corner {
+                    made.removeLast()
+                } else {
+                    made.append(corner)
+                }
+            }
+        }
+
+        while made.count > 2 && (made[0] == made[made.count - 2] || made[1] == made[made.count - 1]) {
+            made = made[0] == made[made.count - 2] ? made[0..<made.count - 2].toArray() : made[2..<made.count].toArray()
+        }
+
+        return made
+    }
+
+    // The pieces again. Texture coordinates are meters across each face as it was before it
+    // was moved, which `flat` has.
+    fn pieces(_ given: FracturePiece[], flat: Vector3[]) -> FracturePiece[] {
+        let count = wholes.reduce(0) { $0.max($1 + 1) }
+        var cells = Int[](repeating: -1, count: count)
+        // The cell of the first piece of each, which stands for all of them.
+        var stands: [Int: Int] = [:]
+        for at in 0..<given.count {
+            if cells[wholes[at]] < 0 {
+                cells[wholes[at]] = given[at].cell
+            }
+
+            if stands[given[at].cell] == none {
+                stands[given[at].cell] = cells[wholes[at]]
+            }
+        }
+
+        var meshes = (0..<count).map { _ in (mesh: EditMesh(), cuts: Int[](), texCoords: Vector2[](), known: [Int: Int]()) }.toArray()
+        for at in 0..<meshes.count {
+            meshes[at].mesh.groupSource = .Assigned
+        }
+
+        fn add(_ piece: Int, _ loop: Int[], _ normal: Vector3, _ cut: Int, _ group: Int, _ smoothing: Int) {
+            let own = loop.map { corner in
+                if let known = meshes[piece].known[corner] {
+                    return known
+                }
+
+                let made = meshes[piece].mesh.addPosition(places[corner])
+                meshes[piece].known[corner] = made
+                return made
+            }.toArray()
+
+            _ = try! meshes[piece].mesh.addFace(own, group: group, smoothing: smoothing)
+            meshes[piece].cuts.append(cut)
+            let (right, up) = BreakSites.across(normal)
+            for corner in loop {
+                meshes[piece].texCoords.append(Vector2(flat[corner].dot(right), flat[corner].dot(up)))
+            }
+        }
+
+        for outline in outlines {
+            let mesh = given[outline.piece].mesh
+            let face = mesh.faces[outline.face]
+            add(wholes[outline.piece], expanded(outline.loop), mesh.normal(outline.face), -1, face.group, face.smoothing)
+        }
+
+        var own = Int[][](repeating: [], count: normals.count)
+        for triangle in 0..<sheets.count {
+            own[sheets[triangle]].append(triangle)
+        }
+
+        for user in users {
+            for triangle in own[user.sheet] {
+                let (a, b, c) = (triangles[triangle * 3], triangles[triangle * 3 + 1], triangles[triangle * 3 + 2])
+                add(wholes[user.piece], user.isTurned ? [a, c, b] : [a, b, c], user.isTurned ? -normals[user.sheet] : normals[user.sheet], user.cut < 0 ? -1 : stands[user.cut] ?? user.cut, user.group, user.smoothing)
+            }
+        }
+
+        return (0..<count).map { at in
+            try! meshes[at].mesh.setTexCoords(meshes[at].texCoords)
+            return FracturePiece(meshes[at].mesh, meshes[at].cuts, cells[at])
+        }.toArray()
+    }
+
+    // Where the corners are.
+    var corners: Vector3[] => places
+}

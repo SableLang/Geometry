@@ -1,0 +1,242 @@
+module Geometry.Fracture
+
+import Geometry
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+// The points a solid is broken round, by its material.
+enum BreakSites {
+    // The most pieces: cutting costs by their square.
+    static let most = 4096
+
+    // In a solid, as far apart as pieces are wide there: a place is taken by chance where no
+    // other is nearer than that.
+    static fn blocks(_ solid: SolidFaces, _ corners: Int[], _ settings: BreakSettings, _ seed: Seed, _ hit: Vector3?) throws(FractureError) -> Vector3[] {
+        let box = solid.bounds
+        let (low, size) = (box.minimum, box.size)
+        // Shells round the hit, the inner ones with more tries as pieces are smaller there,
+        // and then the whole.
+        let shells = hit == none ? 0 : 8
+        let counts = (0..<shells + 1).map { shell in
+            // Places so far apart leave cells about a fifth wider.
+            if shell == shells {
+                let apart = settings.size / 1.2
+                return 12 * ((size.x / apart + 1) * (size.y / apart + 1) * (size.z / apart + 1))
+            }
+
+            let (from, to) = (F32(shell) / F32(shells) * settings.reach, F32(shell + 1) / F32(shells) * settings.reach)
+            let apart = settings.width(from) / 1.2
+            return 12 * (4.2 * (to * to * to - from * from * from) / (apart * apart * apart) + 1)
+        }.toArray()
+
+        if !(counts.reduce(0 as F32) { $0 + $1 } <= F32(BreakSites.most * 40)) {
+            throw .InvalidSetting(name: "size", reason: "is too small for the solid: there would be more than \(BreakSites.most) pieces")
+        }
+
+        let tree = TriangleTree(vertices: solid.positions, indices: corners)
+        let room = BoundingBox(low, box.maximum)
+        var found: Vector3[] = []
+        for shell in 0..<shells + 1 {
+            let own = seed.branch(shell)
+            let made = (0..<Int(counts[shell])).parallel.map { number in
+                let share = Vector3(own.unit(number, 0), own.unit(number, 1), own.unit(number, 2))
+                var at = low + size * share
+                if shell < shells {
+                    // Evenly over the shell's volume.
+                    let (from, to) = (F32(shell) / F32(shells), F32(shell + 1) / F32(shells))
+                    let far = settings.reach * PortableMath.pow(from * from * from + (to * to * to - from * from * from) * share.x, 1.0 / 3)
+                    let (sine, cosine) = PortableMath.sinCos(share.y * F32.pi * 2)
+                    let up = share.z * 2 - 1
+                    let flat = (1 - up * up).maximum(0).squareRoot()
+                    at = (hit ?? at) + Vector3(flat * cosine, up, flat * sine) * far
+                }
+
+                return (at: at, isInside: room.contains(at) && tree.contains(at))
+            }.toArray()
+
+            for (at, isInside) in made where isInside {
+                let apart = settings.width(hit.map { (at - $0).length } ?? 0) / 1.2
+                if found.allSatisfy({ ($0 - at).lengthSquared > apart * apart }) {
+                    found.append(at)
+                }
+            }
+        }
+
+        if found.isEmpty {
+            found.append(box.center)
+        }
+
+        if found.count > BreakSites.most {
+            throw .InvalidSetting(name: "size", reason: "is too small for the solid: there would be more than \(BreakSites.most) pieces")
+        }
+
+        return found
+    }
+
+    // Round the hit in a sheet, in rings: points at the same angles in rings after each other
+    // have rays between them that go through the hit, and between the rings straight cuts
+    // across. Where rays have come too far apart the next ring has twice as many.
+    static fn rings(_ box: BoundingBox, _ way: Vector3, _ settings: BreakSettings, _ seed: Seed) throws(FractureError) -> Vector3[] {
+        let hit = settings.hit ?? box.center
+        let (right, up) = BreakSites.across(way)
+        let far = (box.minimum - hit).length.maximum((box.maximum - hit).length).maximum(box.size.length)
+        let turn = F32.pi * 2
+        var found: Vector3[] = []
+        if settings.material == .Metal {
+            // One ring of tongues, and one of what is round them.
+            let count = Int(PortableMath.pow(settings.reach * turn / settings.size, 1).rounded()).max(4).min(24)
+            for ring in 0..<2 {
+                for at in 0..<count {
+                    let angle = turn * (F32(at) + 0.6 * (seed.unit(at) - 0.5)) / F32(count)
+                    let (sine, cosine) = PortableMath.sinCos(angle)
+                    found.append(hit + (right * cosine + up * sine) * (settings.reach * (ring == 0 ? 0.5 : 1.5)))
+                }
+            }
+
+            return found
+        }
+
+        var from: F32 = 0
+        var count = 7
+        var ring = 0
+        while from < far {
+            let width = settings.width(from)
+            let deep = width * 2.4
+            let middle = from + deep * 0.5
+            while turn * middle / F32(count) > width * 1.5 {
+                count *= 2
+            }
+
+            if found.count + count > BreakSites.most * 4 {
+                throw .InvalidSetting(name: "size", reason: "is too small for the solid: there would be more than \(BreakSites.most) pieces")
+            }
+
+            for at in 0..<count {
+                let angle = turn * (F32(at) + 0.5 * (seed.unit(at, count) - 0.5)) / F32(count)
+                let (sine, cosine) = PortableMath.sinCos(angle)
+                // The first ring is even, so that its rays meet at the hit.
+                let aside = ring == 0 ? 0 : deep * 0.35 * (seed.unit(at, ring, 1) - 0.5)
+                let place = hit + (right * cosine + up * sine) * (middle + aside)
+                found.append(place)
+            }
+
+            from += deep
+            ring += 1
+        }
+
+        // Those far outside cut nothing: their rings are only for the sheet's corners.
+        let room = Vector3(repeating: settings.size * 2)
+        let near = BoundingBox(box.minimum - room, box.maximum + room)
+        let kept = found.filter { near.contains($0) }.toArray()
+        if kept.count > BreakSites.most {
+            throw .InvalidSetting(name: "size", reason: "is too small for the solid: there would be more than \(BreakSites.most) pieces")
+        }
+
+        return kept.isEmpty ? [hit] : kept
+    }
+
+    // Strips of wood along the grain, as a point of each, all in one plane across it, and where
+    // it breaks: one plane that looks up the grain, or two with a loose splinter between. Each
+    // has a place and a slant of its own.
+    static fn strips(_ solid: SolidFaces, _ way: Vector3, _ settings: BreakSettings, _ seed: Seed) throws(FractureError) -> (sites: Vector3[], breaks: Plane[][]) {
+        let hit = settings.hit ?? solid.bounds.center
+        let (right, up) = BreakSites.across(way)
+        var (low, high) = (Vector2(repeating: .infinity), Vector2(repeating: -F32.infinity))
+        for corner in solid.positions {
+            let at = Vector2((corner - hit).dot(right), (corner - hit).dot(up))
+            (low, high) = (low.min(at), high.max(at))
+        }
+
+        let apart = settings.size / 1.15
+        let tries = 20 * (((high.x - low.x) / apart + 1) * ((high.y - low.y) / apart + 1))
+        if !(tries <= F32(BreakSites.most * 10)) {
+            throw .InvalidSetting(name: "size", reason: "is too small for the solid: there would be more than \(BreakSites.most) pieces")
+        }
+
+        var strips: Vector2[] = []
+        for number in 0..<Int(tries) {
+            let at = Vector2(low.x + (high.x - low.x) * seed.unit(number, 0), low.y + (high.y - low.y) * seed.unit(number, 1))
+            if strips.allSatisfy({ ($0 - at).lengthSquared > apart * apart }) {
+                strips.append(at)
+            }
+        }
+
+        // Where it was hit it snaps, and on the far side, pulled apart, it tears long.
+        let far = low.length.maximum(high.length).maximum(1e-6)
+        var made: (sites: Vector3[], breaks: Plane[][]) = (sites: [], breaks: [])
+        for strip in 0..<strips.count {
+            let at = strips[strip]
+            let base = hit + right * at.x + up * at.y
+            // Across one strip the cut runs this much along the grain.
+            fn cut(_ along: F32, _ use: Int) -> Plane {
+                let (sine, cosine) = PortableMath.sinCos(seed.unit(strip, 2, use) * F32.pi * 2)
+                let normal = (way + (right * cosine + up * sine) * (settings.stretch * (0.25 + 0.35 * seed.unit(strip, 3, use)))).normalized()
+                return Plane(normal, -normal.dot(base + way * along))
+            }
+
+            let spread = settings.reach * (0.3 + 0.7 * (at.length / far).minimum(1))
+            let first = spread * (seed.unit(strip, 4) * 2 - 1)
+            var breaks = [cut(first, 0)]
+            if seed.unit(strip, 5) >= 0.6 {
+                breaks.append(cut(first + settings.size * settings.stretch * (0.5 + 0.5 * seed.unit(strip, 6)), 1))
+            }
+
+            made.sites.append(base)
+            made.breaks.append(breaks)
+        }
+
+        return made
+    }
+
+    // Two ways at right angles to one and to each other.
+    static fn across(_ way: Vector3) -> (right: Vector3, up: Vector3) {
+        let turned = Quaternion(from: .unitY, to: way)
+        return (right: turned.transform(.unitX), up: turned.transform(.unitZ))
+    }
+
+    // Small cells at corners where three pieces or more meet on the surface, as a place and a
+    // weight each: weights move the planes round them so that they reach about `size` from it.
+    static fn chips(_ pieces: FracturePiece[], _ sites: Vector3[], _ settings: BreakSettings, _ seed: Seed) -> (site: Vector3, weight: F32)[] {
+        var positions: Vector3[] = []
+        for piece in pieces {
+            positions.append(contentsOf: piece.mesh.positions)
+        }
+
+        if settings.chips == 0 || positions.isEmpty {
+            return []
+        }
+
+        var kept: Vector3[] = []
+        let size = BoundingBox(containing: positions).size.length
+        let ids = RoughFaces.joined(positions, size * RoughFaces.weld, &kept)
+        var isOuter = Bool[](repeating: false, count: kept.count)
+        var cells = Int[][](repeating: [], count: kept.count)
+        var first = 0
+        for piece in pieces {
+            for face in 0..<piece.mesh.faceCount {
+                for corner in piece.mesh.corners(of: face) {
+                    let id = ids[first + corner]
+                    isOuter[id] = isOuter[id] || piece.cuts[face] < 0
+                    if !cells[id].contains(piece.cell) {
+                        cells[id].append(piece.cell)
+                    }
+                }
+            }
+
+            first += piece.mesh.positionCount
+        }
+
+        var found: (site: Vector3, weight: F32)[] = []
+        for id in 0..<kept.count where isOuter[id] && cells[id].count >= 3 && seed.unit(id, 5) < settings.chips {
+            let far = cells[id].reduce(F32.infinity) { $0.minimum((sites[$1] - kept[id]).length) }
+            let reach = far * (0.12 + 0.22 * seed.unit(id, 6))
+            // Two next to each other would share a cut between them alone.
+            if far > 0 && found.allSatisfy({ ($0.site - kept[id]).length > far * 0.8 }) {
+                found.append((site: kept[id], weight: 2 * far * reach - far * far))
+            }
+        }
+
+        return found
+    }
+}

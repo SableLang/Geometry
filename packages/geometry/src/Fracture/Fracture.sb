@@ -37,24 +37,34 @@ public struct Fracture {
     /// Throws `NotClosed` for a mesh that is not, `InvalidSetting` if no point is a place, and
     /// `Canceled`. A mesh without faces has no pieces.
     public init(_ mesh: EditMesh, sites: Vector3[], threads: Int = 0, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FractureError) {
-        let solid = try SolidFaces.checked(mesh)
         let points = sites.filter { $0.isFinite }.toArray()
         if points.isEmpty {
+            _ = try SolidFaces.checked(mesh)
             throw .InvalidSetting(name: "sites", reason: "must be one place or more")
         }
+
+        let work = WorkProgress(progress, total: points.count, cancel: cancel)
+        self = try Fracture(mesh, sites: points, weights: [], threads: threads, work: work)
+        work.done()
+    }
+
+    // By points with a weight each, 0 or less, or none: a place goes to the point whose square
+    // of the distance less its weight is the least. That moves the planes between them, which
+    // stay planes.
+    init(_ mesh: EditMesh, sites points: Vector3[], weights: F32[], threads: Int, work: WorkProgress) throws(FractureError) {
+        let solid = try SolidFaces.checked(mesh)
 
         if solid.loops.isEmpty {
             (pieces, bonds) = ([], [])
             return
         }
 
-        let work = WorkProgress(progress, total: points.count, cancel: cancel)
         // Cutting costs by the faces there are, so each cell should start with few. How far each
         // reaches is found from a box round the solid; and then the solid is cut in halves
         // of cells, and those in halves, each to a box round all its cells. The box's own
         // faces lie beyond the cells, so that nothing of them is left.
         let block = SolidFaces.box(solid.bounds)
-        let reaches = (0..<points.count).parallel.withDegree(threads).map { work.isCanceled ? BoundingBox(.zero, .zero) : block.cell(points, $0).bounds }.toArray()
+        let reaches = (0..<points.count).parallel.withDegree(threads).map { work.isCanceled ? BoundingBox(.zero, .zero) : block.cell(points, weights, $0).bounds }.toArray()
         var parts = [FracturePart(solid: solid, cells: (0..<points.count).filter { reaches[$0].minimum.x <= reaches[$0].maximum.x }.toArray())]
         while parts.contains(where: { $0.cells.count > 4 }) && !work.isCanceled {
             let whole = parts
@@ -65,7 +75,7 @@ public struct Fracture {
         let found = (0..<last.count).parallel.withDegree(threads).map { number in
             var made: (cell: Int, faces: SolidFaces)[] = []
             for cell in last[number].cells where !work.isCanceled {
-                made.append((cell: cell, faces: last[number].solid.cell(points, cell)))
+                made.append((cell: cell, faces: last[number].solid.cell(points, weights, cell)))
                 work.finish()
             }
 
@@ -84,7 +94,6 @@ public struct Fracture {
         }
 
         self = Fracture(cells)
-        work.done()
     }
 
     /// Cuts a closed solid by others: what is in the first cutter, of the rest what is in the
@@ -138,6 +147,39 @@ public struct Fracture {
         bonds = Fracture.touching(pieces)
     }
 
+    // Strips of a solid along one way, round points in a plane across it, each broken by planes
+    // of its own. A piece's `cell` is three times its strip's number, and 0 for what is behind
+    // the first plane, 2 for what is before the last and 1 for what is between them.
+    init(_ solid: SolidFaces, strips: Vector3[], breaks: Plane[][], threads: Int, work: WorkProgress) throws(FractureError) {
+        let cells = (0..<strips.count).parallel.withDegree(threads).map { strip in
+            if work.isCanceled {
+                return SolidFaces[]()
+            }
+
+            let made = solid.cell(strips, [], strip)
+            work.finish()
+            return made.loops.isEmpty ? [made, made, made] : made.broken(strip, breaks)
+        }.toArray()
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        self = Fracture(cells.flatMap { $0 }.toArray())
+    }
+
+    // These pieces, and what of them touches.
+    init(pieces: FracturePiece[]) {
+        self.pieces = pieces
+        bonds = Fracture.touching(pieces)
+    }
+
+    // These pieces with the bonds they had before they were changed.
+    init(pieces: FracturePiece[], bonds: FractureBond[]) {
+        self.pieces = pieces
+        self.bonds = bonds
+    }
+
     // The bonds: each face of a cut with the piece beyond it whose face it lies on.
     private static fn touching(_ pieces: FracturePiece[]) -> FractureBond[] {
         var inner: (piece: Int, face: Int, middle: Vector3, normal: Vector3, area: F32)[] = []
@@ -182,7 +224,7 @@ public struct Fracture {
         }
 
         let tree = TriangleTree(vertices: positions, indices: indices)
-        var (sums, middles): ([Int2: F32], [Int2: Vector3]) = ([:], [:])
+        var (sums, middles, ways): ([Int2: F32], [Int2: Vector3], [Int2: Vector3]) = ([:], [:], [:])
         var order: Int2[] = []
         for number in 0..<inner.count {
             let (piece, _, middle, normal, area) = inner[number]
@@ -214,11 +256,12 @@ public struct Fracture {
 
             sums[key, default: 0] += area
             middles[key, default: .zero] = (middles[key] ?? .zero) + middle * area
+            ways[key, default: .zero] = (ways[key] ?? .zero) + normal * area
         }
 
         return order.sorted { $0.x != $1.x ? $0.x < $1.x : $0.y < $1.y }.map { key in
             let area = sums[key]!
-            return FractureBond(one: Int(key.x), other: Int(key.y), area: area, center: area > 0 ? middles[key]! / area : middles[key]!)
+            return FractureBond(one: Int(key.x), other: Int(key.y), area: area, center: area > 0 ? middles[key]! / area : middles[key]!, normal: ScaleSafe.unit(ways[key]!))
         }.toArray()
     }
 

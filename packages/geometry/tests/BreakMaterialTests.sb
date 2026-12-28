@@ -1,0 +1,349 @@
+module BreakMaterialTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Fracture
+import Geometry.Testing
+import Geometry.Volumes
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+let materials: BreakMaterial[] = [.Rock, .Concrete, .Glass, .Wood, .Metal]
+
+fn slab(_ x: F32, _ y: F32, _ z: F32) -> EditMesh => MeshShapes.create(ShapeParameters(kind: .Box, size: Vector3(x, y, z)))
+
+// A solid each material is found in, hit in its middle, and with nothing bent.
+fn sample(_ material: BreakMaterial) -> (mesh: EditMesh, settings: BreakSettings) {
+    var (mesh, settings) = match material {
+        case .Rock     => (slab(1.6, 1.6, 1.6), BreakSettings(.Rock, size: 0.6))
+        case .Concrete => (slab(2, 1.6, 0.3), BreakSettings(.Concrete, size: 0.45))
+        case .Glass    => (slab(1.5, 1, 0.006), BreakSettings(.Glass, size: 0.25))
+        case .Wood     => (slab(2.4, 0.2, 0.14), BreakSettings(.Wood, size: 0.04))
+        case .Metal    => (slab(1.5, 1, 0.004), BreakSettings(.Metal, size: 0.25))
+    }
+
+    settings.hit = mesh.bounds.center
+    settings.reach = material == .Metal ? 0.3 : settings.reach
+    settings.bend = 0
+    return (mesh: mesh, settings: settings)
+}
+
+fn outerArea(_ mesh: EditMesh, _ isOuter: (Int) -> Bool) -> F64 {
+    // By triangles, so that a face folded over itself has more.
+    let corners = mesh.triangulate()
+    var (sum, at) = (0.0, 0)
+    for face in 0..<mesh.faceCount {
+        for _ in 0..<mesh.corners(of: face).count - 2 {
+            let (a, b, c) = (mesh.positions[corners[at]], mesh.positions[corners[at + 1]], mesh.positions[corners[at + 2]])
+            sum += isOuter(face) ? F64((b - a).cross(c - a).length) * 0.5 : 0
+            at += 3
+        }
+    }
+
+    return sum
+}
+
+// The triangles of the breaks by their corners' places, from the lowest, the same way round
+// or, `isTurned`, the other.
+fn sides(_ piece: FracturePiece, isTurned: Bool) -> [Triple: Int] {
+    var found: [Triple: Int] = [:]
+    for face in 0..<piece.mesh.faceCount where piece.cuts[face] >= 0 {
+        var loop = piece.mesh.corners(of: face).map { piece.mesh.positions[$0] }.toArray()
+        if isTurned {
+            loop = [loop[0], loop[2], loop[1]]
+        }
+
+        var low = 0
+        for at in 1..<3 {
+            let (one, two) = (loop[at], loop[low])
+            low = one.x != two.x ? (one.x < two.x ? at : low) : one.y != two.y ? (one.y < two.y ? at : low) : one.z < two.z ? at : low
+        }
+
+        found[Triple(a: loop[low], b: loop[(low + 1) % 3], c: loop[(low + 2) % 3]), default: 0] += 1
+    }
+
+    return found
+}
+
+@derive(Equatable, Hashable)
+struct Triple {
+    let a: Vector3
+    let b: Vector3
+    let c: Vector3
+}
+
+// Every triangle of a break is there twice, once each way round, at the same places to the
+// bit: there is no gap between pieces that have not moved. How many are not, and of how many.
+fn unmatched(_ made: Fracture) -> (alone: Int, all: Int) {
+    var (one, other): ([Triple: Int], [Triple: Int]) = ([:], [:])
+    var all = 0
+    for piece in made.pieces {
+        for (side, count) in sides(piece, isTurned: false) {
+            one[side, default: 0] += count
+            all += count
+        }
+
+        for (side, count) in sides(piece, isTurned: true) {
+            other[side, default: 0] += count
+        }
+    }
+
+    var alone = 0
+    for (side, count) in one {
+        alone += (count - (other[side] ?? 0)).max(0)
+    }
+
+    return (alone: alone, all: all)
+}
+
+fn volume(_ mesh: EditMesh) -> F64 {
+    let corners = mesh.triangulate()
+    return (0..<corners.count / 3).reduce(0.0) { sum, at in
+        let (a, b, c) = (Vector3D(mesh.positions[corners[at * 3]]), Vector3D(mesh.positions[corners[at * 3 + 1]]), Vector3D(mesh.positions[corners[at * 3 + 2]]))
+        return sum + a.dot(b.cross(c)) / 6
+    }
+}
+
+@test(arguments: [0, 1, 2, 3, 4])
+fn thereIsNoGapBetweenThePieces(_ number: Int) throws {
+    for seed in 1...3 {
+        let (mesh, settings) = sample(materials[number])
+        let made = try Fracture(mesh, breaking: settings, seed: Seed(U64(seed)))
+        let what = "\(settings.material) \(seed)"
+        // Two halves and the loose ones, for wood; how many of those there are is chance.
+        expect(made.pieces.count > (settings.material == .Wood ? 3 : 6) && made.pieces.allSatisfy { $0.mesh.validate().boundary.isEmpty && $0.volume > 0 }, what)
+        let (alone, all) = unmatched(made)
+        expect(alone == 0 && all > 100, "\(what): \(alone) of \(all)")
+        expect((made.pieces.reduce(0.0) { $0 + $1.volume } / volume(mesh) - 1).abs() < 1e-5, what)
+        // The solid's own faces are all there, once.
+        let outer = made.pieces.reduce(0.0) { sum, piece in
+            sum + outerArea(piece.mesh) { piece.cuts[$0] < 0 }
+        }
+
+        expect((outer / outerArea(mesh) { _ in true } - 1).abs() < 1e-3, "\(what): \(outer)")
+        // And nothing is out of it.
+        let room = Vector3(repeating: 1e-5)
+        let box = BoundingBox(mesh.bounds.minimum - room, mesh.bounds.maximum + room)
+        expect(made.pieces.allSatisfy { $0.mesh.positions.allSatisfy { box.contains($0) } }, what)
+        for piece in made.pieces {
+            expect(piece.mesh.texCoords.count == piece.mesh.cornerCount && piece.mesh.texCoords.allSatisfy { $0.isFinite })
+            for face in 0..<piece.mesh.faceCount {
+                expect((piece.cuts[face] >= 0) == (piece.mesh.faces[face].group == Fracture.innerGroup))
+            }
+        }
+    }
+}
+
+@test
+fn roundAndHollowSolidsHaveNoGapEither() throws {
+    let bumpy = Solid.sphere(radius: 1).displaced(by: try Noise(NoiseSettings(feature: 0.7, octaves: 3), seed: Seed(5)), amount: 0.3)
+    for (name, mesh, size) in [("rock", (try Volume(bumpy, VolumeSettings(spacing: 0.12))).mesh(), 0.6 as F32), ("shell", (try Volume(Solid.sphere(radius: 1).hollowed(0.25), VolumeSettings(spacing: 0.12))).mesh(), 0.6), ("stairs", MeshShapes.create(.Stairs), 0.7)] {
+        let made = try Fracture(mesh, breaking: BreakSettings(.Rock, size: size), seed: Seed(3))
+        let (alone, all) = unmatched(made)
+        expect(alone == 0, "\(name): \(alone) of \(all)")
+        expect(made.pieces.allSatisfy { $0.mesh.validate().boundary.isEmpty && $0.volume > 0 }, name)
+        // Corners on a round surface slide over it, which takes a little off.
+        expect((made.pieces.reduce(0.0) { $0 + $1.volume } / volume(mesh) - 1).abs() < 2e-3, name)
+    }
+}
+
+// The side of a cube as large as each piece, from the smallest.
+fn sizes(_ made: Fracture) -> F64[] => made.pieces.map { F64.cbrt($0.volume) }.toArray().sorted()
+
+@test
+fn blocksAreAsLargeAsAsked() throws {
+    for size in [0.4, 0.6] as F32[] {
+        var settings = BreakSettings(.Rock, size: size)
+        settings.chips = 0
+        settings.detail = size
+        let made = try Fracture(slab(3, 3, 3), breaking: settings, seed: Seed(2))
+        let mean = PortableMath.pow(27 / F32(made.pieces.count), 1.0 / 3)
+        expect((mean / size - 1).abs() < 0.15, "\(size): \(mean)")
+    }
+}
+
+@test
+fn blocksAreSmallNearAHit() throws {
+    let mesh = slab(2.4, 2.4, 2.4)
+    for material in [BreakMaterial.Rock, .Concrete] {
+        var settings = BreakSettings(material, size: 0.6)
+        settings.hit = mesh.bounds.maximum
+        settings.detail = 0.6
+        let made = try Fracture(mesh, breaking: settings, seed: Seed(1))
+        fn mean(_ low: F32, _ high: F32) -> F64 {
+            let near = made.pieces.filter { ($0.center - mesh.bounds.maximum).length >= low && ($0.center - mesh.bounds.maximum).length < high }.map { F64.cbrt($0.volume) }.toArray()
+            return near.reduce(0.0, { $0 + $1 }) / F64(near.count)
+        }
+
+        expect(mean(0, 0.5) * 1.5 < mean(1.4, 9), "\(material): \(mean(0, 0.5)) \(mean(1.4, 9))")
+        // Chips: there are more pieces for them, small ones.
+        settings.chips = 0
+        let plain = try Fracture(mesh, breaking: settings, seed: Seed(1))
+        expect(made.pieces.count > plain.pieces.count + 5 && sizes(made)[made.pieces.count / 10] < sizes(plain)[plain.pieces.count / 10], "\(material)")
+    }
+}
+
+@test
+fn glassBreaksInRaysAndRings() throws {
+    let (mesh, settings) = sample(.Glass)
+    let made = try Fracture(mesh, breaking: settings, seed: Seed(1))
+    let hit = mesh.bounds.center
+    // The faces of the cuts go through the sheet, and by their length most look along a
+    // ring or along a ray.
+    var (rays, all) = (0 as F32, 0 as F32)
+    for bond in made.bonds {
+        let away = ((bond.center - hit) * Vector3(1, 1, 0)).normalized()
+        let along = bond.normal.dot(away).abs()
+        expect(bond.normal.z.abs() < 1e-3)
+        all += bond.area
+        rays += along < 0.35 || along > 0.8 ? bond.area : 0
+    }
+
+    expect(rays > all * 0.8, "\(rays / all)")
+    // Seven rays meet at the hit, and shards are wider farther out.
+    let near = made.pieces.filter { $0.mesh.positions.contains { ($0 - hit).length < 0.005 } }.count
+    expect(near == 7, "\(near)")
+    fn width(_ low: F32, _ high: F32) -> F64 {
+        let own = made.pieces.filter { ($0.center - hit).length >= low && ($0.center - hit).length < high }.map { ($0.volume / 0.006).squareRoot() }.toArray()
+        return own.reduce(0.0, { $0 + $1 }) / F64(own.count)
+    }
+
+    expect(width(0, 0.12) * 2 < width(0.3, 2), "\(width(0, 0.12)) \(width(0.3, 2))")
+}
+
+@test
+fn woodSnapsInHalvesWithSplinters() throws {
+    for (axis, seed) in [(Vector3.zero, 1), (.unitX, 2), (.unitY, 3)] {
+        let isUp = axis == .unitY
+        let mesh = isUp ? slab(0.25, 3, 0.25) : slab(3, 0.25, 0.25)
+        var settings = BreakSettings(.Wood, size: 0.05)
+        settings.axis = axis
+        let made = try Fracture(mesh, breaking: settings, seed: Seed(U64(seed)))
+        let middle = mesh.bounds.center
+        fn along(_ at: Vector3) -> F32 => isUp ? at.y - middle.y : at.x - middle.x
+        let order = made.pieces.sorted { $0.volume > $1.volume }
+        // The two largest are nearly all of it and reach the ends, one each.
+        let share = (order[0].volume + order[1].volume) / volume(mesh)
+        expect(share > 0.85 && share < 0.999, "\(axis): \(share)")
+        for (half, end) in [(0, along(order[0].center) > 0), (1, along(order[0].center) <= 0)] {
+            let reach = order[half].mesh.positions.reduce(0 as F32) { $0.maximum(end ? along($1) : -along($1)) }
+            expect((reach - 1.5).abs() < 1e-4, "\(axis) \(half): \(reach)")
+        }
+
+        // The breaks are near the middle, and the loose pieces long and thin.
+        expect(made.bonds.allSatisfy { along($0.center).abs() < settings.reach + settings.size * settings.stretch }, "\(axis)")
+        let loose = order[2..<order.count].filter { $0.volume > order[order.count - 1].volume }.map { piece in
+            let size = piece.mesh.bounds.size
+            return isUp ? size.y / (size.x * size.z).squareRoot() : size.x / (size.y * size.z).squareRoot()
+        }.toArray().sorted()
+
+        expect(loose.count >= 3 && loose[loose.count / 2] > 3, "\(axis): \(loose)")
+        // Joined pieces have all of their bonds in one.
+        expect(Set(made.bonds.map { Int2(I32($0.one), I32($0.other)) }).count == made.bonds.count && made.bonds.allSatisfy { $0.one < $0.other && $0.other < made.pieces.count })
+    }
+}
+
+@test
+fn stretchedBlocksLieAlongTheGrain() throws {
+    for axis in [Vector3.unitX, .unitY] {
+        var settings = BreakSettings(.Rock, size: 0.1)
+        settings.axis = axis
+        settings.stretch = 9
+        settings.detail = 0.05
+        let made = try Fracture(axis == .unitY ? slab(0.5, 2, 0.5) : slab(2, 0.5, 0.5), breaking: settings, seed: Seed(2))
+        // How much longer than wide, by the pieces' boxes.
+        let shares = made.pieces.map { piece in
+            let size = piece.mesh.bounds.size
+            return axis == .unitY ? size.y / (size.x * size.z).squareRoot() : size.x / (size.y * size.z).squareRoot()
+        }.toArray().sorted()
+
+        expect(shares[shares.count / 2] > 3.5 && shares[shares.count / 2] < 14, "\(axis): \(shares[shares.count / 2])")
+        expect(made.pieces.allSatisfy { $0.mesh.validate().boundary.isEmpty } && unmatched(made).alone == 0)
+    }
+}
+
+@test
+fn metalTearsInTonguesThatBend() throws {
+    var (mesh, settings) = sample(.Metal)
+    let flat = try Fracture(mesh, breaking: settings, seed: Seed(1))
+    settings.bend = 90
+    let bent = try Fracture(mesh, breaking: settings, seed: Seed(1))
+    let tongues = flat.pieces.count / 2
+    expect(flat.pieces.count == bent.pieces.count && flat.bonds == bent.bonds && tongues >= 4)
+    for at in 0..<flat.pieces.count {
+        let (one, two) = (flat.pieces[at], bent.pieces[at])
+        expect(two.mesh.validate().boundary.isEmpty && (two.volume / one.volume - 1).abs() < 0.02, "\(at): \(two.volume / one.volume)")
+        // Rolled a quarter round, the tip is as far out as the roll's radius.
+        let deep = two.mesh.bounds.maximum.z.abs().maximum(two.mesh.bounds.minimum.z.abs())
+        let wanted = settings.reach / (F32.pi / 2)
+        expect(at < tongues ? (deep / wanted - 1).abs() < 0.1 : deep < 0.0021, "\(at): \(deep) of \(wanted)")
+        // Where it hangs on, nothing has moved.
+        for corner in 0..<one.mesh.positionCount where (one.mesh.positions[corner] - mesh.bounds.center).length > settings.reach * 1.5 {
+            expect(one.mesh.positions[corner] == two.mesh.positions[corner])
+        }
+    }
+}
+
+@test
+fn bondsHoldByAreaAndMaterial() throws {
+    let box = MeshShapes.create(.Box)
+    let middle = box.bounds.center
+    for (way, along) in [(Vector3.unitX, true), (.unitY, false)] {
+        let halves = try Fracture(box, sites: [middle - way * 0.5, middle + way * 0.5])
+        expect(halves.bonds.count == 1 && (halves.bonds[0].normal - way).length < 1e-5)
+        for material in materials {
+            let holds = halves.strengths(of: material, axis: .unitX)[0] / halves.bonds[0].area
+            expect((holds / (along ? material.strength : material.strengthAcross) - 1).abs() < 1e-3, "\(material)")
+        }
+    }
+
+    expect(BreakMaterial.Wood.strengthAcross < BreakMaterial.Wood.strength && BreakMaterial.Rock.strengthAcross == BreakMaterial.Rock.strength)
+}
+
+@test
+fn itKeepsAGeneratorsPromises() throws {
+    fn numbers(_ material: BreakMaterial, _ seed: Seed, _ threads: Int) throws -> F32[] {
+        var (mesh, settings) = sample(material)
+        settings.detail *= 3
+        settings.bend = material == .Metal ? 60 : 0
+        return (try Fracture(mesh, breaking: settings, seed: seed, threads: threads)).pieces.flatMap { $0.mesh.positions.flatMap { [$0.x, $0.y, $0.z] }.toArray() }.toArray()
+    }
+
+    for material in materials {
+        GeneratorChecks.expectSameOnAnyThreads { try numbers(material, Seed(1), $0) }
+        GeneratorChecks.expectSeedMatters { try numbers(material, $0, 0) }
+        GeneratorChecks.expectSameOnEverySystem(try numbers(material, Seed(1), 0), named: "break-\(material)")
+    }
+
+    let (mesh, settings) = sample(.Rock)
+    GeneratorChecks.expectReportsAndStops { progress, cancel in _ = try Fracture(mesh, breaking: settings, seed: Seed(1), progress: progress, cancel: cancel) }
+}
+
+@test
+fn badInputIsHandled() throws {
+    let box = MeshShapes.create(.Box)
+    let open = EditMesh(copying: box)
+    MeshOperations.delete(open, faces: [0])
+    expect((try? Fracture(open, breaking: BreakSettings(), seed: Seed(1))) == none)
+    expect((try Fracture(EditMesh(), breaking: BreakSettings(), seed: Seed(1))).pieces.isEmpty)
+    fn problem(_ change: (inout BreakSettings) -> Void) -> String {
+        var settings = BreakSettings(.Rock, size: 1)
+        change(&settings)
+        do {
+            _ = try Fracture(box, breaking: settings, seed: Seed(1))
+        } catch let error {
+            return error.description()
+        }
+
+        return ""
+    }
+
+    expect(problem { _ in } == "")
+    expect(problem { $0 = BreakSettings(.Rock, size: 0.001) }.contains("4096") && problem { $0.detail = 0.0001 }.contains("eight million"))
+    expect(problem { $0 = BreakSettings(.Glass, size: 0.0005) }.contains("4096") && problem { $0 = BreakSettings(.Wood, size: 0.0005) }.contains("4096"))
+    // A hit far off, and pieces larger than the solid.
+    expect(problem { $0.hit = Vector3(100, 0, 0) } == "" && problem { $0 = BreakSettings(.Metal, size: 50) } == "" && problem { $0 = BreakSettings(.Glass, size: 50) } == "" && problem { $0 = BreakSettings(.Wood, size: 50) } == "")
+    expect((try Fracture(box, breaking: BreakSettings(.Rock, size: 50), seed: Seed(1))).pieces.count == 1)
+}
