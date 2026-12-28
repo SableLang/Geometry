@@ -1,0 +1,316 @@
+module Geometry.Remeshing
+
+import Geometry
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Creases that are rounded over a triangle or two, each made one line (#470).
+///
+/// The sharp edges of such a crease are not a line but a narrow band: now one edge takes
+/// the whole bend, now two or three side by side share it, with edges across between
+/// them. Chained, it is short pieces from one crossing to the next, and the prune takes
+/// each for noise. Here the band is seen whole: where all the sharp edges that hang
+/// together lie near one line, open or closed, that line is marked in their place.
+///
+/// The steps, for each set of sharp edges that hang together, by themselves or over
+/// edges at least half as sharp, and of which some would be pruned:
+///
+/// 1. the two vertices furthest from each other along its edges, and the cheapest way
+///    between them, where an edge costs its length and more the less it bends;
+/// 2. a second way between the two that keeps clear of the first, which makes it a loop;
+/// 3. the set is left as it is unless every sharp edge of it is within `reach` edge
+///    lengths of the line, and the line is as long as a chain has to be to stay.
+///
+/// The steps of a voxel surface hang together too, but over an area: no line is near all
+/// of them, and they are left to the prune. Only what the angles alone found is touched.
+///
+/// Deterministic: sets go by their lowest vertex, and equal costs by the lower vertex.
+package enum CreaseBands {
+    /// How far from the line, in mean lengths of the set's edges, its sharp edges may be.
+    package static let reach: F32 = 2.2
+
+    /// How much more a way costs along an edge that is only half as sharp as it has to be.
+    package static let blunt: F32 = 3
+
+    /// The fewest edges a loop has.
+    package static let least: Int = 8
+
+    /// Marks one line for each band, of those with a vertex in `pruned`. `angle` is the
+    /// settings' `featureAngle` in radians, `minimum` the shortest line there may be.
+    /// Whether there was any.
+    package static fn straighten(_ mesh: ManifoldMesh, _ sources: inout FeatureSource[], pruned: Bool[:], angle: F32, minimum: F32) -> Bool {
+        if !(angle > 0) || !(angle < F32.pi) || !(minimum > 0) || !minimum.isFinite {
+            return false
+        }
+
+        var band = Band(mesh, sources, angle)
+        var isAny = false
+        for isWide in [true, false] {
+            var seen = Bool[](repeating: false, count: mesh.vertexCount)
+            for start in 0..<mesh.vertexCount where pruned[start] && !seen[start] {
+                let members = band.members(start, isWide: isWide, &seen)
+                guard let line = band.line(members, minimum: minimum) else {
+                    continue
+                }
+
+                isAny = true
+                for vertex in members {
+                    for half in mesh.outgoing(vertex) where sources[half] == .Dihedral {
+                        sources[half] = .None
+                        if mesh.twin(half) >= 0 {
+                            sources[mesh.twin(half)] = .None
+                        }
+                    }
+
+                    // The other way round, `false`, is not to find it again.
+                    band.isDone[vertex] = true
+                }
+
+                for at in 1..<line.count {
+                    for half in mesh.outgoing(line[at - 1]) where mesh.triangles[ManifoldMesh.next(half)] == line[at] {
+                        sources[half] = .Dihedral
+                        if mesh.twin(half) >= 0 {
+                            sources[mesh.twin(half)] = .Dihedral
+                        }
+                    }
+                }
+            }
+        }
+
+        return isAny
+    }
+}
+
+// The edges of a mesh that bend, and ways along them.
+private struct Band {
+    let mesh: ManifoldMesh
+
+    // For each half-edge how sharp it is, 1 at the angle asked for; 0 below a half, and
+    // where something else than the angle marks an edge at either end.
+    var sharpness: F32[]
+    var isDone: Bool[]
+    var cost: F32[]
+    var from: Int[]
+    var isIn: Bool[]
+    var isBarred: Bool[]
+
+    init(_ mesh: ManifoldMesh, _ sources: FeatureSource[:], _ angle: F32) {
+        self.mesh = mesh
+        sharpness = F32[](repeating: 0, count: mesh.triangles.count)
+        isDone = Bool[](repeating: false, count: mesh.vertexCount)
+        cost = F32[](repeating: .infinity, count: mesh.vertexCount)
+        from = Int[](repeating: -1, count: mesh.vertexCount)
+        isIn = Bool[](repeating: false, count: mesh.vertexCount)
+        isBarred = Bool[](repeating: false, count: mesh.vertexCount)
+        var isOther = Bool[](repeating: false, count: mesh.vertexCount)
+        for half in 0..<sources.count where sources[half] != .None && sources[half] != .Dihedral {
+            isOther[mesh.triangles[half]] = true
+            isOther[mesh.triangles[ManifoldMesh.next(half)]] = true
+        }
+
+        let half = PortableMath.cos(angle / 2)
+        for edge in 0..<sources.count {
+            let twin = mesh.twin(edge)
+            if twin < edge || isOther[mesh.triangles[edge]] || isOther[mesh.triangles[ManifoldMesh.next(edge)]] {
+                continue
+            }
+
+            let (a, b) = (mesh.triangleNormal(edge / 3), mesh.triangleNormal(twin / 3))
+            if a.lengthSquared <= 0 || b.lengthSquared <= 0 || !(a.dot(b) < half) {
+                continue
+            }
+
+            let bend = PortableMath.atan2(y: a.cross(b).length, x: a.dot(b)) / angle
+            let sharp = sources[edge] == .Dihedral ? bend.maximum(1) : bend.minimum(0.999)
+            sharpness[edge] = sharp
+            sharpness[twin] = sharp
+        }
+    }
+
+    // What hangs together with a vertex, over all edges here or over the sharp ones.
+    fn members(_ start: Int, isWide: Bool, _ seen: inout Bool[]) -> Int[] {
+        let least: F32 = isWide ? 0 : 0.9995
+        var found = [start]
+        seen[start] = true
+        var at = 0
+        while at < found.count {
+            for half in mesh.outgoing(found[at]) where sharpness[half] > least {
+                let next = mesh.triangles[ManifoldMesh.next(half)]
+                if !seen[next] {
+                    seen[next] = true
+                    found.append(next)
+                }
+            }
+
+            at += 1
+        }
+
+        return found
+    }
+
+    // The one line that all sharp edges of a set are near, a loop with its first vertex
+    // again at its end; or none.
+    mutating fn line(_ members: Int[], minimum: F32) -> Int[]? {
+        if members.count < 3 || isDone[members[0]] {
+            return none
+        }
+
+        for vertex in members {
+            isIn[vertex] = true
+        }
+
+        let found = best(members, minimum: minimum)
+        for vertex in members {
+            isIn[vertex] = false
+            isBarred[vertex] = false
+        }
+
+        return found
+    }
+
+    private mutating fn best(_ members: Int[], minimum: F32) -> Int[]? {
+        var (total, count) = (0 as F32, 0)
+        var sharp: Int[] = []
+        for vertex in members {
+            var isSharp = false
+            for half in mesh.outgoing(vertex) where sharpness[half] >= 1 {
+                total += length(vertex, mesh.triangles[ManifoldMesh.next(half)])
+                count += 1
+                isSharp = true
+            }
+
+            if isSharp {
+                sharp.append(vertex)
+            }
+        }
+
+        let reach = CreaseBands.reach * total / F32(count.max(1))
+        search(members, sharp.min() ?? members[0])
+        let one = furthest(members)
+        search(members, one)
+        let other = furthest(members)
+        guard let first = path(to: other), first.count > 1 else {
+            return none
+        }
+
+        var line = first
+        let (start, end) = (mesh.positions[one], mesh.positions[other])
+        let points = first.map { mesh.positions[$0] }.toArray()
+        bar(members) { place in
+            place.distance(to: start) > 2 * reach && place.distance(to: end) > 2 * reach && FeatureDetector.distance(points[0...], place) <= reach
+        }
+
+        search(members, one)
+        if let second = path(to: other) {
+            // From the middle of one way to the middle of the other, round each end, so
+            // that it does not turn where the two met.
+            let clear = (length(first) + length(second)) / 8
+            let (from, to) = (first[first.count / 2], second[second.count / 2])
+            bar(members) { $0.distance(to: end) < clear }
+            search(members, from)
+            guard let there = path(to: to) else {
+                return none
+            }
+
+            bar(members) { $0.distance(to: start) < clear }
+            search(members, to)
+            guard let back = path(to: from) else {
+                return none
+            }
+
+            line = there
+            line.append(contentsOf: back[1...])
+            let once = line[1...].sorted()
+            if line.count <= CreaseBands.least || (1..<once.count).contains(where: { once[$0] == once[$0 - 1] }) {
+                return none
+            }
+        }
+
+        var blunt: F32 = 0
+        for at in 1..<line.count where !mesh.outgoing(line[at - 1]).contains(where: { mesh.triangles[ManifoldMesh.next($0)] == line[at] && sharpness[$0] >= 1 }) {
+            blunt += length(line[at - 1], line[at])
+        }
+
+        let whole = length(line)
+        let places = line.map { mesh.positions[$0] }.toArray()
+        if whole < minimum || blunt > whole / 2 || !sharp.allSatisfy({ FeatureDetector.distance(places[0...], mesh.positions[$0]) <= reach }) {
+            return none
+        }
+
+        return line
+    }
+
+    // The cheapest ways from a vertex to all others of its set that are not barred.
+    private mutating fn search(_ members: Int[], _ start: Int) {
+        for vertex in members {
+            cost[vertex] = .infinity
+            from[vertex] = -1
+        }
+
+        var queue = PriorityQueue<DistanceEntry>()
+        cost[start] = 0
+        queue.push(DistanceEntry(distance: 0, vertex: start))
+        while let entry = queue.pop() {
+            let here = entry.vertex
+            if entry.distance > cost[here] {
+                continue
+            }
+
+            for half in mesh.outgoing(here) where sharpness[half] > 0 {
+                let next = mesh.triangles[ManifoldMesh.next(half)]
+                if !isIn[next] || isBarred[next] {
+                    continue
+                }
+
+                let sharp = sharpness[half]
+                let there = entry.distance + length(here, next) * (1 + (sharp >= 1 ? 1 / sharp : CreaseBands.blunt))
+                if there < cost[next] || (there == cost[next] && here < from[next]) {
+                    cost[next] = there
+                    from[next] = here
+                    queue.push(DistanceEntry(distance: there, vertex: next))
+                }
+            }
+        }
+    }
+
+    private fn furthest(_ members: Int[]) -> Int {
+        var best = members[0]
+        for vertex in members where cost[vertex].isFinite && (!cost[best].isFinite || cost[vertex] > cost[best] || (cost[vertex] == cost[best] && vertex < best)) {
+            best = vertex
+        }
+
+        return best
+    }
+
+    // The way the last search found to a vertex.
+    private fn path(to end: Int) -> Int[]? {
+        if !cost[end].isFinite {
+            return none
+        }
+
+        var back = [end]
+        while from[back[back.count - 1]] >= 0 {
+            back.append(from[back[back.count - 1]])
+        }
+
+        return back.reversed().toArray()
+    }
+
+    private mutating fn bar(_ members: Int[], _ isTooNear: (Vector3) -> Bool) {
+        for vertex in members {
+            isBarred[vertex] = isTooNear(mesh.positions[vertex])
+        }
+    }
+
+    private fn length(_ one: Int, _ other: Int) -> F32 => mesh.positions[one].distance(to: mesh.positions[other])
+
+    private fn length(_ line: Int[]) -> F32 {
+        var whole: F32 = 0
+        for at in 1..<line.count {
+            whole += length(line[at - 1], line[at])
+        }
+
+        return whole
+    }
+}

@@ -1,0 +1,105 @@
+module CreaseBandsTests
+
+import Geometry
+import Geometry.Remeshing
+import Geometry.Testing
+import Geometry.Volumes
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+let middle = Vector3(1.05, 1.15, 0)
+
+// A ring with a cup cut into it, its rim rounded by `soft`, of as many triangles.
+fn cupped(_ triangles: Int, soft: F32) throws -> EditMesh {
+    var solid = Solid.torus(radius: 1, tube: 0.42)
+    solid = solid.union(Solid.sphere(radius: 0.62).moved(by: Vector3(1, 0.55, 0)), soft: 0.25)
+    solid = solid.union(Solid.sphere(radius: 0.42).moved(by: Vector3(-0.9, 0.5, 0.3)), soft: 0.3)
+    solid = solid.difference(Solid.sphere(radius: 0.4).moved(by: middle), soft: soft)
+    let rough = try Volume(solid, VolumeSettings(spacing: 0.05)).mesh()
+    let few = try MeshSimplifier.simplify(rough.positions, corners: rough.triangulate()[0...], targetTriangles: triangles)
+    let mesh = EditMesh()
+    for position in rough.positions {
+        _ = mesh.addPosition(position)
+    }
+
+    for at in stride(from: 0, to: few.corners.count, by: 3) {
+        _ = try mesh.addFace([few.corners[at], few.corners[at + 1], few.corners[at + 2]])
+    }
+
+    return mesh
+}
+
+fn conditioned(_ mesh: EditMesh, _ settings: RemeshSettings) -> ManifoldMesh => MeshConditioner.condition(mesh, settings.conditioning, targetEdgeLength: Remesher.baseLength(.from(mesh), settings)).0
+
+// The rim is a circle of 0.4 round the middle of what was cut out. It was no line at all,
+// or a third of one, and the quads made spikes of it (#470).
+@test(arguments: [(23516, 2600, 0.05), (12000, 3000, 0.05), (9000, 3000, 0.05), (6000, 2200, 0.05), (9000, 2200, 0)] as (Int, Int, F32)[])
+fn aRoundedRimIsOneLoop(_ triangles: Int, _ quads: Int, _ soft: F32) throws {
+    let settings = RemeshSettings(targetQuads: quads)
+    let source = try cupped(triangles, soft: soft)
+    let view = conditioned(source, settings)
+    let graph = FeatureDetector.detect(view, settings)
+    let rims = graph.polylines.filter { line in
+        line.vertices.allSatisfy { view.positions[$0].distance(to: middle) < 0.5 }
+    }.toArray()
+
+    require(rims.count == 1 && rims[0].isClosed, "\(rims.count) lines round the cup")
+    var length: F32 = 0
+    for at in 1..<rims[0].vertices.count {
+        length += view.positions[rims[0].vertices[at]].distance(to: view.positions[rims[0].vertices[at - 1]])
+    }
+
+    expect(length > 2.2 && length < 2.8, "\(length) round")
+    for vertex in rims[0].vertices {
+        expect((view.positions[vertex].distance(to: middle) - 0.4).abs() < 0.05, "\(view.positions[vertex]) is off the rim")
+    }
+
+    // And the quads follow it: all of the surface is within half of one's length.
+    let (made, report) = Remesher.remesh(source, settings)
+    var area: F32 = 0
+    for face in 0..<made.faceCount {
+        area += made.area(face)
+    }
+
+    expect(report.maxUncovered * view.diagonal < 0.5 * (area / F32(made.faceCount)).squareRoot(), "\(report.maxUncovered * view.diagonal) away")
+}
+
+// The steps of voxels hang together over an area, and stay the prune's: a sphere of them
+// has as many lines as without `CreaseBands`, whether evened out or not.
+@test(arguments: [(0.12, 0, 32), (0.12, 2, 28), (0.08, 0, 8), (0.08, 2, 1), (0.05, 0, 37), (0.05, 2, 24)] as (F32, Int, Int)[])
+fn stepsAreNoMoreLinesThanBefore(_ voxel: F32, _ rounds: Int, _ lines: Int) {
+    var settings = RemeshSettings()
+    settings.conditioning.preRemeshIterations = rounds
+    let graph = FeatureDetector.detect(conditioned(BrokenMeshes.staircaseSphere(voxel: voxel), settings), settings)
+    expect(graph.polylines.count <= lines, "\(graph.polylines.count) lines")
+}
+
+// Whole edges are lines as they are, even if all of them were to be pruned.
+@test(arguments: ["stairs", "box", "plate"])
+fn sharpEdgesAreLeft(_ name: String) {
+    let settings = RemeshSettings()
+    let view = conditioned(RemesherFixtures.fixture(name), settings)
+    var sources = FeatureSource[](repeating: .None, count: view.triangles.count)
+    for half in 0..<sources.count where view.twin(half) >= 0 {
+        if view.triangleNormal(half / 3).dot(view.triangleNormal(view.twin(half) / 3)) < 0.8191 {
+            sources[half] = .Dihedral
+        }
+    }
+
+    let given = sources
+    expect(!CreaseBands.straighten(view, &sources, pruned: Bool[](repeating: true, count: view.vertexCount), angle: 35 * F32.pi / 180, minimum: 0.15 * view.diagonal))
+    expect(sources == given, name)
+}
+
+@test
+fn nothingIsDoneWithoutAnAngleOrALength() {
+    let view = conditioned(MeshShapes.create(.Cylinder), RemeshSettings())
+    let given = FeatureSource[](repeating: .Dihedral, count: view.triangles.count)
+    let all = Bool[](repeating: true, count: view.vertexCount)
+    for (angle, minimum) in [(0, 1), (-1, 1), (4, 1), (F32.nan, 1), (0.6, 0), (0.6, F32.nan), (0.6, F32.infinity)] as (F32, F32)[] {
+        var sources = given
+        expect(!CreaseBands.straighten(view, &sources, pruned: all, angle: angle, minimum: minimum))
+        expect(sources == given, "\(angle), \(minimum)")
+    }
+}
