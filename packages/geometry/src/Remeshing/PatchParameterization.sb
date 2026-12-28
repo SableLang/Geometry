@@ -41,6 +41,10 @@ import Sable.Math.Geometry
 /// same, so the map is of the patch as it is on the surface, and the grid's
 /// quads at that corner reach to where it was merged. (#377)
 ///
+/// **A rim that passes one vertex twice** (the patch touches itself there, or an arc is
+/// two of its sides) has a place for each time it passes: the vertex is taken for as many
+/// as there are parts of the patch round it, each pinned by itself. (#468)
+///
 /// The solve is a number of rounds (`effort`) of over-relaxed Gauss–Seidel in ascending
 /// order, the vertices renumbered ascending, each row's neighbors
 /// ascending: a fixed amount of work and the same sums in the same order on
@@ -230,14 +234,14 @@ package enum PatchParameterization {
 
     // The Tutte embedding itself: localize, pin, solve, and verify three ways.
     private static fn embed(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ patch: LayoutPatch, _ samples: Int[][:], _ output: EditMesh, _ sides: Int[][:], _ quads: Int[:]) -> (embedding: PatchEmbedding?, refused: String?) {
-        let (local, positions, triangles) = PatchParameterization.localize(mesh, patch)
+        let (local, positions, triangles, parted) = PatchParameterization.localize(mesh, arcs, patch)
         if local.isEmpty || triangles.isEmpty {
             return (embedding: none, refused: "the patch has no triangles")
         }
 
         var pinned = Vector2[](repeating: .zero, count: positions.count)
         var isPinned = Bool[](repeating: false, count: positions.count)
-        guard let rims = PatchParameterization.pin(mesh, arcs, patch, samples, local, quads, &pinned, &isPinned) else {
+        guard let rims = PatchParameterization.pin(mesh, arcs, patch, samples, local, parted, quads, &pinned, &isPinned) else {
             return (embedding: none, refused: "the rim could not be pinned to the reference polygon")
         }
 
@@ -269,8 +273,10 @@ package enum PatchParameterization {
 
     // The patch's vertices renumbered from zero in ascending source order — never
     // first-seen order, which would depend on the flood — with their positions and the
-    // triangles in local indices.
-    private static fn localize(_ mesh: ManifoldMesh, _ patch: LayoutPatch) -> (local: [Int: Int], positions: Vector3[], triangles: Int[]) {
+    // triangles in local indices. A vertex the rim passes more than once is one for each
+    // part of the patch round it, those after the first at the end, and `parted` has the
+    // local vertex at each end of every directed edge at one.
+    private static fn localize(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ patch: LayoutPatch) -> (local: [Int: Int], positions: Vector3[], triangles: Int[], parted: [I64: (Int, Int)]) {
         var seen: Int[] = []
         seen.reserveCapacity(patch.triangles.count * 3)
         for triangle in patch.triangles {
@@ -297,7 +303,100 @@ package enum PatchParameterization {
             }
         }
 
-        return (local: local, positions: positions, triangles: triangles)
+        var parted: [I64: (Int, Int)] = [:]
+        let (twice, rim) = PatchParameterization.passedTwice(arcs, patch)
+        if twice.isEmpty {
+            return (local: local, positions: positions, triangles: triangles, parted: parted)
+        }
+
+        for vertex in twice {
+            guard let index = local[vertex] else {
+                continue
+            }
+
+            // The corners at it, and for each the vertices after and before it.
+            var corners: Int[] = []
+            for corner in 0..<triangles.count where triangles[corner] == index {
+                corners.append(corner)
+            }
+
+            let ends = corners.map { corner in
+                let around = mesh.corners(of: patch.triangles[corner / 3])
+                return (after: around[(corner + 1) % 3], before: around[(corner + 2) % 3])
+            }.toArray()
+
+            var part = Int[](repeating: -1, count: corners.count)
+            var parts = 0
+            for first in 0..<corners.count where part[first] < 0 {
+                part[first] = parts
+                var open = [first]
+                while let at = open.popLast() {
+                    for other in 0..<corners.count where part[other] < 0 {
+                        let isNext = ends[other].after == ends[at].before && rim[PatchParameterization.edge(vertex, ends[at].before)] == none
+                        let isLast = ends[other].before == ends[at].after && rim[PatchParameterization.edge(vertex, ends[at].after)] == none
+                        if isNext || isLast {
+                            part[other] = parts
+                            open.append(other)
+                        }
+                    }
+                }
+
+                if parts > 0 {
+                    for at in 0..<corners.count where part[at] == parts {
+                        triangles[corners[at]] = positions.count
+                    }
+
+                    positions.append(mesh.positions[vertex])
+                }
+
+                parts += 1
+            }
+        }
+
+        for at in 0..<triangles.count {
+            let around = mesh.corners(of: patch.triangles[at / 3])
+            let (start, end) = (around[at % 3], around[(at + 1) % 3])
+            if twice.contains(start) || twice.contains(end) {
+                parted[PatchParameterization.key(start, end)] = (triangles[at], triangles[at / 3 * 3 + (at + 1) % 3])
+            }
+        }
+
+        return (local: local, positions: positions, triangles: triangles, parted: parted)
+    }
+
+    // The vertices the patch's rim passes more than once, ascending, and its edges.
+    private static fn passedTwice(_ arcs: LayoutArc[:], _ patch: LayoutPatch) -> (vertices: Int[], rim: [I64: Bool]) {
+        var passed: Int[] = []
+        for side in patch.sides {
+            for use in side {
+                let chain = arcs[use.arc].vertices
+                for step in 0..<chain.count {
+                    let vertex = chain[use.reversed ? chain.count - 1 - step : step]
+                    if passed.isEmpty || passed[passed.count - 1] != vertex {
+                        passed.append(vertex)
+                    }
+                }
+            }
+        }
+
+        if passed.count > 1 && passed[0] == passed[passed.count - 1] {
+            passed.popLast()
+        }
+
+        let sorted = passed.sorted()
+        var twice: Int[] = []
+        for at in 1..<sorted.count.max(1) where sorted[at] == sorted[at - 1] && twice.last != sorted[at] {
+            twice.append(sorted[at])
+        }
+
+        var rim: [I64: Bool] = [:]
+        if !twice.isEmpty {
+            for at in 0..<passed.count {
+                rim[PatchParameterization.edge(passed[at], passed[(at + 1) % passed.count])] = true
+            }
+        }
+
+        return (vertices: twice, rim: rim)
     }
 
     // Pins each side's chain to the matching side of the reference polygon: within a
@@ -305,7 +404,7 @@ package enum PatchParameterization {
     // over it by length. Per side, the run of (parameter, local vertex) pairs walked;
     // none where a side's counts are not its quads or a chain vertex is not the
     // patch's.
-    private static fn pin(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ patch: LayoutPatch, _ samples: Int[][:], _ local: [Int: Int], _ quads: Int[:], _ pinned: inout Vector2[], _ isPinned: inout Bool[]) -> (t: F32, vertex: Int)[][]? {
+    private static fn pin(_ mesh: ManifoldMesh, _ arcs: LayoutArc[:], _ patch: LayoutPatch, _ samples: Int[][:], _ local: [Int: Int], _ parted: [I64: (Int, Int)], _ quads: Int[:], _ pinned: inout Vector2[], _ isPinned: inout Bool[]) -> (t: F32, vertex: Int)[][]? {
         var rims: (t: F32, vertex: Int)[][] = []
         for at in 0..<quads.count {
             let wanted = quads[at]
@@ -342,8 +441,21 @@ package enum PatchParameterization {
                 let span = lengths[lengths.count - 1]
                 for step in 0..<chain.count {
                     let vertex = chain[use.reversed ? chain.count - 1 - step : step]
-                    guard let index = local[vertex] else {
+                    guard var index = local[vertex] else {
                         return none
+                    }
+
+                    // Which of the vertex's parts, by the edge of the rim it is an end of.
+                    if !parted.isEmpty && chain.count > 1 {
+                        let isLast = step == chain.count - 1
+                        let start = isLast ? step - 1 : step
+                        let before = chain[use.reversed ? chain.count - 1 - start : start]
+                        let after = chain[use.reversed ? chain.count - 2 - start : start + 1]
+                        if let ends = parted[PatchParameterization.key(before, after)] {
+                            index = isLast ? ends.1 : ends.0
+                        } else if let ends = parted[PatchParameterization.key(after, before)] {
+                            index = isLast ? ends.0 : ends.1
+                        }
                     }
 
                     let within = span > 0 ? lengths[step] / span : F32(step) / F32(chain.count - 1)
@@ -677,6 +789,9 @@ package enum PatchParameterization {
 
     // A directed pair of local vertices as one map key.
     private static fn key(_ from: Int, _ to: Int) -> I64 => (I64(from) << 32) | I64(to)
+
+    // An edge as one map key, the same from either end.
+    private static fn edge(_ one: Int, _ other: Int) -> I64 => PatchParameterization.key(one.min(other), one.max(other))
 
     private static fn unkey(_ key: I64) -> (Int, Int) => (Int(key >> 32), Int(key & 0xFFFF_FFFF))
 }
