@@ -1,0 +1,232 @@
+module RoadWorksTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Roads
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// A road over a hill and a valley, that is level: on the ground, cut in, through, and over.
+fn crossing() -> (land: Field, network: RoadNetwork) {
+    let land = Field(FieldGrid(width: 221, depth: 81, spacing: 2)) { at in
+        let hill = 45 * PortableMath.exp(-(at.x - 150) * (at.x - 150) / 1800)
+        let valley = 25 * PortableMath.exp(-(at.x - 320) * (at.x - 320) / 1200)
+        return hill - valley + (at.y - 80) * 0.05
+    }
+
+    let marks: F32[] = [5, 60, 110, 190, 230, 285, 355, 435]
+    let points = marks.map { Vector3($0, 2, 80 + 8 * PortableMath.sin($0 * 0.02)) }.toArray()
+    let stretches: RouteStretch[] = [.Ground, .Cutting, .Tunnel, .Cutting, .Ground, .Bridge, .Ground]
+    // And one that passes below the bridge, and ends there.
+    let below = [Vector3(320, -21, 6), Vector3(320, -21, 154)]
+    let nodes = [points[0], points[points.count - 1], below[0], below[1]]
+    return (land: land, network: try! RoadNetwork(nodes, [Road(from: 0, to: 1, points, RoadProfile(.Main, isTown: true), stretches: stretches), Road(from: 2, to: 3, below, RoadProfile(.Minor))]))
+}
+
+@test
+fn whatIsBuiltIsClosedAndLeavesRoom() throws {
+    let (land, network) = crossing()
+    let surface = try RoadSurface(network)
+    let works = try RoadWorks(surface, on: land)
+    fn count(_ part: RoadPart) -> Int => works.pieces.filter { $0.part == part }.toArray().count
+    // A lining and two portals; two rails; walls at the tunnel's cuts, as high as those are.
+    expect(count(.Tunnel) == 3 && count(.Rail) == 2 && count(.Wall) >= 2 && count(.Bridge) >= 2, "\(count(.Tunnel)) \(count(.Rail)) \(count(.Wall)) \(count(.Bridge))")
+    for piece in works.pieces {
+        let report = piece.mesh.validate()
+        expect(report.isClosed && report.isConsistent, "\(piece.part) \(report)")
+        let (places, corners) = (piece.mesh.positions, piece.mesh.triangulate())
+        var volume = 0 as F64
+        for at in 0..<corners.count / 3 {
+            let start = places[0]
+            volume += F64((places[corners[at * 3]] - start).dot((places[corners[at * 3 + 1]] - start).cross(places[corners[at * 3 + 2]] - start))) / 6
+        }
+
+        expect(volume > 0, "\(piece.part) \(volume)")
+        // Nothing is in the way of any lane.
+        let tree = TriangleTree(vertices: places.toArray(), indices: corners)
+        for lane in surface.lanes {
+            for at in 1..<lane.points.count {
+                for step in 0..<4 {
+                    let on = lane.points[at - 1] + (lane.points[at] - lane.points[at - 1]) * (F32(step) / 4) + Vector3(0, 0.05, 0)
+                    expect(tree.raycast(Ray(on, Vector3(0, 1, 0)), within: 4.4) == none, "\(piece.part) is above lane at \(on)")
+                }
+            }
+        }
+
+        // A pier stands in the ground.
+        if piece.part == .Bridge && piece.mesh.positionCount == 8 {
+            let low = places.reduce(places[0]) { $1.y < $0.y ? $1 : $0 }
+            expect(low.y < land.sample(Vector2(low.x, low.z)) - 0.5)
+        }
+    }
+}
+
+@test
+fn theGroundIsUnderTheRoad() throws {
+    let (land, network) = crossing()
+    let surface = try RoadSurface(network)
+    let settings = RoadWorkSettings()
+    let ground = try RoadGround(surface, on: land, settings)
+    expect(ground.height.values.allSatisfy { $0.isFinite })
+    // Wherever a road is on the ground, that is just below, and only the tunnel is in a hole.
+    let area = land.grid.size
+    var most = 0 as F32
+    for road in 0..<network.roads.count {
+        let mesh = surface.pieces[road].mesh
+        for at in mesh.positions where at.x > 2 && at.z > 2 && at.x < area.x - 2 && at.z < area.y - 2 {
+            let isOff = road == 0 && (at.x > 108 && at.x < 192 || at.x > 283 && at.x < 357)
+            let below = at.y - ground.height.sample(Vector2(at.x, at.z))
+            if !isOff {
+                expect(below > 0, "the ground is \(-below) m above road \(road) at \(at)")
+                expect(ground.plants.sample(Vector2(at.x, at.z)) == 0)
+            }
+        }
+    }
+
+    // Near below the lanes; at an edge a wall may stand in the step.
+    for lane in surface.lanes where lane.road >= 0 {
+        for at in lane.points where at.x > 2 && at.z > 2 && at.x < area.x - 2 && at.z < area.y - 2 {
+            if lane.road == 1 || !(at.x > 108 && at.x < 192 || at.x > 283 && at.x < 357) {
+                most = most.maximum(at.y - ground.height.sample(Vector2(at.x, at.z)))
+            }
+        }
+    }
+
+    expect(most > 0 && most < 0.5, "\(most)")
+    let grid = land.grid
+    var (holes, open) = (0, 0)
+    for z in 0..<grid.depth {
+        for x in 0..<grid.width {
+            let at = grid.position(x, z)
+            if ground.holes[x, z] == 1 {
+                holes += 1
+                expect(at.x > 105 && at.x < 195 && (at.y - 80).abs() < 20, "\(at)")
+            }
+
+            if ground.shaped[x, z] == 0 {
+                expect(ground.height[x, z] == land[x, z])
+                open += 1
+            }
+        }
+    }
+
+    // At its two ends, and not all along.
+    expect(holes > 4 && holes < 400 && open > grid.count / 2, "\(holes) \(open)")
+    // Deep inside the hill nothing changes, and neither does the valley beside the road below.
+    expect(ground.height[75, 40] == land[75, 40] && ground.height[150, 40] == land[150, 40])
+}
+
+@test
+fn aSlopeIsAsSteepAsItMayBe() throws {
+    let land = Field(FieldGrid(width: 121, depth: 121, spacing: 1)) { at in at.x * 0.1 }
+    let points = [Vector3(-20, 1, 60), Vector3(140, 11, 60)]
+    let surface = try RoadSurface(try RoadNetwork(points, [Road(from: 0, to: 1, points, RoadProfile(.Minor))]))
+    let ground = try RoadGround(surface, on: land)
+    expect(try RoadWorks(surface, on: land).pieces.isEmpty)
+    for z in 1..<121 {
+        for x in 1..<121 {
+            let (a, b) = (ground.height[x, z] - ground.height[x, z - 1], ground.height[x, z] - ground.height[x - 1, z])
+            expect(a.abs() <= 0.601 && b.abs() < 0.7, "\(x) \(z): \(a) \(b)")
+        }
+    }
+}
+
+@test
+fn anyLandGivesGroundThatHolds() {
+    forAll(cases: 6) { (number: U32) in
+        let seed = Seed(U64(number))
+        let land = Field(FieldGrid(width: 91, depth: 91, spacing: 2)) { at in
+            (PortableMath.sin(at.x * 0.03 + seed.unit(1) * 6) + PortableMath.cos(at.y * 0.04 + seed.unit(2) * 6)) * 14 * seed.unit(3)
+        }
+
+        let middle = Vector3(90, (seed.unit(4) - 0.5) * 20, 90)
+        var (nodes, roads): (Vector3[], Road[]) = ([middle], [])
+        let count = 3 + seed.index(below: 3, 5)
+        for arm in 0..<count {
+            let turn = PortableMath.sinCos((F32(arm) + seed.unit(arm, 6) * 0.5) * 2 * F32.pi / F32(count))
+            nodes.append(middle + Vector3(turn.cos * 85, (seed.unit(arm, 7) - 0.5) * 10, turn.sin * 85))
+            roads.append(Road(from: 0, to: arm + 1, [middle, nodes[arm + 1]], RoadProfile(.Minor, isTown: seed.unit(8) < 0.5)))
+        }
+
+        let surface = try! RoadSurface(RoadNetwork(nodes, roads))
+        let ground = try! RoadGround(surface, on: land)
+        for piece in surface.pieces {
+            for at in piece.mesh.positions where at.x > 4 && at.z > 4 && at.x < 176 && at.z < 176 {
+                expect(at.y > ground.height.sample(Vector2(at.x, at.z)), "\(number): \(at)")
+            }
+        }
+
+        for work in try! RoadWorks(surface, on: land).pieces {
+            let report = work.mesh.validate()
+            expect(report.isClosed, "\(number): \(work.part) \(report)")
+        }
+    }
+}
+
+@test
+fn badSettingsAndLandThatIsElsewhere() throws {
+    let (land, network) = crossing()
+    let surface = try RoadSurface(network)
+    expectThrows(RoadError.self) { _ = try RoadGround(surface, on: land, RoadWorkSettings(slope: 0)) }
+    expectThrows(RoadError.self) { _ = try RoadWorks(surface, on: land, RoadWorkSettings(span: .nan)) }
+    expectThrows(RoadError.self) { _ = try RoadSurface(network, RoadSettings(spacing: 0)) }
+    let far = Field(FieldGrid(width: 5, depth: 5, spacing: 1, origin: Vector2(1e6, -1e6)))
+    expect(try RoadGround(surface, on: far).height.values == far.values)
+    expect(try RoadGround(surface, on: Field(FieldGrid(width: 0, depth: 0))).height.values.isEmpty)
+}
+
+// The part of all that is from one x to another, seen from the front.
+fn seen(_ ground: RoadGround, _ surface: RoadSurface, _ works: RoadWorks, _ from: F32, _ to: F32) -> GroundPicture {
+    let all = EditMesh()
+    fn add(_ mesh: EditMesh) {
+        let first = all.positionCount
+        for at in mesh.positions {
+            _ = all.addPosition(at)
+        }
+
+        for face in 0..<mesh.faceCount {
+            let loop = mesh.corners(of: face)
+            if loop.allSatisfy({ mesh.positions[$0].x >= from && mesh.positions[$0].x <= to && mesh.positions[$0].z > 30 }) {
+                _ = try! all.addFace(loop.map { $0 + first }.toArray(), group: 0)
+            }
+        }
+    }
+
+    let (land, grid) = (EditMesh(), ground.height.grid)
+    for z in 0..<grid.depth {
+        for x in 0..<grid.width {
+            let at = grid.position(x, z)
+            _ = land.addPosition(Vector3(at.x, ground.height[x, z], at.y))
+        }
+    }
+
+    for z in 1..<grid.depth {
+        for x in 1..<grid.width {
+            let loop = [grid.index(x - 1, z - 1), grid.index(x - 1, z), grid.index(x, z), grid.index(x, z - 1)]
+            if loop.allSatisfy({ ground.holes.values[$0] == 0 }) {
+                _ = try! land.addFace(loop, group: 0)
+            }
+        }
+    }
+
+    add(land)
+    for piece in surface.pieces {
+        add(piece.mesh)
+    }
+
+    for piece in works.pieces {
+        add(piece.mesh)
+    }
+
+    return GroundPicture(mesh: all, size: 480)
+}
+
+@test
+fn bridgesAndTunnelsLookLikeThem() throws {
+    let (land, network) = crossing()
+    let surface = try RoadSurface(network)
+    let (ground, works) = (try RoadGround(surface, on: land), try RoadWorks(surface, on: land))
+    GroundPicture.sheet([seen(ground, surface, works, 180, 270), seen(ground, surface, works, 250, 390)], columns: 2).expectLooksLike(named: "crossing")
+}

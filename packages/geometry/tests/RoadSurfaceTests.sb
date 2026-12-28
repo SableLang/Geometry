@@ -1,0 +1,294 @@
+module RoadSurfaceTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Planar
+import Geometry.Roads
+import Geometry.Testing
+import Sable.Drawing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// A junction of arms that leave a node so many degrees from x towards z.
+fn star(_ degrees: F32[], _ profile: (Int) -> RoadProfile, long: F32 = 120, rise: (Int) -> F32 = { _ in 0 }) -> RoadNetwork {
+    var (nodes, roads): (Vector3[], Road[]) = ([Vector3(3, 1, -2)], [])
+    for at in 0..<degrees.count {
+        let turn = PortableMath.sinCos(degrees[at] * F32.pi / 180)
+        let end = nodes[0] + Vector3(turn.cos * long, rise(at) * long, turn.sin * long)
+        nodes.append(end)
+        // Every other one comes to it.
+        roads.append(at % 2 == 0 ? Road(from: 0, to: at + 1, [nodes[0], end], profile(at)) : Road(from: at + 1, to: 0, [end, nodes[0]], profile(at)))
+    }
+
+    return try! RoadNetwork(nodes, roads)
+}
+
+// Rolls over the surface along all lanes and beside them, and says where it is not even.
+fn rolled(_ surface: RoadSurface, _ steepest: F32) -> String[] {
+    let mesh = surface.mesh()
+    let tree = TriangleTree(vertices: mesh.positions.toArray(), indices: mesh.triangulate())
+    var found: String[] = []
+    for number in 0..<surface.lanes.count {
+        let lane = surface.lanes[number]
+        for off in [-0.5 as F32, 0, 0.5] {
+            var last: Vector3? = none
+            for at in 1..<lane.points.count {
+                let (a, b) = (lane.points[at - 1], lane.points[at])
+                let flat = Vector2(b.x - a.x, b.z - a.z)
+                let side = Vector2(-flat.y, flat.x) * (off / flat.length.maximum(1e-6))
+                let many = Int(flat.length / 0.3) + 1
+                for step in 0..<many + 1 {
+                    // Beside the line where two meshes meet, not on it: both have the same corners
+                    // there, which `problems` looks at, and triangles on it may have no width, so
+                    // that a ray finds no sound height on them.
+                    let far = (F32(step) / F32(many)).maximum(0.002 / flat.length).minimum(1 - 0.002 / flat.length)
+                    let on = a + (b - a) * far + Vector3(side.x, 0, side.y)
+                    guard let hit = tree.raycast(Ray(on + Vector3(0, 5, 0), Vector3(0, -1, 0)), within: 10) else {
+                        found.append("lane \(number) (\(lane.turn)) has a hole at \(on)")
+                        break
+                    }
+
+                    let place = Vector3(on.x, on.y + 5 - hit.distance, on.z)
+                    // A lane is in the middle of its strip. Where that is twisted, as a road goes over
+                    // into a junction's plane, its two triangles are up to so much beside that.
+                    if off == 0 && (place.y - on.y).abs() > 0.05 {
+                        found.append("lane \(number) (\(lane.turn)) is \(place.y - on.y) m off the surface at \(on)")
+                    }
+
+                    // The start of a piece is beside the end of the last one, and no farther on.
+                    if let before = last, step > 0 {
+                        let moved = Vector2(place.x - before.x, place.z - before.z).length
+                        if (place.y - before.y).abs() > moved * steepest + 0.004 {
+                            found.append("lane \(number) (\(lane.turn)) steps \(place.y - before.y) m at \(on)")
+                        }
+                    }
+
+                    last = place
+                }
+            }
+        }
+    }
+
+    return found
+}
+
+// What must be true of any surface.
+fn problems(_ network: RoadNetwork, _ surface: RoadSurface) -> String[] {
+    var found: String[] = []
+    for piece in surface.pieces {
+        let mesh = piece.mesh
+        let name = piece.road >= 0 ? "road \(piece.road)" : "node \(piece.node)"
+        let report = mesh.validate()
+        if !report.isManifold {
+            found.append("\(name) is not manifold")
+        }
+
+        // Seen from above every triangle is there, and none lies over another.
+        let (places, corners) = (mesh.positions, mesh.triangulate())
+        var (sum, least): (F64, F32) = (0, 0)
+        for at in 0..<corners.count / 3 {
+            let (a, b, c) = (places[corners[at * 3]], places[corners[at * 3 + 1]], places[corners[at * 3 + 2]])
+            let area = ((b.z - a.z) * (c.x - a.x) - (b.x - a.x) * (c.z - a.z)) * 0.5
+            sum += F64(area)
+            least = least.minimum(area)
+        }
+
+        if least < -1e-3 {
+            found.append("\(name) has a face the wrong way up: \(least)")
+        }
+
+        var all = PlanarShape()
+        for face in 0..<mesh.faceCount {
+            all = try! all.union(PlanarShape([mesh.corners(of: face).map { Vector2(places[$0].x, places[$0].z) }.toArray()]).repaired())
+        }
+
+        if (all.area - sum).abs() > sum * 1e-3 + 0.05 {
+            found.append("\(name) has \(sum) m² of faces over \(all.area)")
+        }
+    }
+
+    // Lanes go on, and every one of a road comes from somewhere.
+    var isNext = Bool[](repeating: false, count: surface.lanes.count)
+    for number in 0..<surface.lanes.count {
+        let lane = surface.lanes[number]
+        for next in lane.next {
+            isNext[next] = true
+            if surface.lanes[next].points[0] != lane.points[lane.points.count - 1] {
+                found.append("lane \(number) does not end where \(next) begins")
+            }
+        }
+
+        if lane.next.isEmpty {
+            found.append("lane \(number) ends")
+        }
+    }
+
+    for number in 0..<surface.lanes.count where !isNext[number] {
+        found.append("no lane leads to \(number)")
+    }
+
+    // A road and its junctions have the same places where they meet.
+    for road in 0..<network.roads.count {
+        let mesh = surface.pieces[road].mesh
+        let wide = network.roads[road].profile.left.count + network.roads[road].profile.right.count + 1
+        for (node, first) in [(network.roads[road].from, 0), (network.roads[road].to, mesh.positionCount - wide)] {
+            let other = surface.pieces.first(where: { $0.node == node })!.mesh
+            for at in first..<first + wide where !other.positions.contains(mesh.positions[at]) {
+                found.append("road \(road) does not meet node \(node)")
+            }
+        }
+    }
+
+    return found
+}
+
+@test
+fn knownJunctionsHold() throws {
+    let town = RoadProfile(.Minor, isTown: true)
+    for degrees in [[0 as F32, 90, 180, 270], [0, 90, 180], [0, 180], [10], [0, 20, 40], [0, 20, 40, 60, 80, 100], [0, 60, 120, 180, 240, 300], [0, 100, 140]] {
+        let network = star(degrees, { _ in town })
+        let surface = try RoadSurface(network)
+        expect(surface.crowded.isEmpty && surface.folded.isEmpty, "\(degrees): \(surface.crowded)")
+        let wrong = problems(network, surface)
+        expect(wrong.isEmpty, "\(degrees): \(wrong.prefix(5).toArray())")
+        let bumps = rolled(surface, 0.06)
+        expect(bumps.isEmpty, "\(degrees): \(bumps.count) \(bumps.prefix(5).toArray())")
+    }
+}
+
+@test(tags: ["property"])
+fn anyJunctionIsEven() {
+    let kinds: RouteKind[] = [.Highway, .Main, .Minor, .Track]
+    forAll(cases: 10) { (number: U32) in
+        let seed = Seed(U64(number))
+        let count = 3 + seed.index(below: 4, 1)
+        // Angles of 20° and more: the rest is shared out.
+        let shares = (0..<count).map { seed.unit($0, 2) * seed.unit($0, 3) + 0.001 }.toArray()
+        let all = shares.reduce(0 as F32) { $0 + $1 }
+        var (degrees, at): (F32[], F32) = ([], seed.unit(4) * 360)
+        for share in shares {
+            degrees.append(at)
+            at += 20 + share / all * (360 - 20 * F32(count))
+        }
+
+        let isTown = seed.unit(5) < 0.5
+        let network = star(degrees, { RoadProfile(kinds[seed.index(below: 4, $0, 6)], isTown: isTown) }, long: 250, rise: { (seed.unit($0, 7) - 0.5) * 0.16 })
+        let surface = try! RoadSurface(network, RoadSettings(corner: seed.unit(8) * 10, keepsLeft: seed.unit(9) < 0.3))
+        expect(surface.crowded.isEmpty && surface.folded.isEmpty, "\(number): crowded")
+        let wrong = problems(network, surface)
+        expect(wrong.isEmpty, "\(number): \(wrong.prefix(5).toArray())")
+        let bumps = rolled(surface, 0.25)
+        expect(bumps.isEmpty, "\(number): \(bumps.count) \(bumps.prefix(5).toArray())")
+    }
+}
+
+@test
+fn aRoundaboutHoldsAndGoesRound() throws {
+    let network = star([0, 80, 170, 260], { _ in RoadProfile(.Main, isTown: true) }).with(roundabout: 0, radius: 16)!
+    let surface = try RoadSurface(network, RoadSettings(corner: 3))
+    let wrong = problems(network, surface)
+    expect(surface.crowded.isEmpty && wrong.isEmpty, "\(surface.crowded) \(wrong.prefix(5).toArray())")
+    // Against the clock seen from above, for traffic that keeps right.
+    for road in 4..<8 {
+        let points = surface.lanes.first(where: { $0.road == road })!.points
+        let (a, b) = (points[0] - network.nodes[0], points[points.count - 1] - network.nodes[0])
+        expect(a.z * b.x - a.x * b.z > 0)
+    }
+
+    expect(star([0, 180], { _ in RoadProfile(.Main) }).with(roundabout: 0, radius: 16) == none && network.with(roundabout: 99, radius: 5) == none)
+}
+
+@test
+fn aSlipRoadLeavesAndComesBack() throws {
+    for keepsLeft in [false, true] {
+        let network = star([0, 90, 180, 270], { _ in RoadProfile(.Main) })
+        // From the arm at 0° to the right, for one who comes along it, is that at 270°.
+        let (from, to) = (0, keepsLeft ? 1 : 3)
+        let made = network.with(slip: 0, from: from, to: to, far: 45, keepsLeft: keepsLeft)!
+        expect(made.roads.count == 7 && made.nodes.count == 7)
+        let surface = try RoadSurface(made, RoadSettings(keepsLeft: keepsLeft))
+        let wrong = problems(made, surface)
+        expect(surface.crowded.isEmpty && surface.folded.isEmpty && wrong.isEmpty, "\(surface.crowded) \(wrong.prefix(5).toArray())")
+        let bumps = rolled(surface, 0.06)
+        expect(bumps.isEmpty, "\(bumps.prefix(5).toArray())")
+        // One lane, that way.
+        let own = surface.lanes.filter { $0.road == 6 }.toArray()
+        expect(own.count == 1 && (own[0].points[0] - made.nodes[5]).length < 25)
+        // Not the other way round, not over an arm between, and not on roads that are too short.
+        expect(network.with(slip: 0, from: to, to: from, far: 45, keepsLeft: keepsLeft) == none)
+        expect(network.with(slip: 0, from: from, to: from, far: 45) == none && network.with(slip: 0, from: 0, to: 2, far: 45) == none)
+        expect(network.with(slip: 0, from: from, to: to, far: 110, keepsLeft: keepsLeft) == none && network.with(slip: 9, from: 0, to: 3, far: 45) == none)
+    }
+}
+
+// From above, a shade for each part, with the markings on it.
+fn seen(_ surface: RoadSurface, _ size: F32) -> GroundPicture {
+    let mesh = surface.mesh()
+    var parts: Int[] = []
+    for face in 0..<mesh.faceCount {
+        parts.append(contentsOf: Int[](repeating: mesh.faces[face].group, count: mesh.corners(of: face).count - 2))
+    }
+
+    let tree = TriangleTree(vertices: mesh.positions.toArray(), indices: mesh.triangulate())
+    let shades: U8[] = [105, 125, 95, 225, 190, 205, 225, 105, 0, 0, 0, 0]
+    var image = Image(width: 360, height: 360, fill: L8(250))
+    let scale = size / 360
+    for z in 0..<360 {
+        for x in 0..<360 {
+            let at = Vector3((F32(x) + 0.5) * scale - size * 0.5, 50, (F32(z) + 0.5) * scale - size * 0.5)
+            if let hit = tree.raycast(Ray(at, Vector3(0, -1, 0)), within: 100) {
+                image[x, z] = L8(shades[parts[hit.triangle]])
+            }
+        }
+    }
+
+    fn draw(_ points: Vector3[], _ wide: F32, _ dash: F32, _ shade: U8) {
+        var far = 0 as F32
+        for at in 1..<points.count {
+            let (a, b) = (points[at - 1], points[at])
+            let long = (b - a).length
+            let many = Int(long / (scale * 0.5)) + 1
+            for step in 0..<many {
+                let along = far + long * F32(step) / F32(many)
+                if dash > 0 && Int(along / dash) % 2 == 1 {
+                    continue
+                }
+
+                let on = a + (b - a) * (F32(step) / F32(many))
+                let reach = Int(wide * 0.5 / scale)
+                let (x, z) = (Int(((on.x + size * 0.5) / scale).rounded(.Down)), Int(((on.z + size * 0.5) / scale).rounded(.Down)))
+                for v in (z - reach).max(0)..<(z + reach + 1).min(360).max((z - reach).max(0)) {
+                    for u in (x - reach).max(0)..<(x + reach + 1).min(360).max((x - reach).max(0)) {
+                        image[u, v] = L8(shade)
+                    }
+                }
+            }
+
+            far += long
+        }
+    }
+
+    for mark in surface.markings {
+        draw(mark.points, mark.width, mark.dash, mark.kind == .Wheels ? 90 : 255)
+    }
+
+    for lane in surface.lanes where lane.node >= 0 {
+        draw(lane.points, 0.1, 0, 30)
+    }
+
+    return GroundPicture(image)
+}
+
+@test
+fn junctionsLookLikeJunctions() throws {
+    let kinds: RouteKind[] = [.Main, .Minor, .Highway, .Minor, .Main]
+    let surfaces = [
+        try RoadSurface(star([0, 90, 180, 270], { RoadProfile($0 % 2 == 0 ? .Main : .Minor, isTown: true) }, long: 60)),
+        try RoadSurface(star([10, 45, 130, 200, 290], { RoadProfile(kinds[$0], isTown: true) }, long: 90)),
+        try RoadSurface(star([0, 80, 170, 260], { _ in RoadProfile(.Main, isTown: true) }, long: 60).with(roundabout: 0, radius: 16)!, RoadSettings(corner: 3)),
+        try RoadSurface(star([0, 90, 180, 270], { _ in RoadProfile(.Main) }, long: 90).with(slip: 0, from: 0, to: 3, far: 45)!),
+    ]
+    let sizes: F32[] = [70, 110, 80, 130]
+    GroundPicture.sheet((0..<4).map { seen(surfaces[$0], sizes[$0]) }.toArray(), columns: 2).expectLooksLike(named: "junctions")
+}

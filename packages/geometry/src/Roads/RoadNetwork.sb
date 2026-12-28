@@ -1,0 +1,318 @@
+module Geometry.Roads
+
+import Geometry
+import Geometry.Fields
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Roads and where they meet: what `RoadSurface` is made of.
+///
+/// ```sable
+/// let lane = RoadProfile(.Minor, isTown: true)
+/// let ways = [Vector3(60, 0, 0), Vector3(0, 0, 60), Vector3(-60, 0, 0)]
+/// let cross = try! RoadNetwork([.zero, ways[0], ways[1], ways[2]], (0..<3).map { Road(from: 0, to: $0 + 1, [.zero, ways[$0]], lane) }.toArray())
+/// assert(cross.roads(at: 0).count == 3 && cross.with(roundabout: 0, radius: 14)!.nodes.count == 7)
+/// ```
+@derive(Equatable, Debug, Serializable)
+public struct RoadNetwork: Sendable {
+    /// Where roads end and meet.
+    public private(set) var nodes: Vector3[]
+
+    /// The roads.
+    public private(set) var roads: Road[]
+
+    /// Roads between nodes. A road's first and last point are put on its nodes. Throws
+    /// `InvalidSetting` for a road with a node that is not there, with a place that is no number,
+    /// without length or with a profile that is not allowed.
+    public init(_ nodes: Vector3[], _ roads: Road[]) throws(RoadError) {
+        self.nodes = nodes
+        self.roads = []
+        if !nodes.allSatisfy({ $0.isFinite }) {
+            throw .InvalidSetting(name: "nodes", reason: "must be places that are numbers")
+        }
+
+        for road in roads {
+            var own = road
+            if road.from < 0 || road.to < 0 || road.from >= nodes.count || road.to >= nodes.count || !road.points.allSatisfy({ $0.isFinite }) || road.points.count < 2 {
+                throw .InvalidSetting(name: "roads", reason: "must have two points or more that are numbers, and nodes that are there")
+            }
+
+            if !road.stretches.isEmpty && road.stretches.count != road.points.count - 1 {
+                throw .InvalidSetting(name: "stretches", reason: "must be one for each piece, or none")
+            }
+
+            own.points[0] = nodes[road.from]
+            own.points[road.points.count - 1] = nodes[road.to]
+            if !(RoadNetwork.length(own.points) > 0) {
+                throw .InvalidSetting(name: "roads", reason: "must have a length")
+            }
+
+            try road.profile.validate()
+            if let end = road.end {
+                try end.validate()
+                if end.left.map({ $0.part }).toArray() != road.profile.left.map({ $0.part }).toArray() || end.right.map({ $0.part }).toArray() != road.profile.right.map({ $0.part }).toArray() {
+                    throw .InvalidSetting(name: "end", reason: "must have the parts of the profile")
+                }
+            }
+
+            self.roads.append(own)
+        }
+    }
+
+    /// The roads of routes, each with the usual profile of its kind. Power lines are left out.
+    public init(_ routes: RouteNetwork) throws(RoadError) {
+        let roads = routes.routes.filter { $0.kind != .PowerLine }.map { Road(from: $0.from, to: $0.to, $0.points, RoadProfile($0.kind), stretches: $0.stretches) }.toArray()
+        try self.init(routes.nodes, roads)
+    }
+
+    /// The streets of a town on land, with bends made round: main streets and the town's edge
+    /// with the profile of main roads, others of minor ones.
+    public init(_ plan: StreetPlan, on land: Field? = none) throws(RoadError) {
+        fn lift(_ at: Vector2) -> Vector3 {
+            let level = land.map { $0.sample(at) } ?? 0
+            return Vector3(at.x, level.isFinite ? level : 0, at.y)
+        }
+
+        let roads = plan.streets.map { street in
+            // Corners cut twice (Chaikin), and heights where the ground is.
+            var line = street.points
+            for _ in 0..<(line.count > 2 ? 2 : 0) {
+                var round = [line[0]]
+                for at in 1..<line.count {
+                    let (a, b) = (line[at - 1], line[at])
+                    if at > 1 {
+                        round.append(a * 0.75 + b * 0.25)
+                    }
+
+                    if at < line.count - 1 {
+                        round.append(a * 0.25 + b * 0.75)
+                    }
+                }
+
+                round.append(line[line.count - 1])
+                line = round
+            }
+
+            // Often enough to follow the ground.
+            var fine = [line[0]]
+            for at in 1..<line.count {
+                let many = Int(((line[at] - line[at - 1]).length / 12).rounded(.Up)).max(1).min(100_000)
+                for part in 1..<many + 1 {
+                    fine.append(line[at - 1] + (line[at] - line[at - 1]) * (F32(part) / F32(many)))
+                }
+            }
+
+            return Road(from: street.from, to: street.to, fine.map { lift($0) }.toArray(), RoadProfile(street.level < 2 ? .Main : .Minor, isTown: true))
+        }.toArray()
+
+        try self.init(plan.crossings.map { lift($0) }.toArray(), roads)
+    }
+
+    static fn length(_ points: Vector3[]) -> F32 {
+        var sum: F32 = 0
+        for at in 1..<points.count.max(1) {
+            sum += Vector2(points[at].x - points[at - 1].x, points[at].z - points[at - 1].z).length
+        }
+
+        return sum
+    }
+
+    /// The roads that end at a node, by their numbers; one that leads round to it is there twice.
+    public fn roads(at node: Int) -> Int[] {
+        var found: Int[] = []
+        for road in 0..<roads.count {
+            if roads[road].from == node {
+                found.append(road)
+            }
+
+            if roads[road].to == node {
+                found.append(road)
+            }
+        }
+
+        return found
+    }
+
+    // What a road is up to, or from, so far along it.
+    static fn cut(_ road: Road, _ along: F32, _ isStart: Bool) -> (points: Vector3[], stretches: RouteStretch[]) {
+        var (points, stretches, left): (Vector3[], RouteStretch[], F32) = ([road.points[0]], [], along)
+        for at in 1..<road.points.count {
+            let (a, b) = (road.points[at - 1], road.points[at])
+            let long = Vector2(b.x - a.x, b.z - a.z).length
+            if left <= long {
+                let place = long > 0 ? a + (b - a) * (left / long) : b
+                if isStart {
+                    points.append(place)
+                    if !road.stretches.isEmpty {
+                        stretches.append(road.stretches[at - 1])
+                    }
+
+                    return (points: points, stretches: stretches)
+                }
+
+                var rest = [place]
+                rest.append(contentsOf: road.points[at...])
+                return (points: rest, stretches: road.stretches.isEmpty ? [] : road.stretches[(at - 1)...].toArray())
+            }
+
+            left -= long
+            points.append(b)
+            if !road.stretches.isEmpty {
+                stretches.append(road.stretches[at - 1])
+            }
+        }
+
+        return (points: isStart ? points : road.points, stretches: road.stretches)
+    }
+
+    /// The same with a roundabout in place of a node: a ring of one lane, one way, with a
+    /// junction for each road that comes to it. None if fewer than three do, or two come so near
+    /// to each other that there is no room between them on the ring.
+    public fn with(roundabout node: Int, radius: F32, lane: F32 = 5) -> RoadNetwork? {
+        let here = node >= 0 && node < nodes.count ? roads(at: node) : []
+        if here.count < 3 || !(radius > lane) || !(radius < 1e5) || !(lane > 0.5) || here.contains(where: { roads[$0].from == roads[$0].to || RoadNetwork.length(roads[$0].points) < radius * 1.5 }) {
+            return none
+        }
+
+        var made = self
+        let middle = nodes[node]
+        var gates: (angle: F32, node: Int)[] = []
+        for number in here {
+            let road = roads[number]
+            let isStart = road.from == node
+            let long = RoadNetwork.length(road.points)
+            let part = RoadNetwork.cut(road, isStart ? radius : long - radius, !isStart)
+            let gate = isStart ? part.points[0] : part.points[part.points.count - 1]
+            // On the ring, wherever the road's bends left it.
+            let way = Vector2(gate.x - middle.x, gate.z - middle.z)
+            let on = way * (radius / way.length.maximum(1e-3))
+            let place = Vector3(middle.x + on.x, middle.y, middle.z + on.y)
+            made.nodes.append(place)
+            made.roads[number].points = part.points
+            made.roads[number].stretches = part.stretches
+            if isStart {
+                made.roads[number].from = made.nodes.count - 1
+                made.roads[number].points[0] = place
+            } else {
+                made.roads[number].to = made.nodes.count - 1
+                made.roads[number].points[part.points.count - 1] = place
+            }
+
+            gates.append((angle: PortableMath.atan2(y: on.y, x: on.x), node: made.nodes.count - 1))
+        }
+
+        gates = gates.sorted { $0.angle < $1.angle }
+        for at in 0..<gates.count {
+            // Against the clock seen from above, as traffic goes that keeps right: from x to -z.
+            let (from, to) = (gates[(at + 1) % gates.count], gates[at])
+            var turn = from.angle - to.angle
+            turn = turn <= 0 ? turn + 2 * F32.pi : turn
+            if turn * radius < lane * 2 {
+                return none
+            }
+
+            let many = Int((turn / 0.12).rounded(.Up)).max(2)
+            let points = (0..<many + 1).map { step in
+                let own = PortableMath.sinCos(from.angle - turn * F32(step) / F32(many))
+                return middle + Vector3(own.cos * radius, 0, own.sin * radius)
+            }.toArray()
+
+            // The island is to its left.
+            let ring = RoadProfile(left: [RoadStrip(.Curb, 0.15, rise: 0.12)], right: [RoadStrip(.Lane, lane), RoadStrip(.Curb, 0.15, rise: 0.12)], speed: 30, camber: 0)
+            made.roads.append(Road(from: from.node, to: to.node, points, ring))
+        }
+
+        return made
+    }
+
+    /// The same with a slip road: a lane of its own that leaves the one road before a node and
+    /// comes to the other behind it, for those who turn right there, or left where traffic keeps
+    /// left. It begins and ends `far` meters from the node.
+    ///
+    /// None if the roads do not both end at the node, are too short, change their width, are not
+    /// next to each other that way round, or meet at so wide an angle that the slip road would
+    /// leave at less than 22°.
+    public fn with(slip node: Int, from: Int, to: Int, far: F32, lane: F32 = 4, keepsLeft: Bool = false) -> RoadNetwork? {
+        let here = node >= 0 && node < nodes.count ? roads(at: node) : []
+        if from == to || !here.contains(from) || !here.contains(to) || !(far > 1) || !(lane > 0.5) || !(lane < 100) || [from, to].contains(where: { roads[$0].from == roads[$0].to || roads[$0].end != none || !(RoadNetwork.length(roads[$0].points) > far * 1.2) }) {
+            return none
+        }
+
+        // Where it leaves a road, and the way away from the node there.
+        fn gate(_ road: Int) -> (at: Vector3, way: Vector2) {
+            let own = roads[road]
+            let isStart = own.from == node
+            let part = RoadNetwork.cut(own, isStart ? far : RoadNetwork.length(own.points) - far, !isStart).points
+            let (a, b) = isStart ? (part[0], part[1]) : (part[part.count - 1], part[part.count - 2])
+            let way = Vector2(b.x - a.x, b.z - a.z)
+            return (at: a, way: way * (1 / way.length.maximum(1e-6)))
+        }
+
+        fn cross(_ a: Vector2, _ b: Vector2) -> F32 => a.x * b.y - a.y * b.x
+        let (one, two, middle) = (gate(from), gate(to), nodes[node])
+        let (a, b) = (Vector2(one.at.x - middle.x, one.at.z - middle.z), Vector2(two.at.x - middle.x, two.at.z - middle.z))
+        let sign: F32 = keepsLeft ? 1 : -1
+        let isBetween = here.contains(where: { other in
+            if other == from || other == to {
+                return false
+            }
+
+            let points = roads[other].points
+            let end = roads[other].from == node ? points[1] : points[points.count - 2]
+            let way = Vector2(end.x - middle.x, end.z - middle.z)
+            return cross(a, way) * sign > 0 && cross(way, b) * sign > 0
+        })
+
+        let chord = b - a
+        let long = chord.length
+        if !(cross(a, b) * sign > 0) || isBetween || !(long > 1) {
+            return none
+        }
+
+        // Half the turn at each end is made at once and the rest on the way, but never so that
+        // it leaves at too small an angle for a junction.
+        let straight = chord * (1 / long)
+        fn start(_ way: Vector2) -> Vector2? {
+            let both = way + straight
+            let half = both * (1 / both.length.maximum(1e-6))
+            let (least, sharp) = (0.927 as F32, 0.94 as F32)
+            return way.dot(straight) > least ? none : half.dot(way) < sharp ? half : straight
+        }
+
+        guard let leave = start(one.way * -1), let come = start(two.way) else {
+            return none
+        }
+
+        var made = self
+        for (road, gate) in [(from, one), (to, two)] {
+            let own = roads[road]
+            let (isStart, whole) = (own.from == node, RoadNetwork.length(own.points))
+            let (inner, outer) = (RoadNetwork.cut(own, isStart ? far : whole - far, isStart), RoadNetwork.cut(own, isStart ? far : whole - far, !isStart))
+            made.nodes.append(gate.at)
+            let place = made.nodes.count - 1
+            made.roads[road].points = outer.points
+            made.roads[road].stretches = outer.stretches
+            if isStart {
+                made.roads[road].from = place
+            } else {
+                made.roads[road].to = place
+            }
+
+            made.roads.append(Road(from: isStart ? node : place, to: isStart ? place : node, inner.points, own.profile, stretches: inner.stretches))
+        }
+
+        let handle = long / 3
+        let (p, q) = (Vector2(one.at.x, one.at.z), Vector2(two.at.x, two.at.z))
+        var points = [one.at]
+        for step in 1..<12 {
+            let (t, u) = (F32(step) / 12, 1 - F32(step) / 12)
+            let flat = p * (u * u * u) + (p + leave * handle) * (3 * u * u * t) + (q - come * handle) * (3 * u * t * t) + q * (t * t * t)
+            points.append(Vector3(flat.x, one.at.y + (two.at.y - one.at.y) * t, flat.y))
+        }
+
+        points.append(two.at)
+        let (curb, drive) = ([RoadStrip(.Curb, 0.15, rise: 0.12)], [RoadStrip(.Lane, lane), RoadStrip(.Curb, 0.15, rise: 0.12)])
+        made.roads.append(Road(from: made.nodes.count - 2, to: made.nodes.count - 1, points, RoadProfile(left: keepsLeft ? drive : curb, right: keepsLeft ? curb : drive, speed: 40, camber: 0)))
+        return made
+    }
+}

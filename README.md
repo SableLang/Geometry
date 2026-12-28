@@ -93,6 +93,8 @@ try! quads.setTexCoords(uvs)
 | join places by roads, trails, railways and power lines over land | `RouteNetwork`, `RouteLink` | `Geometry.Roads` |
 | lay out a town's streets and blocks, and edit them one by one | `StreetPlan` | `Geometry.Roads` |
 | divide a block into lots, and find where on them to build | `LotPlan`, `Lot` | `Geometry.Roads` |
+| make roads into meshes with junctions, lanes and markings | `RoadNetwork`, `RoadSurface` | `Geometry.Roads` |
+| build their bridges, tunnels and walls, and shape the ground for them | `RoadWorks`, `RoadGround` | `Geometry.Roads` |
 | join, cut and widen polygons, and lines into areas | `PlanarShape`, `PlanarArrangement` | `Geometry.Planar` |
 | work on lines in the plane, and find the cheapest way | `Polyline`, `ShortestPaths` | `Geometry.Planar` |
 | scatter points on ground, meshes, in space and along lines | `Scatter`, `PointSet` | `Geometry.Points` |

@@ -1,0 +1,249 @@
+module Geometry.Roads
+
+import Geometry
+import Geometry.Fields
+import Sable.Math
+import Sable.Math.Geometry
+
+/// What roads make of the land: how high it is after they are built, where it is open for
+/// tunnels, and where no plants may be.
+///
+/// The ground is just under the road, and for one and a half samples beside it, so that it
+/// never shows through. From there it is cut and filled at the settings' slope until it meets
+/// the land, or a wall is at the road's edge and the land stays as it is. Under bridges the land
+/// stays, but for what is higher than the deck's underside.
+///
+/// All fields are of the land's grid. Samples much farther apart than a lane is wide follow a
+/// road only roughly.
+///
+/// ```sable
+/// let land = Field(FieldGrid(width: 60, depth: 60, spacing: 2)) { at in at.y * 0.1 }
+/// let (a, b) = (Vector3(-20, 6, 60), Vector3(140, 6, 60))
+/// let surface = try! RoadSurface(RoadNetwork([a, b], [Road(from: 0, to: 1, [a, b], RoadProfile(.Minor))]))
+/// let ground = try! RoadGround(surface, on: land)
+/// // Under the road, and far from it.
+/// assert(ground.height[30, 30] < 6 && ground.height[30, 30] > 5.7 && ground.height[30, 59] == land[30, 59])
+/// assert(ground.road[30, 30] == 1 && ground.plants[30, 30] == 0 && ground.plants[30, 59] == 1)
+/// ```
+public struct RoadGround: Sendable {
+    /// How high the ground is.
+    public private(set) var height: Field
+
+    /// 1 under roads and junctions on the ground, and 0 elsewhere.
+    public private(set) var road: Field
+
+    /// 1 where the ground is cut or filled, or a road is, and 0 where it is as it was.
+    public private(set) var shaped: Field
+
+    /// 1 for samples that a tunnel's bore goes through: every triangle of the land with one of
+    /// them for a corner is to be left out.
+    public private(set) var holes: Field
+
+    /// Where plants may grow: 0 on and beside roads and under low bridges, and 1 elsewhere.
+    public private(set) var plants: Field
+
+    // A triangle of the ground that a road wants, and what its edges are.
+    private struct Bed {
+        var a: Vector3
+        var b: Vector3
+        var c: Vector3
+
+        // Whether a wall is at the edge that is nearest.
+        var isWalled: Bool
+    }
+
+    // For each sample the nearest bed, and between what heights all of them keep it.
+    private struct Hold {
+        var far: F32
+        var level: F32
+        var isWalled: Bool
+        var low: F32
+        var high: F32
+    }
+
+    /// The ground that a surface's roads need. Throws `InvalidSetting`.
+    ///
+    /// It holds 5 fields of the land's size, and 20 bytes for each sample while it works.
+    public init(_ surface: RoadSurface, on land: Field, _ settings: RoadWorkSettings = RoadWorkSettings()) throws(RoadError) {
+        try settings.validate()
+        height = land
+        (road, shaped, holes, plants) = (Field(land.grid), Field(land.grid), Field(land.grid), Field(land.grid, repeating: 1))
+        if land.grid.isEmpty {
+            return
+        }
+
+        let (wide, shelf) = (land.grid.width, land.grid.spacing * 1.5)
+        // Where a slope would not meet the land by then there is a wall.
+        let reach = shelf + settings.highest / settings.slope
+        var holds = Hold[](repeating: Hold(far: .infinity, level: 0, isWalled: false, low: -F32.infinity, high: .infinity), count: land.grid.count)
+        var free = plants
+        for bed in RoadGround.beds(surface, land, settings) {
+            RoadGround.each(bed, land.grid, bed.isWalled ? settings.clearing.maximum(shelf) : reach.maximum(settings.clearing)) { at, far, level in
+                if far <= settings.clearing {
+                    free[at % wide, at / wide] = 0
+                }
+
+                if far < holds[at].far || far == holds[at].far && level < holds[at].level {
+                    (holds[at].far, holds[at].level, holds[at].isWalled) = (far, level, bed.isWalled)
+                }
+
+                // Behind the shelf a wall lets go, and one that holds a bank does at once, but for
+                // what would be higher than the road.
+                let more = (far - shelf).maximum(0) * settings.slope
+                if !bed.isWalled || far <= shelf {
+                    holds[at].high = holds[at].high.minimum(level + more)
+                    if !bed.isWalled || far == 0 || land.values[at] >= level {
+                        holds[at].low = holds[at].low.maximum(level - more)
+                    }
+                }
+            }
+        }
+
+        plants = free
+        for at in 0..<holds.count where holds[at].far.isFinite {
+            let (hold, own) = (holds[at], land.values[at])
+            var level = own.maximum(hold.low).minimum(hold.high)
+            if hold.low > hold.high {
+                // Two roads want it: the nearer one has it.
+                let more = (hold.far - shelf).maximum(0) * settings.slope
+                level = own.maximum(hold.level - more).minimum(hold.level + more)
+            }
+
+            height[at % wide, at / wide] = level
+            if hold.far == 0 {
+                road[at % wide, at / wide] = 1
+            }
+
+            if hold.far == 0 || level != own {
+                shaped[at % wide, at / wide] = 1
+            }
+        }
+
+        cross(surface, settings, holds.map { $0.far <= shelf }.toArray())
+    }
+
+    // Under and over bridges, and round tunnels. What holds up the road at a bridge's end stays.
+    private mutating fn cross(_ surface: RoadSurface, _ settings: RoadWorkSettings, _ isHeld: Bool[]) {
+        let (grid, wide) = (height.grid, height.width)
+        for road in 0..<surface.rows.count {
+            for piece in 0..<surface.stretches[road].count {
+                let stretch = surface.stretches[road][piece]
+                if stretch != .Bridge && stretch != .Tunnel {
+                    continue
+                }
+
+                let isBridge = stretch == .Bridge
+                let (one, two) = (surface.rows[road][piece], surface.rows[road][piece + 1])
+                // A tunnel's lining is that much wider.
+                for bed in RoadGround.ribbon(one, two, isBridge ? 0.3 : 0.5) {
+                    RoadGround.each(bed, grid, isBridge ? settings.clearing : 0) { at, far, level in
+                        let own = height.values[at]
+                        if isBridge {
+                            if far == 0 && !isHeld[at] && own > level - settings.deck - 0.2 {
+                                height[at % wide, at / wide] = level - settings.deck - 0.2
+                                shaped[at % wide, at / wide] = 1
+                            }
+
+                            // What is lower than a tree has room.
+                            if own > level - settings.deck - 6 {
+                                plants[at % wide, at / wide] = 0
+                            }
+                        } else if own > level - 0.5 && own < level + settings.headroom * 1.2 + 1 {
+                            holes[at % wide, at / wide] = 1
+                            plants[at % wide, at / wide] = 0
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Two triangles from edge to edge of a road, or more where one end's lowest part is lower
+    // than its edges; walls on neither side.
+    private static fn ribbon(_ one: Vector3[], _ two: Vector3[], _ beyond: F32) -> Bed[] {
+        fn ends(_ row: Vector3[]) -> (Vector3, Vector3) {
+            let (a, b) = (row[0], row[row.count - 1])
+            let wide = Vector2(b.x - a.x, b.z - a.z).length.maximum(1e-6)
+            // What is below the line between the edges, a gutter perhaps, lowers all of it.
+            let least = row.reduce(0 as F32) { least, at in
+                let share = Vector2(at.x - a.x, at.z - a.z).length / wide
+                return least.minimum(at.y - (a.y + (b.y - a.y) * share))
+            }
+
+            let (down, side) = (Vector3(0, least - 0.05, 0), (b - a) * (beyond / wide))
+            return (a + down - side, b + down + side)
+        }
+
+        let ((a, b), (d, c)) = (ends(one), ends(two))
+        return [Bed(a: a, b: b, c: c, isWalled: false), Bed(a: a, b: c, c: d, isWalled: false)]
+    }
+
+    private static fn beds(_ surface: RoadSurface, _ land: Field, _ settings: RoadWorkSettings) -> Bed[] {
+        var beds: Bed[] = []
+        for road in 0..<surface.rows.count {
+            for piece in 0..<surface.stretches[road].count where surface.stretches[road][piece] != .Bridge && surface.stretches[road][piece] != .Tunnel {
+                let own = ribbon(surface.rows[road][piece], surface.rows[road][piece + 1], 0)
+                let (left, right) = (RoadWorks.held(surface, road, piece, false, land, settings), RoadWorks.held(surface, road, piece, true, land, settings))
+                // In halves, so that the nearest one is that of the nearer edge.
+                let (a, b, c, d) = (own[0].a, own[0].b, own[0].c, own[1].c)
+                let (m, n) = ((a + b) * 0.5, (c + d) * 0.5)
+                beds.append(contentsOf: [Bed(a: a, b: m, c: n, isWalled: left), Bed(a: a, b: n, c: d, isWalled: left), Bed(a: m, b: b, c: c, isWalled: right), Bed(a: m, b: c, c: n, isWalled: right)])
+            }
+        }
+
+        for number in 0..<surface.steps.count {
+            let mesh = surface.pieces[surface.rows.count + number].mesh
+            let (places, corners) = (mesh.positions, mesh.triangulate())
+            let down = Vector3(0, -surface.steps[number] - 0.05, 0)
+            for at in 0..<corners.count / 3 {
+                beds.append(Bed(a: places[corners[at * 3]] + down, b: places[corners[at * 3 + 1]] + down, c: places[corners[at * 3 + 2]] + down, isWalled: false))
+            }
+        }
+
+        return beds
+    }
+
+    // Every sample as near to a triangle as that, with how far it is and how high the triangle
+    // is where it is nearest.
+    private static fn each(_ bed: Bed, _ grid: FieldGrid, _ reach: F32, _ use: (Int, F32, F32) -> Void) {
+        let (a, b, c) = (Vector2(bed.a.x, bed.a.z), Vector2(bed.b.x, bed.b.z), Vector2(bed.c.x, bed.c.z))
+        let start = grid.position(0, 0)
+        // The samples from the least to the most of three, as far as there are any: land and
+        // roads may be far from each other.
+        fn span(_ a: F32, _ b: F32, _ c: F32, _ start: F32, _ count: Int) -> Range<Int> {
+            let low = (a.minimum(b).minimum(c) - reach - start) / grid.spacing
+            let high = (a.maximum(b).maximum(c) + reach - start) / grid.spacing
+            let first = Int(low.rounded(.Up).maximum(0).minimum(F32(count)))
+            return first..<Int((high.rounded(.Down) + 1).maximum(0).minimum(F32(count))).max(first)
+        }
+
+        let area = (b - a).x * (c - a).y - (b - a).y * (c - a).x
+        for z in span(a.y, b.y, c.y, start.y, grid.depth) {
+            for x in span(a.x, b.x, c.x, start.x, grid.width) {
+                let at = grid.position(x, z)
+                if area.abs() > 1e-9 {
+                    let u = ((at - a).x * (c - a).y - (at - a).y * (c - a).x) / area
+                    let v = ((b - a).x * (at - a).y - (b - a).y * (at - a).x) / area
+                    if u >= 0 && v >= 0 && u + v <= 1 {
+                        use(grid.index(x, z), 0, bed.a.y + (bed.b.y - bed.a.y) * u + (bed.c.y - bed.a.y) * v)
+                        continue
+                    }
+                }
+
+                var (far, level): (F32, F32) = (.infinity, 0)
+                for (p, q, one, two) in [(a, b, bed.a.y, bed.b.y), (b, c, bed.b.y, bed.c.y), (c, a, bed.c.y, bed.a.y)] {
+                    let edge = q - p
+                    let share = edge.lengthSquared > 0 ? ((at - p).dot(edge) / edge.lengthSquared).maximum(0).minimum(1) : 0
+                    let own = (p + edge * share - at).length
+                    if own < far {
+                        (far, level) = (own, one + (two - one) * share)
+                    }
+                }
+
+                if far <= reach {
+                    use(grid.index(x, z), far, level)
+                }
+            }
+        }
+    }
+}

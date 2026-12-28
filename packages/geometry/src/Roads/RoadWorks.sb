@@ -1,0 +1,313 @@
+module Geometry.Roads
+
+import Geometry
+import Geometry.Fields
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The bridges, tunnels and walls of roads over some land.
+///
+/// Where a road's stretch is a `Bridge` it lies on a deck with rails, and on piers wherever the
+/// deck is high enough above the land and no other road passes below. Where it is a `Tunnel` it
+/// has a lining, with a portal at each end. Elsewhere a wall holds the ground on each side where
+/// a slope would be higher than the settings allow; it is so thick that it covers the step
+/// that the land makes there, whose samples are not as near to each other as a wall is thin.
+///
+/// Junctions lie on the ground: a bridge or tunnel ends where one begins.
+///
+/// ```sable
+/// let land = Field(FieldGrid(width: 41, depth: 41, spacing: 10)) { at in -12 * PortableMath.sin(at.x * 0.0078).abs() }
+/// let ends = [Vector3(5, 0, 200), Vector3(395, 0, 200)]
+/// let points = [ends[0], Vector3(60, 0, 200), Vector3(340, 0, 200), ends[1]]
+/// let road = Road(from: 0, to: 1, points, RoadProfile(.Main), stretches: [.Ground, .Bridge, .Ground])
+/// let surface = try! RoadSurface(RoadNetwork(ends, [road]))
+/// let works = try! RoadWorks(surface, on: land)
+/// // A deck, two rails and eleven piers.
+/// assert(works.pieces.filter { $0.part == .Rail }.toArray().count == 2)
+/// assert(works.pieces.filter { $0.part == .Bridge }.toArray().count == 12)
+/// ```
+public struct RoadWorks {
+    /// All that is built.
+    public private(set) var pieces: RoadWork[] = []
+
+    /// What a surface's roads need on some land. Throws `InvalidSetting`.
+    public init(_ surface: RoadSurface, on land: Field, _ settings: RoadWorkSettings = RoadWorkSettings()) throws(RoadError) {
+        try settings.validate()
+        for road in 0..<surface.rows.count {
+            let stretches = surface.stretches[road]
+            var first = 0
+            for at in 1..<stretches.count + 1 where at == stretches.count || stretches[at] != stretches[first] {
+                let rows = surface.rows[road][first..<at + 1].toArray()
+                match stretches[first] {
+                    case .Bridge => bridge(road, rows, surface, land, settings)
+                    case .Tunnel => tunnel(road, rows, land, settings)
+                    case _       => { }
+                }
+
+                first = at
+            }
+
+            for isRight in [false, true] {
+                wall(road, isRight, surface, land, settings)
+            }
+        }
+    }
+
+    // Level and square to the road, to its right.
+    private static fn right(_ row: Vector3[]) -> Vector3 {
+        let (a, b) = (row[0], row[row.count - 1])
+        let flat = Vector3(b.x - a.x, 0, b.z - a.z)
+        return flat * (1 / flat.length.maximum(1e-6))
+    }
+
+    private static let up: Vector3 = Vector3(0, 1, 0)
+
+    private mutating fn add(_ road: Int, _ part: RoadPart, _ loops: Vector3[][]) {
+        if let mesh = RoadWorks.closed(loops, part.group) {
+            pieces.append(RoadWork(road: road, part: part, mesh: mesh))
+        }
+    }
+
+    // A solid through loops of as many places each, closed at both ends. None if it is flat.
+    private static fn closed(_ loops: Vector3[][], _ group: Int) -> EditMesh? {
+        let count = loops[0].count
+        fn volume(_ a: Vector3, _ b: Vector3, _ c: Vector3) -> F64 => F64((a - loops[0][0]).dot((b - loops[0][0]).cross(c - loops[0][0])))
+        var all = 0 as F64
+        for row in 1..<loops.count {
+            for at in 0..<count {
+                let next = (at + 1) % count
+                let (a, b, c, d) = (loops[row - 1][at], loops[row - 1][next], loops[row][next], loops[row][at])
+                all += volume(a, b, c) + volume(a, c, d)
+            }
+        }
+
+        for (loop, sign) in [(loops[0], -1 as F64), (loops[loops.count - 1], 1)] {
+            for at in 2..<count {
+                all += sign * volume(loop[0], loop[at - 1], loop[at])
+            }
+        }
+
+        if !(all.abs() > 1e-4) {
+            return none
+        }
+
+        let mesh = EditMesh()
+        var (places, far): (Vector2[], F32) = ([], 0)
+        for loop in loops {
+            for at in loop {
+                _ = mesh.addPosition(at)
+            }
+        }
+
+        fn face(_ loop: Int[], _ uv: Vector2[]) {
+            _ = try! mesh.addFace(all > 0 ? loop : loop.reversed().toArray(), group: group)
+            places.append(contentsOf: all > 0 ? uv : uv.reversed().toArray())
+        }
+
+        for row in 1..<loops.count {
+            let (step, first) = ((loops[row][0] - loops[row - 1][0]).length, (row - 1) * count)
+            var round = 0 as F32
+            for at in 0..<count {
+                let next = (at + 1) % count
+                let wide = (loops[row][next] - loops[row][at]).length
+                face([first + at, first + next, first + count + next, first + count + at], [Vector2(round, far), Vector2(round + wide, far), Vector2(round + wide, far + step), Vector2(round, far + step)])
+                round += wide
+            }
+
+            far += step
+        }
+
+        for (loop, first, isLast) in [(loops[0], 0, false), (loops[loops.count - 1], (loops.count - 1) * count, true)] {
+            let side = right(loop)
+            let numbers = (0..<count).map { isLast ? $0 : count - 1 - $0 }.toArray()
+            face(numbers.map { first + $0 }.toArray(), numbers.map { Vector2((loop[$0] - loop[0]).dot(side), loop[$0].y - loop[0].y) }.toArray())
+        }
+
+        try! mesh.setTexCoords(places)
+        return mesh
+    }
+
+    private mutating fn bridge(_ road: Int, _ rows: Vector3[][], _ surface: RoadSurface, _ land: Field, _ settings: RoadWorkSettings) {
+        let (up, deck, beside) = (RoadWorks.up, settings.deck, 0.3 as F32)
+        add(road, .Bridge, rows.map { row in
+            let (side, a, b) = (RoadWorks.right(row), row[0], row[row.count - 1])
+            // Just under the road, and narrower below.
+            var loop = [a - side * beside - up * 0.03]
+            loop.append(contentsOf: row.map { $0 - up * 0.03 })
+            let inward = (b - a) * 0.15
+            loop.append(contentsOf: [b + side * beside - up * 0.03, b + side * beside - up * (deck * 0.5), b - inward - up * deck, a + inward - up * deck, a - side * beside - up * (deck * 0.5)])
+            return loop
+        }.toArray())
+
+        if settings.rail > 0 {
+            for isRight in [false, true] {
+                add(road, .Rail, rows.map { row in
+                    let side = RoadWorks.right(row) * (isRight ? beside : -beside)
+                    let a = isRight ? row[row.count - 1] : row[0]
+                    let (low, high) = (a - up * 0.03, a + up * settings.rail)
+                    return [low, low + side, high + side, high]
+                }.toArray())
+            }
+        }
+
+        // As many spans as it needs, all alike.
+        let far = RoadWorks.lengths(rows)
+        let long = far[far.count - 1]
+        let spans = Int((long / settings.span).rounded(.Up)).max(1)
+        for pier in 1..<spans {
+            let row = RoadWorks.row(rows, far, long * F32(pier) / F32(spans))
+            let (side, middle) = (RoadWorks.right(row), RoadWorks.middle(row))
+            let way = side.cross(up)
+            let half = (row[row.count - 1] - row[0]).length * 0.3
+            let feet = [middle - side * half - way * 0.6, middle + side * half - way * 0.6, middle + side * half + way * 0.6, middle - side * half + way * 0.6]
+            let ground = feet.reduce(F32.infinity) { $0.minimum(land.sample(Vector2($1.x, $1.z))) }
+            // Into the deck, but not through it.
+            let top = (row[0].y.minimum(row[row.count - 1].y)) - deck * 0.8
+            if top - ground < 2 || RoadWorks.isOnRoad(feet, top, road, surface) {
+                continue
+            }
+
+            add(road, .Bridge, [feet.map { Vector3($0.x, ground - 1, $0.z) }.toArray(), feet.map { Vector3($0.x, top, $0.z) }.toArray()])
+        }
+    }
+
+    // How far along each cross section is.
+    private static fn lengths(_ rows: Vector3[][]) -> F32[] {
+        var far = [0 as F32]
+        for at in 1..<rows.count {
+            far.append(far[at - 1] + (middle(rows[at]) - middle(rows[at - 1])).length)
+        }
+
+        return far
+    }
+
+    // The cross section so far along, or where the first or last piece would go on to.
+    private static fn row(_ rows: Vector3[][], _ far: F32[], _ along: F32) -> Vector3[] {
+        let at = (1..<rows.count).first(where: { far[$0] >= along }) ?? rows.count - 1
+        let share = (along - far[at - 1]) / (far[at] - far[at - 1]).maximum(1e-6)
+        return (0..<rows[at].count).map { rows[at - 1][$0] + (rows[at][$0] - rows[at - 1][$0]) * share }.toArray()
+    }
+
+    private static fn middle(_ row: Vector3[]) -> Vector3 => (row[0] + row[row.count - 1]) * 0.5
+
+    // Whether a pier would stand on a road or a junction below it.
+    private static fn isOnRoad(_ feet: Vector3[], _ top: F32, _ road: Int, _ surface: RoadSurface) -> Bool {
+        let center = (feet[0] + feet[2]) * 0.5
+        let reach = (feet[2] - feet[0]).length * 0.5 + 0.5
+        for other in 0..<surface.rows.count where other != road {
+            let rows = surface.rows[other]
+            for at in 1..<rows.count {
+                let (a, b) = (middle(rows[at - 1]), middle(rows[at]))
+                let edge = Vector2(b.x - a.x, b.z - a.z)
+                let own = Vector2(center.x - a.x, center.z - a.z)
+                let share = edge.lengthSquared > 0 ? (own.dot(edge) / edge.lengthSquared).maximum(0).minimum(1) : 0
+                let wide = (rows[at][rows[at].count - 1] - rows[at][0]).length * 0.5
+                if (own - edge * share).length < wide + reach && a.y < top {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    // The inside of a tunnel above a cross section, from the left foot to the right one, so much
+    // farther out.
+    static fn arch(_ row: Vector3[], _ headroom: F32, _ beyond: F32) -> Vector3[] {
+        let (a, b, side) = (row[0], row[row.count - 1], right(row))
+        let half = Vector2(b.x - a.x, b.z - a.z).length * 0.5 + beyond
+        let (middle, tilt) = (RoadWorks.middle(row), (b.y - a.y) * 0.5)
+        // From the highest edge up.
+        let foot = middle + up * tilt.abs()
+        var loop = [Vector3(foot.x, a.y - 0.3 - beyond, foot.z) - side * half]
+        for step in 0..<13 {
+            let turn = PortableMath.sinCos(F32.pi * F32(step) / 12)
+            loop.append(foot - side * (half * turn.cos) + up * (headroom * 0.8 + (headroom * 0.4 + beyond) * turn.sin))
+        }
+
+        loop.append(Vector3(foot.x, b.y - 0.3 - beyond, foot.z) + side * half)
+        return loop
+    }
+
+    private mutating fn tunnel(_ road: Int, _ rows: Vector3[][], _ land: Field, _ settings: RoadWorkSettings) {
+        add(road, .Tunnel, rows.map { row in
+            var loop = RoadWorks.arch(row, settings.headroom, 0)
+            loop.append(contentsOf: RoadWorks.arch(row, settings.headroom, 0.5).reversed())
+            return loop
+        }.toArray())
+
+        // A portal goes as far back and up as the ground does that is cut for the road before it.
+        let far = RoadWorks.lengths(rows)
+        let long = far[far.count - 1]
+        let deep = (land.grid.spacing * 3).minimum(long * 0.5)
+        let wide = (land.grid.spacing * 1.5).maximum(2)
+        for isStart in [true, false] {
+            let steps = (0..<5).map { step in
+                let along = step == 0 ? -0.8 : deep * F32(step - 1) / 3
+                return RoadWorks.row(rows, far, isStart ? along : long - along)
+            }.toArray()
+
+            let arches = steps.map { RoadWorks.arch($0, settings.headroom, 0.1) }.toArray()
+            var top = arches[0].reduce(-F32.infinity) { $0.maximum($1.y) } + 1.5
+            for number in 1..<5 {
+                let (row, side) = (steps[number], RoadWorks.right(steps[number]) * wide)
+                for place in [row[0] - side, row[0], RoadWorks.middle(row), row[row.count - 1], row[row.count - 1] + side] {
+                    top = top.maximum(land.sample(Vector2(place.x, place.z)) + 0.3)
+                }
+            }
+
+            add(road, .Tunnel, arches.map { arch in
+                var loop = arch
+                let (a, b) = (arch[0], arch[arch.count - 1])
+                let side = RoadWorks.right(arch) * wide
+                loop.append(contentsOf: [b + side, Vector3(b.x + side.x, top, b.z + side.z), Vector3(a.x - side.x, top, a.z - side.z), a - side])
+                return loop
+            }.toArray())
+        }
+    }
+
+    // Whether a wall is at an edge: where a slope would be too high, or on land so steep that it
+    // would not meet it before it is.
+    static fn held(_ surface: RoadSurface, _ road: Int, _ piece: Int, _ isRight: Bool, _ land: Field, _ settings: RoadWorkSettings) -> Bool {
+        let stretch = surface.stretches[road][piece]
+        if stretch == .Bridge || stretch == .Tunnel {
+            return false
+        }
+
+        return [piece, piece + 1].contains(where: { at in
+            let row = surface.rows[road][at]
+            let (edge, side) = (isRight ? row[row.count - 1] : row[0], right(row) * (isRight ? 1 as F32 : -1))
+            let shelf = land.grid.spacing * 1.5
+            return [shelf, shelf + settings.highest / settings.slope].contains(where: { off in
+                let far = edge + side * off
+                return (land.sample(Vector2(far.x, far.z)) - edge.y).abs() > settings.highest
+            })
+        })
+    }
+
+    private mutating fn wall(_ road: Int, _ isRight: Bool, _ surface: RoadSurface, _ land: Field, _ settings: RoadWorkSettings) {
+        let (rows, count, spacing) = (surface.rows[road], surface.stretches[road].count, land.grid.spacing)
+        let isHeld = (0..<count).map { RoadWorks.held(surface, road, $0, isRight, land, settings) }.toArray()
+        var first = 0
+        for at in 1..<count + 1 where at == count || isHeld[at] != isHeld[first] {
+            if isHeld[first] {
+                add(road, .Wall, (first..<at + 1).map { number in
+                    let row = rows[number]
+                    let (edge, side) = (isRight ? row[row.count - 1] : row[0], RoadWorks.right(row) * (isRight ? 1 as F32 : -1))
+                    let near = edge + side * (spacing * 1.5)
+                    let level = land.sample(Vector2(near.x, near.z))
+                    // As far as the step between samples can reach, for ground above or below.
+                    let far = edge + side * (level > edge.y ? spacing * 3 : spacing * 1.5).maximum(0.4)
+                    let ground = land.sample(Vector2(far.x, far.z))
+                    let (low, high) = (edge.y.minimum(level).minimum(ground) - 1, edge.y.maximum(level))
+                    // Its top is where the land is.
+                    let back = level > edge.y ? ground.maximum(edge.y) + 0.05 : edge.y
+                    let front = level > edge.y ? high + 0.05 : edge.y
+                    return [Vector3(edge.x, low, edge.z), Vector3(far.x, low, far.z), Vector3(far.x, back, far.z), Vector3(edge.x, front, edge.z)]
+                }.toArray())
+            }
+
+            first = at
+        }
+    }
+}
