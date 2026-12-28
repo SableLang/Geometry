@@ -1,0 +1,131 @@
+module Geometry.Granular
+
+import Geometry
+import Geometry.Fields
+import Geometry.Volumes
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+extension GranularBody {
+    /// The stuff as a solid shape: about each place the mean of the points near it, and how far
+    /// that is. `softness` times it is smoothed.
+    /// Points faster than `fastest` m/s are left out: what still falls when it is looked at.
+    public fn solid(softness: Int = 2, fastest: F32 = .infinity) -> Solid {
+        let grains = self.grains.filter { $0.velocity.length <= fastest }.toArray()
+        let g = settings.spacing * 0.5
+        var (low, high) = (Vector3(repeating: .infinity), Vector3(repeating: -F32.infinity))
+        for grain in grains {
+            (low, high) = (low.min(grain.place), high.max(grain.place))
+        }
+
+        if grains.isEmpty {
+            return .nothing
+        }
+
+        low = low - Vector3(repeating: 4 * g)
+        high = high + Vector3(repeating: 4 * g)
+        let size = (high - low) / g
+        let (wide, tall, deep) = (Int(size.x) + 2, Int(size.y) + 2, Int(size.z) + 2)
+        // By layers, so that each is one thread's.
+        var layers = I32[][](repeating: [], count: deep)
+        for at in 0..<grains.count {
+            layers[Int((grains[at].place.z - low.z) / g)].append(I32(at))
+        }
+
+        let (points, start, inLayers) = (grains, low, layers)
+        let layer = wide * tall
+        var far = F32[](repeating: 0, count: layer * deep)
+        let reach = 2.4 as F32
+        far.parallelModifyChunks(of: layer) { chunk in
+            let z = chunk.startIndex / layer
+            var sums = Vector4[](repeating: Vector4(0, 0, 0, 0), count: layer)
+            for other in (z - 3).max(0)..<(z + 4).min(deep) {
+                for number in inLayers[other] {
+                    let at = (points[Int(number)].place - start) / g
+                    for y in Int(at.y - 1)...Int(at.y + 3) {
+                        for x in Int(at.x - 1)...Int(at.x + 3) where x < wide && y < tall {
+                            let off = Vector3(F32(x), F32(y), F32(z)) - at
+                            let share = 1 - off.lengthSquared / (reach * reach)
+                            if share > 0 {
+                                let weight = share * share * share
+                                sums[y * wide + x] = sums[y * wide + x] + Vector4(-off.x * weight, -off.y * weight, -off.z * weight, weight)
+                            }
+                        }
+                    }
+                }
+            }
+
+            for at in 0..<layer {
+                let sum = sums[at]
+                chunk[at] = sum.w < 1e-4 ? 1.4 * g : (Vector3(sum.x, sum.y, sum.z).length / sum.w - 1.05) * g
+            }
+        }
+
+        for _ in 0..<softness {
+            for step in [1, wide, layer] {
+                let was = far
+                far.parallelModifyChunks(of: layer) { chunk in
+                    for at in 0..<chunk.count {
+                        let here = chunk.startIndex + at
+                        chunk[at] = here < step || here + step >= was.count ? was[here] : was[here] * 0.5 + (was[here - step] + was[here + step]) * 0.25
+                    }
+                }
+            }
+        }
+
+        let made = far
+        return Solid(bounds: BoundingBox(low, high), steepness: 1.6) { place in
+            let at = (place - start) / g
+            let cell = at.max(.zero).min(Vector3(F32(wide) - 1.001, F32(tall) - 1.001, F32(deep) - 1.001))
+            let (x, y, z) = (Int(cell.x), Int(cell.y), Int(cell.z))
+            let (u, v, w) = (cell.x - F32(x), cell.y - F32(y), cell.z - F32(z))
+            fn row(_ from: Int) -> F32 => made[from] + (made[from + 1] - made[from]) * u
+            let base = z * layer + y * wide + x
+            let (a, b) = (row(base) + (row(base + wide) - row(base)) * v, row(base + layer) + (row(base + layer + wide) - row(base + layer)) * v)
+            return a + (b - a) * w + (at - cell).length * g
+        }
+    }
+
+    /// It as closed meshes, one for each of `levels`: the first with a corner for each point of
+    /// the grid's half, and each next with a fourth of the faces. Throws `InvalidSetting`.
+    public fn meshes(levels: Int = 1, softness: Int = 2, fastest: F32 = .infinity) throws(GranularError) -> EditMesh[] {
+        if levels < 1 || levels > 8 {
+            throw .InvalidSetting(name: "levels", reason: "must be 1 to 8")
+        }
+
+        let shape = solid(softness: softness, fastest: fastest)
+        var made: EditMesh[] = []
+        for level in 0..<levels {
+            do {
+                let volume = try Volume(shape, VolumeSettings(spacing: settings.spacing * 0.5 * F32(1 << level), isSharp: false))
+                made.append(volume.mesh(threads: threads))
+            } catch {
+                throw .InvalidSetting(name: "levels", reason: error.description())
+            }
+        }
+
+        return made
+    }
+
+    /// How high its top is over each sample of a grid, or what `ground` says where there is none.
+    /// What hangs over is taken as if it reached down.
+    public fn surface(over ground: Field, softness: Int = 2) -> Field {
+        let shape = solid(softness: softness)
+        let (top, bottom) = (shape.bounds.maximum.y, shape.bounds.minimum.y)
+        let least = settings.spacing * 0.05
+        return Field(ground.grid, threads: threads) { at in
+            var y = top
+            while y > bottom {
+                let far = shape.distance(Vector3(at.x, y, at.y))
+                if far <= 0 {
+                    return y.maximum(ground.sample(at))
+                }
+
+                y -= (far * 0.6).maximum(least)
+            }
+
+            return ground.sample(at)
+        }
+    }
+}

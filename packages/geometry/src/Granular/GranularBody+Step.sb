@@ -1,0 +1,417 @@
+module Geometry.Granular
+
+import Geometry
+import Geometry.Volumes
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+extension GranularBody {
+    // How many nodes a block's own grid has: 6³, two more each way than it has cells.
+    static var local: Int => 216
+
+    // Every how many steps it is asked what rests, how long that must be in seconds, and how slow,
+    // in cells each second.
+    static var napEvery: Int => 8
+    static var napAfter: F32 => 0.25
+    static var napSpeed: F32 => 0.5
+
+    // How much more it bears while it is loaded, as a share, and from which rate on, in 1/s.
+    static var loss: F32 => 0.05
+    static var lossRate: F32 => 0.5
+
+    @inline(always)
+    static fn lanes(_ a: F32, _ b: F32, _ c: F32, _ d: F32) -> SIMD<F32, 4> => Vector4(a, b, c, d).simd
+
+    // Finds which blocks rest: where nothing in one, nor beside it, has moved for a while. One
+    // wakes as soon as something near it moves well faster than that.
+    private mutating fn rest() {
+        let (bx, by, bz) = (Int(blocks.x), Int(blocks.y), Int(blocks.z))
+        let (low, over) = (settings.bounds.minimum, 1 / settings.spacing)
+        var speeds = F32[](repeating: 0, count: naps.count)
+        let keys = GranularBody.keys(grains, low, over, blocks, threads)
+        for at in 0..<grains.count {
+            let key = Int(keys[at])
+            speeds[key] = speeds[key].maximum(grains[at].velocity.lengthSquared)
+        }
+
+        // An obstacle that moves keeps awake what is about it.
+        for one in obstacles where one.motion != none {
+            let reach = one.solid.bounds.center.length + one.solid.bounds.size.length * 0.5 + settings.spacing * 4
+            let at = one.motion!.at(time).offset
+            let next = one.motion!.at(time + 0.01)
+            let isMoving = next.offset != at || next.turn != one.motion!.at(time).turn
+            for block in 0..<naps.count where isMoving {
+                if (low + (GranularBody.node(block, 0, blocks) + Vector3(repeating: 2)) * settings.spacing - at).length < reach {
+                    speeds[block] = 1
+                }
+            }
+        }
+
+        let still = GranularBody.napSpeed * settings.spacing
+        let (slow, fast) = (still * still, still * still * 9)
+        let enough = (GranularBody.napAfter / (step * F32(GranularBody.napEvery))).rounded(.Up)
+        for block in 0..<naps.count {
+            let (x, y, z) = (block % bx, block / bx % by, block / (bx * by))
+            var most: F32 = 0
+            for c in (z - 1).max(0)...(z + 1).min(bz - 1) {
+                for b in (y - 1).max(0)...(y + 1).min(by - 1) {
+                    for a in (x - 1).max(0)...(x + 1).min(bx - 1) {
+                        most = most.maximum(speeds[(c * by + b) * bx + a])
+                    }
+                }
+            }
+
+            if most > fast || (most > slow && naps[block] == 0) {
+                (quiet[block], naps[block]) = (0, 0)
+            } else if naps[block] == 0 {
+                quiet[block] += 1
+                naps[block] = quiet[block] >= enough ? 1 : 0
+            }
+        }
+
+        // 2 for one with none awake beside it, which nobody asks for anything.
+        let asleep = naps
+        for block in 0..<naps.count where asleep[block] > 0 {
+            let (x, y, z) = (block % bx, block / bx % by, block / (bx * by))
+            var isInside = true
+            for c in (z - 1).max(0)...(z + 1).min(bz - 1) {
+                for b in (y - 1).max(0)...(y + 1).min(by - 1) {
+                    for a in (x - 1).max(0)...(x + 1).min(bx - 1) {
+                        isInside = isInside && asleep[(c * by + b) * bx + a] > 0
+                    }
+                }
+            }
+
+            naps[block] = isInside ? 2 : 1
+        }
+
+        isAsleep = true
+        for at in 0..<grains.count {
+            if naps[Int(keys[at])] == 0 {
+                isAsleep = false
+            } else {
+                grains[at].velocity = .zero
+                grains[at].change = Matrix3x3(0, 0, 0, 0, 0, 0, 0, 0, 0)
+            }
+        }
+    }
+
+    // One step of so many seconds.
+    mutating fn advance(_ dt: F32) {
+        if grains.isEmpty {
+            time += dt
+            steps += 1
+            return
+        }
+
+        let (low, over, h) = (settings.bounds.minimum, 1 / settings.spacing, settings.spacing)
+        let (bx, by) = (Int(blocks.x), Int(blocks.y))
+        let blockCount = Int(blocks.volume)
+        let threads = self.threads
+        if steps % GranularBody.napEvery == 0 {
+            rest()
+        }
+
+        if isAsleep {
+            time += dt
+            steps += 1
+            return
+        }
+
+        // 1. By blocks: which points are in each, in the order they are in.
+        let all = grains
+        let keys = GranularBody.keys(all, low, over, blocks, threads)
+        var starts = I32[](repeating: 0, count: blockCount + 1)
+        for key in keys {
+            starts[Int(key) + 1] += 1
+        }
+
+        // Those that sleep are left out, but for those beside one that does not: what is awake
+        // leans on them.
+        var active: I32[] = []
+        var slot = I32[](repeating: -1, count: blockCount)
+        for block in 0..<blockCount {
+            if starts[block + 1] > 0 && naps[block] < 2 {
+                slot[block] = I32(active.count)
+                active.append(I32(block))
+            }
+
+            starts[block + 1] += starts[block]
+        }
+
+        var next = starts
+        var order = I32[](repeating: 0, count: all.count)
+        for at in 0..<all.count {
+            let key = Int(keys[at])
+            order[Int(next[key])] = I32(at)
+            next[key] += 1
+        }
+
+        // Every so often they are put in that order, so that neighbors are near in memory.
+        if steps % 32 == 0 {
+            let sorted = order
+            grains = (0..<all.count).map { all[Int(sorted[$0])] }.toArray()
+            steps += 1
+            advance(dt)
+            return
+        }
+
+        // 2. What they carry, to a grid for each block, two nodes wider.
+        let (e, n) = (material.stiffness, material.widening)
+        let (mu, lambda) = (e / (2 * (1 + n)), e * n / ((1 + n) * (1 - 2 * n)))
+        let (mass, volume) = (pointMass, pointMass / material.density)
+        var locals = SIMD<F32, 4>[](repeating: SIMD(repeating: 0), count: active.count * GranularBody.local)
+        let (activeNow, startsNow, orderNow) = (active, starts, order)
+        locals.parallelModifyChunks(of: GranularBody.local, degree: threads) { nodes in
+            let block = Int(activeNow[nodes.startIndex / GranularBody.local])
+            let corner = Vector3(F32(block % bx * 4), F32(block / bx % by * 4), F32(block / (bx * by) * 4))
+            let full = -dt * volume * 4 * over * over
+            for at in Int(startsNow[block])..<Int(startsNow[block + 1]) {
+                let grain = all[Int(orderNow[at])]
+                let stress = grain.stress
+                let c = grain.change
+                // It bears a little more while it is loaded than while it is let go, so that each
+                // swing loses some of its energy, and what came down comes to rest.
+                let straight = stress.0 * c.m11 + stress.1 * c.m22 + stress.2 * c.m33
+                let power = straight + stress.3 * (c.m12 + c.m21) + stress.4 * (c.m13 + c.m31) + stress.5 * (c.m23 + c.m32)
+                let size = stress.0.abs() + stress.1.abs() + stress.2.abs() + 1e-3
+                let scale = full * (1 + GranularBody.loss * (power / (size * GranularBody.lossRate)).clamped(to: -1...1))
+                let q = Matrix3x3(
+                    c.m11 * mass + stress.0 * scale, c.m12 * mass + stress.3 * scale, c.m13 * mass + stress.4 * scale,
+                    c.m21 * mass + stress.3 * scale, c.m22 * mass + stress.1 * scale, c.m23 * mass + stress.5 * scale,
+                    c.m31 * mass + stress.4 * scale, c.m32 * mass + stress.5 * scale, c.m33 * mass + stress.2 * scale
+                )
+                let cell = (grain.place - low) * over - corner
+                let (x, y, z) = (GranularBody.base(cell.x), GranularBody.base(cell.y), GranularBody.base(cell.z))
+                let (wx, wy, wz) = (GranularBody.weights(cell.x - F32(x)), GranularBody.weights(cell.y - F32(y)), GranularBody.weights(cell.z - F32(z)))
+                let off = (Vector3(F32(x), F32(y), F32(z)) - cell) * h
+                let first = grain.velocity * mass + Vector3(q.row1.dot(off), q.row2.dot(off), q.row3.dot(off))
+                let start = GranularBody.lanes(first.x, first.y, first.z, mass)
+                let dx = GranularBody.lanes(q.m11 * h, q.m21 * h, q.m31 * h, 0)
+                let dy = GranularBody.lanes(q.m12 * h, q.m22 * h, q.m32 * h, 0)
+                let dz = GranularBody.lanes(q.m13 * h, q.m23 * h, q.m33 * h, 0)
+                for k in 0..<3 {
+                    let plane = start + dz * F32(k)
+                    for j in 0..<3 {
+                        let row = plane + dy * F32(j)
+                        let share = wz[k] * wy[j]
+                        let to = ((z + k) * 6 + y + j) * 6 + x
+                        nodes[to] = nodes[to] + row * (share * wx[0])
+                        nodes[to + 1] = nodes[to + 1] + (row + dx) * (share * wx[1])
+                        nodes[to + 2] = nodes[to + 2] + (row + dx * 2) * (share * wx[2])
+                    }
+                }
+            }
+        }
+
+        // 3. The nodes of all blocks that got something, added up in one order, and moved.
+        var touched: I32[] = []
+        var place = I32[](repeating: -1, count: blockCount)
+        for block in active {
+            for each in 0..<8 {
+                let to = Int(block) + each % 2 + (each / 2 % 2) * bx + (each / 4) * bx * by
+                if to < blockCount && place[to] < 0 {
+                    place[to] = 0
+                    touched.append(I32(to))
+                }
+            }
+        }
+
+        touched = touched.sorted { $0 < $1 }
+        for at in 0..<touched.count {
+            place[Int(touched[at])] = I32(at)
+        }
+
+        let (touchedNow, slotNow, localsNow, placeNow) = (touched, slot, locals, place)
+        let (wallsNow, frictionsNow, all3) = (walls, frictions, blocks)
+        let now = time + dt
+        let pull = settings.gravity * dt
+        let moving = obstacles.filter { $0.motion != none }.map { one in
+            let (here, after) = (one.motion!.at(now), one.motion!.at(now + dt))
+            return MovingWall(solid: one.solid, friction: one.isSticky ? -1 : one.friction, offset: here.offset, back: here.turn.conjugate, turn: here.turn, nextOffset: after.offset, nextTurn: after.turn, over: 1 / dt)
+        }.toArray()
+
+        var grid = SIMD<F32, 4>[](repeating: SIMD(repeating: 0), count: touched.count * 64)
+        grid.parallelModifyChunks(of: 64, degree: threads) { nodes in
+            let block = Int(touchedNow[nodes.startIndex / 64])
+            for each in 0..<8 {
+                let (sx, sy, sz) = (each % 2, each / 2 % 2, each / 4)
+                let from = block - sx - sy * bx - sz * bx * by
+                if from < 0 || slotNow[from] < 0 || block % bx < sx || block / bx % by < sy {
+                    continue
+                }
+
+                let start = Int(slotNow[from]) * GranularBody.local
+                for z in 0..<(sz == 0 ? 4 : 2) {
+                    for y in 0..<(sy == 0 ? 4 : 2) {
+                        for x in 0..<(sx == 0 ? 4 : 2) {
+                            let to = (z * 4 + y) * 4 + x
+                            nodes[to] = nodes[to] + localsNow[start + ((z + sz * 4) * 6 + y + sy * 4) * 6 + x + sx * 4]
+                        }
+                    }
+                }
+            }
+
+            for at in 0..<64 {
+                let one = nodes[at]
+                if one[3] <= 0 {
+                    continue
+                }
+
+                var v = Vector3(one[0], one[1], one[2]) * (1 / one[3])
+                v = v + pull
+                let wall = wallsNow[block * 64 + at]
+                if wall[0] < h * 0.001 {
+                    v = GranularBody.slide(v, Vector3(wall[1], wall[2], wall[3]), frictionsNow[block * 64 + at])
+                }
+
+                if !moving.isEmpty {
+                    let there = low + GranularBody.node(block, at, all3) * h
+                    for wall in moving {
+                        v = wall.slide(v, there, h)
+                    }
+                }
+
+                // The sides of the box, three cells in.
+                let cell = GranularBody.node(block, at, all3)
+                let most = Vector3(F32(all3.x * 4 - 6), F32(all3.y * 4 - 6), F32(all3.z * 4 - 6))
+                if cell.x < 3 { v.x = v.x.maximum(0) }
+                if cell.y < 3 { v = .zero }
+                if cell.z < 3 { v.z = v.z.maximum(0) }
+                if cell.x > most.x { v.x = v.x.minimum(0) }
+                if cell.y > most.y { v.y = v.y.minimum(0) }
+                if cell.z > most.z { v.z = v.z.minimum(0) }
+                nodes[at] = GranularBody.lanes(v.x, v.y, v.z, one[3])
+            }
+        }
+
+        // 4. Back to the points, which move and give way.
+        let gridNow = grid
+        let napsNow = naps
+        let (here, atWall) = (GranularWalls(walls, frictions, blocks), isAtWall)
+        let fastest = 0.9 * h / dt
+        let law = Yield(material, mu, lambda)
+        let highest = low + Vector3(F32(blocks.x * 4 - 5), F32(blocks.y * 4 - 5), F32(blocks.z * 4 - 5)) * h
+        grains.parallelModifyChunks(of: 512, degree: threads) { chunk in
+            var known = -1
+            var near = SIMD<F32, 4>[](repeating: SIMD(repeating: 0), count: GranularBody.local)
+            for at in 0..<chunk.count {
+                var grain = chunk[at]
+                let block = Int(keys[chunk.startIndex + at])
+                if napsNow[block] > 0 {
+                    // Asleep.
+                    continue
+                }
+
+                if block != known {
+                    known = block
+                    for each in 0..<8 {
+                        let (sx, sy, sz) = (each % 2, each / 2 % 2, each / 4)
+                        let from = Int(placeNow[(block + sx + sy * bx + sz * bx * by).min(blockCount - 1)]) * 64
+                        for z in 0..<(sz == 0 ? 4 : 2) {
+                            for y in 0..<(sy == 0 ? 4 : 2) {
+                                for x in 0..<(sx == 0 ? 4 : 2) {
+                                    near[((z + sz * 4) * 6 + y + sy * 4) * 6 + x + sx * 4] = gridNow[from + (z * 4 + y) * 4 + x]
+                                }
+                            }
+                        }
+                    }
+                }
+
+                let corner = Vector3(F32(block % bx * 4), F32(block / bx % by * 4), F32(block / (bx * by) * 4))
+                let cell = (grain.place - low) * over - corner
+                let (x, y, z) = (GranularBody.base(cell.x), GranularBody.base(cell.y), GranularBody.base(cell.z))
+                let (wx, wy, wz) = (GranularBody.weights(cell.x - F32(x)), GranularBody.weights(cell.y - F32(y)), GranularBody.weights(cell.z - F32(z)))
+                let off = (Vector3(F32(x), F32(y), F32(z)) - cell) * h
+                var v = SIMD<F32, 4>(repeating: 0)
+                var (gx, gy, gz) = (v, v, v)
+                for k in 0..<3 {
+                    for j in 0..<3 {
+                        let share = wz[k] * wy[j]
+                        let from = ((z + k) * 6 + y + j) * 6 + x
+                        let (a, b, c) = (near[from] * (share * wx[0]), near[from + 1] * (share * wx[1]), near[from + 2] * (share * wx[2]))
+                        let row = a + b + c
+                        v = v + row
+                        gx = gx + a * off.x + b * (off.x + h) + c * (off.x + h * 2)
+                        gy = gy + row * (off.y + F32(j) * h)
+                        gz = gz + row * (off.z + F32(k) * h)
+                    }
+                }
+
+                let four = 4 * over * over
+                grain.velocity = Vector3(v[0], v[1], v[2])
+                let speed = grain.velocity.length
+                if speed > fastest {
+                    grain.velocity = grain.velocity * (fastest / speed)
+                }
+
+                grain.change = Matrix3x3(gx[0] * four, gy[0] * four, gz[0] * four, gx[1] * four, gy[1] * four, gz[1] * four, gx[2] * four, gy[2] * four, gz[2] * four)
+                var way = grain.velocity * dt
+                if atWall[block] {
+                    // No farther than to the surface, which lies between the nodes, and along it
+                    // no more than its friction lets it.
+                    let target = (grain.place + way - low) * over
+                    let wall = here.wall(target)
+                    let away = Vector3(wall[1], wall[2], wall[3])
+                    if wall[0] < 0 && away.lengthSquared > 0.01 {
+                        let outer = away.normalized()
+                        let slid = GranularBody.slide(grain.velocity, outer, here.friction(target))
+                        grain.velocity = slid
+                        way = slid * dt + outer * (-wall[0]).minimum(0.02 * h)
+                    }
+                }
+
+                grain.place = (grain.place + way).max(low + Vector3(repeating: 2.5 * h)).min(highest)
+                law.apply(&grain, dt)
+                chunk[at] = grain
+            }
+        }
+
+        time = now
+        steps += 1
+    }
+
+    // Which block each point is in: that of the first node it adds to.
+    static fn keys(_ grains: Grain[], _ low: Vector3, _ over: F32, _ blocks: Int3, _ threads: Int) -> I32[] {
+        var made = I32[](repeating: 0, count: grains.count)
+        made.parallelModifyChunks(of: 4096, degree: threads) { chunk in
+            for at in 0..<chunk.count {
+                let cell = (grains[chunk.startIndex + at].place - low) * over - Vector3(repeating: 0.5)
+                chunk[at] = (I32(cell.z) / 4 * blocks.y + I32(cell.y) / 4) * blocks.x + I32(cell.x) / 4
+            }
+        }
+
+        return made
+    }
+
+    @inline(always)
+    static fn base(_ at: F32) -> Int => Int(at - 0.5).max(0).min(3)
+
+    // Of the three nodes about a place, by how far it is from the first.
+    @inline(always)
+    static fn weights(_ far: F32) -> SIMD<F32, 4> {
+        let (a, b, c) = (1.5 - far, far - 1, far - 0.5)
+        return GranularBody.lanes(0.5 * a * a, 0.75 - b * b, 0.5 * c * c, 0)
+    }
+
+    @inline(always)
+    static fn slide(_ v: Vector3, _ outward: Vector3, _ friction: F32) -> Vector3 {
+        let into = v.dot(outward)
+        if friction < 0 {
+            // It sticks.
+            return .zero
+        }
+
+        if into >= 0 {
+            return v
+        }
+
+        let along = v - outward * into
+        let speed = along.length
+        return speed <= -into * friction || speed < 1e-9 ? .zero : along * (1 + into * friction / speed)
+    }
+
+    @inline(always)
+    static fn halfLog(_ x: F32) -> F32 => 0.5 * PortableMath.log(x.maximum(1e-6))
+}

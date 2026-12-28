@@ -1,0 +1,240 @@
+module GranularBodyTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Granular
+import Geometry.Testing
+import Geometry.Volumes
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+private let ground = GranularObstacle(Solid.box(Vector3(40, 1, 40)).moved(by: Vector3(0, -0.5, 0)), friction: .infinity)
+
+private fn room(_ half: F32, _ height: F32, _ spacing: F32) -> GranularSettings => GranularSettings(bounds: BoundingBox(Vector3(-half, -spacing * 5, -half), Vector3(half, height, half)), spacing: spacing)
+
+private fn values(_ body: GranularBody) -> F32[] => body.places.flatMap { [$0.x, $0.y, $0.z] }.toArray()
+
+private fn sand(_ friction: Int) -> GranularMaterial {
+    var made = GranularMaterial.sand
+    made.friction = F32(friction)
+    return made
+}
+
+// How steep the flank of a heap about the middle is, in degrees: from half way out to nine tenths.
+// Its top is left out, which is round: what is poured there is loose, and sinks as it comes to rest.
+private fn slope(_ body: GranularBody) -> F32 {
+    let h = body.settings.spacing
+    var tops = F32[](repeating: 0, count: 80)
+    for at in body.places {
+        let ring = Int((at.x * at.x + at.z * at.z).squareRoot() / h)
+        if ring < 80 {
+            tops[ring] = tops[ring].maximum(at.y)
+        }
+    }
+
+    let foot = tops.firstIndex { $0 < h * 1.2 } ?? 79
+    let (a, b) = (foot / 2, foot * 9 / 10)
+    return PortableMath.atan2(y: tops[a] - tops[b], x: F32(b - a) * h) * 180 / F32.pi
+}
+
+@test(tags: ["property"])
+fn massIsKeptAndSoIsMomentum() {
+    forAll(cases: 6) { (value: U32) in
+        let seed = Seed(U64(value))
+        let stuff = [GranularMaterial.snow, .mud, .sand][seed.index(below: 3, 0)]
+        // Two lumps that meet in the air, with nothing else about.
+        var body = try! GranularBody(stuff, GranularSettings(bounds: BoundingBox(Vector3(repeating: -1), Vector3(repeating: 1)), spacing: 0.1, gravity: .zero))
+        let speed = 1 + seed.unit(1) * 2
+        try! body.fill(Vector3(-0.45, -0.2, -0.2), Vector3(-0.05, 0.2, 0.2), velocity: Vector3(speed, 0.3, 0), seed: seed)
+        try! body.fill(Vector3(0.05, -0.1, -0.2), Vector3(0.45, 0.3, 0.2), velocity: Vector3(-0.5, 0, seed.unit(2)), seed: seed.branch(1))
+        let (mass, momentum) = (body.mass, body.momentum)
+        try! body.run(0.1)
+        expect(body.mass == mass && body.count == 1024, "\(value)")
+        // Of what is in motion.
+        let share = (body.momentum - momentum).length / (F32(mass) * speed)
+        expect(share < 1e-3, "\(value): \(share)")
+    }
+}
+
+// The angle of its friction: stuff put down a little less steep stays, and poured slowly on its own
+// top it makes a heap that rests within 5 degrees of it. It is rather less than more: what is
+// poured comes down with some speed, and a heap has few cells.
+@test(tags: ["nightly"], arguments: [25, 34, 42])
+fn aHeapOfSandRestsAtItsAngle(friction: Int) throws {
+    var stays = try GranularBody(sand(friction), room(1, 1, 0.04), obstacles: [ground])
+    let steep = PortableMath.tan(F32(friction - 4) * F32.pi / 180)
+    try stays.fill(Vector3(-0.6, 0, -0.6), Vector3(0.6, 0.9, 0.6), seed: Seed(1)) { at in at.y < (0.5 - (at.x * at.x + at.z * at.z).squareRoot()) * steep }
+    let before = slope(stays)
+    try stays.run(1)
+    expect((slope(stays) - before).abs() < 2, "\(friction): from \(before) to \(slope(stays))")
+
+    var heap = try GranularBody(sand(friction), room(0.8, 0.9, 0.03), obstacles: [ground])
+    let radius = 0.09 as F32
+    for part in 0..<100 {
+        let top = heap.places.filter { $0.x.abs() < radius && $0.z.abs() < radius }.reduce(0 as F32) { $0.maximum($1.y) }
+        try heap.fill(Vector3(-radius, top + 0.015, -radius), Vector3(radius, top + 0.03, radius), velocity: Vector3(0, -0.7, 0), seed: Seed(U64(part))) { at in at.x * at.x + at.z * at.z < radius * radius }
+        try heap.run(0.035)
+    }
+
+    let isStill = try heap.settle(within: 4)
+    expect(isStill, "\(friction): \(heap.resting) of \(heap.count) rest")
+    expect((slope(heap) - F32(friction)).abs() < 5, "\(friction): \(slope(heap))")
+}
+
+// A layer on a tilted floor, which is a floor with gravity aslant: it stays below the angle of its
+// friction, and above slides as fast as what its friction leaves of its weight makes it.
+@test(tags: ["nightly"], arguments: [(35, 28), (35, 45), (25, 38)])
+fn aLayerSlidesAboveItsAngle(friction: Int, tilt: Int) throws {
+    let sides = GranularObstacle(Solid(bounds: BoundingBox(Vector3(repeating: -9), Vector3(repeating: 9))) { at in 0.25 - at.z.abs() }, friction: 0)
+    let (sine, cosine) = PortableMath.sinCos(F32(tilt) * F32.pi / 180)
+    let settings = GranularSettings(bounds: BoundingBox(Vector3(-2.2, -0.2, -0.45), Vector3(2.8, 0.5, 0.45)), spacing: 0.04, gravity: Vector3(9.81 * sine, -9.81 * cosine, 0))
+    var body = try GranularBody(sand(friction), settings, obstacles: [ground, sides])
+    try body.fill(Vector3(-2, 0, -0.25), Vector3(2, 0.2, 0.25), seed: Seed(1))
+    fn speed() -> F32 {
+        let top = zip(body.places, body.velocities).filter { $0.0.x.abs() < 0.6 && $0.0.y > 0.12 }.map { $0.1.x }.toArray()
+        return top.reduce(0 as F32) { $0 + $1 } / F32(top.count)
+    }
+
+    try body.run(0.3)
+    let first = speed()
+    try body.run(0.2)
+    let pull = (9.81 * (sine - cosine * PortableMath.tan(F32(friction) * F32.pi / 180))).maximum(0)
+    // Within 0.8 m/s²: the grid carries some of the speed of the top down.
+    expect(((speed() - first) / 0.2 - pull).abs() < 0.8, "\((speed() - first) / 0.2), not \(pull)")
+    expect(pull > 0 || speed() < 0.1, "\(speed())")
+}
+
+@test
+fn whatRestsIsLeftOutUntilItIsMoved() throws {
+    // A blade that waits, and then pushes from the left.
+    let blade = GranularObstacle(.box(Vector3(0.24, 0.8, 2)), motion: GranularMotion { time in (offset: Vector3(-0.75 + (time - 1.5).maximum(0) * 0.8, 0.4, 0), turn: .identity) })
+    var body = try GranularBody(.sand, room(1.1, 0.8, 0.1), obstacles: [ground, blade])
+    try body.fill(Vector3(-0.3, 0, -0.3), Vector3(0.3, 0.2, 0.3), seed: Seed(1))
+    let isStill = try body.settle(within: 1.4)
+    expect(isStill, "fastest \(body.fastest), resting \(body.resting) of \(body.count)")
+    expect(body.resting == body.count && body.fastest == 0)
+    let still = body.places
+    try body.run(0.1)
+    expect(body.places == still)
+    try body.run(2.7 - body.time)
+    let middle = body.places.reduce(Vector3.zero) { $0 + $1 } * (1 / F32(body.count))
+    expect(body.places.allSatisfy { $0.x > -0.35 } && middle.x > 0.1, "\(middle)")
+}
+
+@test
+fn whatIsPutOnStuffThatRestsFalls() throws {
+    var body = try GranularBody(.sand, room(1.1, 1, 0.1), obstacles: [ground])
+    try body.fill(Vector3(-0.3, 0, -0.3), Vector3(0.3, 0.2, 0.3), seed: Seed(1))
+    let isStill = try body.settle(within: 3)
+    expect(isStill)
+    try body.fill(Vector3(-0.1, 0.4, -0.1), Vector3(0.1, 0.6, 0.1), seed: Seed(2))
+    expect(body.resting < body.count)
+    try body.run(0.6)
+    expect(body.places.allSatisfy { $0.y < 0.38 }, "\(body.places.reduce(0 as F32) { $0.maximum($1.y) })")
+}
+
+@test
+fn snowLiesOnWhatIsUnderIt() throws {
+    // A post under a board that stands out on both sides.
+    let table = GranularObstacle(Solid.box(Vector3(0.9, 0.2, 0.9)).moved(by: Vector3(0, 0.6, 0)), friction: 0.9)
+    let settings = GranularSettings(bounds: BoundingBox(Vector3(-1.1, -0.5, -1.1), Vector3(1.1, 1.9, 1.1)), spacing: 0.1)
+    var body = try GranularBody(.snow, settings, obstacles: [ground, table])
+    try body.snow(depth: 0.25, seconds: 0.8, seed: Seed(1))
+    // As much as was asked for, over all of the box but five cells at its sides.
+    let fell = 0.25 * 1.2 * 1.2 * 150
+    expect((F32(body.mass) - F32(fell)).abs() < F32(fell) * 0.05, "\(body.mass) of \(fell)")
+    try body.run(0.6)
+    let places = body.places
+    let on = places.filter { $0.x.abs() < 0.4 && $0.z.abs() < 0.4 && $0.y > 0.7 }.count
+    let under = places.filter { $0.x.abs() < 0.3 && $0.z.abs() < 0.3 && $0.y < 0.45 }.count
+    expect(on > places.count / 4 && under < on / 10, "\(on) on it, \(under) under it, of \(places.count)")
+    let top = body.surface(over: Field(FieldGrid(width: 5, depth: 1, spacing: 0.1, origin: Vector2(-0.2, 0)), repeating: 0))
+    expect(top.values.allSatisfy { $0 > 0.75 && $0 < 1.2 }, "\(top.values)")
+    expect(places.allSatisfy { table.solid.distance($0) > -0.08 && $0.y > -0.08 })
+}
+
+@test
+fn itsMeshesAreClosedAndHoldAsMuch() throws {
+    var body = try GranularBody(.mud, room(0.7, 0.8, 0.05))
+    try body.fill(Vector3(-0.3, 0, -0.3), Vector3(0.3, 0.4, 0.3), seed: Seed(1))
+    let meshes = try body.meshes(levels: 3)
+    for mesh in meshes {
+        expect(mesh.validate().isSolid)
+        // 0.6 by 0.4 by 0.6 m, its edges worn.
+        expect((Invariants.volume(mesh) - 0.144).abs() < 0.02, "\(Invariants.volume(mesh))")
+    }
+
+    expect(meshes[1].faceCount * 3 < meshes[0].faceCount && meshes[2].faceCount * 3 < meshes[1].faceCount)
+    expect(try GranularBody(.mud, room(0.7, 0.8, 0.05)).meshes()[0].isEmpty)
+}
+
+@test
+fn itKeepsAGeneratorsPromises() throws {
+    fn made(_ seed: Seed, _ limits: GeneratorLimits = GeneratorLimits()) throws -> GranularBody {
+        var body = try GranularBody(.snow, room(0.6, 0.8, 0.08), obstacles: [ground], limits: limits)
+        try body.fill(Vector3(-0.2, 0.05, -0.2), Vector3(0.2, 0.4, 0.2), velocity: Vector3(1, -1, 0), seed: seed)
+        try body.run(0.15)
+        return body
+    }
+
+    GeneratorChecks.expectSameOnAnyThreads { threads in values(try made(Seed(1), GeneratorLimits(threads: threads))) }
+    GeneratorChecks.expectSeedMatters { seed in values(try made(seed)) }
+    GeneratorChecks.expectSameOnEverySystem(values(try made(Seed(1))), named: "snow")
+    GeneratorChecks.expectKeepsToMemory { limits in _ = try made(Seed(1), limits) }
+    GeneratorChecks.expectReportsAndStops { progress, cancel in
+        var body = try GranularBody(.snow, room(0.6, 0.8, 0.08), obstacles: [ground])
+        try body.fill(Vector3(-0.2, 0.05, -0.2), Vector3(0.2, 0.4, 0.2), seed: Seed(1))
+        try body.run(0.1, progress: progress, cancel: cancel)
+    }
+}
+
+@test
+fn badInputIsRefused() throws {
+    fn refuses(_ name: String, line: Int = #line, _ make: () throws -> Void) {
+        do {
+            try make()
+            expect(false, "\(name) at \(line) is taken")
+        } catch let error as GranularError {
+            if case .InvalidSetting(let found, _) = error {
+                expect(found == name, "\(found), not \(name)")
+            } else {
+                expect(false, "\(error)")
+            }
+        } catch {
+            expect(false, "\(error)")
+        }
+    }
+
+    let settings = room(0.6, 0.8, 0.1)
+    refuses("spacing") { _ = try GranularBody(.snow, room(1, 1, 0)) }
+    refuses("spacing") { _ = try GranularBody(.snow, GranularSettings(bounds: settings.bounds, spacing: .nan)) }
+    refuses("bounds") { _ = try GranularBody(.snow, GranularSettings(bounds: BoundingBox(.zero, .zero), spacing: 0.1)) }
+    refuses("bounds") { _ = try GranularBody(.snow, GranularSettings(bounds: BoundingBox(.zero, Vector3(1, .infinity, 1)), spacing: 0.1)) }
+    refuses("gravity") { _ = try GranularBody(.snow, GranularSettings(bounds: settings.bounds, spacing: 0.1, gravity: Vector3(.nan, 0, 0))) }
+    refuses("friction") { _ = try GranularBody(.snow, settings, obstacles: [GranularObstacle(Solid.sphere(radius: 1), friction: -1)]) }
+    let bad: (String, (inout GranularMaterial) -> Void)[] = [
+        ("density", { $0.density = 0 }), ("stiffness", { $0.stiffness = .nan }), ("widening", { $0.widening = 0.5 }), ("friction", { $0.friction = 60 }),
+        ("cohesion", { $0.cohesion = -1 }), ("tension", { $0.tension = .infinity }), ("crush", { $0.crush = 0 }), ("hardening", { $0.hardening = 2 }),
+    ]
+    for (name, change) in bad {
+        var stuff = GranularMaterial.snow
+        change(&stuff)
+        refuses(name) { _ = try GranularBody(stuff, settings) }
+    }
+
+    var body = try GranularBody(.snow, settings)
+    refuses("fill") { try body.fill(Vector3(-5, 0, 0), Vector3(0.1, 0.1, 0.1), seed: Seed(1)) }
+    refuses("fill") { try body.fill(Vector3(.nan, 0, 0), Vector3(0.1, 0.1, 0.1), seed: Seed(1)) }
+    refuses("fill") { try body.fill(.zero, Vector3(0.1, 0.1, 0.1), velocity: Vector3(.infinity, 0, 0), seed: Seed(1)) }
+    refuses("seconds") { try body.run(-1) }
+    refuses("depth") { try body.snow(depth: 9, seconds: 1, seed: Seed(1)) }
+    refuses("levels") { _ = try body.meshes(levels: 0) }
+    // Nothing in it is nothing to do.
+    try body.run(0.05)
+    expect(body.count == 0 && body.time > 0.049 && (try body.settle(within: 1)))
+    // Stuff inside of what does not move is not put there, and a shape that is no number is no obstacle.
+    var blocked = try GranularBody(.sand, settings, obstacles: [GranularObstacle(Solid.box(Vector3(9, 9, 9))), GranularObstacle(Solid(bounds: settings.bounds) { _ in .nan })])
+    try blocked.fill(.zero, Vector3(0.2, 0.2, 0.2), seed: Seed(1))
+    expect(blocked.count == 0)
+}

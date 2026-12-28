@@ -1,0 +1,91 @@
+module Geometry.Granular
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+// How the stuff gives way: strains it does not bear are taken back.
+struct Yield: Sendable {
+    let sine: F32
+    let bulk: F32
+    let pull: F32
+    let hold: F32
+    let crush: F32
+    let hardening: F32
+    let mu: F32
+    let lambda: F32
+
+    init(_ material: GranularMaterial, _ mu: F32, _ lambda: F32) {
+        // It keeps its volume as it flows, and then a slope gives way where its tangent is the
+        // law's sine (Davis, 1968). So that is the tangent of the angle that is asked for.
+        let sine = PortableMath.tan(material.friction * F32.pi / 180).minimum(0.98)
+        bulk = lambda + mu * 2 / 3
+        self.sine = sine
+        pull = material.tension / bulk
+        hold = 2 * material.cohesion * PortableMath.cos(material.friction * F32.pi / 180)
+        crush = material.crush / bulk
+        hardening = material.hardening * 100
+        self.mu = mu
+        self.lambda = lambda
+    }
+
+    @inline(always)
+    fn apply(_ grain: inout Grain, _ dt: F32) {
+        // b ← (1 + dt·C) b (1 + dt·C)ᵀ.
+        let c = grain.change
+        let f = Matrix3x3(1 + c.m11 * dt, c.m12 * dt, c.m13 * dt, c.m21 * dt, 1 + c.m22 * dt, c.m23 * dt, c.m31 * dt, c.m32 * dt, 1 + c.m33 * dt)
+        let (xx, yy, zz, xy, xz, yz) = grain.strain
+        let b = Matrix3x3(xx, xy, xz, xy, yy, yz, xz, yz, zz)
+        let t = f * b
+        let next = (t.row1.dot(f.row1), t.row2.dot(f.row2), t.row3.dot(f.row3), t.row1.dot(f.row2), t.row1.dot(f.row3), t.row2.dot(f.row3))
+        let (value, way) = Eigen.of(next)
+        var log = Vector3(GranularBody.halfLog(value.x), GranularBody.halfLog(value.y), GranularBody.halfLog(value.z))
+        var sum = log.x + log.y + log.z
+        var isChanged = false
+        if sum >= pull || (sum >= 0 && grain.pressed > 0) {
+            // Torn: it bears nothing until it is together again.
+            grain.pressed += sum
+            grain.strain = (1, 1, 1, 0, 0, 0)
+            grain.stress = (0, 0, 0, 0, 0, 0)
+            return
+        }
+
+        if grain.pressed > 0 && sum < 0 {
+            // What came apart bears nothing until it is together again.
+            let less = grain.pressed.minimum(-sum)
+            grain.pressed -= less
+            log = log + Vector3(repeating: less / 3)
+            sum += less
+            isChanged = true
+        }
+
+        if crush < .infinity {
+            let bears = -crush * PortableMath.exp((-grain.pressed * hardening).clamped(to: -2...6))
+            if sum < bears {
+                grain.pressed += sum - bears
+                log = log + Vector3(repeating: (bears - sum) / 3)
+                sum = bears
+                isChanged = true
+            }
+        }
+
+        // Mohr and Coulomb's law: the largest stress less the smallest is no more than their sum
+        // times the sine. The shear is made less until it is so, and the volume stays.
+        let own = log - Vector3(repeating: sum / 3)
+        let (most, least) = (own.x.maximum(own.y).maximum(own.z), own.x.minimum(own.y).minimum(own.z))
+        let shear = 2 * mu * (most - least + (most + least) * sine)
+        let bears = 2 * bulk * (pull - sum) * sine + hold
+        if shear > bears {
+            log = Vector3(repeating: sum / 3) + own * (bears / shear)
+            isChanged = true
+        }
+
+        grain.stress = Eigen.joined(log * (2 * mu) + Vector3(repeating: lambda * (log.x + log.y + log.z)), way)
+        if !isChanged {
+            grain.strain = next
+            return
+        }
+
+        grain.strain = Eigen.joined(Vector3(PortableMath.exp(2 * log.x), PortableMath.exp(2 * log.y), PortableMath.exp(2 * log.z)), way)
+    }
+}

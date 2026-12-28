@@ -1,0 +1,316 @@
+module Geometry.Granular
+
+import Geometry
+import Geometry.Volumes
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Snow, wet soil or sand in motion: points that carry it, and a grid through which they move each
+/// other (the material point method, with the affine and moving least squares transfers).
+///
+/// Each step adds what the points carry to a grid of nodes, moves the nodes, and gives the points
+/// their velocity back. The points of a block of 4³ cells add to a grid of their own, and those are
+/// added up in a fixed order, so that it is the same on any number of threads. Blocks whose stuff
+/// has come to rest, slower than half a cell each second for a fourth of one, stand still and are left out
+/// until something moves beside them.
+///
+/// It is costly, and made to be run once, for a mesh that stays: some 200,000 points take half a
+/// minute for four seconds.
+///
+/// ```sable
+/// import Geometry
+/// import Geometry.Volumes
+/// import Sable.Math.Geometry
+///
+/// // A lump of snow that falls on the ground.
+/// let ground = GranularObstacle(Solid.box(Vector3(9, 1, 9)).moved(by: Vector3(0, -0.5, 0)))
+/// let settings = GranularSettings(bounds: BoundingBox(Vector3(-1, -0.4, -1), Vector3(1, 1, 1)), spacing: 0.1)
+/// var snow = try! GranularBody(.snow, settings, obstacles: [ground])
+/// try! snow.fill(Vector3(-0.2, 0.2, -0.2), Vector3(0.2, 0.6, 0.2), seed: Seed(1))
+/// try! snow.run(0.3)
+/// assert(snow.count == 512 && snow.places.allSatisfy { $0.y > -0.1 && $0.y < 0.6 })
+/// ```
+public struct GranularBody: Sendable {
+    /// What it is of.
+    public let material: GranularMaterial
+
+    /// Where it is, and how finely.
+    public let settings: GranularSettings
+
+    /// How many seconds have passed.
+    public internal(set) var time: F32 = 0
+
+    /// In how many steps.
+    public internal(set) var steps: Int = 0
+
+    var grains: Grain[] = []
+    let obstacles: GranularObstacle[]
+    let blocks: Int3
+    let threads: Int
+    let memory: Int
+
+    // For each node of the whole box how far the standing obstacles are, and which way is away from
+    // them; and how it slides there, less than 0 for not at all and not away.
+    let walls: SIMD<F32, 4>[]
+    let frictions: F32[]
+
+    // Whether a block is at a standing obstacle.
+    let isAtWall: Bool[]
+
+    // For each block, how often it was found still, and whether it sleeps: 1, or 2 where all beside
+    // it do.
+    var quiet: F32[]
+    var naps: U8[]
+
+    // Whether all of it sleeps.
+    var isAsleep: Bool = false
+
+    /// Nothing yet, among obstacles. Throws `InvalidSetting` and `TooLarge`.
+    public init(_ material: GranularMaterial, _ settings: GranularSettings, obstacles: GranularObstacle[] = [], limits: GeneratorLimits = GeneratorLimits()) throws(GranularError) {
+        try material.validate()
+        try settings.validate()
+        for one in obstacles {
+            if !(one.friction >= 0) {
+                throw .InvalidSetting(name: "friction", reason: "of an obstacle must be 0 or more")
+            }
+        }
+
+        let blocks = settings.blocks
+        let count = Int(blocks.volume)
+        if !limits.allows(bytes: count * 1300) {
+            throw .TooLarge(bytes: count * 1300, limit: limits.memory)
+        }
+
+        self.material = material
+        self.settings = settings
+        self.obstacles = obstacles
+        self.blocks = blocks
+        threads = limits.threads
+        memory = limits.memory
+        quiet = F32[](repeating: 0, count: count)
+        naps = U8[](repeating: 0, count: count)
+        let still = obstacles.filter { $0.motion == none }.toArray()
+        let (low, spacing) = (settings.bounds.minimum, settings.spacing)
+        var made = SIMD<F32, 4>[](repeating: GranularBody.lanes(1e9, 0, 0, 0), count: count * 64)
+        var rough = F32[](repeating: 0, count: count * 64)
+        parallelModifyChunks(of: 64, in: &made, &rough, degree: limits.threads) { nodes, slips in
+            let block = nodes.startIndex / 64
+            for at in 0..<64 {
+                let place = low + GranularBody.node(block, at, blocks) * spacing
+                for one in still {
+                    let far = one.solid.distance(place)
+                    if far < nodes[at][0] {
+                        let away = far < spacing * 2 ? MovingWall.away(one.solid, place, spacing * 0.5) : .zero
+                        nodes[at] = GranularBody.lanes(far, away.x, away.y, away.z)
+                        slips[at] = one.isSticky ? -1 : one.friction
+                    }
+                }
+            }
+        }
+
+        walls = made
+        frictions = rough
+        let known = made
+        isAtWall = (0..<count).parallel.withDegree(limits.threads).map { block in
+            (0..<64).contains { known[block * 64 + $0][0] < spacing * 6 }
+        }.toArray()
+    }
+
+    // A node of a block, counted in cells from the corner of the box.
+    @inline(always)
+    static fn node(_ block: Int, _ at: Int, _ blocks: Int3) -> Vector3 {
+        let (x, y) = (Int(blocks.x), Int(blocks.y))
+        return Vector3(F32(block % x * 4 + at % 4), F32(block / x % y * 4 + at / 4 % 4), F32(block / (x * y) * 4 + at / 16))
+    }
+
+    /// How many points there are.
+    public var count: Int => grains.count
+
+    /// Where they are, in no order that means something.
+    public var places: Vector3[] => grains.map { $0.place }.toArray()
+
+    /// How fast each of `places` is, in m/s.
+    public var velocities: Vector3[] => grains.map { $0.velocity }.toArray()
+
+    /// How much one point weighs, in kg: an eighth of a cell.
+    public var pointMass: F32 => material.density * settings.spacing * settings.spacing * settings.spacing / 8
+
+    /// How much there is of it, in kg. Only `fill` and `snow` change it.
+    public var mass: F64 => F64(pointMass) * F64(count)
+
+    /// Its momentum, in kg m/s. Without gravity and obstacles it is kept to 0.1% of what is in
+    /// motion.
+    public var momentum: Vector3 {
+        get {
+            var (x, y, z) = (0 as F64, 0 as F64, 0 as F64)
+            for grain in grains {
+                x += F64(grain.velocity.x)
+                y += F64(grain.velocity.y)
+                z += F64(grain.velocity.z)
+            }
+
+            let each = F64(pointMass)
+            return Vector3(F32(x * each), F32(y * each), F32(z * each))
+        }
+    }
+
+    /// The speed of the fastest point, in m/s.
+    public var fastest: F32 => grains.reduce(0 as F32) { $0.maximum($1.velocity.lengthSquared) }.squareRoot()
+
+    /// How many points rest, and are left out until something moves beside them.
+    public var resting: Int {
+        get {
+            let keys = GranularBody.keys(grains, settings.bounds.minimum, 1 / settings.spacing, blocks, threads)
+            return keys.count { naps[Int($0)] > 0 }
+        }
+    }
+
+    /// Puts stuff in a box, wherever `isIn` says and no obstacle stands: eight points to a cell,
+    /// each a little off its place. `isIn` is called from many threads. Throws `InvalidSetting` for
+    /// a box that is not in the body's, and `TooLarge`.
+    public mutating fn fill(_ low: Vector3, _ high: Vector3, velocity: Vector3 = .zero, seed: Seed, _ isIn: @Sendable (Vector3) -> Bool = { _ in true }) throws(GranularError) {
+        try put(low, high, velocity, 1, seed, isIn)
+    }
+
+    /// Lets it snow for so many seconds, over all of the box but `margin` cells at its sides, so
+    /// that `depth` meters of it would lie on level ground. It falls from the top of the box at
+    /// `speed` m/s. Throws `InvalidSetting`, `TooLarge` and `Canceled`.
+    public mutating fn snow(depth: F32, seconds: F32, speed: F32 = 3, margin: Int = 5, seed: Seed, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(GranularError) {
+        try GranularError.check("seconds", seconds, 0.01, 1e5)
+        try GranularError.check("speed", speed, 0.1, 20)
+        // As much as falls while a layer of it passes: what is let go is a cell high.
+        let layer = settings.spacing
+        let every = layer / speed
+        let count = Int((seconds / every).rounded(.Up))
+        let share = depth / (F32(count) * layer)
+        if !(share > 0 && share <= 0.5) {
+            throw .InvalidSetting(name: "depth", reason: "must be more than 0, and no more than half of what `speed` lets fall in the time")
+        }
+
+        let side = F32(margin.max(4)) * settings.spacing
+        let (low, high) = (settings.bounds.minimum, settings.bounds.maximum)
+        let top = high.y - 5 * settings.spacing
+        let work = WorkProgress(progress, total: count, cancel: cancel)
+        for number in 0..<count {
+            let chance = seed.branch(number)
+            let from = Vector3(low.x + side, top, low.z + side)
+            // Of the places in the layer, so many by chance.
+            let half = settings.spacing * 0.5
+            try put(from, Vector3(high.x - side, top + layer * 1.01, high.z - side), Vector3(0, -speed, 0), 1 / share, chance) { at in
+                let cell = (at - from) / half
+                return chance.branch(1).unit(Int(cell.x), Int(cell.y), Int(cell.z)) < share
+            }
+
+            try advance(for: every, WorkProgress({ _ in }, cancel: cancel))
+            work.finish()
+        }
+
+        work.done()
+    }
+
+    private mutating fn put(_ low: Vector3, _ high: Vector3, _ velocity: Vector3, _ looseness: F32, _ seed: Seed, _ isIn: @Sendable (Vector3) -> Bool) throws(GranularError) {
+        let (least, most) = (settings.bounds.minimum, settings.bounds.maximum)
+        if !(low.x >= least.x && low.y >= least.y && low.z >= least.z && high.x <= most.x && high.y <= most.y && high.z <= most.z) || !velocity.isFinite {
+            throw .InvalidSetting(name: "fill", reason: "must be a box in the body's bounds, and a velocity that is finite")
+        }
+
+        let step = settings.spacing * 0.5
+        // As many as fit, though the last is a rounding short of it.
+        let size = (high - low) / step + Vector3(repeating: 0.01)
+        let (wide, tall, deep) = (Int(size.x), Int(size.y), Int(size.z))
+        if wide < 1 || tall < 1 || deep < 1 {
+            return
+        }
+
+        let walls = obstacles.filter { $0.motion == none }.toArray()
+        let pressed = PortableMath.log(looseness)
+        let layers = (0..<deep).parallel.withDegree(threads).map { z in
+            var made: Grain[] = []
+            for y in 0..<tall {
+                for x in 0..<wide {
+                    let number = (z * tall + y) * wide + x
+                    let off = Vector3(seed.unit(number, 0), seed.unit(number, 1), seed.unit(number, 2)) * 0.8 + Vector3(repeating: 0.1)
+                    let at = low + (Vector3(F32(x), F32(y), F32(z)) + off) * step
+                    if isIn(at) && !walls.contains(where: { $0.solid.distance(at) < 0 }) {
+                        made.append(Grain(place: at, velocity: velocity, pressed: pressed))
+                    }
+                }
+            }
+
+            return made
+        }.toArray()
+
+        let added = layers.reduce(0) { $0 + $1.count }
+        let bytes = naps.count * 1300 + (grains.count + added) * 300
+        if memory > 0 && bytes > memory {
+            throw .TooLarge(bytes: bytes, limit: memory)
+        }
+
+        for layer in layers {
+            grains.append(contentsOf: layer)
+            wake(layer)
+        }
+    }
+
+    // Wakes the blocks that got something, and those about them.
+    private mutating fn wake(_ added: Grain[]) {
+        let (bx, by) = (Int(blocks.x), Int(blocks.y))
+        for key in GranularBody.keys(added, settings.bounds.minimum, 1 / settings.spacing, blocks, threads) {
+            for each in 0..<27 {
+                let at = Int(key) + each % 3 - 1 + (each / 3 % 3 - 1) * bx + (each / 9 - 1) * bx * by
+                if naps.indices.contains(at) {
+                    (naps[at], quiet[at]) = (0, 0)
+                }
+            }
+
+            isAsleep = false
+        }
+    }
+
+    // How long a step may be: sound and stuff cross a third of a cell in it.
+    var step: F32 {
+        get {
+            let (e, n) = (material.stiffness, material.widening)
+            let sound = (e * (1 - n) / ((1 + n) * (1 - 2 * n)) / material.density).squareRoot()
+            return 0.35 * settings.spacing / (sound + 6)
+        }
+    }
+
+    /// Goes on for so many seconds: 0 to 100,000. Throws `InvalidSetting` and `Canceled`, and is
+    /// then where it was.
+    public mutating fn run(_ seconds: F32, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(GranularError) {
+        try GranularError.check("seconds", seconds, 0, 1e5)
+        let work = WorkProgress(progress, total: Int((seconds / step).rounded(.Up)), cancel: cancel)
+        try advance(for: seconds, work)
+        work.done()
+    }
+
+    /// Goes on until everything rests, for so many seconds at the most. False where it does not by
+    /// then. Throws as `run` does.
+    public mutating fn settle(within seconds: F32, cancel: CancellationToken = .never) throws(GranularError) -> Bool {
+        try GranularError.check("seconds", seconds, 0, 1e5)
+        let end = time + seconds
+        while resting < count {
+            if time >= end {
+                return false
+            }
+
+            try advance(for: 0.1, WorkProgress({ _ in }, cancel: cancel))
+        }
+
+        return true
+    }
+
+    private mutating fn advance(for seconds: F32, _ work: WorkProgress) throws(GranularError) {
+        let count = Int((seconds / step).rounded(.Up))
+        for _ in 0..<count {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
+            advance(seconds / F32(count))
+            work.finish()
+        }
+    }
+}
