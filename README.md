@@ -27,7 +27,7 @@ sable add geometry --git https://github.com/SableLang/Geometry
 There is no tagged release yet, so this takes the tip of `master`; your lock file
 pins the commit. The API may still change between commits.
 
-It needs Sable 0.27.0 or newer.
+It needs Sable 0.28.0 or newer.
 
 ## A first example
 
