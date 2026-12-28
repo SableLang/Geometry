@@ -1,0 +1,296 @@
+module Geometry.Buildings
+
+import Geometry
+import Geometry.Layout
+import Geometry.Planar
+import Geometry.Roads
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A building: a mass with walls that a style fills, stairs, ways in, and roofs.
+///
+/// Every wall from corner to corner is filled on its own, between two piers, so that no opening is
+/// cut by a corner. Every part of the ground floor has an entrance, toward the street where it has
+/// a wall there, and stairs join each part of each floor above with one below; what they
+/// cannot get to, because nothing is below it or it has no room, is in `unreached`.
+///
+/// ```sable
+/// import Geometry.Planar
+/// import Sable.Math.Geometry
+///
+/// let floor = PlanarShape(box: .zero, Vector2(12, 9))
+/// let mass = try! BuildingMass([(shape: floor, height: 3.2), (shape: floor, height: 3)])
+/// let house = try! Building(mass, .house, seed: Seed(1))
+/// assert(house.walls.count == 8 && house.cores.count == 1 && house.entrances.count == 1 && house.unreached.isEmpty)
+/// ```
+public struct Building {
+    /// Its form.
+    public let mass: BuildingMass
+
+    /// Its walls, floor by floor.
+    public private(set) var walls: BuildingWall[] = []
+
+    /// Its stairs.
+    public let cores: BuildingCore[]
+
+    /// Its doors from outside: one for each part of the ground floor that has a wall for it.
+    public private(set) var entrances: BuildingEntrance[] = []
+
+    /// The floors, by number, with a part that no entrance leads to. One may be there twice.
+    public private(set) var unreached: Int[] = []
+
+    /// Its roofs, and terraces.
+    public private(set) var roofs: BuildingRoof[] = []
+
+    /// What else is on it: fire escapes and pipes. What is on a roof is the roof's.
+    public private(set) var details: BuildingDetail[] = []
+
+    /// A mass in a style. Throws `BuildingError`, and `GrammarError` for a rule that has no end.
+    public init(_ mass: BuildingMass, _ style: BuildingStyle, seed: Seed = Seed(0)) throws {
+        try style.validate()
+        self.mass = mass
+        var parts: PlanarShape[][] = []
+        for at in 0..<mass.levels.count {
+            parts.append(at > 0 && mass.levels[at].shape.rings == mass.levels[at - 1].shape.rings ? parts[at - 1] : try mass.levels[at].shape.parts())
+        }
+
+        let access = BuildingAccess(mass, parts)
+        cores = access.cores
+        unreached = access.unreached.map { $0.level }.toArray()
+        for level in 0..<mass.levels.count {
+            for part in 0..<parts[level].count {
+                let first = walls.count
+                add(level, parts[level][part])
+                let front = level == 0 ? Building.best(walls[first...].toArray(), mass.front, style.pier) : none
+                for at in first..<walls.count {
+                    let isFront = front != none && at == first + front!
+                    try fill(at, isFront ? style.entrance : level == 0 ? style.ground : style.floors, style, isFront, seed.branch(level * 1009 + at - first))
+                }
+
+                if level == 0 && front == none {
+                    unreached.append(0)
+                }
+            }
+        }
+
+        try cover(parts, style, seed.branch(-1))
+        if style.hasEscape && mass.levels.count > 2 {
+            escape()
+        }
+
+        if style.roof.hasGutters && !mass.isEmpty {
+            pipes(style)
+        }
+    }
+
+    /// A building on a lot: its mass, and then that in a style. It is empty where the lot has no
+    /// room for one.
+    public init(on lot: Lot, _ settings: MassSettings = MassSettings(), _ style: BuildingStyle, base: F32 = 0, seed: Seed) throws {
+        try style.validate()
+        let mass = try BuildingMass(on: lot, settings, base: base, ground: style.groundHeight, floor: style.floorHeight, seed: seed)
+        self = try Building(mass, style, seed: seed)
+    }
+
+    // The walls round a part of a floor.
+    private mutating fn add(_ level: Int, _ part: PlanarShape) {
+        let floor = mass.levels[level]
+        for ring in part.rings {
+            let count = ring.count
+            fn way(_ at: Int) -> Vector2 => ring[(at + 1) % count] - ring[at % count]
+            fn isOutside(_ at: Int) -> Bool => way(at + count - 1).x * way(at).y - way(at + count - 1).y * way(at).x > 0
+            for at in 0..<count {
+                let (from, to) = (ring[at], ring[(at + 1) % count])
+                let along = (to - from) / (to - from).length
+                // Outside is to the right of the way; seen from there the wall goes back along it.
+                let box = LayoutBox(corner: Prism.up(to, floor.bottom), right: Prism.up(-along, 0), front: Vector3(along.y, 0, -along.x), size: Vector3((to - from).length, floor.top - floor.bottom, 0))
+                walls.append(BuildingWall(level: level, box: box, isLeftOutside: isOutside(at + 1), isRightOutside: isOutside(at), isInner: PlanarShape.area(ring) < 0))
+            }
+        }
+    }
+
+    // How wide a wall has to be for a door, besides its piers.
+    private static let doorway: F32 = 1.6
+
+    // The wall for an entrance: toward the street, wide, and not in a courtyard.
+    private static fn best(_ walls: BuildingWall[], _ front: Vector2, _ pier: F32) -> Int? {
+        var (best, most): (Int?, F32) = (none, -F32.infinity)
+        for at in 0..<walls.count where walls[at].box.size.x - 2 * pier >= doorway {
+            let box = walls[at].box
+            let facing = Vector2(box.front.x, box.front.z).dot(front)
+            let near = Vector2(box.center.x, box.center.z).dot(front)
+            let score: F32 = (walls[at].isInner ? -1000 : 0) + (facing > 0.7 ? 100 : facing * 20) + box.size.x.minimum(12) + near * 0.5
+            if score > most {
+                (best, most) = (at, score)
+            }
+        }
+
+        return best
+    }
+
+    private mutating fn fill(_ at: Int, _ rule: String, _ style: BuildingStyle, _ isEntrance: Bool, _ seed: Seed) throws {
+        let (box, pier) = (walls[at].box, style.pier)
+        let wide = box.size.x - 2 * pier
+        if wide <= 0 {
+            walls[at].parts = [BuildingPart(name: "wall", use: .Wall, box: box)]
+            return
+        }
+
+        var parts: BuildingPart[] = []
+        let inner = box.part(from: Vector3(pier, 0, 0), size: Vector3(wide, box.size.y, 0))
+        var made = try style.grammar.place(rule, in: inner, seed: seed)
+        if isEntrance && !made.parts.contains(where: { style.use(of: $0.part) == .Door }) {
+            made = try Building.plain.place("entrance", in: inner)
+        }
+
+        for one in made.parts {
+            let use = style.use(of: one.part)
+            if isEntrance && use == .Door && !entrances.contains(where: { $0.wall == at }) {
+                entrances.append(BuildingEntrance(wall: at, part: parts.count))
+            }
+
+            parts.append(BuildingPart(name: one.part, use: use, box: one.box))
+        }
+
+        for one in made.empty {
+            parts.append(BuildingPart(name: "wall", use: .Wall, box: one.box))
+        }
+
+        if pier > 0 {
+            parts.append(BuildingPart(name: "pier", use: .Wall, box: box.part(from: .zero, size: Vector3(pier, box.size.y, 0))))
+            parts.append(BuildingPart(name: "pier", use: .Wall, box: box.part(from: Vector3(box.size.x - pier, 0, 0), size: Vector3(pier, box.size.y, 0))))
+        }
+
+        walls[at].parts = parts
+    }
+
+    // A door alone, for a wall whose rule has none.
+    private static let plain: Grammar = try! Grammar("part plain fill from 0.1\npart entry 1.2 from 1 to 1.4\npart door 2.1 from 1.4 to 2.1\npart head fill\nrule entrance = x { plain entry plain }\nrule entry = y { door head }")
+
+    // Roofs over what has nothing above it, terraces on what has something beside, and what is
+    // below a floor that reaches out.
+    private mutating fn cover(_ parts: PlanarShape[][], _ style: BuildingStyle, _ seed: Seed) throws {
+        let terrace = RoofSettings(parapet: style.roof.parapet)
+        for level in 0..<parts.count {
+            let (shape, top) = (mass.levels[level].shape, mass.levels[level].top)
+            let above = level + 1 < parts.count ? mass.levels[level + 1].shape : PlanarShape()
+            if above.rings == shape.rings {
+                continue
+            }
+
+            for at in 0..<parts[level].count {
+                let part = parts[level][at]
+                let covered = above.isEmpty ? above : try part.intersection(above)
+                if covered.area < 0.1 {
+                    let stairs = cores.filter { $0.highest == level && part.contains($0.center) }.toArray()
+                    fn isHeld(_ at: Vector2) -> Bool => stairs.contains { (at - $0.center).length < 4 }
+                    var roof = try BuildingRoof(over: part, at: top, style.roof, front: mass.front, seed: seed.branch(level * 1009 + at), isHeld: isHeld)
+                    if roof.kind == .Flat {
+                        for core in stairs {
+                            roof.details.append(BuildingDetail(use: .Equipment, mesh: Prism.between(PlanarShape([core.outline]), top + 0.2, top + 2.8, .Equipment)))
+                        }
+                    }
+
+                    roofs.append(roof)
+                    continue
+                }
+
+                for open in try part.difference(above).parts() where !(try open.offset(by: -0.1)).isEmpty {
+                    var roof = try BuildingRoof(over: open, at: top, RoofSettings(parapet: 0))
+                    if terrace.parapet > 0 {
+                        // Round the edge of the floor, and not along the walls above.
+                        let edge = try part.difference(part.offset(by: -0.25, join: .Miter)).intersection(open)
+                        roof.details.append(BuildingDetail(use: .Parapet, mesh: Prism.between(edge, top + 0.2, top + 0.2 + terrace.parapet, .Parapet)))
+                    }
+
+                    roofs.append(roof)
+                }
+            }
+        }
+
+        for level in 1..<parts.count.max(1) where mass.levels[level].shape.rings != mass.levels[level - 1].shape.rings {
+            let beyond = try mass.levels[level].shape.difference(mass.levels[level - 1].shape)
+            if beyond.area > 0.1 {
+                details.append(BuildingDetail(use: .Roof, mesh: Prism.between(beyond, mass.levels[level].bottom - 0.1, mass.levels[level].bottom, .Roof)))
+            }
+        }
+    }
+
+    // Platforms with rails one over the other at the back, and steps from each to the next.
+    private mutating fn escape() {
+        let top = mass.levels.count - 1
+        var (best, most): (Int?, F32) = (none, 0)
+        for at in 0..<walls.count where walls[at].level == top && walls[at].box.size.x >= 4.4 {
+            let box = walls[at].box
+            let back = -Vector2(box.front.x, box.front.z).dot(mass.front)
+            // The same wall on every floor.
+            let isWhole = (0..<top).allSatisfy { level in
+                walls.contains { $0.level == level && Vector2($0.box.corner.x, $0.box.corner.z) == Vector2(box.corner.x, box.corner.z) && $0.box.right == box.right && $0.box.size.x == box.size.x }
+            }
+
+            if isWhole && back > 0.3 && box.size.x > most {
+                (best, most) = (at, box.size.x)
+            }
+        }
+
+        guard let wall = best else {
+            return
+        }
+
+        let box = walls[wall].box
+        let left = (box.size.x - 4) * 0.5
+        var pieces: EditMesh[] = []
+        fn bar(_ from: Vector3, _ size: Vector3) {
+            pieces.append(BuildingShape.box(box.part(from: from, size: size), .Escape))
+        }
+
+        for level in 1..<top + 1 {
+            let y = mass.levels[level].bottom - box.corner.y
+            bar(Vector3(left, y - 0.06, 0), Vector3(4, 0.06, 1.1))
+            for rail in [0.5, 1] as F32[] {
+                bar(Vector3(left, y + rail, 1.06), Vector3(4, 0.04, 0.04))
+                bar(Vector3(left, y + rail, 0), Vector3(0.04, 0.04, 1.06))
+                bar(Vector3(left + 3.96, y + rail, 0), Vector3(0.04, 0.04, 1.06))
+            }
+
+            for post in 0..<5 {
+                bar(Vector3(left + F32(post) * 0.99, y, 1.06), Vector3(0.04, 1, 0.04))
+            }
+
+            if level > 1 {
+                // Up from the platform below, to and fro.
+                let high = y - (mass.levels[level - 1].bottom - box.corner.y)
+                let count = Int((high / 0.22).rounded(.Up))
+                for step in 1..<count {
+                    let share = F32(step) / F32(count)
+                    let x = level % 2 == 0 ? left + 0.4 + 2.9 * share : left + 3.3 - 2.9 * share
+                    bar(Vector3(x, y - high + high * share - 0.03, 1.1), Vector3(0.3, 0.03, 0.6))
+                }
+            }
+        }
+
+        details.append(BuildingDetail(use: .Escape, mesh: JoinedMeshes.of(pieces)))
+    }
+
+    // A pipe from the eaves to the ground, on the pier at the left of the widest walls below a
+    // roof that slopes.
+    private mutating fn pipes(_ style: BuildingStyle) {
+        if style.pier < 0.3 {
+            return
+        }
+
+        for level in 0..<mass.levels.count {
+            let (top, isTop) = (mass.levels[level].top, roofs.contains { $0.kind != .Flat && $0.height == mass.levels[level].top })
+            for at in 0..<walls.count where isTop && walls[at].level == level && walls[at].isLeftOutside && walls[at].box.size.x > 4 {
+                let place = walls[at].box.place(Vector3(0.15, 0, 0.1))
+                // Down to what is below.
+                var foot = level
+                while foot > 0 && mass.levels[foot - 1].shape.rings == mass.levels[foot].shape.rings {
+                    foot -= 1
+                }
+
+                let path = LinePath([Vector3(place.x, mass.levels[foot].bottom, place.z), Vector3(place.x, top - 0.1, place.z)], isUpright: false)
+                details.append(BuildingDetail(use: .Gutter, mesh: path.swept(PipeSettings.round(0.05, sides: 8), group: BuildingUse.Gutter.group)))
+            }
+        }
+    }
+}

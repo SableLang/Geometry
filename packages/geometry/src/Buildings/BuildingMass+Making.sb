@@ -1,0 +1,187 @@
+module Geometry.Buildings
+
+import Geometry
+import Geometry.Planar
+import Geometry.Roads
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+extension BuildingMass {
+    /// A mass on a lot, its front to the street. It has no floors where nothing may be built or
+    /// what is left is too narrow. A form that the lot has no room for is the next simpler one:
+    /// a court is a block, wings are a bar. Throws `InvalidSetting`.
+    ///
+    /// `ground` and `floor` are how high the lowest floor and the others are.
+    public init(on lot: Lot, _ settings: MassSettings = MassSettings(), base: F32 = 0, ground: F32 = 3.6, floor: F32 = 3, seed: Seed) throws {
+        try settings.validate()
+        let frame = PlanFrame(lot.front)
+        let whole = try BuildingMass.clean(lot.buildable(front: settings.front, side: settings.side, rear: settings.rear))
+        var plan = whole
+        if !whole.isEmpty {
+            match settings.kind {
+                case .Block, .Stepped => { }
+                case .Bar             => { plan = try BuildingMass.bar(whole, frame, settings.depth) }
+                case .Wings           => { plan = try BuildingMass.wings(whole, frame, settings.depth, seed) }
+                case .Court           => { plan = try BuildingMass.court(whole, settings.depth) }
+            }
+        }
+
+        var floors: (shape: PlanarShape, height: F32)[] = []
+        let random = settings.fewest + seed.index(below: settings.most - settings.fewest + 1, 1)
+        var (count, sum) = (settings.floorArea > 0 ? settings.most : random, 0 as F64)
+        for at in 0..<count {
+            if settings.kind == .Stepped && at > 0 && at % settings.step == 0 {
+                let next = try BuildingMass.clean(plan.offset(by: -settings.setback, join: .Miter))
+                // Not so thin that a stair fills it.
+                plan = next.area > 40 ? next : plan
+            }
+
+            // Another floor only if that is nearer to what was asked for.
+            if settings.floorArea > 0 && at >= settings.fewest && sum + plan.area * 0.5 > F64(settings.floorArea) {
+                break
+            }
+
+            sum += plan.area
+            floors.append((shape: plan, height: at == 0 ? ground : floor))
+        }
+
+        self = try BuildingMass(floors, front: lot.front, base: base)
+    }
+
+    // Along the street, as deep as asked for: a box as wide as fits, or what is there if that is
+    // much less.
+    private static fn bar(_ whole: PlanarShape, _ frame: PlanFrame, _ depth: F32) throws -> PlanarShape {
+        let (low, high) = frame.bounds(whole)
+        let deep = depth.minimum(high.y - low.y)
+        let strip = try clean(whole.intersection(frame.box(Vector2(low.x - 1, high.y - deep), Vector2(high.x + 1, high.y + 1))))
+        var (best, most) = (PlanarShape(), 0 as F32)
+        // The widest box between any two of so many places, from the street or a little back.
+        for back in 0..<6 {
+            let top = high.y - deep * 0.1 * F32(back)
+            let bottom = (top - deep).maximum(low.y)
+            let places = (0..<25).map { low.x + (high.x - low.x) * F32($0) / 24 }.toArray()
+            for one in 0..<places.count {
+                for other in one + 1..<places.count {
+                    let size = (places[other] - places[one]) * (top - bottom)
+                    if size > most * 1.02 && places[other] - places[one] > narrowest * 2 && PlanFrame.isInside(frame.corners(Vector2(places[one], bottom), Vector2(places[other], top)), whole) {
+                        (best, most) = (frame.box(Vector2(places[one], bottom), Vector2(places[other], top)), size)
+                    }
+                }
+            }
+        }
+
+        return F64(most) > strip.area * 0.6 ? best : strip
+    }
+
+    // Without a court that is open to the back, between wings at both sides or beside one.
+    private static fn wings(_ whole: PlanarShape, _ frame: PlanFrame, _ depth: F32, _ seed: Seed) throws -> PlanarShape {
+        let (low, high) = frame.bounds(whole)
+        let kind = seed.index(below: 3, 2)
+        let (from, to) = (kind == 1 ? low.x - 1 : low.x + depth, kind == 2 ? high.x + 1 : high.x - depth)
+        if to - from < depth * 0.5 || high.y - low.y < depth * 1.5 {
+            return try bar(whole, frame, depth)
+        }
+
+        let made = try clean(whole.difference(frame.box(Vector2(from, low.y - 1), Vector2(to, high.y - depth))))
+        return try made.parts().count == 1 ? made : bar(whole, frame, depth)
+    }
+
+    private static fn court(_ whole: PlanarShape, _ depth: F32) throws -> PlanarShape {
+        let court = try clean(whole.offset(by: -depth, join: .Miter))
+        return court.area < 25 ? whole : try whole.difference(court)
+    }
+
+    /// The mass of a rough mesh someone modeled, cut into floors so high. A floor covers what the
+    /// mesh does in the middle of its height, and there is one if half of it is below the mesh's
+    /// top. A mesh with holes is taken where its cut closes. Throws `InvalidSetting`, also for
+    /// more than 200 floors.
+    ///
+    /// ```sable
+    /// import Geometry
+    /// import Sable.Math.Geometry
+    ///
+    /// let rough = MeshShapes.create(ShapeParameters(kind: .Box, size: Vector3(12, 10, 9)))
+    /// let mass = try! BuildingMass(of: rough, ground: 4, floor: 3)
+    /// assert(mass.levels.count == 3 && (mass.floorArea - 3 * 108).abs() < 0.1)
+    /// ```
+    public init(of mesh: EditMesh, front: Vector2 = Vector2(0, 1), ground: F32 = 3.6, floor: F32 = 3) throws {
+        try BuildingError.check("ground", ground, from: 1.5, to: 100)
+        try BuildingError.check("floor", floor, from: 1.5, to: 100)
+        let used = mesh.corners.map { mesh.positions[$0] }.filter { $0.isFinite }.toArray()
+        let (low, high) = (used.reduce(F32.infinity) { $0.minimum($1.y) }, used.reduce(-F32.infinity) { $0.maximum($1.y) })
+        var floors: (shape: PlanarShape, height: F32)[] = []
+        var bottom = low
+        let indices = mesh.triangulate()
+        while high > low && bottom + (floors.isEmpty ? ground : floor) * 0.5 < high {
+            if floors.count == 200 {
+                throw BuildingError.InvalidSetting(name: "floor", reason: "must leave no more than 200 floors")
+            }
+
+            let height = floors.isEmpty ? ground : floor
+            floors.append((shape: BuildingMass.cut(mesh, indices, bottom + height * 0.5), height: height))
+            bottom += height
+        }
+
+        self = try BuildingMass(floors, front: front, base: high > low ? low : 0)
+    }
+
+    // What a closed mesh covers at a height.
+    private static fn cut(_ mesh: EditMesh, _ indices: Int[], _ y: F32) -> PlanarShape {
+        // From edge to edge of its triangles, by the edges' ends.
+        var (places, starts): (Vector2[], OrderedDictionary<I64, Int[]>) = ([], OrderedDictionary<I64, Int[]>())
+        var steps: (from: I64, to: I64, at: Vector2)[] = []
+        for triangle in 0..<indices.count / 3 {
+            let own = (0..<3).map { indices[triangle * 3 + $0] }.toArray()
+            if !own.allSatisfy({ mesh.positions[$0].isFinite }) {
+                continue
+            }
+
+            var (enter, leave): ((I64, Vector2)?, (I64, Vector2)?) = (none, none)
+            for side in 0..<3 {
+                let (a, b) = (own[side], own[(side + 1) % 3])
+                if (mesh.positions[a].y > y) == (mesh.positions[b].y > y) {
+                    continue
+                }
+
+                // The same place from both its sides.
+                let (one, other) = (a.min(b), a.max(b))
+                let (from, to) = (mesh.positions[one], mesh.positions[other])
+                let place = from + (to - from) * ((y - from.y) / (to.y - from.y))
+                let found = ((I64(one) << 32) | I64(other), Vector2(place.x, place.z))
+                if mesh.positions[a].y > y {
+                    leave = found
+                } else {
+                    enter = found
+                }
+            }
+
+            if let (from, at) = enter, let (to, _) = leave {
+                let known = starts[from] ?? []
+                starts[from] = [known, [steps.count]].flatMap { $0 }.toArray()
+                steps.append((from: from, to: to, at: at))
+            }
+        }
+
+        var (isUsed, rings): (Bool[], Vector2[][]) = (Bool[](repeating: false, count: steps.count), [])
+        for first in 0..<steps.count where !isUsed[first] {
+            places = []
+            var at = first
+            while true {
+                isUsed[at] = true
+                places.append(steps[at].at)
+                guard let next = (starts[steps[at].to] ?? []).first(where: { !isUsed[$0] }) else {
+                    break
+                }
+
+                at = next
+            }
+
+            if steps[at].to == steps[first].from {
+                rings.append(places)
+            }
+        }
+
+        return PlanarShape(rings)
+    }
+}

@@ -1,0 +1,271 @@
+module BuildingTests
+
+import Geometry
+import Geometry.Buildings
+import Geometry.Layout
+import Geometry.Planar
+import Geometry.Roads
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+let styles: (name: String, style: BuildingStyle)[] = [("house", .house), ("town house", .townHouse), ("flats", .flats), ("offices", .offices), ("hall", .hall), ("villa", .villa)]
+
+// What is wrong with a building: openings at corners, walls that are not all there, stairs that
+// are not inside, floors no way leads to.
+fn problems(_ building: Building, _ style: BuildingStyle) -> String[] {
+    var wrong: String[] = []
+    for (number, wall) in building.walls.enumerated() {
+        let (box, size) = (wall.box, wall.box.size)
+        var area = 0 as F32
+        for part in wall.parts {
+            let at = part.box.corner - box.corner
+            let (x, y) = (at.dot(box.right), at.dot(box.up))
+            area += part.box.size.x * part.box.size.y
+            if x < -1e-3 || y < -1e-3 || x + part.box.size.x > size.x + 1e-3 || y + part.box.size.y > size.y + 1e-3 {
+                wrong.append("wall \(number): \(part.name) is beyond it")
+            }
+
+            if part.use.isOpening && (x < style.pier - 1e-3 || x + part.box.size.x > size.x - style.pier + 1e-3) {
+                wrong.append("wall \(number): \(part.name) is cut by a corner")
+            }
+        }
+
+        if (area - size.x * size.y).abs() > 1e-3 * size.x * size.y {
+            wrong.append("wall \(number): \(area) of \(size.x * size.y) is there")
+        }
+    }
+
+    // From the doors on, by floors and stairs.
+    let parts = building.mass.levels.map { (try! $0.shape.parts()) }.toArray()
+    var isReached = parts.map { Bool[](repeating: false, count: $0.count) }.toArray()
+    for entrance in building.entrances {
+        let wall = building.walls[entrance.wall]
+        let door = wall.parts[entrance.part]
+        if door.use != .Door || wall.level != 0 || door.box.size.x < 0.99 || door.box.size.y < 1.39 || (door.box.corner.y - building.mass.levels[0].bottom).abs() > 1e-3 {
+            wrong.append("the entrance \(door) is no door on the ground")
+        }
+
+        // Half a meter in.
+        let inside = door.box.center - wall.box.front * 0.5
+        for at in 0..<parts[0].count where parts[0][at].contains(Vector2(inside.x, inside.z)) {
+            isReached[0][at] = true
+        }
+    }
+
+    for core in building.cores {
+        for level in core.lowest..<core.highest + 1 where !core.outline.allSatisfy({ corner in
+            parts[level].contains { $0.contains(core.center + (corner - core.center) * 0.99) }
+        }) {
+            wrong.append("stairs are not in floor \(level)")
+        }
+    }
+
+    for _ in 0..<building.cores.count + 1 {
+        for core in building.cores {
+            let own = (core.lowest..<core.highest + 1).map { level in
+                (level, parts[level].firstIndex(where: { $0.contains(core.center) })!)
+            }.toArray()
+
+            if own.contains(where: { isReached[$0.0][$0.1] }) {
+                for (level, at) in own {
+                    isReached[level][at] = true
+                }
+            }
+        }
+    }
+
+    for level in 0..<parts.count {
+        for at in 0..<parts[level].count where !isReached[level][at] {
+            wrong.append("floor \(level) cannot be reached")
+        }
+    }
+
+    if wrong.isEmpty != building.unreached.isEmpty && !building.unreached.isEmpty {
+        wrong.append("it says that \(building.unreached) are not reached")
+    }
+
+    return wrong
+}
+
+fn lot(_ wide: F32, _ deep: F32) -> Lot => (try! LotPlan([Vector2(0, 0), Vector2(wide, 0), Vector2(wide, deep), Vector2(0, deep)], LotSettings(rule: .Whole, road: 0))).lots[0]
+
+@test
+fn everyStyleOnEveryForm() throws {
+    for (name, style) in styles {
+        for kind in [MassKind.Bar, .Block, .Wings, .Court, .Stepped] {
+            for seed in 0..<3 {
+                let building = try Building(on: lot(45, 60), MassSettings(kind: kind, fewest: 3, most: 6, depth: 12), style, seed: Seed(U64(seed)))
+                expect(!building.mass.isEmpty && building.walls.contains { $0.parts.contains { $0.use == .Window } })
+                let wrong = problems(building, style)
+                expect(wrong.isEmpty, "\(name) \(kind) \(seed): \(wrong.prefix(4).toArray())")
+            }
+        }
+    }
+}
+
+@test
+fn theEntranceIsTowardTheStreet() throws {
+    for front in [Vector2(0, 1), Vector2(0, -1), Vector2(1, 0), Vector2(-0.6, 0.8)] {
+        let frame = PlanarShape(box: .zero, Vector2(14, 10))
+        let building = try Building(BuildingMass([(shape: frame, height: 3)], front: front), .house)
+        let wall = building.walls[building.entrances[0].wall]
+        expect(Vector2(wall.box.front.x, wall.box.front.z).dot(front) > 0.7)
+    }
+}
+
+@test
+fn wallsLookOutwardAndKnowTheirCorners() throws {
+    // An L: one corner points in.
+    let plan = PlanarShape([[Vector2(0, 0), Vector2(20, 0), Vector2(20, 8), Vector2(8, 8), Vector2(8, 20), Vector2(0, 20)]])
+    let building = try Building(BuildingMass([(shape: plan, height: 3), (shape: plan, height: 3)]), .house)
+    expect(building.walls.count == 12)
+    for wall in building.walls {
+        let beyond = wall.box.center + wall.box.front * 0.1
+        expect(!plan.contains(Vector2(beyond.x, beyond.z)) && plan.contains(Vector2(beyond.x, beyond.z) - Vector2(wall.box.front.x, wall.box.front.z) * 0.2))
+        for (x, isOutside) in [(0 as F32, wall.isLeftOutside), (wall.box.size.x, wall.isRightOutside)] {
+            let corner = wall.box.place(Vector3(x, 0, 0))
+            expect(isOutside == !(corner.x == 8 && corner.z == 8))
+        }
+    }
+
+    expect(building.walls.count { !$0.isLeftOutside } == 2 && building.walls.allSatisfy { !$0.isInner })
+}
+
+@test
+fn towersAndWhatReachesOut() throws {
+    // Two towers on one foot, each with its stairs; a floor that reaches out over nothing below.
+    let foot = PlanarShape(box: .zero, Vector2(40, 16))
+    let towers = try PlanarShape(box: Vector2(1, 1), Vector2(15, 15)).union(PlanarShape(box: Vector2(25, 1), Vector2(39, 15)))
+    let wide = PlanarShape(box: Vector2(-3, -3), Vector2(16, 16))
+    let building = try Building(BuildingMass([(shape: foot, height: 4), (shape: towers, height: 3), (shape: towers, height: 3)]), .offices)
+    expect(building.cores.count == 2 && building.cores.allSatisfy { $0.lowest == 0 && $0.highest == 2 } && problems(building, .offices).isEmpty)
+    // Three terraces of which one goes all round, or one with two holes: and two roofs.
+    expect(building.roofs.count == 3 && building.roofs.count { $0.height == 10 } == 2)
+    let over = try Building(BuildingMass([(shape: PlanarShape(box: .zero, Vector2(12, 12)), height: 3), (shape: wide, height: 3)]), .flats)
+    expect(over.details.contains { $0.use == .Roof && ($0.mesh.bounds.minimum.y - 2.9).abs() < 1e-5 } && over.unreached.isEmpty)
+    // Beside the ground floor there is nothing to stand on.
+    let apart = try Building(BuildingMass([(shape: PlanarShape(box: .zero, Vector2(9, 9)), height: 3), (shape: PlanarShape(box: Vector2(20, 0), Vector2(29, 9)), height: 3)]), .flats)
+    expect(apart.unreached == [1] && apart.cores.isEmpty)
+}
+
+@test
+fn shellsHaveLessAndLess() throws {
+    let building = try Building(on: lot(45, 60), MassSettings(kind: .Wings, fewest: 4, most: 4), .flats, seed: Seed(4))
+    let shells = (0..<Building.shells).map { try! building.shell(detail: $0) }.toArray()
+    for at in 1..<shells.count {
+        expect(shells[at].faceCount < shells[at - 1].faceCount && shells[at].texCoords.count == shells[at].cornerCount)
+    }
+
+    // The two last are closed.
+    expect(shells[2].validate().boundary.isEmpty && shells[3].validate().isSolid)
+    expect(building.details.contains { $0.use == .Escape })
+    for group in [BuildingUse.Window, .Door, .Balcony, .Roof, .Parapet, .Escape, .Equipment] {
+        expect(shells[0].faces.contains { $0.group == group.group }, "\(group)")
+    }
+
+    // A kit's window in place of the plain one, as large as its part.
+    let window = EditMesh()
+    for at in [Vector3(-1, 0, 0.1), Vector3(1, 0, 0.1), Vector3(1, 5, 0.1), Vector3(-1, 5, 0.1)] {
+        _ = window.addPosition(at)
+    }
+
+    _ = try window.addFace([0, 1, 2, 3], group: 77)
+    let own = try building.shell(detail: 0, kit: ["window": window])
+    let count = building.walls.reduce(0) { $0 + $1.parts.count { $0.name == "window" } }
+    expect(count > 20 && own.faces.count { $0.group == 77 } == count)
+    let first = building.walls.flatMap { $0.parts }.first { $0.name == "window" }!
+    let face = (0..<own.faceCount).first { own.faces[$0].group == 77 }!
+    expect((own.positions[own.corners[own.faces[face].start]] - first.box.place(Vector3(0, 0, 0.1))).length < 1e-4)
+    expectThrows(BuildingError.self) { _ = try building.shell(detail: 4) }
+    expectThrows(BuildingError.self) { _ = try building.shell(detail: -1) }
+}
+
+@test
+fn badStylesAreRefusedAndNothingGivesNothing() throws {
+    let mass = try BuildingMass([(shape: PlanarShape(box: .zero, Vector2(9, 9)), height: 3)])
+    var bad = BuildingStyle.house
+    bad.floors = "nothing"
+    expectThrows(BuildingError.self) { _ = try Building(mass, bad) }
+    for change in [{ $0.pier = -1 }, { $0.groundHeight = 1 }, { $0.floorHeight = .nan }, { $0.roof.pitch = 0 }] as ((inout BuildingStyle) -> Void)[] {
+        var style = BuildingStyle.house
+        change(&style)
+        expectThrows(BuildingError.self) { _ = try Building(mass, style) }
+    }
+
+    let empty = try Building(BuildingMass([]), .flats)
+    expect(empty.walls.isEmpty && empty.roofs.isEmpty && empty.unreached.isEmpty && (try empty.shell(detail: 0)).isEmpty)
+    // Walls too short for a door: none can go in.
+    let narrow = try Building(BuildingMass([(shape: PlanarShape(box: .zero, Vector2(2.2, 2.2)), height: 3)]), .house)
+    expect(narrow.entrances.isEmpty && narrow.unreached == [0])
+    // Rules without a door get one.
+    let blind = BuildingStyle(try Grammar("part wall fill\nrule all = x { wall }"), floors: "all", ground: "all", entrance: "all")
+    let shut = try Building(mass, blind)
+    expect(shut.entrances.count == 1 && problems(shut, blind).isEmpty)
+    expect(BuildingError.InvalidSetting(name: "a", reason: "is bad").description() == "a is bad")
+}
+
+@test
+fn itKeepsAGeneratorsPromises() throws {
+    fn numbers(_ seed: Seed) throws -> F32[] => try Building(on: lot(45, 60), MassSettings(kind: .Wings, fewest: 2, most: 5), .flats, seed: seed).shell(detail: 0).positions.flatMap { [$0.x, $0.y, $0.z] }.toArray()
+    GeneratorChecks.expectSeedMatters { try numbers($0) }
+    GeneratorChecks.expectSameOnEverySystem(try numbers(Seed(1)), named: "flats")
+    GeneratorChecks.expectSameOnEverySystem(try Building(on: lot(30, 40), MassSettings(kind: .Wings), .townHouse, seed: Seed(1)).shell(detail: 0).positions.flatMap { [$0.x, $0.y, $0.z] }.toArray(), named: "town house")
+}
+
+// The lots of a district and what is built on them.
+fn district(_ side: F32, _ most: Int) throws -> (built: Int, empty: Int) {
+    let plan = try StreetPlan(PlanarShape(box: .zero, Vector2(side, side)), StreetSettings(guides: [.Rings(center: Vector2(side * 0.3, side * 0.4), reach: side * 0.7)], length: 140, depth: 80))
+    var (built, empty) = (0, 0)
+    for at in 0..<plan.blocks.count {
+        for (number, lot) in (try LotPlan(plan.blocks[at].outline, LotSettings(rule: at % 4 == 3 ? .Boxes : .Strips, road: 5, frontage: at % 3 == 0 ? 26 : 16, depth: 28, seed: Seed(U64(at))))).lots.enumerated() where lot.kind == .Building && built + empty < most {
+            let seed = Seed(U64(at)).branch(number)
+            let (name, style) = styles[seed.index(below: styles.count, 1)]
+            let kind = [MassKind.Bar, .Block, .Wings, .Court, .Stepped][seed.index(below: 5, 2)]
+            let building = try Building(on: lot, MassSettings(kind: kind, fewest: 1, most: 7, front: seed.unit(3) * 5, side: seed.unit(4) * 3, rear: 5, depth: 8 + seed.unit(5) * 5, step: 2), style, seed: seed)
+            if building.mass.isEmpty {
+                empty += 1
+                continue
+            }
+
+            built += 1
+            let wrong = problems(building, style)
+            expect(wrong.isEmpty, "block \(at) lot \(number), \(name) \(kind): \(wrong.prefix(4).toArray()) \(building.mass.levels[0].shape.rings)")
+            for detail in 0..<Building.shells {
+                expect(try building.shell(detail: detail).positions.allSatisfy { $0.isFinite })
+            }
+
+            for roof in building.roofs {
+                expect(roof.solid.validate().boundary.isEmpty, "block \(at) lot \(number): \(roof.kind)")
+            }
+        }
+    }
+
+    return (built: built, empty: empty)
+}
+
+@test
+fn lotsOfABlockAreBuilt() throws {
+    let (built, empty) = try district(320, 60)
+    expect(built > 50 && empty < 6, "\(built) \(empty)")
+}
+
+@test(tags: ["nightly"])
+fn aThousandLotsAreBuilt() throws {
+    let (built, empty) = try district(1500, 1100)
+    expect(built >= 1000 && empty < 60, "\(built) \(empty)")
+}
+
+@test
+fn buildingsLookLikeBuildings() throws {
+    let kinds: MassKind[] = [.Bar, .Bar, .Wings, .Stepped, .Block, .Bar]
+    let sizes = [(24, 26), (18, 30), (40, 46), (40, 44), (50, 40), (26, 30)] as (F32, F32)[]
+    let floors = [2, 3, 5, 8, 1, 2]
+    let pictures = (0..<styles.count).map { at in
+        let own = MassSettings(kind: kinds[at], fewest: floors[at], most: floors[at], depth: 11)
+        return GroundPicture(mesh: try! Building(on: lot(sizes[at].0, sizes[at].1), own, styles[at].style, seed: Seed(3)).shell(detail: 0), size: 420)
+    }.toArray()
+
+    GroundPicture.sheet(pictures, columns: 3).expectLooksLike(named: "buildings")
+}

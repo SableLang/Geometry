@@ -1,0 +1,264 @@
+module Geometry.Buildings
+
+import Geometry
+import Geometry.Layout
+import Geometry.Planar
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+// A roof whose planes are the faces of a straight skeleton.
+struct SkeletonRoof {
+    private let skeleton: StraightSkeleton
+    private let weights: F32[]
+    private let base: F32
+    private let settings: RoofSettings
+
+    // How far in it changes from steep to flat, and how much it rises for each meter in before
+    // that and after.
+    private let bend: F32
+    private let first: F32
+    private let second: F32
+
+    init(_ skeleton: StraightSkeleton, _ weights: F32[], _ base: F32, _ settings: RoofSettings) {
+        self.skeleton = skeleton
+        self.weights = weights
+        self.base = base
+        self.settings = settings
+        let deep = skeleton.heights.reduce(0 as F32) { $0.maximum($1) }
+        let pitch = PortableMath.tan(settings.pitch * 0.017453292)
+        if settings.kind == .Mansard {
+            first = PortableMath.tan(settings.steep * 0.017453292)
+            bend = settings.lower.minimum(settings.highest) / first
+            second = pitch.minimum((settings.highest - settings.lower).maximum(0) / (deep - bend).maximum(1e-3))
+        } else {
+            first = pitch.minimum(settings.highest / deep.maximum(1e-3))
+            (bend, second) = (.infinity, first)
+        }
+    }
+
+    private fn rise(_ far: F32) -> F32 => far <= bend ? far * first : bend * first + (far - bend) * second
+
+    // The way of each edge, ring after ring.
+    private fn edges() -> (from: Vector2, to: Vector2)[] => skeleton.shape.rings.flatMap { ring in
+        (0..<ring.count).map { (from: ring[$0], to: ring[($0 + 1) % ring.count]) }
+    }.toArray()
+
+    // The planes, gables, and what is below, closed. None if that cannot be cut into pieces.
+    fn mesh() -> EditMesh? {
+        let mesh = EditMesh()
+        var uvs: Vector2[] = []
+        for at in 0..<skeleton.places.count {
+            _ = mesh.addPosition(Prism.up(skeleton.places[at], base + rise(skeleton.heights[at])))
+        }
+
+        var cuts = OrderedDictionary<I64, Int>()
+        // Where the way between two places changes from steep to flat.
+        fn cut(_ a: Int, _ b: Int) -> Int {
+            let (one, other) = (a.min(b), a.max(b))
+            let (low, high) = (skeleton.heights[one], skeleton.heights[other])
+            if low == bend || high == bend {
+                return low == bend ? one : other
+            }
+
+            let key = (I64(one) << 32) | I64(other)
+            if let known = cuts[key] {
+                return known
+            }
+
+            let place = skeleton.places[one] + (skeleton.places[other] - skeleton.places[one]) * ((bend - low) / (high - low))
+            let made = mesh.addPosition(Prism.up(place, base + rise(bend)))
+            cuts[key] = made
+            return made
+        }
+
+        let edges = edges()
+        fn add(_ loop: Int[], _ face: Int) {
+            var own: Int[] = []
+            for at in loop where own.isEmpty || own[own.count - 1] != at {
+                own.append(at)
+            }
+
+            while own.count > 1 && own[0] == own[own.count - 1] {
+                own.removeLast()
+            }
+
+            if own.count < 3 {
+                return
+            }
+
+            let isWall = face >= edges.count || weights[face] == 0
+            let way = face < edges.count ? edges[face].to - edges[face].from : Vector2(1, 0)
+            let along = way / way.length.maximum(1e-9)
+            _ = try! mesh.addFace(own.reversed().toArray(), group: isWall ? BuildingUse.Wall.group : BuildingUse.Roof.group)
+            for at in own.reversed() {
+                let place = mesh.positions[at]
+                let plan = Vector2(place.x, place.z) - (face < edges.count ? edges[face].from : .zero)
+                // Along the eaves and up the plane.
+                let up = plan.dot(Vector2(-along.y, along.x))
+                uvs.append(Vector2(plan.dot(along), isWall ? place.y - base : (up * up + (place.y - base) * (place.y - base)).squareRoot()))
+            }
+        }
+
+        for face in 0..<skeleton.faces.count {
+            let loop = skeleton.faces[face]
+            if !loop.contains(where: { skeleton.heights[$0] > bend }) {
+                add(loop, face)
+                continue
+            }
+
+            // From one that is below, so that each stretch above is whole.
+            guard let start = (0..<loop.count).first(where: { skeleton.heights[loop[$0]] <= bend }) else {
+                add(loop, face)
+                continue
+            }
+
+            var (below, above): (Int[], Int[]) = ([], [])
+            for number in 0..<loop.count {
+                let (a, b) = (loop[(start + number) % loop.count], loop[(start + number + 1) % loop.count])
+                let (isLow, isNextLow) = (skeleton.heights[a] <= bend, skeleton.heights[b] <= bend)
+                if isLow {
+                    below.append(a)
+                } else {
+                    above.append(a)
+                }
+
+                if isLow != isNextLow {
+                    let own = cut(a, b)
+                    below.append(own)
+                    above.append(own)
+                    if isNextLow {
+                        add(above, face)
+                        above = []
+                    }
+                }
+            }
+
+            add(below, face)
+        }
+
+        // From below: the corners are the first places.
+        guard let pieces = Prism.pieces(skeleton.shape) else {
+            return none
+        }
+
+        for piece in pieces {
+            _ = try! mesh.addFace(piece, group: BuildingUse.Roof.group)
+            uvs.append(contentsOf: piece.map { skeleton.places[$0] }.toArray())
+        }
+
+        try! mesh.setTexCoords(uvs)
+        return mesh
+    }
+
+    // Dormers, chimneys and gutters, and the dormers' windows.
+    fn details(_ seed: Seed) -> (BuildingDetail[], LayoutBox[]) {
+        var (made, windows): (BuildingDetail[], LayoutBox[]) = ([], [])
+        let edges = edges()
+        if settings.dormers > 0 && first > 0.3 {
+            for at in 0..<edges.count where weights[at] > 0 && !skeleton.faces[at].isEmpty {
+                let (from, way) = (edges[at].from, edges[at].to - edges[at].from)
+                let along = way / way.length.maximum(1e-9)
+                let inward = Vector2(-along.y, along.x)
+                let count = Int((way.length / settings.dormers).minimum(1000))
+                let back = settings.kind == .Mansard ? 0.3 as F32 : settings.eaves + 0.4
+                // On the steep part of a mansard it ends below the bend.
+                let gable = 0.45 as F32
+                let high = settings.kind == .Mansard ? (bend * first - back * first - gable - 0.1).minimum(1.4) : 1.3
+                let face = PlanarShape([skeleton.outline(of: at)])
+                for number in 0..<count where high > 0.7 {
+                    let middle = from + along * (way.length * (F32(number) + 0.5) / F32(count))
+                    let deep = (high + gable) / first
+                    let foot = middle + inward * back
+                    let loop = [foot - along * 0.8, foot + along * 0.8, foot + along * 0.8 + inward * (deep + 0.2), foot - along * 0.8 + inward * (deep + 0.2)]
+                    if !PlanFrame.isInside(loop, face) {
+                        continue
+                    }
+
+                    made.append(BuildingDetail(use: .Dormer, mesh: SkeletonRoof.dormer(foot, along, inward, base + rise(back), high, gable, first)))
+                    // Seen from outside the right is against the edge's way.
+                    let right = Prism.up(-along, 0)
+                    let corner = Prism.up(foot + along * 0.5 - inward * 0.01, base + rise(back) + 0.15)
+                    windows.append(LayoutBox(corner: corner, right: right, front: Prism.up(-inward, 0), size: Vector3(1, high - 0.2, 0)))
+                }
+            }
+        }
+
+        if settings.chimneys > 0 {
+            // Along the highest ridge, or on the top if there is none.
+            var (low, high) = (0, 0)
+            for at in 0..<skeleton.heights.count where skeleton.heights[at] > skeleton.heights[low] {
+                (low, high) = (at, at)
+            }
+
+            var long = 0 as F32
+            for ridge in skeleton.ridges {
+                let size = (skeleton.places[ridge.to] - skeleton.places[ridge.from]).length
+                if skeleton.heights[ridge.from].minimum(skeleton.heights[ridge.to]) > skeleton.heights[low] * 0.8 && size > long {
+                    (low, high, long) = (ridge.from, ridge.to, size)
+                }
+            }
+
+            let count = settings.chimneys.min(Int(long / 1.5) + 1)
+            for number in 0..<count {
+                let share = (F32(number) + 0.3 + 0.4 * seed.unit(number, 9)) / F32(count)
+                let at = skeleton.places[low] + (skeleton.places[high] - skeleton.places[low]) * share
+                let top = base + rise(skeleton.heights[low] + (skeleton.heights[high] - skeleton.heights[low]) * share)
+                let box = PlanarShape(box: at - Vector2(0.35, 0.35), at + Vector2(0.35, 0.35))
+                made.append(BuildingDetail(use: .Chimney, mesh: Prism.between(box, (top - 1).maximum(base), top + 0.9, .Chimney)))
+            }
+        }
+
+        if settings.hasGutters {
+            var start = 0
+            for ring in skeleton.shape.rings {
+                let count = ring.count
+                if let gable = (0..<count).first(where: { weights[start + $0] == 0 }) {
+                    var line: Vector2[] = []
+                    for number in 1..<count + 1 {
+                        let at = (gable + number) % count
+                        if weights[start + at] > 0 {
+                            line.append(ring[at])
+                        } else {
+                            if !line.isEmpty {
+                                line.append(ring[at])
+                                made.append(BuildingRoof.gutter(line, isClosed: false, base))
+                            }
+
+                            line = []
+                        }
+                    }
+                } else {
+                    made.append(BuildingRoof.gutter(ring, isClosed: true, base))
+                }
+
+                start += count
+            }
+        }
+
+        return (made, windows)
+    }
+
+    // A small house that looks out of the roof, whose back is where its own roof meets it.
+    private static fn dormer(_ foot: Vector2, _ along: Vector2, _ inward: Vector2, _ y: F32, _ high: F32, _ gable: F32, _ slope: F32) -> EditMesh {
+        let mesh = EditMesh()
+        // Seen from outside: along goes to the left.
+        fn place(_ right: F32, _ up: F32, _ back: F32) -> Int => mesh.addPosition(Prism.up(foot - along * right + inward * back, y + up))
+        let (side, top) = (high / slope, (high + gable) / slope)
+        let (a, b, c, d, e) = (place(-0.7, 0, 0), place(0.7, 0, 0), place(0.7, high, 0), place(0, high + gable, 0), place(-0.7, high, 0))
+        let (g, h, k) = (place(0.7, high, side), place(0, high + gable, top), place(-0.7, high, side))
+        var uvs: Vector2[] = []
+        for loop in [[a, b, c, d, e], [b, g, c], [a, e, k], [c, g, h, d], [d, h, k, e], [b, a, k, h, g]] {
+            _ = try! mesh.addFace(loop, group: BuildingUse.Dormer.group)
+            let (from, way) = (mesh.positions[loop[0]], ScaleSafe.unit(mesh.positions[loop[1]] - mesh.positions[loop[0]]))
+            for at in loop {
+                let own = mesh.positions[at] - from
+                let u = own.dot(way)
+                uvs.append(Vector2(u, (own.lengthSquared - u * u).maximum(0).squareRoot()))
+            }
+        }
+
+        try! mesh.setTexCoords(uvs)
+        return mesh
+    }
+}

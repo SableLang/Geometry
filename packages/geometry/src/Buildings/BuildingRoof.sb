@@ -1,0 +1,161 @@
+module Geometry.Buildings
+
+import Geometry
+import Geometry.Layout
+import Geometry.Planar
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The roof over a part of a building that has nothing above it.
+///
+/// It is a closed solid on the walls: the planes over the edges of the part, from its straight
+/// skeleton, and what is below them. Dormers and chimneys are solids that stand in it.
+///
+/// ```sable
+/// import Geometry.Planar
+/// import Sable.Math.Geometry
+///
+/// let house = PlanarShape(box: .zero, Vector2(12, 8))
+/// let roof = try! BuildingRoof(over: house, at: 6, RoofSettings(kind: .Gable, pitch: 45, eaves: 0.5))
+/// assert(roof.solid.validate().isSolid && (roof.solid.bounds.maximum.y - 10.5).abs() < 1e-3)
+/// ```
+public struct BuildingRoof {
+    /// Its form: what was asked for, or a flat one where the part has a form that has no other.
+    public let kind: RoofKind
+
+    /// What it covers, with its eaves.
+    public let shape: PlanarShape
+
+    /// How high the walls below it are, in meters up.
+    public let height: F32
+
+    /// The roof itself.
+    public let solid: EditMesh
+
+    /// What else is on it, a closed solid each: parapets, dormers, chimneys, gutters, machines.
+    public internal(set) var details: BuildingDetail[] = []
+
+    /// The windows of its dormers.
+    public internal(set) var windows: LayoutBox[] = []
+
+    /// A roof over a part, at a height. `front` is where the street is, and `isHeld` says of
+    /// places that something else stands there, as the house over the stairs. Throws
+    /// `InvalidSetting`.
+    public init(over given: PlanarShape, at height: F32, _ settings: RoofSettings = RoofSettings(), front: Vector2 = Vector2(0, 1), seed: Seed = Seed(0), isHeld: (Vector2) -> Bool = { _ in false }) throws {
+        try settings.validate()
+        let part = try given.repaired()
+        self.height = height
+        if settings.kind == .Shed {
+            let shape = try BuildingRoof.reach(part, settings.eaves)
+            let frame = PlanFrame(front)
+            let (low, high) = frame.bounds(shape)
+            let rise = PortableMath.tan(settings.pitch * 0.017453292).minimum(settings.highest / (high.y - low.y).maximum(1e-3))
+            kind = .Shed
+            self.shape = shape
+            solid = Prism.over(shape, .Roof) { (height, height + (high.y - frame.into($0).y) * rise) }
+            if settings.hasGutters {
+                for ring in shape.rings {
+                    for at in 0..<ring.count where frame.into(ring[at]).y > high.y - 0.05 && frame.into(ring[(at + 1) % ring.count]).y > high.y - 0.05 {
+                        details.append(BuildingRoof.gutter([ring[at], ring[(at + 1) % ring.count]], isClosed: false, height))
+                    }
+                }
+            }
+
+            return
+        }
+
+        if settings.kind != .Flat {
+            let shape = try BuildingRoof.reach(part, settings.eaves)
+            let ends = settings.kind == .Gable ? BuildingRoof.gables(shape) : []
+            var weights = F32[](repeating: 1, count: shape.rings.reduce(0) { $0 + $1.count })
+            for at in ends {
+                weights[at] = 0
+            }
+
+            var found = try? StraightSkeleton(shape, weights: weights)
+            if found == none && !ends.isEmpty {
+                weights = F32[](repeating: 1, count: weights.count)
+                found = try? StraightSkeleton(shape, weights: weights)
+            }
+
+            if let skeleton = found {
+                let made = SkeletonRoof(skeleton, weights, height, settings)
+                if let whole = made.mesh() {
+                    kind = settings.kind
+                    self.shape = shape
+                    solid = whole
+                    (details, windows) = made.details(seed)
+                    return
+                }
+            }
+        }
+
+        kind = .Flat
+        shape = part
+        solid = Prism.between(part, height, height + 0.2, .Roof)
+        let edge = settings.parapet > 0 ? try part.offset(by: -0.25, join: .Miter) : part
+        if settings.parapet > 0 {
+            details.append(BuildingDetail(use: .Parapet, mesh: Prism.between(try part.difference(edge), height + 0.2, height + 0.2 + settings.parapet, .Parapet)))
+        }
+
+        machines(part, settings, PlanFrame(front), seed, isHeld)
+    }
+
+    // A part with its eaves, which has corners only where it turns.
+    private static fn reach(_ part: PlanarShape, _ eaves: F32) throws -> PlanarShape {
+        return eaves > 0 ? PlanarShape(try part.offset(by: eaves, join: .Miter).rings.map { BuildingMass.straight($0) }.filter { $0.count > 2 }.toArray()) : part
+    }
+
+    // The edges of a shape where a gable is: ends, shorter than both edges beside them, which
+    // run nearly the same way.
+    static fn gables(_ shape: PlanarShape) -> Int[] {
+        var (made, first): (Int[], Int) = ([], 0)
+        for ring in shape.rings {
+            let count = ring.count
+            fn way(_ at: Int) -> Vector2 => ring[(at + 1) % count] - ring[at % count]
+            // Of edges that are as long it is every other.
+            fn long(_ at: Int) -> F32 => (way(at).length * 10).rounded() + (at % count % 2 == 1 ? 0.5 : 0)
+            for at in 0..<count where PlanarShape.area(ring) > 0 {
+                let (before, own, after) = (way(at + count - 1), way(at), way(at + 1))
+                let isEnd = before.x * own.y - before.y * own.x > 0 && own.x * after.y - own.y * after.x > 0
+                if isEnd && before.dot(after) < -0.95 * before.length * after.length && long(at) < long(at + count - 1) && long(at) < long(at + 1) {
+                    made.append(first + at)
+                }
+            }
+
+            first += count
+        }
+
+        return made
+    }
+
+    // A box of 12 cm along an edge, outside of it and below.
+    static fn gutter(_ points: Vector2[], isClosed: Bool, _ height: F32) -> BuildingDetail {
+        let path = LinePath(points.map { Prism.up($0, height) }.toArray(), isClosed: isClosed)
+        // Against the clock seen in the plan, what is outside is to the left.
+        let places = [Vector2(-0.13, -0.12), Vector2(-0.01, -0.12), Vector2(-0.01, 0), Vector2(-0.13, 0)]
+        return BuildingDetail(use: .Gutter, mesh: path.swept(places, group: BuildingUse.Gutter.group))
+    }
+
+    // Boxes here and there on a flat roof, away from its edge and from each other.
+    private mutating fn machines(_ part: PlanarShape, _ settings: RoofSettings, _ frame: PlanFrame, _ seed: Seed, _ isHeld: (Vector2) -> Bool) {
+        guard settings.equipment > 0, let deck = try? part.offset(by: -1.5, join: .Miter), !deck.isEmpty else {
+            return
+        }
+
+        let (low, high) = frame.bounds(deck)
+        var (left, taken): (F64, (Vector2, Vector2)[]) = (part.area * F64(settings.equipment), [])
+        for number in 0..<200 where left > 0 {
+            let size = Vector2(1 + seed.unit(number, 1) * 2.5, 1 + seed.unit(number, 2) * 1.5)
+            let at = Vector2(low.x + (high.x - low.x) * seed.unit(number, 3), low.y + (high.y - low.y) * seed.unit(number, 4))
+            let loop = frame.corners(at, at + size)
+            let isFree = taken.allSatisfy { one in at.x > one.1.x + 0.6 || at.y > one.1.y + 0.6 || at.x + size.x < one.0.x - 0.6 || at.y + size.y < one.0.y - 0.6 }
+            if isFree && PlanFrame.isInside(loop, deck) && !loop.contains(where: { isHeld($0) }) && !isHeld(frame.back(at + size * 0.5)) {
+                taken.append((at, at + size))
+                left -= F64(size.x * size.y)
+                details.append(BuildingDetail(use: .Equipment, mesh: Prism.between(PlanarShape([loop]), height + 0.2, height + 1.2 + seed.unit(number, 5) * 1.2, .Equipment)))
+            }
+        }
+    }
+}
