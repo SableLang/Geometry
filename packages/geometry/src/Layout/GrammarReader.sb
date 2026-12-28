@@ -1,0 +1,557 @@
+module Geometry.Layout
+
+// Reads the text form.
+struct GrammarReader {
+    private enum Kind {
+        Name
+        Number
+        Sign
+        End
+    }
+
+    private struct Token {
+        var kind: Kind
+        var text: String
+        var number: F32 = 0
+        var line: Int
+        var column: Int
+    }
+
+    private var tokens: Token[] = []
+    private var at: Int = 0
+    private var ids: Int = 0
+
+    // How many parentheses are open.
+    private var open: Int = 0
+
+    private(set) var parts: GrammarPart[] = []
+    private(set) var rules: GrammarRule[] = []
+
+    // Every name, with where it was used first and whether as a piece of a row.
+    private(set) var names: String[] = []
+    private var uses: (name: Int, token: Token, isInRow: Bool)[] = []
+
+    private static let words: String[] = ["part", "rule", "when", "and", "from", "to", "fill", "x", "y", "z", "faces", "inset", "extrude", "first"]
+
+    // Grammars that are right, for errors.
+    static let row: String = "part post 0.1\npart panel 2 from 1.5 to 2.5\nrule fence = x { post (panel post)* }"
+    static let sizes: String = "part panel 2 from 1.5 to 2.5\npart plain fill from 0.2\nrule wall = x { plain panel plain }"
+    static let choices: String = "part window 1.2\npart door 1\nrule wall = x { (window: 3 | door)* }"
+    static let conditions: String = "part window 1.2\nrule wall when width > 3 and height >= 2 = x { window* }"
+    static let faces: String = "part roof\npart wall\nrule house = faces { sides: wall top: roof }"
+    static let insets: String = "part glass\npart frame\nrule window = inset 0.1 { glass frame }"
+    static let extrusions: String = "part ledge\nrule wall = extrude 0.2 ledge"
+
+    init(_ text: String) throws(GrammarError) {
+        try split(text)
+        while tokens[at].kind != .End {
+            if isWord("part") {
+                try part()
+            } else if isWord("rule") {
+                try rule()
+            } else {
+                throw wrong("'\(tokens[at].text)' is where 'part' or 'rule' begins the next line", GrammarReader.row)
+            }
+        }
+
+        if rules.isEmpty {
+            throw wrong("there is no rule", GrammarReader.row)
+        }
+
+        try check()
+    }
+
+    private static fn error(_ token: Token, _ reason: String, _ example: String) -> GrammarError => GrammarError(line: token.line, column: token.column, reason: reason, example: example)
+
+    private fn wrong(_ reason: String, _ example: String) -> GrammarError => GrammarReader.error(tokens[at], reason, example)
+
+    private var shown: String => tokens[at].kind == .End ? "the end" : "'\(tokens[at].text)'"
+
+    private mutating fn split(_ text: String) throws(GrammarError) {
+        let all = text.map { $0 }.toArray()
+        fn isDigit(_ index: Int) -> Bool => index < all.count && all[index].isAsciiDigit
+        fn isInName(_ index: Int) -> Bool => index < all.count && (all[index].isAsciiAlphanumeric || all[index] == '_')
+        var (index, line, start) = (0, 1, 0)
+        while index < all.count {
+            let (own, first) = (all[index], index)
+            var token = Token(kind: .Sign, text: "", line: line, column: index - start + 1)
+            if own == '\n' {
+                index += 1
+                (line, start) = (line + 1, index)
+                continue
+            }
+
+            if own.isAsciiWhitespace {
+                index += 1
+                continue
+            }
+
+            if own == '#' {
+                while index < all.count && all[index] != '\n' {
+                    index += 1
+                }
+
+                continue
+            }
+
+            if own.isAsciiLetter || own == '_' {
+                while isInName(index) {
+                    index += 1
+                }
+
+                token.kind = .Name
+            } else if own.isAsciiDigit || own == '-' && isDigit(index + 1) {
+                // No more than 12 digits, so that it is the same number everywhere.
+                var (value, digits, below) = (0 as F64, 0, 1 as F64)
+                index += own == '-' ? 1 : 0
+                while isDigit(index) || index < all.count && all[index] == '.' && below == 1 && isDigit(index + 1) {
+                    if all[index] == '.' {
+                        index += 1
+                        while isDigit(index) {
+                            value = value * 10 + F64(all[index].codePoint - 48)
+                            below *= 10
+                            digits += 1
+                            index += 1
+                        }
+
+                        break
+                    }
+
+                    value = value * 10 + F64(all[index].codePoint - 48)
+                    digits += 1
+                    index += 1
+                }
+
+                token.kind = .Number
+                token.number = F32(value / below) * (own == '-' ? -1 : 1)
+                if digits > 12 {
+                    throw GrammarReader.error(token, "a number has more than 12 digits", GrammarReader.sizes)
+                }
+
+                if isInName(index) {
+                    throw GrammarReader.error(token, "a number is not followed by a letter: sizes are in meters, without a unit", GrammarReader.sizes)
+                }
+            } else {
+                index += 1
+                if (own == '<' || own == '>') && index < all.count && all[index] == '=' {
+                    index += 1
+                }
+
+                if !"{}()|:=*+?<>".contains(own) {
+                    throw GrammarReader.error(token, "'\(own)' has no meaning here", GrammarReader.row)
+                }
+            }
+
+            token.text = text.slice(from: first, to: index)
+            tokens.append(token)
+        }
+
+        tokens.append(Token(kind: .End, text: "", line: line, column: index - start + 1))
+    }
+
+    private fn isWord(_ word: String) -> Bool => tokens[at].kind == .Name && tokens[at].text == word
+
+    private fn isSign(_ sign: String) -> Bool => tokens[at].kind == .Sign && tokens[at].text == sign
+
+    private mutating fn take(_ sign: String, _ why: String, _ example: String) throws(GrammarError) {
+        if !isSign(sign) {
+            throw wrong("'\(sign)' is missing before \(shown): \(why)", example)
+        }
+
+        at += 1
+    }
+
+    private mutating fn number(_ what: String, _ example: String, from least: F32 = 0) throws(GrammarError) -> F32 {
+        if tokens[at].kind != .Number {
+            throw wrong("\(what) is missing before \(shown)", example)
+        }
+
+        let value = tokens[at].number
+        if !(value >= least) || !(value <= 1e6) {
+            throw wrong("\(what) must be \(least) to 1000000", example)
+        }
+
+        at += 1
+        return value
+    }
+
+    private mutating fn name(_ what: String, _ example: String) throws(GrammarError) -> Int {
+        if tokens[at].kind != .Name {
+            throw wrong("\(what) is missing before \(shown)", example)
+        }
+
+        let text = tokens[at].text
+        if GrammarReader.words.contains(text) {
+            throw wrong("'\(text)' is a word of the grammar, so it cannot be \(what)", example)
+        }
+
+        at += 1
+        if let known = names.firstIndex(of: text) {
+            return known
+        }
+
+        names.append(text)
+        return names.count - 1
+    }
+
+    // A name that must be declared somewhere.
+    private mutating fn use(_ what: String, _ example: String, isInRow: Bool = false) throws(GrammarError) -> Int {
+        let token = tokens[at]
+        let own = try name(what, example)
+        uses.append((name: own, token: token, isInRow: isInRow))
+        return own
+    }
+
+    private mutating fn part() throws(GrammarError) {
+        at += 1
+        let place = tokens[at]
+        let word = try name("a part's name", GrammarReader.sizes)
+        let own = names[word]
+        if parts.contains(where: { $0.name == own }) {
+            throw GrammarReader.error(place, "the part '\(own)' is there already", GrammarReader.sizes)
+        }
+
+        if isWord("fill") {
+            at += 1
+            var least = 0 as F32
+            if isWord("from") {
+                at += 1
+                least = try number("the smallest size", GrammarReader.sizes)
+            }
+
+            parts.append(GrammarPart(name: own, size: least, least: least, most: .infinity))
+            return
+        }
+
+        if tokens[at].kind != .Number {
+            parts.append(GrammarPart(name: own, size: none, least: 0, most: .infinity))
+            return
+        }
+
+        let size = try number("a size", GrammarReader.sizes, from: 1e-3)
+        var (least, most) = (size, size)
+        if isWord("from") {
+            at += 1
+            least = try number("the smallest size", GrammarReader.sizes)
+            if least > size {
+                at -= 1
+                throw wrong("the smallest size of '\(own)' is more than its size", GrammarReader.sizes)
+            }
+        }
+
+        if isWord("to") {
+            at += 1
+            most = try number("the largest size", GrammarReader.sizes)
+            if most < size {
+                at -= 1
+                throw wrong("the largest size of '\(own)' is less than its size", GrammarReader.sizes)
+            }
+        }
+
+        parts.append(GrammarPart(name: own, size: size, least: least, most: most))
+    }
+
+    private mutating fn rule() throws(GrammarError) {
+        at += 1
+        let place = tokens[at]
+        var own = GrammarRule(name: try name("a rule's name", GrammarReader.row), line: place.line, column: place.column)
+        if isWord("when") {
+            repeat {
+                at += 1
+                own.conditions.append(try condition())
+            } while isWord("and")
+        }
+
+        try take("=", "what the rule does follows it", GrammarReader.row)
+        own.actions.append(try action())
+        while isWord("and") {
+            at += 1
+            own.actions.append(try action())
+        }
+
+        rules.append(own)
+    }
+
+    private mutating fn condition() throws(GrammarError) -> GrammarRule.Condition {
+        let known: GrammarRule.Value? = match tokens[at].text {
+            case "width"  => .Width
+            case "height" => .Height
+            case "depth"  => .Depth
+            case "index"  => .Index
+            case "rest"   => .Rest
+            case _        => none
+        }
+
+        guard let value = known else {
+            throw wrong("a condition begins with width, height, depth, index or rest, not \(shown)", GrammarReader.conditions)
+        }
+
+        at += 1
+        let sign: GrammarRule.Relation? = match tokens[at].text {
+            case "<"  => .Less
+            case "<=" => .AtMost
+            case ">"  => .More
+            case ">=" => .AtLeast
+            case "="  => .Equal
+            case _    => none
+        }
+
+        guard let relation = sign else {
+            throw wrong("one of < <= > >= = is missing before \(shown)", GrammarReader.conditions)
+        }
+
+        at += 1
+        return GrammarRule.Condition(value: value, relation: relation, number: try number("the number of a condition", GrammarReader.conditions))
+    }
+
+    private mutating fn action() throws(GrammarError) -> GrammarRule.Action {
+        if let axis = ["x", "y", "z"].firstIndex(where: { isWord($0) }) {
+            at += 1
+            let place = tokens[at]
+            try take("{", "a row is in braces", GrammarReader.row)
+            let row = try sequence("}", isInner: false)
+            if row.isEmpty {
+                throw GrammarReader.error(place, "a row has no parts", GrammarReader.row)
+            }
+
+            try take("}", "it ends the row", GrammarReader.row)
+            return GrammarRule.Action(kind: .Row, axis: axis, row: row)
+        }
+
+        if isWord("faces") {
+            return try faces()
+        }
+
+        if isWord("inset") {
+            at += 1
+            var own = GrammarRule.Action(kind: .Inset, amount: try number("how far it is inset", GrammarReader.insets, from: 0))
+            try take("{", "what is inside follows, and what is round it", GrammarReader.insets)
+            own.names.append(try use("what is inside", GrammarReader.insets))
+            if !isSign("}") {
+                own.names.append(try use("what is round it", GrammarReader.insets))
+            }
+
+            try take("}", "there is one name for the inside and one for the border", GrammarReader.insets)
+            return own
+        }
+
+        if isWord("extrude") {
+            at += 1
+            let amount = try number("how far it is extruded", GrammarReader.extrusions, from: -1e6)
+            var own = try same()
+            (own.kind, own.amount) = (.Extrude, amount)
+            return own
+        }
+
+        return try same()
+    }
+
+    private mutating fn faces() throws(GrammarError) -> GrammarRule.Action {
+        at += 1
+        let place = tokens[at]
+        try take("{", "the faces are in braces", GrammarReader.faces)
+        var own = GrammarRule.Action(kind: .Faces)
+        while !isSign("}") {
+            let sides: LayoutSide[] = match tokens[at].text {
+                case "front"  => [.Front]
+                case "back"   => [.Back]
+                case "right"  => [.Right]
+                case "left"   => [.Left]
+                case "top"    => [.Top]
+                case "bottom" => [.Bottom]
+                case "sides"  => [.Front, .Right, .Back, .Left]
+                case _        => []
+            }
+
+            if sides.isEmpty {
+                throw wrong("a face is front, back, right, left, top, bottom or sides, not \(shown)", GrammarReader.faces)
+            }
+
+            // 'sides' is for those that have no name of their own.
+            let isMany = sides.count > 1
+            if !isMany && own.sides.contains(where: { $0.side == sides[0] }) {
+                throw wrong("\(shown) is there twice, or after 'sides'", GrammarReader.faces)
+            }
+
+            at += 1
+            try take(":", "the face's part follows it", GrammarReader.faces)
+            let name = try use("a face's part", GrammarReader.faces)
+            for side in sides where !own.sides.contains(where: { $0.side == side }) {
+                own.sides.append((side: side, name: name))
+            }
+        }
+
+        if own.sides.isEmpty {
+            throw GrammarReader.error(place, "there is no face", GrammarReader.faces)
+        }
+
+        at += 1
+        return own
+    }
+
+    // A name, or one of some by weight.
+    private mutating fn same() throws(GrammarError) -> GrammarRule.Action {
+        var own = GrammarRule.Action(kind: .Same)
+        if !isSign("(") {
+            own.names.append(try use("a name, or x, y, z, faces, inset or extrude,", GrammarReader.extrusions))
+            own.weights.append(1)
+            return own
+        }
+
+        repeat {
+            at += 1
+            own.names.append(try use("a name", GrammarReader.choices))
+            own.weights.append(try weight())
+        } while isSign("|")
+
+        try take(")", "it ends the choice", GrammarReader.choices)
+        return own
+    }
+
+    private mutating fn weight() throws(GrammarError) -> F32 {
+        if !isSign(":") {
+            return 1
+        }
+
+        at += 1
+        return try number("a weight", GrammarReader.choices, from: 1e-3)
+    }
+
+    private mutating fn sequence(_ end: String, isInner: Bool) throws(GrammarError) -> GrammarElement[] {
+        var row: GrammarElement[] = []
+        while !isSign(end) && !isSign("|") && !isSign(":") && !isSign(")") && !isSign("}") && tokens[at].kind != .End {
+            let own = try element(isInner)
+            // What is in parentheses only to be so is as if it were not.
+            if own.kind == .Group && own.count == .Once && own.times == 1 {
+                row.append(contentsOf: own.inner)
+            } else {
+                row.append(own)
+            }
+        }
+
+        return row
+    }
+
+    private mutating fn element(_ isInner: Bool) throws(GrammarError) -> GrammarElement {
+        let place = tokens[at]
+        var own = GrammarElement(kind: .Part, id: ids, line: place.line, column: place.column)
+        ids += 1
+        if isWord("first") || isSign("(") {
+            own.kind = isWord("first") ? .First : .Group
+            at += own.kind == .First ? 1 : 0
+            if !isSign("(") {
+                throw wrong("'(' is missing after 'first'", "part gate 3\npart door 1\nrule wall = x { first(gate | door) }")
+            }
+
+            open += 1
+            if open > 50 {
+                throw wrong("there are more than 50 parentheses in each other", GrammarReader.choices)
+            }
+
+            repeat {
+                at += 1
+                let first = tokens[at]
+                // Whether it is repeated is seen only behind it.
+                let inner = try sequence(")", isInner: true)
+                if inner.isEmpty {
+                    throw GrammarReader.error(first, "there is no part before \(shown)", GrammarReader.choices)
+                }
+
+                let group = GrammarElement(kind: .Group, inner: inner, line: first.line, column: first.column)
+                own.inner.append(group)
+                if own.kind == .First && isSign(":") {
+                    throw wrong("the first that fits is taken, whatever weight it has", "part gate 3\npart door 1\nrule wall = x { first(gate | door) }")
+                }
+
+                own.weights.append(try weight())
+            } while isSign("|")
+
+            try take(")", "it ends what '(' begins", GrammarReader.choices)
+            open -= 1
+            if own.kind == .Group {
+                if own.inner.count == 1 {
+                    own.inner = own.inner[0].inner
+                } else {
+                    own.kind = .Choice
+                }
+            }
+        } else {
+            own.part = try use("a part", GrammarReader.row, isInRow: true)
+        }
+
+        let mark = tokens[at]
+        if isSign("{") {
+            at += 1
+            let times = try number("how often", "part step 0.3\nrule stairs = z { step{12} }", from: 1)
+            if times != times.rounded(.Down) || times > 10000 {
+                at -= 1
+                throw wrong("how often must be a whole number to 10000", "part step 0.3\nrule stairs = z { step{12} }")
+            }
+
+            own.times = Int(times)
+            try take("}", "it ends how often", "part step 0.3\nrule stairs = z { step{12} }")
+            return own
+        }
+
+        for (sign, count) in [("*", GrammarElement.Count.Any), ("+", .Some), ("?", .Maybe)] where isSign(sign) {
+            at += 1
+            own.count = count
+        }
+
+        if isInner && own.count != .Once {
+            throw GrammarReader.error(mark, "'\(mark.text)' is inside parentheses, where how often it is there cannot be told from outside", "part post 0.1\npart panel 2\nrule fence = x { post (panel{3} post)* panel* }")
+        }
+
+        return own
+    }
+
+    // What can only be told when all is read.
+    private fn check() throws(GrammarError) {
+        for use in uses {
+            let own = names[use.name]
+            let part = parts.first(where: { $0.name == own })
+            let isRule = rules.contains(where: { $0.name == use.name })
+            if use.isInRow && part?.size == none {
+                throw GrammarReader.error(use.token, "'\(own)' is in a row and has no size\(isRule ? ", which a rule does not give it" : "")", "part \(own) 1.5\nrule all = x { \(own)* }")
+            }
+
+            if part == none && !isRule {
+                throw GrammarReader.error(use.token, "there is no part and no rule '\(own)'", "part \(own)\nrule all = \(own)")
+            }
+        }
+
+        for rule in rules {
+            for action in rule.actions {
+                if action.row.reduce(0 as F64, { $0 + many($1) }) > 1e6 {
+                    throw GrammarError(line: rule.line, column: rule.column, reason: "a row of '\(names[rule.name])' has more than 1000000 parts at the least", example: "part step 0.3\nrule stairs = z { step{12} }")
+                }
+
+                for element in action.row where element.count == .Any || element.count == .Some {
+                    if !(size(element) > 0) {
+                        throw GrammarError(line: element.line, column: element.column, reason: "what is repeated may have no size at all, so that no number of it is enough", example: "part gap fill\npart post 0.1\nrule posts = x { (post gap)* }")
+                    }
+                }
+            }
+        }
+    }
+
+    // The most parts that one of an element may have.
+    private fn many(_ element: GrammarElement) -> F64 {
+        let one: F64 = match element.kind {
+            case .Part  => 1
+            case .Group => element.inner.reduce(0 as F64) { $0 + many($1) }
+            case _      => element.inner.reduce(0 as F64) { $0.maximum(many($1)) }
+        }
+
+        return one * F64(element.times)
+    }
+
+    // The least that an element has if nothing stretches it.
+    private fn size(_ element: GrammarElement) -> F32 {
+        return match element.kind {
+            case .Part  => parts.first(where: { $0.name == names[element.part] })?.size ?? 0
+            case .Group => element.inner.reduce(0 as F32) { $0 + size($1) * F32($1.times) }
+            case _      => element.inner.reduce(F32.infinity) { $0.minimum(size($1)) }
+        }
+    }
+}

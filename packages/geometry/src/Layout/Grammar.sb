@@ -1,0 +1,294 @@
+module Geometry.Layout
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Rules that fill a length, a face or a box with parts, read from a text.
+///
+/// A `part` has a name and a size in meters along the row it is in, with how small and how
+/// large it may be made; one that is to `fill` takes what the others leave, and one without a
+/// size is for a whole face or box. A `rule` divides what has its name, and what comes of that
+/// by the rules of those names, until there is none for a name: that is a part to be placed.
+///
+/// ```
+/// # A fence with a gate, for as long as it is.
+/// part post 0.1
+/// part panel 2 from 1.6 to 2.4
+/// part gate 1.2
+/// rule fence = x { post (panel post)* gate post (panel post)* }
+/// ```
+///
+/// In the braces of a row, along `x`, `y` or `z`:
+///
+/// | | |
+/// |---|---|
+/// | `a b` | one, then the other |
+/// | `a*` | as many as fit |
+/// | `a+` | the same, and at least one |
+/// | `a?` | if there is room for it |
+/// | `a{3}` | three |
+/// | `(a b)*` | both, as many times as fit |
+/// | `(a: 3 \| b)` | one of them by a seed, `a` three times as often |
+/// | `first(a \| b)` | the first that there is room for |
+///
+/// A rule can do more than one thing, joined by `and`:
+///
+/// | | |
+/// |---|---|
+/// | `x { … }` | a row along x, y or z |
+/// | `faces { front: a top: b sides: c }` | its faces; `sides` are those of the four that have no other |
+/// | `inset 0.1 { a b }` | `a` for what is so far inside, and `b` for the four strips round it |
+/// | `extrude 0.2 a` | a box on a face, or into it if it is less than 0 |
+/// | `a`, `(a: 3 \| b)` | all of it is that |
+///
+/// Of the rules of one name the first applies whose conditions hold, as in `rule wall when
+/// width > 3 and index = 0 = …`: `width`, `height` and `depth` are its size, `index` its place
+/// in the row it is of, from 0, and `rest` how many come after it. If none does, it is placed as
+/// it is.
+///
+/// A longer row has the parts of a shorter one and more of the repeats, in the same order. Only
+/// what depends on the room can change that as it grows: `?`, `first`, and of several repeats a
+/// small one that filled what a large one could not.
+///
+/// ```sable
+/// let grammar = try! Grammar("part post 0.1\npart panel 2 from 1.6 to 2.4\nrule fence = x { post (panel post)* }")
+/// let fence = try! grammar.fill("fence", length: 6)
+/// assert(fence.pieces.map { $0.part }.toArray() == ["post", "panel", "post", "panel", "post", "panel", "post"])
+/// assert(fence.left == 0 && fence.pieces[6].to == 6)
+/// ```
+public struct Grammar: Sendable {
+    /// Its parts, in the order of the text.
+    public let parts: GrammarPart[]
+
+    private let names: String[]
+    private let ways: GrammarRule[]
+    private let known: GrammarPart?[]
+
+    // The rules of each name.
+    private let byName: Int[][]
+
+    /// The most parts there may be, unless a call says another number.
+    public static let limit: Int = 1_000_000
+
+    // How often a name may lead to another before that is an endless round.
+    private static let depth: Int = 200
+
+    /// Reads a grammar. Throws for the first thing that is wrong, with its place.
+    public init(_ text: String) throws(GrammarError) {
+        let reader = try GrammarReader(text)
+        (parts, names, ways) = (reader.parts, reader.names, reader.rules)
+        known = reader.names.map { name in
+            reader.parts.first(where: { $0.name == name })
+        }.toArray()
+
+        byName = (0..<reader.names.count).map { name in
+            (0..<reader.rules.count).filter { reader.rules[$0].name == name }.toArray()
+        }.toArray()
+    }
+
+    /// The names of its rules, in the order of the text.
+    public var rules: String[] {
+        get {
+            var all: String[] = []
+            for way in ways where !all.contains(names[way.name]) {
+                all.append(names[way.name])
+            }
+
+            return all
+        }
+    }
+
+    /// Fills a length by the first rule of a name, which must be a single row, whatever its axis
+    /// and conditions. The rules of the parts do not matter.
+    ///
+    /// Throws if there is none, if the length is not a number from 0 on, or for more parts than
+    /// `limit`.
+    public fn fill(_ rule: String, length: F32, seed: Seed = Seed(), limit: Int = Grammar.limit) throws(GrammarError) -> GrammarFill {
+        let way = ways[try number(rule)]
+        if way.actions.count != 1 || way.actions[0].kind != .Row {
+            throw error(way, "'\(rule)' is not one row, so it cannot fill a length", GrammarReader.row)
+        }
+
+        if !(length >= 0) || !length.isFinite {
+            throw error(way, "'\(rule)' cannot fill a length of \(length) m", GrammarReader.row)
+        }
+
+        let row = GrammarRow(way.actions[0].row, known, length, seed, limit)
+        if row.isTooLong {
+            throw error(way, "'\(rule)' needs more than \(limit) parts for \(length) m", GrammarReader.row)
+        }
+
+        return GrammarFill(pieces: (0..<row.parts.count).map { GrammarPiece(part: names[row.parts[$0]], from: row.ends[$0], to: row.ends[$0 + 1]) }.toArray(), left: row.left, missing: row.missing)
+    }
+
+    /// Divides a box by a rule, and by the rules of all that comes of it.
+    ///
+    /// Throws if there is no such rule, if a size of the box is not a number from 0 on, if a rule
+    /// leads to itself without end, or for more parts than `limit`.
+    ///
+    /// ```sable
+    /// let grammar = try! Grammar("""
+    ///     part roof
+    ///     part floor 3 from 2.7 to 3.5
+    ///     part window 1.2
+    ///     part plain fill from 0.3
+    ///     rule house = faces { sides: wall top: roof }
+    ///     rule wall = y { floor* }
+    ///     rule floor = x { plain (window plain)* }
+    ///     """)
+    /// let made = try! grammar.place("house", in: LayoutBox(size: Vector3(9, 6.4, 6)))
+    /// // Two floors, with windows on all four sides.
+    /// assert(made.empty.isEmpty && made.parts.filter { $0.part == "window" }.toArray().count == 32)
+    /// ```
+    public fn place(_ rule: String, in box: LayoutBox, seed: Seed = Seed(), limit: Int = Grammar.limit) throws(GrammarError) -> GrammarPlacement {
+        let way = ways[try number(rule)]
+        for size in [box.size.x, box.size.y, box.size.z] where !(size >= 0) || !size.isFinite {
+            throw error(way, "'\(rule)' cannot divide a box of \(box.size.x) by \(box.size.y) by \(box.size.z) m", GrammarReader.faces)
+        }
+
+        var made = GrammarPlacement()
+        try divide(way.name, box, seed, 0, 0, 0, limit, &made)
+        return made
+    }
+
+    private fn number(_ rule: String) throws(GrammarError) -> Int {
+        guard let own = (0..<ways.count).first(where: { names[ways[$0].name] == rule }) else {
+            // Where a rule could have been.
+            throw error(ways[0], "there is no rule '\(rule)', only \(rules.map { "'\($0)'" }.toArray().joined(separator: ", "))", GrammarReader.row)
+        }
+
+        return own
+    }
+
+    private fn error(_ way: GrammarRule, _ reason: String, _ example: String) -> GrammarError => GrammarError(line: way.line, column: way.column, reason: reason, example: example)
+
+    private fn divide(_ name: Int, _ box: LayoutBox, _ seed: Seed, _ index: Int, _ rest: Int, _ depth: Int, _ limit: Int, _ made: inout GrammarPlacement) throws(GrammarError) {
+        let found = byName[name].first(where: { number in
+            ways[number].conditions.allSatisfy { condition in
+                let own = match condition.value {
+                    case .Width  => box.size.x
+                    case .Height => box.size.y
+                    case .Depth  => box.size.z
+                    case .Index  => F32(index)
+                    case .Rest   => F32(rest)
+                }
+
+                return condition.holds(own)
+            }
+        })
+
+        guard let way = found else {
+            made.parts.append(PlacedPart(part: names[name], box: box))
+            if made.parts.count + made.empty.count > limit {
+                throw error(ways[byName[name].first ?? 0], "there are more than \(limit) parts", GrammarReader.row)
+            }
+
+            return
+        }
+
+        if depth > Grammar.depth {
+            throw error(ways[way], "'\(names[name])' leads to itself without end", "part window 1.2\npart rest fill\nrule wall when width > 2 = x { window rest }")
+        }
+
+        for number in 0..<ways[way].actions.count {
+            let action = ways[way].actions[number]
+            let own = seed.branch(number)
+            match action.kind {
+                case .Row => try row(ways[way], action, box, own, depth, limit, &made)
+                case .Faces => {
+                    for at in 0..<action.sides.count {
+                        try divide(action.sides[at].name, box.face(action.sides[at].side), own.branch(at), 0, 0, depth + 1, limit, &made)
+                    }
+                }
+                case .Inset => try inset(ways[way], action, box, own, depth, limit, &made)
+                case .Extrude => {
+                    let far = action.amount
+                    let grown = box.part(from: Vector3(0, 0, far < 0 ? far : box.size.z), size: Vector3(box.size.x, box.size.y, far.abs()))
+                    try divide(Grammar.one(action, own), grown, own.branch(0), index, rest, depth + 1, limit, &made)
+                }
+                case .Same => try divide(Grammar.one(action, own), box, own.branch(0), index, rest, depth + 1, limit, &made)
+            }
+        }
+    }
+
+    private static fn one(_ action: GrammarRule.Action, _ seed: Seed) -> Int {
+        var at = seed.unit(1) * action.weights.reduce(0 as F32) { $0 + $1 }
+        for number in 0..<action.names.count {
+            at -= action.weights[number]
+            if at < 0 {
+                return action.names[number]
+            }
+        }
+
+        return action.names[action.names.count - 1]
+    }
+
+    private fn row(_ way: GrammarRule, _ action: GrammarRule.Action, _ box: LayoutBox, _ seed: Seed, _ depth: Int, _ limit: Int, _ made: inout GrammarPlacement) throws(GrammarError) {
+        let long = action.axis == 0 ? box.size.x : action.axis == 1 ? box.size.y : box.size.z
+        // From one place along the axis to another.
+        fn part(_ from: F32, _ size: F32) -> LayoutBox {
+            var (at, own) = (Vector3.zero, box.size)
+            if action.axis == 0 {
+                (at.x, own.x) = (from, size)
+            } else if action.axis == 1 {
+                (at.y, own.y) = (from, size)
+            } else {
+                (at.z, own.z) = (from, size)
+            }
+
+            return box.part(from: at, size: own)
+        }
+
+        let row = GrammarRow(action.row, known, long, seed, limit)
+        if row.isTooLong {
+            throw error(way, "there are more than \(limit) parts", GrammarReader.row)
+        }
+
+        if row.missing > 0 {
+            try leave(way, box, limit, &made)
+            return
+        }
+
+        for at in 0..<row.parts.count {
+            try divide(row.parts[at], part(row.ends[at], row.ends[at + 1] - row.ends[at]), seed.branch(at), at, row.parts.count - 1 - at, depth + 1, limit, &made)
+        }
+
+        if row.left > 0 {
+            try leave(way, part(long - row.left, row.left), limit, &made)
+        }
+    }
+
+    // What a rule could not fill.
+    private fn leave(_ way: GrammarRule, _ box: LayoutBox, _ limit: Int, _ made: inout GrammarPlacement) throws(GrammarError) {
+        made.empty.append(PlacedPart(part: names[way.name], box: box))
+        if made.parts.count + made.empty.count > limit {
+            throw error(way, "there are more than \(limit) parts and empty places", GrammarReader.row)
+        }
+    }
+
+    private fn inset(_ way: GrammarRule, _ action: GrammarRule.Action, _ box: LayoutBox, _ seed: Seed, _ depth: Int, _ limit: Int, _ made: inout GrammarPlacement) throws(GrammarError) {
+        let (far, size) = (action.amount, box.size)
+        let inner = Vector3(size.x - far * 2, size.y - far * 2, size.z)
+        if inner.x < 0 || inner.y < 0 {
+            try leave(way, box, limit, &made)
+            return
+        }
+
+        try divide(action.names[0], box.part(from: Vector3(far, far, 0), size: inner), seed.branch(0), 0, 0, depth + 1, limit, &made)
+        if action.names.count < 2 || far == 0 {
+            return
+        }
+
+        // Below and above as wide as all, and between them left and right.
+        let strips = [
+            (at: Vector3.zero, size: Vector3(size.x, far, size.z)),
+            (at: Vector3(0, size.y - far, 0), size: Vector3(size.x, far, size.z)),
+            (at: Vector3(0, far, 0), size: Vector3(far, inner.y, size.z)),
+            (at: Vector3(size.x - far, far, 0), size: Vector3(far, inner.y, size.z)),
+        ]
+        for at in 0..<4 {
+            try divide(action.names[1], box.part(from: strips[at].at, size: strips[at].size), seed.branch(at + 1), at, 3 - at, depth + 1, limit, &made)
+        }
+    }
+}

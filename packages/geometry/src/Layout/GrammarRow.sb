@@ -1,0 +1,241 @@
+module Geometry.Layout
+
+import Geometry
+
+// Chooses which parts are in a row, and how large each is.
+//
+// First comes what must be there, then what may be if there is room, then repeats, always the
+// one there are fewest of, until the parts at their own sizes are as long as the row. The
+// last repeat is there or not, whichever stretches parts by less of what they allow. As a longer
+// row only goes on with that, its parts are those of the shorter one and more. Only where the
+// repeat whose turn it is leaves the row unfilled do others take its place.
+struct GrammarRow {
+    // A sum of sizes: what they are by themselves, at the least, and at the most.
+    private struct Sum {
+        var size: F64 = 0
+        var least: F64 = 0
+        var most: F64 = 0
+
+        // Of those that fill.
+        var fills: Int = 0
+
+        mutating fn add(_ other: Sum) {
+            size += other.size
+            least += other.least
+            most += other.most
+            fills += other.fills
+        }
+
+        fn with(_ other: Sum) -> Sum {
+            var all = self
+            all.add(other)
+            return all
+        }
+
+        // What share of what they allow is used to be so long, or none if they allow less.
+        fn stretch(_ length: F64) -> F64? {
+            let near = length * 1e-7
+            if length >= size {
+                return fills > 0 || length <= size + near ? 0 : length > most + near ? none : (length - size) / (most - size)
+            }
+
+            return size <= length + near ? 0 : least > length + near ? none : (size - length) / (size - least)
+        }
+    }
+
+    // The number of a part for each piece, and where each begins and the last one ends.
+    private(set) var parts: Int[] = []
+    private(set) var ends: F32[] = [0]
+    private(set) var left: F32 = 0
+    private(set) var missing: F32 = 0
+
+    // Whether there would be more than the limit.
+    private(set) var isTooLong: Bool = false
+
+    private let known: GrammarPart?[]
+    private let seed: Seed
+
+    // `known` are the parts by the numbers of their names.
+    init(_ row: GrammarElement[], _ known: GrammarPart?[], _ length: F32, _ seed: Seed, _ limit: Int) {
+        self.known = known
+        self.seed = seed
+        choose(row, F64(length), limit)
+    }
+
+    private mutating fn choose(_ row: GrammarElement[], _ long: F64, _ limit: Int) {
+        var copies = row.map { _ in Int[][]() }.toArray()
+        // What must be there, each as small as it can be.
+        var room = long * (1 + 1e-7)
+        for element in row where element.count == .Once || element.count == .Some {
+            for copy in 0..<element.times {
+                room -= least(element, copy)
+            }
+        }
+
+        if room < 0 {
+            missing = F32(-room).maximum(1e-6)
+            return
+        }
+
+        var (sum, count) = (Sum(), 0)
+        fn add(_ at: Int, _ own: Int[]) {
+            copies[at].append(own)
+            sum.add(total(own))
+            count += own.count
+        }
+
+        for at in 0..<row.count where row[at].count == .Once || row[at].count == .Some {
+            for copy in 0..<row[at].times {
+                add(at, chosen(row[at], copy, &room))
+                if count > limit {
+                    isTooLong = true
+                    return
+                }
+            }
+        }
+
+        for at in 0..<row.count where row[at].count == .Maybe && least(row[at], 0) <= room {
+            room -= least(row[at], 0)
+            add(at, chosen(row[at], 0, &room))
+        }
+
+        let repeats = (0..<row.count).filter { row[$0].count == .Any || row[$0].count == .Some }.toArray()
+        while !repeats.isEmpty && sum.size < long {
+            // The fewest first; of as many the one that comes first.
+            let order = repeats.sorted { copies[$0].count != copies[$1].count ? copies[$0].count < copies[$1].count : $0 < $1 }
+            // What the next copy of a repeat would be, or none if it has no room however small.
+            fn next(_ at: Int) -> Int[]? {
+                var free = long * (1 + 1e-7) - sum.least - least(row[at], copies[at].count)
+                return free < 0 ? none : chosen(row[at], copies[at].count, &free)
+            }
+
+            if count > limit {
+                isTooLong = true
+                return
+            }
+
+            let first = next(order[0])
+            if let first, sum.size + total(first).size <= long * (1 + 1e-7) {
+                add(order[0], first)
+                continue
+            }
+
+            let without = sum.stretch(long)
+            if let first, let with = sum.with(total(first)).stretch(long), without == none || with < without! {
+                add(order[0], first)
+                break
+            }
+
+            if without != none {
+                break
+            }
+
+            // The one whose turn it is does not fill it, there or not: others may.
+            var isAdded = false
+            for at in order[1...] {
+                if let own = next(at), sum.size + total(own).size <= long * (1 + 1e-7) || sum.with(total(own)).stretch(long) != none {
+                    add(at, own)
+                    isAdded = true
+                    break
+                }
+            }
+
+            if !isAdded {
+                break
+            }
+        }
+
+        parts = copies.flatMap { $0.flatMap { $0 } }.toArray()
+        measure(sum, long)
+    }
+
+    private fn total(_ own: Int[]) -> Sum {
+        var all = Sum()
+        for at in own {
+            let part = known[at]!
+            all.add(Sum(size: F64(part.size ?? 0), least: F64(part.least), most: F64(part.most), fills: part.isFill ? 1 : 0))
+        }
+
+        return all
+    }
+
+    // Which of a choice a copy has: by its own number, whatever the length.
+    private fn pick(_ element: GrammarElement, _ copy: Int) -> Int {
+        let all = element.weights.reduce(0 as F32) { $0 + $1 }
+        var at = seed.unit(element.id, copy) * all
+        for number in 0..<element.weights.count {
+            at -= element.weights[number]
+            if at < 0 {
+                return number
+            }
+        }
+
+        return element.weights.count - 1
+    }
+
+    private fn least(_ element: GrammarElement, _ copy: Int) -> F64 {
+        return match element.kind {
+            case .Part => F64(known[element.part]!.least)
+            case .Group => element.inner.reduce(0 as F64) { sum, own in
+                (0..<own.times).reduce(sum) { $0 + least(own, copy * own.times + $1) }
+            }
+            case .Choice => least(element.inner[pick(element, copy)], copy)
+            case .First  => element.inner.reduce(F64.infinity) { $0.minimum(least($1, copy)) }
+        }
+    }
+
+    // The parts of a copy. `room` is what is left if it is as small as it can be.
+    private fn chosen(_ element: GrammarElement, _ copy: Int, _ room: inout F64) -> Int[] {
+        match element.kind {
+            case .Part => {
+                return [element.part]
+            }
+            case .Group => {
+                var all: Int[] = []
+                for own in element.inner {
+                    for time in 0..<own.times {
+                        all.append(contentsOf: chosen(own, copy * own.times + time, &room))
+                    }
+                }
+
+                return all
+            }
+            case .Choice => {
+                return chosen(element.inner[pick(element, copy)], copy, &room)
+            }
+            case .First => {
+                let small = least(element, copy)
+                for own in element.inner {
+                    let more = least(own, copy) - small
+                    if more <= room {
+                        room -= more
+                        return chosen(own, copy, &room)
+                    }
+                }
+
+                return []
+            }
+        }
+    }
+
+    // All stretch by the same share of what they allow; but what fills takes all there is first.
+    private mutating fn measure(_ sum: Sum, _ long: F64) {
+        let isShort = long < sum.size
+        let share = (isShort ? (sum.size - long) / (sum.size - sum.least).maximum(1e-12) : sum.fills > 0 ? 0 : (long - sum.size) / (sum.most - sum.size).maximum(1e-12)).minimum(1)
+        let fill = isShort || sum.fills == 0 ? 0 : (long - sum.size) / F64(sum.fills)
+        var at = 0 as F64
+        for own in parts {
+            let part = known[own]!
+            let size = F64(part.size ?? 0)
+            at += isShort ? size - (size - F64(part.least)) * share : part.isFill ? size + fill : size + (F64(part.most) - size) * share
+            ends.append(F32(at.minimum(long)))
+        }
+
+        let rest = long - at
+        if parts.isEmpty || rest > long * 1e-6 {
+            left = F32(rest)
+        } else {
+            ends[ends.count - 1] = F32(long)
+        }
+    }
+}
