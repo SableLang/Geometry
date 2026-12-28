@@ -1,0 +1,210 @@
+module LinePathTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Layout
+import Geometry.Planar
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn near(_ a: Vector3, _ b: Vector3, _ by: F32 = 1e-4) -> Bool => (a - b).length < by
+
+// A random way through space or over the land, whose corners are up to so sharp.
+fn randomWay(_ seed: Seed, _ count: Int, level: Bool) -> Vector3[] {
+    var (made, way) = ([Vector3.zero], Vector3.unitX)
+    for at in 0..<count {
+        let turn = Vector3(seed.unit(at, 1) - 0.5, seed.unit(at, 2) - 0.5, seed.unit(at, 3) - 0.5) * 1.6
+        way = (way + (level ? Vector3(turn.x, 0, turn.z) : turn)).normalized()
+        made.append(made[at] + way * (1 + seed.unit(at, 4) * 2) + (level ? Vector3(0, turn.y, 0) : .zero))
+    }
+
+    return made
+}
+
+@test
+fn placesAreBesideTheLine() {
+    // It climbs, and is measured on the level.
+    let path = LinePath([.zero, Vector3(3, 4, 0), Vector3(3, 4, 5)])
+    expect(path.length == 8 && near(path.place(Vector3(1.5, 0, 0)), Vector3(1.5, 2, 0)) && near(path.place(Vector3(1.5, 1, 2)), Vector3(0.5, 3, 2)))
+    // The corner is on both sides' lines, 1 m from each.
+    expect(near(path.place(Vector3(3, 0, 1)), Vector3(2, 4, 1)) && near(path.place(Vector3(3, 0, -1)), Vector3(4, 4, -1)))
+    // Before and after it goes on.
+    expect(near(path.place(Vector3(-3, 0, 0)), Vector3(-3, -4, 0)) && near(path.place(Vector3(10, 2, 0)), Vector3(3, 6, 7)))
+    // Along itself.
+    let pipe = LinePath([.zero, Vector3(3, 4, 0), Vector3(3, 4, 5)], isUpright: false)
+    expect(pipe.length == 10 && near(pipe.place(Vector3(2.5, 1, 0)), Vector3(0.7, 2.6, 0)))
+    expect(near(pipe.direction(at: 1), Vector3(0.6, 0.8, 0)) && near(pipe.direction(at: 9), .unitZ))
+}
+
+@test
+fn poorPathsAreHandled() {
+    let empty = LinePath([])
+    expect(empty.length == 0 && empty.place(Vector3(1, 2, 3)) == Vector3(1, 2, 3) && empty.bent(MeshShapes.create(.Box)).isEmpty && empty.swept(PipeSettings.round(1)).isEmpty && !empty.isFolded(right: 1))
+    let one = LinePath([.unitX, .unitX, Vector3(.nan, 0, 0)])
+    expect(one.points == [.unitX] && one.direction(at: 3) == .unitX)
+    // Straight up there is no way for an upright one, and for a pipe there is.
+    expect(LinePath([.zero, .unitY]).points.count == 1 && LinePath([.zero, .unitY], isUpright: false).length == 1)
+    // There and back.
+    for isUpright in [false, true] {
+        let back = LinePath([.zero, .unitX, .zero], isUpright: isUpright)
+        expect(back.swept(PipeSettings.round(0.1)).positions.allSatisfy { $0.isFinite })
+    }
+
+    let path = LinePath([.zero, .unitX])
+    expect(path.swept([Vector2(0, 0), Vector2(1, 0)]).isEmpty && path.swept([Vector2(0, 0), Vector2(1, 1), Vector2(2, 2)]).isEmpty && path.swept([Vector2(0, 0), Vector2(.nan, 1), Vector2(2, 0)]).isEmpty)
+    expect(LinePath([.zero, .zero, .zero], isClosed: true).points.count == 1)
+    expect(path.place(Vector3(.nan, 0, 0)).isFinite)
+}
+
+@test(tags: ["property"])
+fn sweptSolidsAreWhole() {
+    forAll(cases: 60) { (value: U32) in
+        let seed = Seed(U64(value))
+        for level in [false, true] {
+            let points = randomWay(seed, 2 + seed.index(below: 8, 9), level: level)
+            let path = LinePath(points, isUpright: level)
+            // Where it turns nearly back the corner is cut short.
+            let isSharp = (1..<points.count - 1).contains { (points[$0] - points[$0 - 1]).normalized().dot((points[$0 + 1] - points[$0]).normalized()) < -0.5 }
+            for section in [PipeSettings.round(0.05), PipeSettings.box(width: 0.2, height: 0.1).reversed().toArray()] {
+                let mesh = path.swept(section)
+                expect(mesh.validate().isSolid)
+                // It is as large as its section and its length say, but for how corners are cut.
+                let area = section.count == 4 ? 0.02 as F32 : 0.05 * 0.05 * 12 * 0.5 * 0.5
+                let long = path.isUpright ? path.length : (1..<points.count).reduce(0 as F32) { $0 + (points[$1] - points[$1 - 1]).length }
+                // On a slope sides are twisted beside a corner, and above and below cut into triangles
+                // another way.
+                expect(isSharp || (Invariants.volume(mesh) / (area * long) - 1).abs() < (level ? 0.15 : 0.02), "\(value) \(level): \(Invariants.volume(mesh)) and \(area * long)")
+            }
+        }
+    }
+}
+
+@test
+fn aRingHasNoTwistAtItsSeam() {
+    // Round and up and down, so that carried round it would come back turned.
+    let points = (0..<40).map { at in
+        let (sin, cos) = PortableMath.sinCos(F32(at) / 40 * 6.2831855)
+        return Vector3(cos * 3, 2 * sin * cos + sin, sin * 3)
+    }.toArray()
+
+    let path = LinePath(points, isClosed: true, isUpright: false)
+    let ring = path.swept(PipeSettings.box(width: 0.4, height: 0.2))
+    expect(ring.validate().isSolid && ring.faceCount == 160 && Invariants.volume(ring) > 0)
+    // Sides stay as wide everywhere, which a seam that is turned would not.
+    for piece in 0..<40 {
+        let (a, b) = (path.place(Vector3(path.length * (F32(piece) + 0.01) / 40, 0, 0.2)), path.place(Vector3(path.length * (F32(piece) + 0.99) / 40, 0, 0.2)))
+        expect((a - b).length < 0.9, "\(piece) \((a - b).length)")
+    }
+}
+
+@test(tags: ["property"])
+fn bentMeshesDoNotTear() {
+    let meshes = [MeshShapes.create(.Box), MeshShapes.create(.Sphere), MeshShapes.create(.Cylinder), TestShapes.box(size: Vector3(3, 1, 0.2))]
+    // A C, whose long way round goes back and forth in x: its faces must be cut as triangles.
+    let hook = EditMesh()
+    let outline = [(0, 0), (4, 0), (4, 1), (1, 1), (1, 2), (4, 2), (4, 3), (0, 3)] as (F32, F32)[]
+    for z in [0, 0.5] as F32[] {
+        for (x, y) in outline {
+            _ = hook.addPosition(Vector3(x, y, z))
+        }
+    }
+
+    _ = try! hook.addFace((0..<8).map { 7 - $0 }.toArray())
+    _ = try! hook.addFace((0..<8).map { 8 + $0 }.toArray())
+    for at in 0..<8 {
+        _ = try! hook.addFace([at, (at + 1) % 8, (at + 1) % 8 + 8, at + 8])
+    }
+
+    forAll(cases: 30) { (value: U32) in
+        let path = LinePath(randomWay(Seed(U64(value)), 9, level: value % 2 == 0), isUpright: value % 2 == 0)
+        for mesh in [meshes, [hook]].flatMap({ $0 }) {
+            let bent = path.bent(mesh, from: -0.5, to: path.length + 0.5)
+            let (before, after) = (mesh.validate(), bent.validate())
+            // Where a cut passes near a corner a face is small, but none is missing.
+            expect(before.isSolid && after.boundary.isEmpty && after.nonManifold.isEmpty && after.reversed.isEmpty && after.pinched.isEmpty, "\(value): \(after)")
+            expect(bent.normals.count == (mesh.normals.isEmpty ? 0 : bent.cornerCount) && bent.texCoords.count == (mesh.texCoords.isEmpty ? 0 : bent.cornerCount))
+        }
+
+        // Along a straight one nothing changes but its place.
+        let straight = LinePath([Vector3(0, 1, 0), Vector3(2, 1, 0), Vector3(9, 1, 0)]).bent(hook)
+        expect((Invariants.volume(straight) - Invariants.volume(hook)).abs() < 1e-3 && straight.validate().isSolid)
+    }
+}
+
+@test
+fn partsThatMeetStillMeetWhenBent() {
+    let path = LinePath(randomWay(Seed(5), 9, level: true))
+    let box = MeshShapes.create(.Box)
+    let (one, two) = (path.bent(box, from: 0, to: 3.7), path.bent(box, from: 3.7, to: path.length))
+    let shared = one.positions.filter { at in
+        two.positions.contains { $0 == at }
+    }.toArray()
+
+    expect(shared.count == 4)
+}
+
+@test
+fn normalsAreOfTheBentFaces() {
+    let mesh = MeshShapes.create(.Box)
+    var normals: Vector3[] = []
+    for face in 0..<mesh.faceCount {
+        for _ in 0..<mesh.faces[face].count {
+            normals.append(mesh.normal(face))
+        }
+    }
+
+    try! mesh.setNormals(normals)
+    let bent = LinePath([.zero, Vector3(2, 1, 0), Vector3(3, 1, 2)]).bent(mesh, from: 0.2, to: 4)
+    for face in 0..<bent.faceCount {
+        for corner in bent.faces[face].start..<bent.faces[face].start + bent.faces[face].count {
+            // Beside a corner of the path sides are no longer flat, and turn a little.
+            expect(bent.normals[corner].dot(bent.normal(face)) > 0.8, "\(bent.normals[corner]) \(bent.normal(face))")
+        }
+    }
+}
+
+@test
+fn brokenMeshesAreBent() {
+    let path = LinePath(randomWay(Seed(5), 6, level: true))
+    let mesh = MeshShapes.create(.Box)
+    mesh.movePosition(0, to: Vector3(.nan, 0, 0))
+    mesh.movePosition(1, to: Vector3(1e30, .infinity, 0))
+    expect(path.bent(mesh, from: 0, to: 5).positions.allSatisfy { $0.isFinite })
+    let flat = EditMesh()
+    for at in [Vector3.zero, .unitY, .unitZ] {
+        _ = flat.addPosition(at)
+    }
+
+    _ = try! flat.addFace([0, 1, 2])
+    expect(path.bent(flat, from: 1).faceCount == 1 && path.bent(flat, from: 0, to: 2).faceCount == 1)
+    expect(path.bent(mesh, from: .nan, to: 3).positions.allSatisfy { $0.isFinite })
+}
+
+@test
+fn aPathOnTheGroundKeepsToIt() {
+    let ground = Field(FieldGrid(width: 30, depth: 30)) { at in 3 * PortableMath.sin(at.x * 0.7) * PortableMath.cos(at.y * 0.5) }
+    let line = Polyline([Vector2(-2, 3), Vector2(20, 9), Vector2(8, 31)])
+    for tolerance in [0.3, 0.01] as F32[] {
+        let path = LinePath(line, on: ground, tolerance: tolerance)
+        expect((path.length - line.length).abs() < 1e-3)
+        for at in 0..<2000 {
+            let place = path.place(Vector3(path.length * F32(at) / 2000, 0, 0))
+            expect((place.y - ground.sample(Vector2(place.x, place.z))).abs() < tolerance + 1e-4)
+        }
+    }
+
+    expect(LinePath(Polyline([Vector2(1, 1), Vector2(5, 1), Vector2(5, 5)], isClosed: true), on: ground).isClosed)
+}
+
+@test
+fn whatIsTooWideFolds() {
+    let path = LinePath((0..<9).map {
+        let (sin, cos) = PortableMath.sinCos(F32($0) * 0.2)
+        return Vector3(cos * 2, 0, sin * 2)
+    }.toArray())
+
+    let inward: F32 = path.place(Vector3(1, 0, 0.1)).length < 2 ? 1 : -1
+    expect(!path.isFolded(right: inward * 1.9) && path.isFolded(right: inward * 2.1) && !path.isFolded(right: -inward * 50))
+}

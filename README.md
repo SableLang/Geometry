@@ -96,6 +96,10 @@ try! quads.setTexCoords(uvs)
 | make roads into meshes with junctions, lanes and markings | `RoadNetwork`, `RoadSurface` | `Geometry.Roads` |
 | build their bridges, tunnels and walls, and shape the ground for them | `RoadWorks`, `RoadGround` | `Geometry.Roads` |
 | divide a length, a wall or a box into parts by rules written as text: fences, facades, shelves | `Grammar`, `LayoutBox` | `Geometry.Layout` |
+| put fences, hedges and lamps along a line on the ground, with posts at corners | `LineLayout`, `LinePart` | `Geometry.Layout` |
+| bend a mesh along a line, or make a rail of a section | `LinePath` | `Geometry.Layout` |
+| hang cables, ropes and chains, and lay pipes and ducts | `Cable`, `PipeRun` | `Geometry.Layout` |
+| build walls of fitted stones, and stairs on slopes | `StoneWall`, `StairPath` | `Geometry.Layout` |
 | join, cut and widen polygons, and lines into areas | `PlanarShape`, `PlanarArrangement` | `Geometry.Planar` |
 | work on lines in the plane, and find the cheapest way | `Polyline`, `ShortestPaths` | `Geometry.Planar` |
 | scatter points on ground, meshes, in space and along lines | `Scatter`, `PointSet` | `Geometry.Points` |

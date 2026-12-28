@@ -1,0 +1,179 @@
+module Geometry.Layout
+
+import Geometry
+import Geometry.Fields
+import Geometry.Planar
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Parts along a line on the ground, as a `Grammar` puts them: a fence, a hedge, a row of lamps.
+///
+/// The line is measured on the level, and divided at its corners: a rule fills each stretch, and
+/// posts stand between. A part that would float or sink by more than `LineSettings.gap` follows
+/// the ground closer: a level one is sheared, and one that is sheared is bent, which always is
+/// near enough. Where a part would go steeper than the settings allow nothing stands, and `empty`
+/// says so. So every part that is there is within the gap.
+///
+/// Parts that are sheared or bent meet those beside them, to the bit where both are bent.
+///
+/// ```sable
+/// import Geometry.Fields
+/// import Geometry.Planar
+/// import Sable.Math.Geometry
+///
+/// let hill = Field(FieldGrid(width: 21, depth: 21)) { at in at.x * 0.2 }
+/// let line = Polyline([Vector2(1, 1), Vector2(11, 1), Vector2(11, 11)])
+/// let grammar = try! Grammar("part panel 2 from 1.6 to 2.4\nrule fence = x { panel* }")
+/// let fence = try! LineLayout(grammar, "fence", along: line, on: hill, LineSettings(post: "post"), seed: Seed(1))
+/// assert(fence.parts.count == 13 && fence.empty.isEmpty)
+/// ```
+public struct LineLayout: Sendable {
+    /// What stands there, in the order of the line, posts after the stretches.
+    public private(set) var parts: LinePart[] = []
+
+    /// Where nothing does.
+    public private(set) var empty: LineGap[] = []
+
+    /// A rule along a line. Throws what is wrong with the settings, or with the rule for such
+    /// a length.
+    public init(_ grammar: Grammar, _ rule: String, along given: Polyline, on ground: Field, _ settings: LineSettings = LineSettings(), seed: Seed = Seed(0)) throws {
+        try settings.validate()
+        let line = LineLayout.clean(given)
+        if line.points.count < 2 {
+            return
+        }
+
+        let corners = LineLayout.corners(line, settings.corner)
+        let whole = line.length
+        var stops = corners.map { $0.along }.toArray()
+        if !line.isClosed {
+            stops = [[0], stops, [whole]].flatMap { $0 }.toArray()
+        }
+
+        let half = settings.post == none ? 0 : settings.postSize * 0.5
+        for number in 0..<(line.isClosed ? stops.count.max(1) : stops.count - 1) {
+            // Without a corner a closed line is one stretch, from its first place.
+            let isWhole = stops.isEmpty
+            let from = isWhole ? 0 : stops[number] + half
+            let to = isWhole ? whole : stops[(number + 1) % stops.count] - half
+            let isRound = line.isClosed && !isWhole && number == stops.count - 1
+            let size = isRound ? to + whole - from : to - from
+            if !(size > 0) {
+                continue
+            }
+
+            let points = isWhole ? [line.points, [line.points[0]]].flatMap { $0 }.toArray() : isRound && to > 0 && from < whole ? [line.part(from: from, to: whole).points, line.part(from: 0, to: to).points].flatMap { $0 }.toArray() : line.part(from: isRound && from >= whole ? from - whole : from, to: isRound && to <= 0 ? to + whole : to).points
+            try fill(grammar, rule, LineLayout.clean(Polyline(points)), from, ground, settings, seed.branch(number))
+        }
+
+        if let post = settings.post, settings.postSize > 0 {
+            var places = corners
+            if !line.isClosed {
+                places = [[(along: 0 as F32, at: line.points[0], way: line.direction(at: 0))], places, [(along: whole, at: line.points[line.points.count - 1], way: line.direction(at: whole))]].flatMap { $0 }.toArray()
+            }
+
+            for (along, at, way) in places {
+                add(post, Polyline([at - way * half, at + way * half]), 0, settings.postSize, along - half, none, ground, settings)
+            }
+        }
+    }
+
+    // Without places that are the same as the one before.
+    private static fn clean(_ line: Polyline) -> Polyline {
+        var made: Vector2[] = []
+        for at in line.points where made.isEmpty || made[made.count - 1] != at {
+            made.append(at)
+        }
+
+        if line.isClosed && made.count > 1 && made[0] == made[made.count - 1] {
+            made.removeLast()
+        }
+
+        return Polyline(made, isClosed: line.isClosed)
+    }
+
+    // Where a line turns by so many degrees, and the way halfway.
+    private static fn corners(_ line: Polyline, _ least: F32) -> (along: F32, at: Vector2, way: Vector2)[] {
+        var found: (along: F32, at: Vector2, way: Vector2)[] = []
+        var along = 0 as F32
+        let count = line.points.count
+        for at in 0..<count {
+            if at > 0 {
+                along += (line.points[at] - line.points[at - 1]).length
+            }
+
+            if !line.isClosed && (at == 0 || at == count - 1) {
+                continue
+            }
+
+            let (last, next) = (line.points[(at + count - 1) % count], line.points[(at + 1) % count])
+            let (before, after) = ((line.points[at] - last).normalized(), (next - line.points[at]).normalized())
+            let turn = PortableMath.atan2(y: (before.x * after.y - before.y * after.x).abs(), x: before.dot(after)) * 57.29578
+            if turn >= least {
+                let middle = before + after
+                found.append((along: along, at: line.points[at], way: middle.lengthSquared > 1e-6 ? middle.normalized() : before))
+            }
+        }
+
+        return found
+    }
+
+    private mutating fn fill(_ grammar: Grammar, _ rule: String, _ run: Polyline, _ from: F32, _ ground: Field, _ settings: LineSettings, _ seed: Seed) throws {
+        let long = run.length
+        if run.points.count < 2 || !(long > 0) {
+            return
+        }
+
+        let made = try grammar.fill(rule, length: long, seed: seed)
+        let path = LinePath(run, on: ground, tolerance: settings.gap * 0.5)
+        for piece in made.pieces {
+            add(piece.part, run, piece.from, piece.to, from + piece.from, path, ground, settings)
+        }
+
+        if made.missing > 0 {
+            empty.append(LineGap(from: from, size: long, steep: none))
+        } else if made.left > 0 {
+            empty.append(LineGap(from: from + long - made.left, size: made.left, steep: none))
+        }
+    }
+
+    // A part on a stretch, from one place of it to another.
+    private mutating fn add(_ name: String, _ run: Polyline, _ from: F32, _ to: F32, _ along: F32, _ bent: LinePath?, _ ground: Field, _ settings: LineSettings) {
+        let points = run.part(from: from, to: to).points
+        if points.count < 2 {
+            return
+        }
+
+        let (a, b) = (points[0], points[points.count - 1])
+        let (first, last) = (ground.sample(a), ground.sample(b))
+        if PortableMath.atan2(y: (last - first).abs(), x: (b - a).length) * 57.29578 > settings.steepest {
+            empty.append(LineGap(from: along, size: to - from, steep: name))
+            return
+        }
+
+        let below = GroundLine(ground, a, b)
+        if settings.follow == .Step {
+            let (low, high) = below.range(from: 0, to: 0)
+            if (high - low) * 0.5 <= settings.gap {
+                put(name, a, b, (low + high) * 0.5, (low + high) * 0.5, .Step, (high - low) * 0.5, along, to - from)
+                return
+            }
+        }
+
+        if settings.follow != .Bend {
+            let (low, high) = below.range(from: first, to: last)
+            if (-low).maximum(high) <= settings.gap {
+                put(name, a, b, first, last, .Shear, (-low).maximum(high), along, to - from)
+                return
+            }
+        }
+
+        let path = bent ?? LinePath(run, on: ground, tolerance: settings.gap * 0.5)
+        parts.append(LinePart(part: name, from: along, size: to - from, follow: .Bend, gap: settings.gap * 0.5, path: path, start: from, length: to - from))
+    }
+
+    private mutating fn put(_ name: String, _ a: Vector2, _ b: Vector2, _ first: F32, _ last: F32, _ follow: LineFollow, _ gap: F32, _ along: F32, _ size: F32) {
+        let path = LinePath([Vector3(a.x, first, a.y), Vector3(b.x, last, b.y)])
+        parts.append(LinePart(part: name, from: along, size: size, follow: follow, gap: gap, path: path, start: 0, length: path.length))
+    }
+}

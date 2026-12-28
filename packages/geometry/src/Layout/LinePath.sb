@@ -1,0 +1,229 @@
+module Geometry.Layout
+
+import Geometry
+import Geometry.Fields
+import Geometry.Planar
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A line in space with a way up and a way to the right at each place, to bend meshes along and
+/// to make them of a section.
+///
+/// An upright one keeps up as up: it is measured on the level, and what follows it is sheared on
+/// a slope and does not lean, as a fence. The other kind is measured along itself, and turns no
+/// more than it must, as a pipe. At a corner both sides meet in the plane halfway between.
+///
+/// ```sable
+/// import Geometry.Planar
+///
+/// let path = LinePath([.zero, Vector3(10, 5, 0), Vector3(10, 5, 10)])
+/// assert(path.length == 20)
+/// // Halfway up the slope, and one more.
+/// assert(path.place(Vector3(5, 1, 0)) == Vector3(5, 3.5, 0))
+/// ```
+public struct LinePath: Sendable {
+    /// Its places, without those that are not finite or the same as the one before.
+    public let points: Vector3[]
+
+    /// Whether it goes on from the last place to the first.
+    public let isClosed: Bool
+
+    /// Whether up is up all along.
+    public let isUpright: Bool
+
+    // To the right and up at each place, longer at corners.
+    let rights: Vector3[]
+    let ups: Vector3[]
+
+    // How far along each place is, and for a closed one the way round.
+    let far: F32[]
+
+    /// A path through some places. An upright one leaves out what is straight above the place
+    /// before.
+    public init(_ points: Vector3[], isClosed: Bool = false, isUpright: Bool = true) {
+        fn gap(_ a: Vector3, _ b: Vector3) -> F64 {
+            let (x, y, z) = (F64(b.x) - F64(a.x), isUpright ? 0 : F64(b.y) - F64(a.y), F64(b.z) - F64(a.z))
+            return (x * x + y * y + z * z).squareRoot()
+        }
+
+        var kept: Vector3[] = []
+        for at in points where at.isFinite && (kept.isEmpty || gap(kept[kept.count - 1], at) > 0) {
+            kept.append(at)
+        }
+
+        while isClosed && kept.count > 1 && gap(kept[0], kept[kept.count - 1]) == 0 {
+            kept.removeLast()
+        }
+
+        self.points = kept
+        self.isClosed = isClosed && kept.count > 2
+        self.isUpright = isUpright
+        var all = [0 as F64]
+        let count = self.isClosed ? kept.count : (kept.count - 1).max(0)
+        for at in 0..<count {
+            all.append(all[at] + gap(kept[at], kept[(at + 1) % kept.count]))
+        }
+
+        far = all.map { F32($0) }.toArray()
+        var ways: Vector3[] = []
+        for at in 0..<count {
+            let way = kept[(at + 1) % kept.count] - kept[at]
+            ways.append(ScaleSafe.unit(isUpright ? Vector3(way.x, 0, way.z) : way))
+        }
+
+        (rights, ups) = isUpright ? LinePath.upright(ways, self.isClosed) : LinePath.turning(ways, self.isClosed)
+    }
+
+    /// An upright path on the ground below a line, no farther from it than `tolerance` meters.
+    public init(_ line: Polyline, on ground: Field, tolerance: F32 = 0.01) {
+        var made: Vector3[] = []
+        let count = line.points.count
+        for at in 0..<(line.isClosed ? count : (count - 1).max(0)) {
+            let (from, to) = (line.points[at], line.points[(at + 1) % count])
+            for share in GroundLine(ground, from, to).stations(tolerance.maximum(1e-4)) where share < 1 || !line.isClosed && at == count - 2 {
+                let place = share == 1 ? to : from + (to - from) * share
+                made.append(Vector3(place.x, ground.sample(place), place.y))
+            }
+        }
+
+        self = LinePath(made, isClosed: line.isClosed)
+    }
+
+    /// How long it is: on the level if it is upright.
+    public var length: F32 => far[far.count - 1]
+
+    // How far a corner may be from the line, as so many times what its sides are.
+    private static let reach: F32 = 2.8
+
+    private static fn upright(_ ways: Vector3[], _ isClosed: Bool) -> (Vector3[], Vector3[]) {
+        let sides = ways.map { Vector3(-$0.z, 0, $0.x) }.toArray()
+        let count = ways.count
+        let made = (0..<(isClosed ? count : count + 1)).map { at in
+            if count == 0 {
+                return Vector3.unitZ
+            }
+
+            let before = at > 0 ? sides[at - 1] : isClosed ? sides[count - 1] : sides[0]
+            let after = at < count ? sides[at] : sides[count - 1]
+            return LinePath.halfway(before, before, after)
+        }.toArray()
+
+        return (made, made.map { _ in Vector3.unitY }.toArray())
+    }
+
+    // A way square to one direction, moved along that into the plane halfway to the next.
+    private static fn halfway(_ side: Vector3, _ before: Vector3, _ after: Vector3) -> Vector3 {
+        let middle = before + after
+        let long = middle.lengthSquared * 0.5
+        return long < 1e-6 ? side : middle * (1 / long.maximum(2 / (LinePath.reach * LinePath.reach)))
+    }
+
+    private static fn turning(_ ways: Vector3[], _ isClosed: Bool) -> (Vector3[], Vector3[]) {
+        let count = ways.count
+        if count == 0 {
+            return ([.unitZ], [.unitY])
+        }
+
+        // To the right on the level, or for one that starts straight up as for one along x.
+        let first = ways[0]
+        let level = Vector3(-first.z, 0, first.x)
+        var right = level.lengthSquared > 1e-8 ? ScaleSafe.unit(level) : .unitZ
+        var frames = [right]
+        for at in 1..<count + (isClosed ? 1 : 0) {
+            let way = ways[at % count]
+            let turned = Quaternion(from: ways[at - 1], to: way).transform(right)
+            right = ScaleSafe.unit(turned - way * turned.dot(way))
+            frames.append(right)
+        }
+
+        // Round a closed one it comes back turned: each place takes a share of that.
+        var twist = 0 as F32
+        if isClosed {
+            let last = frames.removeLast()
+            twist = PortableMath.atan2(y: last.cross(frames[0]).dot(first), x: last.dot(frames[0]))
+        }
+
+        var (rights, ups): (Vector3[], Vector3[]) = ([], [])
+        for at in 0..<(isClosed ? count : count + 1) {
+            let own = at > 0 ? at - 1 : isClosed ? count - 1 : 0
+            let (way, next) = (ways[own], at < count ? ways[at] : ways[own])
+            let share = PortableMath.sinCos(twist * F32(at > 0 ? at : isClosed ? count : 0) / F32(count))
+            let up = frames[own].cross(way)
+            let side = frames[own] * share.cos + way.cross(frames[own]) * share.sin
+            let above = up * share.cos + way.cross(up) * share.sin
+            rights.append(LinePath.leaned(side, way, next))
+            ups.append(LinePath.leaned(above, way, next))
+        }
+
+        return (rights, ups)
+    }
+
+    // The same for a pipe's sides: along its way until in the plane halfway to the next.
+    private static fn leaned(_ side: Vector3, _ way: Vector3, _ next: Vector3) -> Vector3 {
+        let plane = way + next
+        let along = way.dot(plane)
+        if along < 1e-3 {
+            return side
+        }
+
+        let made = side - way * (side.dot(plane) / along)
+        return made.length > LinePath.reach ? made * (LinePath.reach / made.length) : made
+    }
+
+    // The piece that a place is on, and how far along that: beyond 0 to 1 outside the path.
+    fn piece(_ along: F32) -> (at: Int, share: F32) {
+        var (low, high) = (0, (far.count - 1).max(1))
+        while high - low > 1 {
+            let middle = (low + high) / 2
+            if far[middle] <= along {
+                low = middle
+            } else {
+                high = middle
+            }
+        }
+
+        let long = far.count > 1 ? far[low + 1] - far[low] : 0
+        return (at: low, share: long > 0 && along.isFinite ? (along - far[low]) / long : 0)
+    }
+
+    /// Where a place beside the path is: x is how far along, y up and z to the right, in meters.
+    /// Before the path and after it goes on straight, also of a closed one.
+    public fn place(_ at: Vector3) -> Vector3 {
+        if points.count < 2 {
+            return (points.first ?? .zero) + at
+        }
+
+        let (piece, share) = piece(at.x)
+        return place(piece, share, up: at.y, right: at.z)
+    }
+
+    fn place(_ piece: Int, _ share: F32, up: F32, right: F32) -> Vector3 {
+        fn corner(_ at: Int) -> Vector3 => points[at] + ups[at] * up + rights[at] * right
+        let next = (piece + 1) % points.count
+        // The corners themselves to the bit, from both sides.
+        return share == 0 ? corner(piece) : share == 1 ? corner(next) : corner(piece) + (corner(next) - corner(piece)) * share
+    }
+
+    /// Which way it goes at a place, one meter long.
+    public fn direction(at along: F32) -> Vector3 {
+        if points.count < 2 {
+            return .unitX
+        }
+
+        let at = piece(along).at
+        return ScaleSafe.unit(points[(at + 1) % points.count] - points[at])
+    }
+
+    /// Whether something that reaches so far to one side folds over itself in a corner.
+    public fn isFolded(right: F32) -> Bool {
+        for at in 0..<far.count - 1 {
+            let next = (at + 1) % points.count
+            let way = points[next] - points[at]
+            if (way + (rights[next] - rights[at]) * right).dot(way) <= 0 {
+                return true
+            }
+        }
+
+        return false
+    }
+}

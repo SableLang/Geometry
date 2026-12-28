@@ -1,0 +1,194 @@
+module Geometry.Layout
+
+import Geometry
+import Sable.Collections
+import Sable.Math
+import Sable.Math.Geometry
+
+extension LinePath {
+    /// A mesh bent along the path: its x becomes the way along, y up and z to the right.
+    ///
+    /// `from` and `to` are where the ends of its bounds in x come, in meters along; without them
+    /// x is meters along. Its faces are cut wherever the path has a place, all in the same
+    /// corners, so that it follows closely and stays as whole as it was. Meshes that meet at an
+    /// `x` meet when bent. Groups stay, and texture coordinates and normals go with it. Corners
+    /// that are not finite come where the path begins.
+    ///
+    /// ```sable
+    /// import Geometry
+    ///
+    /// let path = LinePath([.zero, Vector3(2, 0, 0), Vector3(2, 0, 2)])
+    /// let bent = path.bent(MeshShapes.create(.Box), from: 0, to: 4)
+    /// assert(bent.validate().isSolid && bent.faceCount == 10)
+    /// ```
+    public fn bent(_ mesh: EditMesh, from: F32? = none, to: F32? = none) -> EditMesh {
+        var (low, high) = (F32.infinity, -F32.infinity)
+        for at in mesh.positions where at.x.isFinite {
+            (low, high) = (low.minimum(at.x), high.maximum(at.x))
+        }
+
+        let made = EditMesh()
+        if !(high >= low) || points.count < 2 {
+            return made
+        }
+
+        let start = from ?? low
+        let scale = high > low ? ((to ?? (from == none ? high : start + high - low)) - start) / (high - low) : 1
+        let whole = scale.isFinite && start.isFinite
+        let sliver = (high - low) * scale.abs() * 1e-4
+        // Along the path, the ends as they were given.
+        let along = mesh.positions.map { at in
+            if !whole || !at.isFinite {
+                return 0 as F32
+            }
+
+            if at.x == low || at.x == high {
+                return at.x == low ? start : to ?? start + (high - low) * scale
+            }
+
+            // What is beside a place of the path by less than can be seen is on it: no slivers.
+            let own = start + (at.x - low) * scale
+            let (piece, share) = piece(own)
+            let near = far[share < 0.5 ? piece : piece + 1]
+            return (own - near).abs() < sliver ? near : own
+        }.toArray()
+
+        // The pieces each place is in: two where it is on a place of the path.
+        let last = far.count - 2
+        fn pieces(_ at: F32) -> (Int, Int) {
+            let own = piece(at).at
+            return at == far[own] && own > 0 ? (own - 1, own) : at == far[own + 1] && own < last ? (own, own + 1) : (own, own)
+        }
+
+        let places = along.map { pieces($0) }.toArray()
+        fn put(_ piece: Int, _ at: F32, _ up: F32, _ right: F32) -> Vector3 {
+            let share = at == far[piece] ? 0 : at == far[piece + 1] ? 1 : (at - far[piece]) / (far[piece + 1] - far[piece])
+            return place(piece, share, up: up, right: right)
+        }
+
+        for at in 0..<mesh.positionCount {
+            let own = mesh.positions[at].isFinite ? mesh.positions[at] : .zero
+            _ = made.addPosition(put(places[at].1, along[at], own.y, own.z))
+        }
+
+        let hasNormals = !mesh.normals.isEmpty
+        let hasTexCoords = !mesh.texCoords.isEmpty
+        var (normals, texCoords): (Vector3[], Vector2[]) = ([], [])
+        var cuts: [Int3: Int] = [:]
+
+        // Where an edge is cut, the same from both its sides.
+        fn cut(_ a: Int, _ b: Int, _ station: Int) -> Int {
+            let (one, other) = (a.min(b), a.max(b))
+            let key = Int3(I32(one), I32(other), I32(station))
+            if let known = cuts[key] {
+                return known
+            }
+
+            let share = (far[station] - along[one]) / (along[other] - along[one])
+            let (own, next) = (mesh.positions[one], mesh.positions[other])
+            let added = made.addPosition(put(station.min(last), far[station], own.y + (next.y - own.y) * share, own.z + (next.z - own.z) * share))
+            cuts[key] = added
+            return added
+        }
+
+        fn add(_ loop: BentCorner[], _ piece: Int, _ face: MeshFace) {
+            var own: BentCorner[] = []
+            for corner in loop where own.isEmpty || own[own.count - 1].position != corner.position {
+                own.append(corner)
+            }
+
+            if own.count > 1 && own[0].position == own[own.count - 1].position {
+                own.removeLast()
+            }
+
+            // What lies in the plane of a cut belongs to one side alone.
+            let isFlat = own.allSatisfy { $0.along == own[0].along }
+            if own.count < 3 || isFlat && piece != own[0].pieces.1 {
+                return
+            }
+
+            _ = try! made.addFace(own.map { $0.position }.toArray(), group: face.group, smoothing: face.smoothing)
+            for corner in own {
+                if hasTexCoords {
+                    texCoords.append(corner.texCoord)
+                }
+
+                if hasNormals {
+                    normals.append(turned(corner.normal, piece, scale))
+                }
+            }
+        }
+
+        // One loop, whose way along turns back no more than twice.
+        fn divide(_ corners: Int[], _ face: MeshFace) {
+            var loop: BentCorner[] = []
+            for at in 0..<corners.count {
+                let (corner, next) = (corners[at], corners[(at + 1) % corners.count])
+                let (a, b) = (mesh.corners[corner], mesh.corners[next])
+                let (normal, uv) = (hasNormals ? mesh.normals[corner] : .zero, hasTexCoords ? mesh.texCoords[corner] : .zero)
+                loop.append(BentCorner(position: a, along: along[a], pieces: places[a], normal: normal, texCoord: uv))
+                let isForward = along[b] > along[a]
+                let (first, end) = (places[along[a] < along[b] ? a : b].1 + 1, places[along[a] < along[b] ? b : a].0 + 1)
+                for number in 0..<(along[a] == along[b] ? 0 : end - first).max(0) {
+                    let station = isForward ? first + number : end - 1 - number
+                    let share = (far[station] - along[a]) / (along[b] - along[a])
+                    let otherNormal = hasNormals ? mesh.normals[next] : .zero
+                    let otherUv = hasTexCoords ? mesh.texCoords[next] : .zero
+                    loop.append(BentCorner(position: cut(a, b, station), along: far[station], pieces: (station - 1, station), normal: normal + (otherNormal - normal) * share, texCoord: uv + (otherUv - uv) * share))
+                }
+            }
+
+            let first = loop.reduce(Int.max) { $0.min($1.pieces.0) }
+            let end = loop.reduce(0) { $0.max($1.pieces.1) }
+            for piece in first..<end + 1 {
+                add(loop.filter { $0.pieces.0 == piece || $0.pieces.1 == piece }.toArray(), piece, face)
+            }
+        }
+
+        var triangles: Int[] = []
+        for number in 0..<mesh.faceCount {
+            let face = mesh.faces[number]
+            let corners = (face.start..<face.start + face.count).toArray()
+            var (turns, way) = (0, 0 as F32)
+            for at in 0..<corners.count * 2 {
+                let step = along[mesh.corners[corners[(at + 1) % corners.count]]] - along[mesh.corners[corners[at % corners.count]]]
+                if step != 0 {
+                    turns += at >= corners.count && step * way < 0 ? 1 : 0
+                    way = step
+                }
+            }
+
+            if turns <= 2 {
+                divide(corners, face)
+                continue
+            }
+
+            // It goes back and forth: by triangles, which cannot.
+            if triangles.isEmpty {
+                triangles = mesh.triangulateCorners()
+            }
+
+            for at in 0..<triangles.count / 3 where triangles[at * 3] >= face.start && triangles[at * 3] < face.start + face.count {
+                divide([triangles[at * 3], triangles[at * 3 + 1], triangles[at * 3 + 2]], face)
+            }
+        }
+
+        if hasNormals {
+            try! made.setNormals(normals)
+        }
+
+        if hasTexCoords {
+            try! made.setTexCoords(texCoords)
+        }
+
+        return made
+    }
+
+    // A normal, on a piece whose x was made so many times as long.
+    private fn turned(_ normal: Vector3, _ piece: Int, _ scale: F32) -> Vector3 {
+        let next = (piece + 1) % points.count
+        let way = (points[next] - points[piece]) * (scale / (far[piece + 1] - far[piece]).maximum(1e-30))
+        let (up, right) = (ups[piece] + ups[next], rights[piece] + rights[next])
+        return ScaleSafe.unit(up.cross(right) * normal.x + right.cross(way) * normal.y + way.cross(up) * normal.z)
+    }
+}

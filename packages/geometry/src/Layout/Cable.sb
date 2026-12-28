@@ -1,0 +1,222 @@
+module Geometry.Layout
+
+import Geometry
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A cable, rope or chain that hangs between two places by its own weight.
+///
+/// It is made of links that are straight and all as long, and hangs as such a chain does, so that
+/// the lengths of its pieces add up to what was asked for. With more links it is rounder. Where
+/// its ends are nearer to each other on the level than a link is long it hangs in a fold, whose
+/// links are a little longer on one side than on the other.
+///
+/// ```sable
+/// let cable = try! Cable(from: Vector3(0, 8, 0), to: Vector3(30, 9, 0), length: 31)
+/// assert((cable.path.length - 31).abs() < 1e-3)
+/// // It hangs below both ends.
+/// assert(cable.points[12].y < 6)
+/// ```
+public struct Cable: Sendable {
+    /// Its places from one end to the other: one more than it has links.
+    public let points: Vector3[]
+
+    /// How long it is, in meters.
+    public let length: F32
+
+    /// A cable of so many meters, of 2 links or more. Throws `TooShort` if it does not reach,
+    /// and `InvalidSetting`. One that is no longer than its ends are apart is straight.
+    public init(from: Vector3, to: Vector3, length: F32, links: Int = 24) throws(LayoutError) {
+        if links < 2 || links > 1_000_000 {
+            throw .InvalidSetting(name: "links", reason: "must be 2 to 1000000")
+        }
+
+        if !from.isFinite || !to.isFinite {
+            throw .InvalidSetting(name: "from", reason: "and to must be finite")
+        }
+
+        try LayoutError.check("length", length, to: 1e9)
+        let (x, y, z) = (F64(to.x) - F64(from.x), F64(to.y) - F64(from.y), F64(to.z) - F64(from.z))
+        let level = (x * x + z * z).squareRoot()
+        let apart = (level * level + y * y).squareRoot()
+        let long = F64(length)
+        if long < apart * (1 - 1e-6) {
+            throw .TooShort(by: F32(apart - long))
+        }
+
+        self.length = length
+        if long <= apart * (1 + 1e-6) {
+            points = (0..<links + 1).map { $0 == links ? to : from + (to - from) * (F32($0) / F32(links)) }.toArray()
+            return
+        }
+
+        let piece = long / F64(links)
+        var places = level > 0 ? Cable.hang(level / piece, y / piece, links) : []
+        if places.isEmpty || (places[links].0 - level / piece).abs() + (places[links].1 - y / piece).abs() > 1e-6 * F64(links) {
+            places = Cable.fold(level / piece, y / piece, links)
+        }
+
+        let last = places[links]
+        points = (0..<links + 1).map { at in
+            if at == links {
+                return to
+            }
+
+            // What the solution is off by goes to all.
+            let share = F64(at) / F64(links)
+            let along = level > 0 ? places[at].0 * piece / level + (1 - last.0 * piece / level) * share : 0
+            let up = places[at].1 * piece + (y - last.1 * piece) * share
+            return Vector3(F32(F64(from.x) + x * along), F32(F64(from.y) + up), F32(F64(from.z) + z * along))
+        }.toArray()
+    }
+
+    // Two straight sides, down from the lower end and up to the other. The more it hangs down the
+    // nearer its lowest place is to halfway: from no more than its ends are apart to any length.
+    private static fn fold(_ wide: F64, _ high: F64, _ links: Int) -> (F64, F64)[] {
+        let (long, rise) = (F64(links), high.abs())
+        fn low(_ down: F64) -> F64 => down > 0 ? wide * 0.5 * down / (down + rise) : 0
+        fn sides(_ down: F64) -> (F64, F64) {
+            let (one, other) = (low(down), wide - low(down))
+            return ((one * one + down * down).squareRoot(), (other * other + (down + rise) * (down + rise)).squareRoot())
+        }
+
+        var (least, most) = (0 as F64, long)
+        for _ in 0..<100 {
+            let middle = (least + most) * 0.5
+            if sides(middle).0 + sides(middle).1 < long {
+                least = middle
+            } else {
+                most = middle
+            }
+        }
+
+        let first = Int(sides(least).0.rounded()).max(1).min(links - 1)
+        let made = (0..<links + 1).map { at in
+            let (down, up) = (F64(at.min(first)) / F64(first), F64((at - first).max(0)) / F64(links - first))
+            return (low(least) * down + (wide - low(least)) * up, (least + rise) * up - least * down)
+        }.toArray()
+
+        // The same from the other end.
+        return high >= 0 ? made : made.reversed().map { (wide - $0.0, $0.1 - rise) }.toArray()
+    }
+
+    // The places of a chain of links of 1 between ends so far apart, along and up. The force
+    // along it is level by the same everywhere, and up by one more at each link. Those two at
+    // its middle are where a convex function is least.
+    private static fn hang(_ wide: F64, _ high: F64, _ links: Int) -> (F64, F64)[] {
+        let long = F64(links)
+        // Begin with the curve of a cable without links: wide = 2 a x and flat = 2 a sinh x.
+        let flat = (long * long - high * high).squareRoot()
+        let ratio = flat / wide
+        var x = ratio < 3 ? (6 * (ratio - 1)).squareRoot() : PortableMath.log(2 * ratio) + PortableMath.log(PortableMath.log(2 * ratio))
+        for _ in 0..<20 {
+            let (up, down) = (PortableMath.exp(x), PortableMath.exp(-x))
+            let sinh = x < 1e-3 ? x + x * x * x / 6 : (up - down) * 0.5
+            let next = x - (sinh - ratio * x) / ((up + down) * 0.5 - ratio).maximum(1e-300)
+            if !(next > 0) || (next - x).abs() < 1e-14 * x {
+                break
+            }
+
+            x = next
+        }
+
+        var level = wide / (2 * x)
+        var up = level * high / flat
+        let middle = (long - 1) * 0.5
+        fn value(_ level: F64, _ up: F64) -> F64 {
+            var sum = -level * wide - up * high
+            for at in 0..<links {
+                let own = up + F64(at) - middle
+                sum += (level * level + own * own).squareRoot()
+            }
+
+            return sum
+        }
+
+        var least = value(level, up)
+        for _ in 0..<100 {
+            var (g, h, a, b, c) = (-wide, -high, 0.0, 0.0, 0.0)
+            for at in 0..<links {
+                let own = up + F64(at) - middle
+                let one = 1 / (level * level + own * own).squareRoot()
+                let (p, q) = (level * one, own * one)
+                g += p
+                h += q
+                a += q * q * one
+                b -= p * q * one
+                c += p * p * one
+            }
+
+            let whole = a * c - b * b
+            if g.abs() + h.abs() < 1e-11 * long || !(whole > 0) {
+                break
+            }
+
+            let (stepLevel, stepUp) = ((h * b - g * c) / whole, (g * b - h * a) / whole)
+            var (share, isBetter) = (1.0, false)
+            for _ in 0..<50 {
+                let nextLevel = level + stepLevel * share
+                if nextLevel > 0 {
+                    let next = value(nextLevel, up + stepUp * share)
+                    // Where it is flat to the last digit the step is as good.
+                    if next <= least + 1e-15 * (long + level * wide) {
+                        (level, up, least, isBetter) = (nextLevel, up + stepUp * share, next, true)
+                        break
+                    }
+                }
+
+                share *= 0.5
+            }
+
+            if !isBetter {
+                break
+            }
+        }
+
+        var places = [(0 as F64, 0 as F64)]
+        for at in 0..<links {
+            let own = up + F64(at) - middle
+            let one = 1 / (level * level + own * own).squareRoot()
+            places.append((places[at].0 + level * one, places[at].1 + own * one))
+        }
+
+        return places
+    }
+
+    /// Cables from pole to pole, each longer than its ends are apart by a share: 0 or more. Two
+    /// poles at one place have none between them.
+    ///
+    /// ```sable
+    /// let poles = [Vector3(0, 8, 0), Vector3(40, 9, 0), Vector3(80, 7, 10)]
+    /// assert((try! Cable.over(poles, slack: 0.02)).count == 2)
+    /// ```
+    public static fn over(_ poles: Vector3[], slack: F32, links: Int = 24) throws(LayoutError) -> Cable[] {
+        try LayoutError.check("slack", slack, canBeLeast: true)
+        var made: Cable[] = []
+        for at in 1..<poles.count.max(1) where poles[at] != poles[at - 1] {
+            made.append(try Cable(from: poles[at - 1], to: poles[at], length: (poles[at] - poles[at - 1]).length * (1 + slack), links: links))
+        }
+
+        return made
+    }
+
+    /// Its places as a path, to bend or sweep along.
+    public var path: LinePath => LinePath(points, isUpright: false)
+
+    /// It as a round solid, of 3 sides or more.
+    ///
+    /// ```sable
+    /// let rope = try! Cable(from: .zero, to: Vector3(4, 0, 0), length: 5, links: 12)
+    /// assert(rope.mesh(radius: 0.02, sides: 6).validate().isSolid)
+    /// ```
+    public fn mesh(radius: F32, sides: Int = 6) -> EditMesh => path.swept(PipeSettings.round(radius, sides: sides))
+
+    /// Where the links of a chain are.
+    public fn links() -> CableLink[] {
+        return (1..<points.count).map { at in
+            let way = points[at] - points[at - 1]
+            let turn = at % 2 == 0 ? .identity : PortableMath.turn(axis: .unitX, angle: 1.5707964)
+            return CableLink(position: (points[at] + points[at - 1]) * 0.5, rotation: turn * Quaternion(from: .unitX, to: way))
+        }.toArray()
+    }
+}
