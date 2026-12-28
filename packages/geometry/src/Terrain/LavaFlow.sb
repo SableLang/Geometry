@@ -1,0 +1,94 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Lava that comes out of the ground, runs down it, cools, stiffens and stays.
+///
+/// ```sable
+/// let slope = Field(FieldGrid(width: 64, depth: 33, spacing: 5)) { at in 60 - at.x * 0.2 }
+/// let lava = try! LavaFlow.run(over: slope, from: [Vector2(60, 80)], LavaSettings(volume: 10_000))
+/// // All of it lies there, and it ran downhill.
+/// assert((lava.total * 25 - 10_000).abs() < 10)
+/// assert(lava[20, 16] > 0 && lava[2, 16] == 0)
+/// ```
+public enum LavaFlow {
+    /// How many meters of rock the lava is at each sample once it is cold. It comes out at the
+    /// samples nearest to `vents`, as much at each; none comes from a vent off the ground or
+    /// where the ground is no number.
+    ///
+    /// None is lost: it stops at the ground's border as at a wall, where the ground is no
+    /// number, and where `mask` is 0. Throws `InvalidSetting`, `GridsDiffer`, `TooLarge` if it
+    /// needs more memory than `limits` allows, and `Canceled`.
+    public static fn run(over ground: Field, from vents: Vector2[], mask: Field? = none, _ settings: LavaSettings, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> Field {
+        try settings.validate()
+        let grid = ground.grid
+        if let mask, mask.grid != grid {
+            throw .GridsDiffer
+        }
+
+        let bytes = grid.count * bytesASample
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        let threads = limits.threads
+        // What it cannot run over stands higher than any lava.
+        let width = grid.width
+        let bed = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                row[x] = ground[x, z].abs() < 1e6 && Drift.held(mask, z * width + x) > 0 ? ground[x, z] : wall
+            }
+        }
+
+        let sources = vents.filter { $0.isFinite }.map { grid.cell($0 + Vector2(grid.spacing, grid.spacing) * 0.5) }.filter { grid.contains($0.x, $0.z) && bed[$0.x, $0.z] < wall }.toArray()
+        if sources.isEmpty || settings.volume == 0 {
+            return Field(grid)
+        }
+
+        var sheet = LavaSheet(bed, settings, threads: threads)
+        // The fastest lava passes a fifth of a sample's on in a step.
+        let step = grid.spacing / settings.speed * 0.2
+        let pours = Int((settings.hours / step).rounded(.Up).minimum(200_000)).max(1)
+        let each = settings.volume / (F32(pours) * F32(sources.count) * grid.spacing * grid.spacing)
+        let work = WorkProgress(progress, total: pours, cancel: cancel)
+        for _ in 0..<pours {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
+            for source in sources {
+                sheet.pour(each, source.x, source.z)
+            }
+
+            _ = sheet.run(cooling: step)
+            work.finish()
+        }
+
+        // It runs on until it is stiff. The slower it creeps the less it matters how long a
+        // step is, so each is a little longer than the one before.
+        var cooling = step
+        for turn in 0..<10_000 {
+            if turn % 16 == 0 && work.isCanceled {
+                throw .Canceled
+            }
+
+            if !sheet.run(cooling: cooling) {
+                break
+            }
+
+            cooling *= 1.005
+        }
+
+        work.done()
+        return Field(made: sheet.depths, grid)
+    }
+
+    private static let wall: F32 = 1e8
+
+    // The bed, the lava and its heat, twice, with what passes both ways.
+    private static let bytesASample = 48
+}

@@ -1,0 +1,100 @@
+module GlacierTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Terrain
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// A V valley that comes down from the right, in the middle of a grid.
+fn valley(spacing: F32 = 50, rough: F32 = 0) throws -> Field {
+    let grid = FieldGrid(width: Int(6400 / spacing) + 1, depth: Int(3200 / spacing) + 1, spacing: spacing)
+    let noise = try Noise(NoiseSettings(style: .Ridged, feature: 2500, octaves: 6), seed: Seed(5))
+    return Field(grid) { at in at.x * 0.16 + ((at.y - 1600).abs() * 0.45).minimum(500) + noise.value(at) * rough }
+}
+
+// How wide a valley is, so many meters over its floor.
+fn wide(_ ground: Field, _ x: Int, over: F32) -> F32 {
+    let floor = (0..<ground.depth).map { ground[x, $0] }.toArray().reduce(F32.infinity) { $0.minimum($1) }
+    return F32((0..<ground.depth).filter { ground[x, $0] < floor + over }.count) * ground.grid.spacing
+}
+
+@test(tags: ["nightly"])
+fn aVValleyBecomesAU() throws {
+    let ground = try valley()
+    let land = try Glacier.shape(ground, GlacierSettings(line: 1080))
+    let (before, after) = (wide(ground, 90, over: 40), wide(land.height, 90, over: 40))
+    expect(after > before * 1.6, "\(before) m wide, and \(after)")
+    // Its sides are steeper than they were.
+    let steep = (20..<45).map { (land.height[90, $0 - 1] - land.height[90, $0 + 1]) / 100 }.toArray().reduce(0 as F32) { $0.maximum($1) }
+    expect(steep > 0.55, "\(steep)")
+    // What is worn off is in the moraines or away.
+    GroundChecks.expectConserved(land.wear.total * 2500, land.moraine.total * 2500 + land.away, within: 1e-5)
+    GroundChecks.expectConserved(ground.total * 2500, land.height.total * 2500 + land.away, within: 1e-5)
+}
+
+@test
+fn rubbleLiesWhereTheIceEnded() throws {
+    let ground = try valley(spacing: 100)
+    let land = try Glacier.shape(ground, GlacierSettings(line: 1080))
+    GroundChecks.expectConserved(land.wear.total * 10_000, land.moraine.total * 10_000 + land.away, within: 1e-5)
+    let snout = (0..<ground.width).first { land.ice[$0, 16] > 10 } ?? 0
+    let most = (0..<ground.width).max(by: { land.moraine[$0, 16] < land.moraine[$1, 16] }) ?? 0
+    expect(snout > 5 && (most - snout).abs() < 6 && land.moraine[most, 16] > 5, "ice from \(snout), most rubble at \(most): \(land.moraine[most, 16]) m")
+    // None before it.
+    expect((0..<snout - 6).allSatisfy { land.moraine[$0, 16] == 0 })
+}
+
+@test(tags: ["nightly"])
+fn iceShapesMountains() throws {
+    let ground = try valley(spacing: 25, rough: 200)
+    let mask = Field(ground.grid) { at in ((at.y - 400) / 200).maximum(0).minimum(1) }
+    let land = try Glacier.shape(ground, mask: mask, GlacierSettings(line: 1110))
+    MaskChecks.expectKept(ground, land.height, mask: mask)
+    GroundPicture.sheet([GroundPicture(shading: ground), GroundPicture(shading: land.height), GroundPicture(values: land.ice, from: 0, to: 300), GroundPicture(values: land.moraine, from: 0, to: 40)], columns: 2).expectLooksLike(named: "glacier")
+}
+
+@test(tags: ["nightly"])
+fn finerGroundHasTheSameValley() throws {
+    GeneratorChecks.expectSameAtAnySpacing([50, 25], within: 0.1) { spacing in
+        let ground = try valley(spacing: spacing)
+        return try Glacier.shape(ground, GlacierSettings(line: 1080)).wear.range.maximum
+    }
+}
+
+@test
+fn lowLandHasNoIce() throws {
+    let ground = try valley(spacing: 200)
+    let land = try Glacier.shape(ground, GlacierSettings(line: 5000))
+    expect(land.height == ground && land.ice.range.maximum == 0 && land.away == 0)
+}
+
+@test
+fn iceIsAGenerator() throws {
+    let ground = try valley(spacing: 200, rough: 100)
+    let settings = GlacierSettings(line: 1080)
+    GeneratorChecks.expectSameOnAnyThreads { try Glacier.shape(ground, settings, limits: GeneratorLimits(threads: $0)).height.values }
+    GeneratorChecks.expectSameOnEverySystem(try Glacier.shape(ground, settings).height.values, named: "glacier")
+    GeneratorChecks.expectReportsAndStops { progress, cancel in _ = try Glacier.shape(ground, settings, progress: progress, cancel: cancel) }
+    GeneratorChecks.expectKeepsToMemory { _ = try Glacier.shape(ground, settings, limits: $0) }
+}
+
+@test
+fn brokenGroundHasIceToo() throws {
+    for ground in GroundShapes.broken() {
+        let land = try Glacier.shape(ground, GlacierSettings(line: -10, years: 1000))
+        expect((0..<ground.grid.count).allSatisfy { ground.values[$0].isFinite || land.height.values[$0].bits == ground.values[$0].bits })
+    }
+
+    let grid = FieldGrid(width: 4, depth: 4)
+    expectThrows(FieldError.GridsDiffer) { _ = try Glacier.shape(Field(grid), mask: Field(FieldGrid(width: 4, depth: 5)), GlacierSettings(line: 0)) }
+}
+
+@test
+fn glacierSettingsAreChecked() {
+    for settings in [GlacierSettings(line: .nan), GlacierSettings(line: 0, gradient: 0), GlacierSettings(line: 0, most: 0), GlacierSettings(line: 0, years: -1), GlacierSettings(line: 0, wear: -1), GlacierSettings(line: 0, halts: -1), GlacierSettings(line: 0, kept: 2), GlacierSettings(line: 0, walls: 0)] {
+        expect((try? settings.validate()) == none)
+    }
+}

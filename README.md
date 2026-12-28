@@ -15,9 +15,8 @@ libraries and no dependency but the toolchain.
   transfer of UVs, colors and skin weights.
 - **For engines.** Cluster level of detail, mesh distance fields, navmeshes.
 
-Meshes and settings go in and arrays come out. The package knows of no GPU, no renderer
-and no file format, so it fits in a build tool, an editor or a game alike. A second one,
-[`geometry-gpu`](#on-a-graphics-device), runs some of it on a graphics device.
+Meshes and settings go in and arrays come out. Nothing here knows about a GPU, a
+renderer or a file format, so it fits in a build tool, an editor or a game alike.
 
 ## Install
 
@@ -28,7 +27,7 @@ sable add geometry --git https://github.com/SableLang/Geometry
 There is no tagged release yet, so this takes the tip of `master`; your lock file
 pins the commit. The API may still change between commits.
 
-It needs Sable 0.28.0 or newer.
+It needs Sable 0.27.0 or newer.
 
 ## A first example
 
@@ -79,6 +78,11 @@ try! quads.setTexCoords(uvs)
 | find ridges, valleys, sun, shelter and distances | `Field.forms`, `sunlight`, `distances` | `Geometry.Fields` |
 | raise mountains that rivers cut into | `Uplift` | `Geometry.Terrain` |
 | wear ground down with rain: gullies, fans and valley floors | `Erosion` | `Geometry.Terrain` |
+| cut cliffs back, lay beaches and bars, build deltas | `Coast` | `Geometry.Terrain` |
+| blow sand into dunes, by its amount and the winds | `Dunes` | `Geometry.Terrain` |
+| let it snow: drifts, hollows filled, faces bare | `Snow` | `Geometry.Terrain` |
+| carve valleys with ice and leave moraines | `Glacier` | `Geometry.Terrain` |
+| build volcanoes, run lava, blast craters | `Volcano`, `LavaFlow`, `Crater` | `Geometry.Terrain` |
 | let loose ground slide, rock break up and slopes fail | `LooseGround`, `Landslide` | `Geometry.Terrain` |
 | lay rock in beds with folds, faults and cracks | `RockLayers`, `RockCracks` | `Geometry.Terrain` |
 | draw land: ridges, coasts, rivers from their mouths, stamps | `LandSketch`, `RiverGrowth`, `TerrainStamp` | `Geometry.Terrain` |
@@ -92,18 +96,6 @@ try! quads.setTexCoords(uvs)
 | find warmth, rain, moisture, soil and biomes of a map, and where a plant does well | `Climate`, `BiomeMap`, `PlantNeeds` | `Geometry.Climate` |
 | find the straight skeleton of a shape: roofs, strips along its sides, its middle line | `StraightSkeleton` | `Geometry.Planar` |
 | join places by roads, trails, railways and power lines over land | `RouteNetwork`, `RouteLink` | `Geometry.Roads` |
-| lay out a town's streets and blocks, and edit them one by one | `StreetPlan` | `Geometry.Roads` |
-| divide a block into lots, and find where on them to build | `LotPlan`, `Lot` | `Geometry.Roads` |
-| make roads into meshes with junctions, lanes and markings | `RoadNetwork`, `RoadSurface` | `Geometry.Roads` |
-| build their bridges, tunnels and walls, and shape the ground for them | `RoadWorks`, `RoadGround` | `Geometry.Roads` |
-| divide a length, a wall or a box into parts by rules written as text: fences, facades, shelves | `Grammar`, `LayoutBox` | `Geometry.Layout` |
-| put fences, hedges and lamps along a line on the ground, with posts at corners | `LineLayout`, `LinePart` | `Geometry.Layout` |
-| bend a mesh along a line, or make a rail of a section | `LinePath` | `Geometry.Layout` |
-| hang cables, ropes and chains, and lay pipes and ducts | `Cable`, `PipeRun` | `Geometry.Layout` |
-| build walls of fitted stones, and stairs on slopes | `StoneWall`, `StairPath` | `Geometry.Layout` |
-| make a building of a lot, or of a rough mesh: walls, windows, doors toward the street, stairs, roofs, and a mesh for each level of detail | `Building`, `BuildingMass`, `BuildingStyle` | `Geometry.Buildings` |
-| put a gable, hip, mansard, shed or flat roof on any plan, with dormers, chimneys and gutters | `BuildingRoof` | `Geometry.Buildings` |
-| divide a floor into rooms, flats and corridors with doors, stairs one can walk, and furniture that leaves the ways free | `FloorPlan`, `InteriorSettings`, `FurnitureRule` | `Geometry.Buildings` |
 | join, cut and widen polygons, and lines into areas | `PlanarShape`, `PlanarArrangement` | `Geometry.Planar` |
 | work on lines in the plane, and find the cheapest way | `Polyline`, `ShortestPaths` | `Geometry.Planar` |
 | scatter points on ground, meshes, in space and along lines | `Scatter`, `PointSet` | `Geometry.Points` |
@@ -121,31 +113,6 @@ import only the modules you use: `Geometry.Clusters`, `Geometry.DistanceFields`,
 only `Geometry`, and `Geometry.Remeshing` needs the last two as well.
 `Geometry.Terrain` needs
 `Geometry.Fields`. `Geometry.Testing` holds test meshes and comparisons, for tests of your own.
-
-## On a graphics device
-
-The package `geometry-gpu` makes some of the same results on a device of
-[Platform](https://github.com/SableLang/Platform)'s, which you open and own. So far that
-is one kernel: the blur of a field. Ask for the result, and the CPU makes it wherever the
-device cannot:
-
-```sable
-let kernels = try GpuKernels(device)
-let soft = heights.blurred(radius: 20, on: kernels)
-if let why = soft.fellBack {
-    print("made on the CPU: \(why.description())")
-}
-```
-
-`GpuBlur` records the same work into a frame of your own, in slices, and `GpuField` and
-`GpuPoints` hold fields and points in buffers your shaders can read.
-
-- **Close, not equal.** A device agrees with the CPU within a tolerance that each kernel
-  states (`GpuBlur.tolerance`). Where machines must agree to the bit, use the CPU.
-- **Faster on a real graphics card, perhaps not on a small one.** The CPU's versions use
-  every core. Measure yours with `sable bench` in `packages/geometry-gpu`.
-- **Vulkan and Metal.** With WebGPU in a browser the CPU makes everything: the kernels are
-  not compiled for it, and a page cannot wait for a buffer to be read back.
 
 ## What you can rely on
 

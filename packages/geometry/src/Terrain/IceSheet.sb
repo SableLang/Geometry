@@ -1,0 +1,265 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+// Ice on its bed, that flows down its own surface: thick or steep ice faster, by the shallow
+// ice law with sliding. It is solved so that a step of years stays calm, along x and then
+// along z, eight lines at a time.
+package struct IceSheet {
+    let width: Int
+    let depth: Int
+    let spacing: F32
+    let threads: Int
+
+    // Rock with what lies on it, and the top of the ice.
+    var bed: F32[]
+    var top: F32[]
+
+    // How fast it slides, in meters a year.
+    private(set) var sliding: F32[]
+
+    private static let plug: F32 = 180
+
+    // How many meters of bend hold it back by half.
+    private static let notch: F32 = 1500
+
+    // How readily ice passed at the last step.
+    private var eased: F32[] = []
+    private var isAlongFirst: Bool = false
+
+    // Over how many meters the slope of the ice counts.
+    private static let stiff: F32 = 100
+
+    // How readily ice bends under its own weight, and how readily it slides.
+    private static let bends: F32 = 2.15e-5
+    private static let slides: F32 = 0.6
+
+    package init(_ bed: F32[], width: Int, depth: Int, spacing: F32, threads: Int) {
+        self.bed = bed
+        self.width = width
+        self.depth = depth
+        self.spacing = spacing
+        self.threads = threads
+        top = bed
+        sliding = F32[](repeating: 0, count: bed.count)
+    }
+
+    @inline(always)
+    package fn thickness(_ at: Int) -> F32 => (top[at] - bed[at]).maximum(0)
+
+    // Years of snow, melt and flow: above the line ice grows, below it shrinks.
+    package mutating fn flow(years: F32, line: F32, _ settings: GlacierSettings) {
+        let (width, depth, spacing, bed, before) = (self.width, self.depth, self.spacing, self.bed, top)
+        // How far each sample passes ice on for a fall of a meter in a meter.
+        let eases = IceSheet.rows(width, depth, threads) { z, row in
+            for x in 0..<width {
+                let at = z * width + x
+                let ice = before[at] - bed[at]
+                if !(ice > 0) {
+                    row[x] = 0
+                    continue
+                }
+
+                let steep = IceSheet.steepness(before, x, z, width, depth, spacing).minimum(0.7)
+                let bent = IceSheet.bends * ice * ice * ice * ice * ice * steep * steep
+                row[x] = (bent + IceSheet.speed(ice, steep) * ice / steep.maximum(1e-3)).minimum(5e6)
+            }
+        }
+
+        let wide = smoothed(eases)
+        let eased = IceSheet.rows(width, depth, threads) { z, row in
+            for x in 0..<width {
+                row[x] = eases[z * width + x] > 0 ? wide[z * width + x] : 0
+            }
+        }
+
+        self.eased = eased
+        let share = years / (spacing * spacing)
+        let grown = IceSheet.rows(width, depth, threads) { z, row in
+            for x in 0..<width {
+                let at = z * width + x
+                row[x] = (before[at] + (settings.gradient * (before[at] - line)).minimum(settings.most) * years).maximum(bed[at])
+            }
+        }
+
+        // The one way first and then the other, by turns, so that neither has more of it.
+        let along: F32[]
+        if isAlongFirst {
+            along = solved(solved(grown, before, eased, share, alongX: false), before, eased, share, alongX: true)
+        } else {
+            along = solved(solved(grown, before, eased, share, alongX: true), before, eased, share, alongX: false)
+        }
+
+        top = IceSheet.rows(width, depth, threads) { z, row in
+            for x in 0..<width {
+                let at = z * width + x
+                // Over the border the ice breaks off.
+                let isBorder = x == 0 || z == 0 || x == width - 1 || z == depth - 1
+                row[x] = isBorder ? bed[at] : along[at].maximum(bed[at])
+            }
+        }
+
+        isAlongFirst = !isAlongFirst
+    }
+
+    // How fast the ice slides now. It is stiff, so a place goes with those about it.
+    mutating fn slide() {
+        let (width, depth, spacing, bed, after) = (self.width, self.depth, self.spacing, self.bed, top)
+        // Its slope is that over several times its thickness; the ground beside it has no part
+        // in that.
+        let grid = FieldGrid(width: width, depth: depth, spacing: spacing)
+        let flow = eased
+        let isIce = Field(made: IceSheet.rows(width, depth, threads) { z, row in
+            for x in 0..<width {
+                row[x] = after[z * width + x] - bed[z * width + x] > 1 ? 1 : 0
+            }
+        }, grid)
+
+        let shares = isIce.blurred(radius: IceSheet.stiff, threads: threads).values
+        let sums = (try! Field(made: after, grid).multiplied(isIce, threads: threads)).blurred(radius: IceSheet.stiff, threads: threads).values
+        let level = IceSheet.rows(width, depth, threads) { z, row in
+            for x in 0..<width {
+                let at = z * width + x
+                row[x] = shares[at] > 1e-3 ? sums[at] / shares[at] : after[at]
+            }
+        }
+
+        sliding = IceSheet.rows(width, depth, threads) { z, row in
+            for x in 0..<width {
+                let at = z * width + x
+                let ice = after[at] - bed[at]
+                if !(ice > 1) {
+                    row[x] = 0
+                    continue
+                }
+
+                let (fall, rise) = (IceSheet.gradient(level, x, z, width, depth, spacing), IceSheet.gradient(bed, x, z, width, depth, spacing))
+                // Water under ice that has to climb freezes, and holds the ice off its bed: so
+                // basins get only so deep.
+                let climbs = -fall.dot(rise) / fall.dot(fall).maximum(1e-6)
+                // Thin ice has no hold on rock.
+                row[x] = (flow[z * width + x] * fall.length.minimum(0.7) / ice).minimum(150) * (ice / 100).minimum(1) * (1 - climbs / 1.5).maximum(0).minimum(1)
+            }
+        }
+
+        // It moves nearly as one across its valley, held back at the sides alone.
+        let plug = Field(made: sliding, grid).blurred(radius: IceSheet.plug, threads: threads).values
+        let round = Field(made: bed, grid).blurred(radius: 90, threads: threads).values
+        let near = isIce.blurred(radius: IceSheet.plug, threads: threads).values
+        sliding = IceSheet.rows(width, depth, threads) { z, row in
+            for x in 0..<width {
+                let at = z * width + x
+                let speed = near[at] > 1e-3 ? plug[at] / near[at] : 0
+                let thick = ((after[at] - bed[at] - 30) / 120).maximum(0).minimum(1)
+                let hold = thick * thick * (3 - 2 * thick)
+                // A notch holds the ice at both its sides, so its sides wear faster than it does,
+                // until the valley is round.
+                let bend = IceSheet.bend(round, x, z, width, depth, spacing)
+                row[x] = speed / (1 + speed / 40) * hold / (1 + IceSheet.notch * bend.maximum(0))
+            }
+        }
+    }
+
+    // Each the mean of the nine about it, the nearer ones more.
+    private fn smoothed(_ values: F32[]) -> F32[] {
+        let (width, depth) = (self.width, self.depth)
+        return IceSheet.rows(width, depth, threads) { z, row in
+            let (back, front) = ((z - 1).max(0) * width, (z + 1).min(depth - 1) * width)
+            for x in 0..<width {
+                let (left, right) = ((x - 1).max(0), (x + 1).min(width - 1))
+                let here = z * width
+                let middle = values[here + x] * 4 + (values[here + left] + values[here + right] + values[back + x] + values[front + x]) * 2
+                row[x] = (middle + values[back + left] + values[back + right] + values[front + left] + values[front + right]) / 16
+            }
+        }
+    }
+
+    private static fn speed(_ ice: F32, _ steep: F32) -> F32 => (slides * ice * ice * steep * steep * steep).minimum(150)
+
+    private static fn steepness(_ top: F32[], _ x: Int, _ z: Int, _ width: Int, _ depth: Int, _ spacing: F32) -> F32 => gradient(top, x, z, width, depth, spacing).length
+
+    private static fn gradient(_ top: F32[], _ x: Int, _ z: Int, _ width: Int, _ depth: Int, _ spacing: F32) -> Vector2 {
+        let (left, right) = ((x - 1).max(0), (x + 1).min(width - 1))
+        let (back, front) = ((z - 1).max(0), (z + 1).min(depth - 1))
+        return Vector2((top[z * width + right] - top[z * width + left]) / (F32((right - left).max(1)) * spacing), (top[front * width + x] - top[back * width + x]) / (F32((front - back).max(1)) * spacing))
+    }
+
+    // How hollow the bed is over some 200 m, as one over meters.
+    private static fn bend(_ bed: F32[], _ x: Int, _ z: Int, _ width: Int, _ depth: Int, _ spacing: F32) -> F32 {
+        let far = Int((100 / spacing).rounded()).max(1)
+        let (left, right) = ((x - far).max(0), (x + far).min(width - 1))
+        let (back, front) = ((z - far).max(0) * width, (z + far).min(depth - 1) * width)
+        let sides = bed[z * width + left] + bed[z * width + right] + bed[back + x] + bed[front + x]
+        let wide = F32(far) * spacing
+        return (sides - 4 * bed[z * width + x]) / (wide * wide)
+    }
+
+    static fn rows(_ width: Int, _ depth: Int, _ threads: Int, _ body: @Sendable (Int, inout F32[]) -> Void) -> F32[] {
+        return Field.byRows(FieldGrid(width: width, depth: depth), threads: threads, body).values
+    }
+
+    // What the heights are once ice has flowed along x or z for the time: each line a
+    // system of three diagonals, eight lines at a time. Ice goes from a sample as readily as the
+    // higher of two lets it, so none comes of bare rock.
+    private fn solved(_ values: F32[], _ heights: F32[], _ eases: F32[], _ share: F32, alongX: Bool) -> F32[] {
+        let (width, lines, length, threads) = (self.width, alongX ? depth : width, alongX ? width : depth, self.threads)
+        let groups = (lines + 7) / 8
+        let parts = (0..<groups).parallel.withDegree(threads).map { group -> Lanes[] in
+            let first = (group * 8).min((lines - 8).max(0))
+            @inline(always)
+            fn load(_ of: F32[], _ at: Int) -> Lanes {
+                if !alongX && lines >= 8 {
+                    return lanes(of[0...], at * width + first)
+                }
+
+                var eight = Lanes(repeating: 0)
+                for lane in 0..<lines.min(8) {
+                    eight[lane] = of[alongX ? (first + lane) * width + at : at * width + first + lane]
+                }
+
+                return eight
+            }
+
+            var sweep = Lanes[](repeating: Lanes(repeating: 0), count: length)
+            var made = sweep
+            // What passes between the place before and this one.
+            var passed = Lanes(repeating: 0)
+            var (height, ease) = (load(heights, 0), load(eases, 0))
+            for at in 0..<length {
+                var next = Lanes(repeating: 0)
+                if at < length - 1 {
+                    let (nextHeight, nextEase) = (load(heights, at + 1), load(eases, at + 1))
+                    next = Lanes.select(height.lanesGreater(than: nextHeight), ease, nextEase) * share
+                    (height, ease) = (nextHeight, nextEase)
+                }
+
+                let before = at > 0 ? sweep[at - 1] : Lanes(repeating: 0)
+                let own = Lanes(repeating: 1) / (Lanes(repeating: 1) + passed + next - passed * before)
+                sweep[at] = next * own
+                made[at] = (load(values, at) + (at > 0 ? passed * made[at - 1] : Lanes(repeating: 0))) * own
+                passed = next
+            }
+
+            for back in 1..<length.max(1) {
+                let at = length - 1 - back
+                made[at] = made[at] + sweep[at] * made[at + 1]
+            }
+
+            return made
+        }
+
+        // The last eight lines may be some of those before them again, and the same.
+        let last = (lines - 8).max(0)
+        return IceSheet.rows(width, depth, threads) { z, row in
+            for x in 0..<width {
+                let (line, at) = alongX ? (z, x) : (x, z)
+                let group = line / 8
+                row[x] = parts[group][at][line - (group * 8).min(last)]
+            }
+        }
+    }
+}

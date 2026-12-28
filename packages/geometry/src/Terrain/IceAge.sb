@@ -1,0 +1,140 @@
+module Geometry.Terrain
+
+import Geometry.Fields
+import Sable.Math
+
+// Ice, the rock it wears, and the rubble it carries to its edge.
+struct IceAge {
+    let settings: GlacierSettings
+    let grid: FieldGrid
+    let mask: Field?
+    let threads: Int
+    var sheet: IceSheet
+
+    // The rock, how much of it is gone, and what lies on it.
+    private(set) var rock: F32[]
+    private(set) var worn: F32[]
+    private(set) var till: F32[]
+
+    init(_ ground: Field, mask: Field?, _ settings: GlacierSettings, threads: Int) {
+        self.settings = settings
+        self.mask = mask
+        self.threads = threads
+        grid = ground.grid
+        rock = ground.values
+        worn = F32[](repeating: 0, count: grid.count)
+        till = worn
+        sheet = IceSheet(rock, width: grid.width, depth: grid.depth, spacing: grid.spacing, threads: threads)
+    }
+
+    var ice: F32[] => (0..<grid.count).map { sheet.thickness($0) }.toArray()
+
+    // How much of the rock that is worn off lies in moraines.
+    var keptShare: F64 {
+        get {
+            let all = worn.reduce(0.0) { $0 + F64($1) }
+            return all > 0 ? till.reduce(0.0) { $0 + F64($1) } / all : 0
+        }
+    }
+
+    // So many years of wear at once, under ice that has had time to follow.
+    mutating fn pass(line: F32, years: F32) {
+        for _ in 0..<50 {
+            sheet.flow(years: 1.5, line: line, settings)
+        }
+
+        sheet.slide()
+
+        let (width, depth, spacing) = (grid.width, grid.depth, grid.spacing)
+        let steepest = settings.walls * spacing
+        var load = F32[](repeating: 0, count: grid.count)
+        for at in 0..<grid.count {
+            // Never so deep at once that the ice could not follow.
+            let deep = (sheet.sliding[at] * settings.wear * years).minimum(spacing * 0.25) * Drift.held(mask, at)
+            if deep > 0 {
+                rock[at] -= deep
+                worn[at] += deep
+                load[at] += deep * settings.kept
+            }
+
+            if sheet.thickness(at) > 3 {
+                load[at] += till[at]
+                till[at] = 0
+            }
+        }
+
+        // Walls that the ice has undercut come down on it.
+        for turn in 0..<4 {
+            for each in 0..<grid.count {
+                let at = turn % 2 == 0 ? each : grid.count - 1 - each
+                let (x, z) = (at % width, at / width)
+                var most = F32.infinity
+                for (dx, dz) in Drainage.directions where grid.contains(x + dx, z + dz) {
+                    let other = at + dz * width + dx
+                    if worn[other] > 1 {
+                        most = most.minimum(rock[other] + steepest * (dx * dz == 0 ? 1 : 1.4142135))
+                    }
+                }
+
+                let fallen = (rock[at] - most) * Drift.held(mask, at)
+                if fallen > 0 {
+                    rock[at] -= fallen
+                    worn[at] += fallen
+                    load[at] += fallen * settings.kept
+                }
+            }
+        }
+
+        carry(load, width, depth)
+        settle(steps: 20)
+    }
+
+    mutating fn end() {
+        settle(steps: 4000)
+    }
+
+    // Down the surface of the ice to where it ends. What comes to a border, or to where nothing
+    // may be left, is gone.
+    private mutating fn carry(_ from: F32[], _ width: Int, _ depth: Int) {
+        var load = from
+        let top = sheet.top
+        let order = (0..<grid.count).filter { sheet.thickness($0) > 3 || load[$0] > 0 }.toArray().sorted { top[$0] != top[$1] ? top[$0] > top[$1] : $0 < $1 }
+        for at in order where load[at] > 0 {
+            let (x, z) = (at % width, at / width)
+            var (best, fall) = (-1, 0 as F32)
+            for (dx, dz) in Drainage.directions where grid.contains(x + dx, z + dz) {
+                let other = at + dz * width + dx
+                let steep = (top[at] - top[other]) * (dx * dz == 0 ? 1 : 0.70710677)
+                if steep > fall {
+                    (best, fall) = (other, steep)
+                }
+            }
+
+            if best >= 0 && (sheet.thickness(at) > 3 || sheet.thickness(best) > 3) {
+                load[best] += load[at]
+                load[at] = 0
+            }
+        }
+
+        // What came to where no ice passes it on, beyond the edge of the ice too, stays there.
+        for at in 0..<grid.count where load[at] > 0 {
+            let (x, z) = (at % width, at / width)
+            let isBorder = x == 0 || z == 0 || x == width - 1 || z == depth - 1
+            if !isBorder && Drift.held(mask, at) > 0 {
+                till[at] += load[at]
+            }
+        }
+    }
+
+    // Rubble slides to its angle, and the ice lies on what there is then.
+    private mutating fn settle(steps: Int) {
+        var loose = LooseGround(Field(made: rock, grid), loose: Field(made: till, grid), rest: 0.45)
+        _ = loose.settle(steps: steps, threads: threads)
+        till = loose.loose.values
+        let ice = self.ice
+        for at in 0..<grid.count {
+            sheet.bed[at] = rock[at] + till[at]
+            sheet.top[at] = sheet.bed[at] + ice[at]
+        }
+    }
+}

@@ -1,0 +1,247 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+// Loose material that wind moves: thin slabs of it hop downwind, more likely come down where
+// there is some already, and always where something stands before the wind. What gets too
+// steep slides. Dunes of every kind come of nothing else (Werner 1995).
+//
+// Wherever the mask is 0 the material neither leaves nor comes down. What is blown over one
+// border comes in at the other, so there is as much at the end as at the beginning.
+struct Drift {
+    // The meters a slab goes at a time, and how thick it is.
+    let hop: F32
+    let slab: F32
+
+    // The chance of a sample to lose a slab in a step, and of a slab to come down on bare
+    // ground, and on the same material.
+    let lift: F32
+    let onBare: F32
+    let onLoose: F32
+
+    // How steeply the shelter behind something falls, in meters for each meter.
+    let shelter: F32 = 0.26
+
+    let mask: Field?
+    let seed: Seed
+    let threads: Int
+
+    // The ground as the wind meets it, also where the mask keeps material from sliding.
+    let firm: Field
+    private(set) var ground: LooseGround
+    private var count: Int = 0
+
+    init(_ firm: Field, loose: Field, mask: Field?, rest: F32, hop: F32, slab: F32, lift: F32, onBare: F32, onLoose: F32, seed: Seed, threads: Int) {
+        self.hop = hop
+        self.slab = slab
+        self.lift = lift
+        self.onBare = onBare
+        self.onLoose = onLoose
+        self.mask = mask
+        self.seed = seed
+        self.threads = threads
+        self.firm = firm
+        // Ground that is no number is a wall to what slides.
+        ground = LooseGround(mask.map { try! firm.combined(with: $0) { $1 > 0 ? $0 : .nan } } ?? firm, loose: loose, rest: rest)
+    }
+
+    // How many square meters of material one step brings over a line, for each meter of it, on
+    // open sand.
+    var carriedAStep: F32 => lift * slab * hop / onLoose
+
+    // A step of a wind toward this way.
+    mutating fn blow(_ way: Vector2) {
+        let grid = firm.grid
+        let (width, depth) = (grid.width, grid.depth)
+        let loose = ground.loose
+        let height = try! firm.combined(with: loose, threads: threads) { $0 + $1 }
+        let shade = Drift.shades(height, over: firm, way, shelter)
+        // How far it stands out: the wind is faster there and takes more, so a dune's top wears
+        // before its foot, and its side toward the wind is gentle.
+        let wide = height.blurred(radius: hop * 5, threads: threads)
+        let stronger = 0.8 / hop
+        // And how steep it climbs with the wind: the less comes to lie there.
+        let climbs = height.blurred(radius: grid.spacing * 1.5, threads: threads).gradients(threads: threads)
+        @inline(always)
+        fn climb(_ at: Int) -> F32 => (climbs.x.values[at] * way.x + climbs.z.values[at] * way.y).maximum(0)
+
+        let own = seed.branch(count)
+        count += 1
+        let step = way * (hop / grid.spacing)
+        let wander: F32 = 0.3
+        let (mask, lift, slab, onBare, onLoose) = (self.mask, self.lift, self.slab, self.onBare, self.onLoose)
+        // Where each row's slabs go.
+        let flights = (0..<depth).parallel.withDegree(threads).map { z in
+            var flights: (from: Int, to: Int, amount: F32)[] = []
+            for x in 0..<width {
+                let from = z * width + x
+                let there = loose.values[from]
+                if !(there > 0) || shade[from] > height.values[from] + slab * 0.5 {
+                    continue
+                }
+
+                let share = Drift.held(mask, from)
+                if own.unit(x, z) >= lift * share * (1 + (height.values[from] - wide.values[from]) * stronger).maximum(0.1).minimum(4) {
+                    continue
+                }
+
+                // From anywhere in the sample.
+                let astray = (own.unit(x, z, 100) - 0.5) * wander
+                let leap = step + Vector2(-step.y, step.x) * astray
+                var at = Vector2(F32(x) + own.unit(x, z, 1), F32(z) + own.unit(x, z, 2))
+                for hops in 0..<64 {
+                    at = at + leap
+                    let (column, row) = (Drift.wrapped(at.x, width), Drift.wrapped(at.y, depth))
+                    let to = row * width + column
+                    if !(Drift.held(mask, to) > 0) || !height.values[to].isFinite {
+                        continue
+                    }
+
+                    if shade[to] > height.values[to] + slab * 0.5 || own.unit(x, z, 3 + hops) < (loose.values[to] > slab * 0.5 ? onLoose : onBare) * (1 - climb(to)).maximum(0) {
+                        flights.append((from: from, to: to, amount: there.minimum(slab)))
+                        break
+                    }
+                }
+            }
+
+            return flights
+        }
+
+        var change = F32[](repeating: 0, count: grid.count)
+        for row in flights {
+            for flight in row {
+                change[flight.from] -= flight.amount
+                change[flight.to] += flight.amount
+            }
+        }
+
+        ground.add(change)
+        _ = ground.settle(steps: 3, threads: threads)
+    }
+
+    mutating fn add(_ change: F32[]) {
+        ground.add(change)
+    }
+
+    // Lets all of it come to rest.
+    mutating fn rest(steps: Int = 2000) {
+        _ = ground.settle(steps: steps, threads: threads)
+    }
+
+    // Takes the steps of single slabs out of the surface, and leaves what is steeper: what is
+    // higher than its neighbor by little more than a slab gives it some. By depth it is the
+    // deeper that gives, however the ground falls.
+    mutating fn smooth(steps: Int, byDepth: Bool = false) {
+        let (grid, mask, threads) = (firm.grid, self.mask, self.threads)
+        let most = byDepth ? .infinity : (slab * 1.5).minimum(ground.rest * grid.spacing * 0.7)
+        let (width, depth) = (grid.width, grid.depth)
+        for _ in 0..<steps {
+            let loose = ground.loose
+            let height = byDepth ? loose : try! firm.combined(with: loose, threads: threads) { $0 + $1 }
+            // What a sample gives to another: as much as it is given there, less than 0.
+            fn given(_ from: Int, _ to: Int) -> F32 {
+                let fall = height.values[from] - height.values[to]
+                if !(fall.abs() < most) || !(Drift.held(mask, from) > 0) || !(Drift.held(mask, to) > 0) {
+                    return 0
+                }
+
+                // Of a fourth of what there is at the most, so that none is ever short.
+                return fall > 0 ? (fall * 0.15).minimum(loose.values[from] * 0.25) : (fall * 0.15).maximum(loose.values[to] * -0.25)
+            }
+
+            let change = Field.byRows(grid, threads: threads) { z, row in
+                for x in 0..<width {
+                    let at = z * width + x
+                    var all: F32 = 0
+                    if x > 0 {
+                        all -= given(at, at - 1)
+                    }
+
+                    if x < width - 1 {
+                        all -= given(at, at + 1)
+                    }
+
+                    if z > 0 {
+                        all -= given(at, at - width)
+                    }
+
+                    if z < depth - 1 {
+                        all -= given(at, at + width)
+                    }
+
+                    row[x] = all
+                }
+            }
+
+            ground.add(change.values)
+        }
+    }
+
+    // The height below which a place is sheltered from the wind by what stands before it. The
+    // material at the border the wind comes in by is sheltered by what lies at the other, as
+    // that is where it comes from; the firm ground there is not.
+    static fn shades(_ height: Field, over firm: Field, _ way: Vector2, _ shelter: F32) -> F32[] {
+        let (width, depth) = (height.width, height.depth)
+        var shade = F32[](repeating: -F32.infinity, count: width * depth)
+        // Line after line across the way the wind goes most.
+        let isAlongX = way.x.abs() >= way.y.abs()
+        let (major, minor) = isAlongX ? (way.x, way.y) : (way.y, way.x)
+        let (lines, long) = isAlongX ? (width, depth) : (depth, width)
+        let lean = minor / major.abs()
+        let fall = shelter * height.grid.spacing / major.abs()
+        let (aside, share) = (lean > 0 ? -1 : 1, lean.abs())
+        let values = height.values
+        for turn in lines - (Int(200 / fall) + 1).min(lines - 1)..<lines * 2 {
+            let line = turn % lines
+            let here = major > 0 ? line : lines - 1 - line
+            let before = major > 0 ? (here + lines - 1) % lines : (here + 1) % lines
+            for at in 0..<long {
+                let other = (at + aside).max(0).min(long - 1)
+                let (one, two) = isAlongX ? (at * width + before, other * width + before) : (before * width + at, before * width + other)
+                var top = values[one].maximum(shade[one]) * (1 - share) + values[two].maximum(shade[two]) * share - fall
+                let own = isAlongX ? at * width + here : here * width + at
+                if line == 0 {
+                    top += firm.values[own] - firm.values[one]
+                }
+
+                shade[own] = top.isFinite ? top : -F32.infinity
+            }
+        }
+
+        return shade
+    }
+
+    // How much of the work is done at a sample, from 0 to 1.
+    @inline(always)
+    static fn held(_ mask: Field?, _ at: Int) -> F32 {
+        guard let value = mask?.values[at] else {
+            return 1
+        }
+
+        return value > 0 ? value.minimum(1) : 0
+    }
+
+    // What was made, and what was there before where the mask is 0.
+    static fn kept(_ made: Field, _ before: Field, _ mask: Field?) -> Field {
+        guard let mask else {
+            return made
+        }
+
+        let width = made.width
+        return .byRows(made.grid) { z, row in
+            for x in 0..<width {
+                row[x] = held(mask, z * width + x) > 0 ? made[x, z] : before[x, z]
+            }
+        }
+    }
+
+    @inline(always)
+    private static fn wrapped(_ at: F32, _ count: Int) -> Int {
+        let place = Int(at.rounded(.Down)) % count
+        return place < 0 ? place + count : place
+    }
+}

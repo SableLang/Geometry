@@ -1,0 +1,134 @@
+module Geometry.Terrain
+
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+
+// Lava on its bed. A sample gives lava to a lower neighbor where it is deep and steep enough
+// for how stiff it is, and heat with it.
+struct LavaSheet {
+    let bed: Field
+    let settings: LavaSettings
+    let threads: Int
+    private(set) var depths: F32[]
+
+    // How many meters of each sample are still liquid.
+    private var heat: F32[]
+
+    // The rows and columns that hold lava, the last ones not among them.
+    private var left: Int
+    private var right: Int = 0
+    private var back: Int
+    private var front: Int = 0
+
+    init(_ bed: Field, _ settings: LavaSettings, threads: Int) {
+        self.bed = bed
+        self.settings = settings
+        self.threads = threads
+        depths = F32[](repeating: 0, count: bed.grid.count)
+        heat = depths
+        (left, back) = (bed.width, bed.depth)
+    }
+
+    mutating fn pour(_ depth: F32, _ x: Int, _ z: Int) {
+        let at = z * bed.width + x
+        depths[at] += depth
+        heat[at] += depth
+        (left, right) = (left.min(x), right.max(x + 1))
+        (back, front) = (back.min(z), front.max(z + 1))
+    }
+
+    // One step, that cools as in `cooling` hours. False if next to nothing
+    // ran: less than a tenth of a millimeter anywhere.
+    mutating fn run(cooling: F32) -> Bool {
+        let (width, depth) = (bed.width, bed.depth)
+        let (from, to) = ((left - 1).max(0), (right + 1).min(width))
+        let (first, last) = ((back - 1).max(0), (front + 1).min(depth))
+        let (depths, heat, bed, spacing) = (self.depths, self.heat, self.bed.values, self.bed.grid.spacing)
+        let (stiff, cooled) = (settings.stiffness * spacing, settings.cooling * cooling)
+        let rows = (first..<last).parallel.withDegree(last - first < 32 ? 1 : threads).map { z -> LavaRow in
+            var row = LavaRow(width: to - from)
+            // What lava and heat a sample gets from another, less than 0 if it gives them.
+            @inline(always)
+            fn passed(_ here: Int, _ there: Int) -> (lava: Lanes, heat: Lanes) {
+                let (own, other) = (lanes(depths[0...], here), lanes(depths[0...], there))
+                let (ownHeat, otherHeat) = (lanes(heat[0...], here), lanes(heat[0...], there))
+                let fall = lanes(bed[0...], there) + other - lanes(bed[0...], here) - own
+                let isIn = fall.lanesGreater(than: Lanes(repeating: 0))
+                let giver = Lanes.select(isIn, other, own)
+                let warmth = (Lanes.select(isIn, otherHeat, ownHeat) / giver.maximum(Lanes(repeating: 1e-6))).minimum(Lanes(repeating: 1))
+                let drive = giver * fall.abs() * warmth * warmth
+                let share = (Lanes(repeating: 1) - Lanes(repeating: stiff) / drive.maximum(Lanes(repeating: 1e-12))).maximum(Lanes(repeating: 0))
+                let amount = giver.minimum(fall.abs()) * share * 0.2
+                let lava = Lanes.select(isIn, amount, -amount)
+                return (lava: lava, heat: lava * warmth)
+            }
+
+            var x = from
+            while x < to {
+                // The last eight again, if they are not even.
+                let at = width >= 8 ? x.min(width - 8) : x
+                let here = z * width + at
+                if width >= 8 && at > 0 && at + 9 <= width {
+                    var (lava, warm) = (lanes(depths[0...], here), lanes(heat[0...], here))
+                    for there in [here - 1, here + 1] {
+                        let more = passed(here, there)
+                        (lava, warm) = (lava + more.lava, warm + more.heat)
+                    }
+
+                    if z > 0 {
+                        let more = passed(here, here - width)
+                        (lava, warm) = (lava + more.lava, warm + more.heat)
+                    }
+
+                    if z < depth - 1 {
+                        let more = passed(here, here + width)
+                        (lava, warm) = (lava + more.lava, warm + more.heat)
+                    }
+
+                    for lane in (x - at)..<(8.min(to - at)) {
+                        row.set(at + lane - from, lava[lane], (warm[lane] - cooled).maximum(0))
+                    }
+
+                    x = at + 8
+                } else {
+                    let one = z * width + x
+                    var (lava, warm) = (depths[one], heat[one])
+                    for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] where x + dx >= 0 && x + dx < width && z + dz >= 0 && z + dz < depth {
+                        let there = one + dz * width + dx
+                        let fall = bed[there] + depths[there] - bed[one] - depths[one]
+                        let giver = fall > 0 ? there : one
+                        let warmth = (heat[giver] / depths[giver].maximum(1e-6)).minimum(1)
+                        let drive = depths[giver] * fall.abs() * warmth * warmth
+                        let amount = depths[giver].minimum(fall.abs()) * (1 - stiff / drive.maximum(1e-12)).maximum(0) * 0.2
+                        lava += fall > 0 ? amount : -amount
+                        warm += fall > 0 ? amount * warmth : -amount * warmth
+                    }
+
+                    row.set(x - from, lava, (warm - cooled).maximum(0))
+                    x += 1
+                }
+            }
+
+            return row
+        }
+
+        var hasRun = false
+        for z in first..<last {
+            let row = rows[z - first]
+            for x in 0..<(to - from) {
+                let at = z * width + from + x
+                if row.lava[x] != self.depths[at] {
+                    hasRun = hasRun || (row.lava[x] - self.depths[at]).abs() > 1e-4
+                    self.depths[at] = row.lava[x]
+                    (left, right) = (left.min(from + x), right.max(from + x + 1))
+                    (back, front) = (back.min(z), front.max(z + 1))
+                }
+
+                self.heat[at] = row.heat[x]
+            }
+        }
+
+        return hasRun
+    }
+}

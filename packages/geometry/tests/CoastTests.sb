@@ -1,0 +1,136 @@
+module CoastTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Terrain
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// A straight shore at x = 500 m, that waves run at.
+fn shore(_ slope: F32 = 0.05) -> Field => Field(FieldGrid(width: 129, depth: 65, spacing: 10)) { at in (at.x - 505) * slope }
+
+// Hills that the sea has come up between.
+fn bays() throws -> Field {
+    let rough = try Noise(NoiseSettings(feature: 1100, octaves: 6), seed: Seed(5))
+    return Field(FieldGrid(width: 193, depth: 193, spacing: 12)) { at in (at.x - 1300) * 0.06 + rough.value(at) * 190 }
+}
+
+@test
+fn aCliffGoesBackAtItsPace() throws {
+    let ground = shore()
+    let land = try Coast.shape(ground, CoastSettings(sea: 0, years: 2000, sand: 0))
+    // 0.1 m a year, slower as the cliff grows: 50 m and what is over it halve it.
+    let cut = (0..<129).filter { land.cut[$0, 32] > 0.5 }
+    let far = F32(cut.count) * 10
+    expect(far > 140 && far < 210, "\(far) m")
+    // Behind the platform stands a cliff, before it the ground hardly falls.
+    let last = cut.last ?? 0
+    expect(land.height[last + 2, 32] - land.height[last - 2, 32] > 5)
+    expect((land.height[last - 3, 32] - land.height[last - 8, 32]).abs() < 50 * 0.05)
+    GroundChecks.expectConserved(land.cut.total * 100, land.away, within: 1e-5)
+}
+
+@test
+fn hardRockStandsOut() throws {
+    let ground = shore()
+    let hardness = Field(ground.grid) { at in at.y > 320 ? 5 : 1 }
+    let land = try Coast.shape(ground, hardness: hardness, CoastSettings(sea: 0, years: 2000, sand: 0))
+    let (soft, hard) = ((0..<129).filter { land.cut[$0, 10] > 0.5 }.count, (0..<129).filter { land.cut[$0, 54] > 0.5 }.count)
+    expect(hard * 3 < soft, "\(soft) and \(hard)")
+}
+
+@test
+fn sandLiesAsDeepAsItsGrainLetsIt() throws {
+    let ground = shore(0.04)
+    let settings = CoastSettings(sea: 0, years: 3000, sand: 1)
+    let land = try Coast.shape(ground, settings)
+    GroundChecks.expectConserved(land.cut.total * 100, land.sand.total * 100 + land.away, within: 1e-5)
+    let line = (0..<129).first { land.height[$0, 32] > 0 } ?? 0
+    // Where the beach meets the water, between the samples.
+    let edge = F32(line) - land.height[line, 32] / (land.height[line, 32] - land.height[line - 1, 32])
+    var count = 0
+    for x in (0..<line - 1).reversed() where land.sand[x, 32] > 0.5 && F32(line - x) * 10 < 50 {
+        let far = (edge - F32(x)) * 10
+        let deep = settings.grain * PortableMath.pow(far, 2.0 / 3)
+        expect((-land.height[x, 32] / deep - 1).abs() < 0.35, "\(far) m out it is \(-land.height[x, 32]) m deep, not \(deep)")
+        count += 1
+    }
+
+    expect(count >= 2, "\(count)")
+}
+
+@test
+fn sandGathersWhereItIsCalm() throws {
+    let ground = try bays()
+    let settings = CoastSettings(sea: 0, years: 1500, rivers: [RiverMouth(at: Vector2(1240, 1850), sediment: 2e6)])
+    let land = try Coast.shape(ground, settings, seed: Seed(1))
+    GroundChecks.expectConserved(ground.total * 144 + 2e6, land.height.total * 144 + land.away, within: 1e-5)
+    var (calm, rough) = ((sand: 0.0, count: 0.0), (sand: 0.0, count: 0.0))
+    for at in 0..<ground.grid.count where land.exposure.values[at] > 0 && ground.values[at] > -10 {
+        if land.exposure.values[at] < 0.5 {
+            calm = (sand: calm.sand + F64(land.sand.values[at]), count: calm.count + 1)
+        } else if land.exposure.values[at] > 0.95 {
+            rough = (sand: rough.sand + F64(land.sand.values[at]), count: rough.count + 1)
+        }
+    }
+
+    expect(calm.sand / calm.count > 3 * rough.sand / rough.count, "\(calm), \(rough)")
+    let shades = { (field: Field) in
+        field.map { $0 < 0 ? $0 * 0.4 - 6 : $0 }
+    }
+
+    GroundPicture.sheet([GroundPicture(shading: shades(ground)), GroundPicture(shading: shades(land.height)), GroundPicture(values: land.exposure, from: 0, to: 1), GroundPicture(values: try land.sand.added(land.silt), from: 0, to: 6)], columns: 2).expectLooksLike(named: "coast")
+}
+
+@test
+fn aDeltaHoldsWhatItsRiverBrings() throws {
+    let ground = shore(0.02)
+    let settings = CoastSettings(sea: 0, years: 0, rivers: [RiverMouth(at: Vector2(480, 320), sediment: 100_000)])
+    let land = try Coast.shape(ground, settings, seed: Seed(3))
+    GroundChecks.expectConserved(100_000, land.silt.total * 100, within: 1e-4)
+    // A plain just over the sea at its mouth.
+    expect(land.height[46, 32] > 0 && land.height[46, 32] < 1, "\(land.height[46, 32])")
+    let more = try Coast.shape(ground, CoastSettings(sea: 0, years: 0, rivers: [RiverMouth(at: Vector2(480, 320), sediment: 1e9)]), seed: Seed(3))
+    GroundChecks.expectConserved(1e9, more.silt.total * 100 + more.away, within: 1e-5)
+    expect(more.away > 0)
+}
+
+@test
+fn aCoastKeepsToItsMask() throws {
+    let ground = try bays()
+    let mask = Field(ground.grid) { at in at.y > 1000 ? 1 : 0 }
+    let land = try Coast.shape(ground, mask: mask, CoastSettings(sea: 0, rivers: [RiverMouth(at: Vector2(1000, 1000), sediment: 1e5)]), seed: Seed(1))
+    MaskChecks.expectKept(ground, land.height, mask: mask)
+    expect(land.cut.total > 0 && land.sand.total > 0)
+}
+
+@test
+fn aCoastIsAGenerator() throws {
+    let ground = shore()
+    let settings = CoastSettings(sea: 0, years: 500, rivers: [RiverMouth(at: Vector2(480, 320), sediment: 50_000)])
+    GeneratorChecks.expectSameOnAnyThreads { try Coast.shape(ground, settings, limits: GeneratorLimits(threads: $0)).height.values }
+    GeneratorChecks.expectSeedMatters { try Coast.shape(ground, settings, seed: $0).height.values }
+    GeneratorChecks.expectSameOnEverySystem(try Coast.shape(ground, settings, seed: Seed(1)).height.values, named: "coast")
+    GeneratorChecks.expectReportsAndStops { progress, cancel in _ = try Coast.shape(ground, settings, progress: progress, cancel: cancel) }
+    GeneratorChecks.expectKeepsToMemory { _ = try Coast.shape(ground, settings, limits: $0) }
+}
+
+@test
+fn brokenGroundHasACoastToo() throws {
+    for ground in GroundShapes.broken() {
+        let land = try Coast.shape(ground, CoastSettings(sea: 2, waves: [Wind(toward: 130), Wind(toward: 260)], rivers: [RiverMouth(at: Vector2(3, 3), sediment: 100)]))
+        expect((0..<ground.grid.count).allSatisfy { ground.values[$0].isFinite || land.height.values[$0].bits == ground.values[$0].bits })
+    }
+
+    let grid = FieldGrid(width: 4, depth: 4)
+    expectThrows(FieldError.GridsDiffer) { _ = try Coast.shape(Field(grid), hardness: Field(FieldGrid(width: 4, depth: 5)), CoastSettings(sea: 0)) }
+}
+
+@test
+fn coastSettingsAreChecked() {
+    for settings in [CoastSettings(sea: .nan), CoastSettings(sea: 0, waves: [Wind(toward: .nan)]), CoastSettings(sea: 0, height: 0), CoastSettings(sea: 0, fetch: 0), CoastSettings(sea: 0, years: -1), CoastSettings(sea: 0, retreat: -1), CoastSettings(sea: 0, cliff: 0), CoastSettings(sea: 0, platform: -1), CoastSettings(sea: 0, sand: 2), CoastSettings(sea: 0, grain: 0), CoastSettings(sea: 0, rivers: [RiverMouth(at: .zero, sediment: -1)])] {
+        expect((try? settings.validate()) == none)
+    }
+}

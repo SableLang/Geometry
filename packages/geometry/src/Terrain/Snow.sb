@@ -1,0 +1,88 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Snow that falls on ground, is blown from where the wind meets it into the lee and into
+/// hollows, and slides off what is too steep.
+///
+/// It is only moved: as much lies as fell. What is blown over one border comes in at the other.
+///
+/// ```sable
+/// let ridge = Field(FieldGrid(width: 64, depth: 32, spacing: 5)) { at in (60 - (at.x - 160).abs()).maximum(0) * 0.5 }
+/// let cover = try! Snow.fall(on: ridge, SnowSettings(fall: 1), seed: Seed(1))
+/// assert((cover.snow.mean - 1).abs() < 1e-3)
+/// // More behind the ridge than before it.
+/// assert(cover.snow[42, 16] > cover.snow[24, 16])
+/// ```
+public enum Snow {
+    /// The ground once it has snowed. `mask` is how much falls, and how much the wind does,
+    /// from 0 to 1: where it is 0 there is none, and none comes there. Ground that is no
+    /// number has none either.
+    ///
+    /// Throws `InvalidSetting`, `GridsDiffer`, `TooLarge` if it needs more memory than `limits`
+    /// allows, and `Canceled`.
+    public static fn fall(on ground: Field, mask: Field? = none, _ settings: SnowSettings = SnowSettings(), seed: Seed, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> SnowCover {
+        try settings.validate()
+        let grid = ground.grid
+        if let mask, mask.grid != grid {
+            throw .GridsDiffer
+        }
+
+        let bytes = grid.count * bytesASample
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        let width = grid.width
+        let fallen = Field.byRows(grid, threads: limits.threads) { z, row in
+            for x in 0..<width {
+                let above = ground[x, z] - settings.line
+                let share = settings.band > 0 ? (above / settings.band).maximum(0).minimum(1) : (above > 0 ? 1 : 0)
+                row[x] = ground[x, z].isFinite ? settings.fall * share * Drift.held(mask, z * width + x) : 0
+            }
+        }
+
+        if grid.isEmpty || settings.fall == 0 {
+            return SnowCover(height: ground, snow: fallen, fallen: fallen)
+        }
+
+        var drift = Drift(ground, loose: Field(grid), mask: mask, rest: settings.rest, hop: settings.hop.maximum(grid.spacing), slab: settings.fall * 0.05, lift: 0.25, onBare: 0.4, onLoose: 0.5, seed: seed, threads: limits.threads)
+        let ways = Wind.ways(settings.winds)
+        // A little at a time, so that wind and slopes have their part in every layer.
+        let layers = 12
+        let layer = fallen.values.map { $0 / F32(layers) }.toArray()
+        let steps = ways.isEmpty ? 0 : Int((settings.blown / drift.carriedAStep / F32(layers)).rounded(.Up).minimum(1e6))
+        let work = WorkProgress(progress, total: layers * (steps + 1), cancel: cancel)
+        for each in 0..<layers {
+            drift.add(layer)
+            for step in 0..<steps {
+                if work.isCanceled {
+                    throw .Canceled
+                }
+
+                drift.blow(Wind.way(ways, (F32(each * steps + step) + 0.5) / F32(layers * steps)))
+                work.finish()
+            }
+
+            drift.rest(steps: 200)
+            work.finish()
+        }
+
+        drift.smooth(steps: 6, byDepth: true)
+        drift.rest()
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
+        let snow = drift.ground.loose
+        return SnowCover(height: try ground.added(snow), snow: snow, fallen: fallen)
+    }
+
+    // The planes of the drift, of what slides and of what falls.
+    private static let bytesASample = 80
+}

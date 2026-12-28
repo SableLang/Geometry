@@ -1,0 +1,77 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+
+/// Sand that winds heap into dunes, over any ground: they form behind what stands in the way,
+/// wander, join and part.
+///
+/// Sand is only moved: what is blown over one border comes in at the other, and there is as
+/// much at the end as at the beginning.
+///
+/// ```sable
+/// let flat = Field(FieldGrid(width: 64, depth: 64))
+/// let dunes = try! Dunes.blow(over: flat, sand: Field(flat.grid, repeating: 1), DuneSettings(years: 2), seed: Seed(1))
+/// assert(dunes.sand.range.maximum > 1.5 && (dunes.sand.mean - 1).abs() < 1e-3)
+/// ```
+public enum Dunes {
+    /// The ground once the winds have blown. `sand` is how many meters of it lie there at
+    /// first, on top of `ground`; what is less than 0 or no number is none. `mask` is how much
+    /// the wind does, from 0 to 1: where it is 0 not a grain goes or comes.
+    ///
+    /// Throws `InvalidSetting`, also for ground whose samples are farther apart than the sand
+    /// hops; `GridsDiffer`; `TooLarge` if it needs more memory than `limits` allows; and
+    /// `Canceled`.
+    public static fn blow(over ground: Field, sand: Field, mask: Field? = none, _ settings: DuneSettings = DuneSettings(), seed: Seed, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> DuneField {
+        try settings.validate()
+        let grid = ground.grid
+        if sand.grid != grid || (mask != none && mask!.grid != grid) {
+            throw .GridsDiffer
+        }
+
+        if grid.spacing > settings.hop {
+            throw .InvalidSetting(name: "hop", reason: "must be no less than the ground's spacing")
+        }
+
+        let bytes = grid.count * bytesASample
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        let clean = sand.map(threads: limits.threads) { $0 > 0 && $0.isFinite ? $0 : 0 }
+        if grid.isEmpty {
+            return DuneField(height: ground, sand: clean)
+        }
+
+        var drift = Drift(ground, loose: clean, mask: mask, rest: settings.rest, hop: settings.hop, slab: settings.hop * 0.1, lift: 0.25, onBare: 0.2, onLoose: 0.6, seed: seed, threads: limits.threads)
+        let ways = Wind.ways(settings.winds)
+        let steps = Int((settings.years * settings.flux / drift.carriedAStep).rounded(.Up).minimum(1e8))
+        let work = WorkProgress(progress, total: steps, cancel: cancel)
+        for step in 0..<steps {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
+            let year = (F32(step) + 0.5) / F32(steps) * settings.years
+            drift.blow(Wind.way(ways, year - year.rounded(.Down)))
+            work.finish()
+        }
+
+        drift.smooth(steps: 20)
+        drift.rest()
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
+        // Where the mask keeps it, what was there is there still.
+        let made = drift.ground.loose
+        let all = Drift.kept(made, clean, mask)
+        return DuneField(height: try ground.added(all), sand: all)
+    }
+
+    // The planes of the drift and of what slides.
+    private static let bytesASample = 72
+}

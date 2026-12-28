@@ -1,0 +1,137 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Volcanoes, built up by their eruptions: ash that falls about the vent and slides to its
+/// angle, lava that breaks out near the top and runs down, and a crater at the end.
+///
+/// ```sable
+/// let flat = Field(FieldGrid(width: 65, depth: 65, spacing: 10))
+/// let land = try! Volcano.build(on: flat, VolcanoSettings(at: Vector2(320, 320), volume: 2e6, eruptions: 3), seed: Seed(1))
+/// assert(land.height[32, 32] > 40)
+/// assert((land.height.total * 100 - 2e6).abs() < 2e3)
+/// ```
+public enum Volcano {
+    /// The ground with the volcano on it. As much lies there as came out: nothing passes the
+    /// ground's border, ground that is no number, or where `mask` is 0, which stays as it is.
+    /// A vent off the ground gives nothing.
+    ///
+    /// Throws `InvalidSetting`, `GridsDiffer`, `TooLarge` if it needs more memory than
+    /// `limits` allows, and `Canceled`.
+    public static fn build(on ground: Field, mask: Field? = none, _ settings: VolcanoSettings, seed: Seed, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> VolcanicLand {
+        try settings.validate()
+        let grid = ground.grid
+        if let mask, mask.grid != grid {
+            throw .GridsDiffer
+        }
+
+        let bytes = grid.count * bytesASample
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        let threads = limits.threads
+        let width = grid.width
+        let isOpen = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                row[x] = ground[x, z].abs() < 1e6 && Drift.held(mask, z * width + x) > 0 ? 1 : 0
+            }
+        }
+
+        var (ash, lava) = (Field(grid), Field(grid))
+        let work = WorkProgress(progress, total: settings.eruptions, cancel: cancel)
+        let share = F64(settings.volume) / F64(settings.eruptions)
+        let vent = grid.cell(settings.at + Vector2(grid.spacing, grid.spacing) * 0.5)
+        let hasVent = grid.contains(vent.x, vent.z) && isOpen[vent.x, vent.z] > 0
+        for eruption in 0..<(hasVent ? settings.eruptions : 0) {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
+            let before = try ground.added(ash, threads: threads).added(lava, threads: threads)
+            let fallen = share * F64(settings.ash)
+            if fallen > 0 {
+                // It falls about the vent and slides until it is a cone, as high as there is ash
+                // for; where other ground keeps it from that it slides a little more.
+                let layer = Volcano.cone(fallen, on: before, isOpen, settings, threads)
+                let firm = Field.byRows(grid, threads: threads) { z, row in
+                    for x in 0..<width {
+                        row[x] = isOpen[x, z] > 0 ? before[x, z] : .nan
+                    }
+                }
+
+                var loose = LooseGround(firm, loose: layer, rest: settings.rest)
+                _ = loose.settle(steps: 200, threads: threads)
+                ash = try ash.added(loose.loose, threads: threads)
+            }
+
+            var run = settings.lava
+            run.volume = F32(share * (1 - F64(settings.ash)))
+            if run.volume > 0 {
+                let slopes = try ground.added(ash, threads: threads).added(lava, threads: threads)
+                // From a crack beside the vent, on another side each time.
+                let (sin, cos) = PortableMath.sinCos(seed.unit(eruption) * 2 * .pi)
+                let side = settings.at + Vector2(cos, sin) * (settings.crater + grid.spacing * 2)
+                let cell = grid.cell(side + Vector2(grid.spacing, grid.spacing) * 0.5)
+                let from = grid.contains(cell.x, cell.z) && isOpen[cell.x, cell.z] > 0 ? side : settings.at
+                lava = try lava.added(try LavaFlow.run(over: slopes, from: [from], mask: isOpen, run, limits: limits, cancel: cancel), threads: threads)
+            }
+
+            work.finish()
+        }
+
+        var crater = Field(grid)
+        if settings.crater > 0 && hasVent {
+            crater = try Crater.change(on: grid, mask: isOpen, CraterSettings(at: settings.at, radius: settings.crater, depth: 0.7, rays: 0), seed: seed.branch(1), threads: threads)
+        }
+
+        let (allAsh, allLava, hole) = (ash, lava, crater)
+        let height = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                let change = allAsh[x, z] + allLava[x, z] + hole[x, z]
+                row[x] = change == 0 ? ground[x, z] : ground[x, z] + change
+            }
+        }
+
+        work.done()
+        return VolcanicLand(height: height, ash: ash, lava: lava, crater: crater)
+    }
+
+    // What lies on the ground if so many cubic meters come to lie about the vent as a cone,
+    // nearly as steep as ash can.
+    private static fn cone(_ volume: F64, on ground: Field, _ isOpen: Field, _ settings: VolcanoSettings, _ threads: Int) -> Field {
+        let (grid, width) = (ground.grid, ground.width)
+        // How high a cone's tip must be for each sample to be under it.
+        let tips = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                row[x] = isOpen[x, z] > 0 ? ground[x, z] + (grid.position(x, z) - settings.at).length * settings.rest * 0.97 : .infinity
+            }
+        }
+
+        let meters = volume / (F64(grid.spacing) * F64(grid.spacing))
+        let lowest = tips.range.minimum
+        // As high as all of it would be on one sample.
+        var (low, high) = (lowest, lowest + F32(meters))
+        for _ in 0..<40 {
+            let tip = (low + high) * 0.5
+            let there = tips.map(threads: threads) { (tip - $0).maximum(0) }.total
+            if there < meters {
+                low = tip
+            } else {
+                high = tip
+            }
+        }
+
+        let top = high
+        let layer = tips.map(threads: threads) { (top - $0).maximum(0) }
+        let there = layer.total
+        return there > 0 ? layer.scaled(by: F32(meters / there), threads: threads) : layer
+    }
+
+    // The planes of the lava, of what slides, and of the ash and lava that lie.
+    private static let bytesASample = 100
+}

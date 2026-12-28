@@ -1,0 +1,124 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+
+/// Ice that gathers on high land, flows down its valleys, and leaves them wide and round,
+/// with hollows at their heads and ridges of rubble where it ended.
+///
+/// The ice is worked out by how it bends and slides, over a grid no finer than 40 m; it is
+/// smooth, so finer ground has the same valleys. Rock is worn off where the ice slides and
+/// goes with it to its edge. There a share is left; what water carries off is counted.
+///
+/// ```sable
+/// let valley = Field(FieldGrid(width: 64, depth: 32, spacing: 50)) { at in at.x * 0.3 + (at.y - 800).abs() * 0.5 }
+/// let land = try! Glacier.shape(valley, GlacierSettings(line: 500, years: 5000))
+/// assert(land.ice.range.maximum > 20 && land.wear.range.maximum > 1)
+/// ```
+public enum Glacier {
+    /// The land once the ice is gone. `mask` is how much of the wear is done, from 0 to 1:
+    /// where it is 0 the ground stays as it is, with no moraine on it.
+    ///
+    /// Ground that is no number stays so, and no ice lies there. Throws `InvalidSetting`,
+    /// `GridsDiffer`, `TooLarge` if it needs more memory than `limits` allows, and `Canceled`.
+    public static fn shape(_ ground: Field, mask: Field? = none, _ settings: GlacierSettings, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> GlacialLand {
+        try settings.validate()
+        let grid = ground.grid
+        if let mask, mask.grid != grid {
+            throw .GridsDiffer
+        }
+
+        let threads = limits.threads
+        // Twice as far apart until it is far enough for ice.
+        var coarse = grid
+        while coarse.spacing * 2 <= finest * 2 && coarse.spacing < finest && coarse.width.min(coarse.depth) >= 32 {
+            coarse = FieldGrid(width: (coarse.width + 1) / 2, depth: (coarse.depth + 1) / 2, spacing: coarse.spacing * 2, origin: grid.position(0, 0))
+        }
+
+        let bytes = grid.count * 24 + coarse.count * bytesASample
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        if grid.isEmpty {
+            return GlacialLand(height: ground, wear: ground, moraine: ground, ice: ground, away: 0)
+        }
+
+        let isLand = ground.map(threads: threads) { $0.abs() < 1e6 ? 1 : 0 }
+        let lowest = ground.values.reduce(F32.infinity) { $1.abs() < 1e6 ? $0.minimum($1) : $0 }
+        let floor = lowest.isFinite ? lowest : 0
+        let clean = ground.map(threads: threads) { $0.abs() < 1e6 ? $0 : floor }
+        let start = coarse == grid ? clean : clean.resampled(to: coarse, threads: threads)
+        let wide = mask.map { coarse == grid ? $0 : $0.resampled(to: coarse, threads: threads) }
+        var age = IceAge(start, mask: wide, settings, threads: threads)
+        let ages = 60
+        let halt = 10
+        let work = WorkProgress(progress, total: ages + settings.halts * halt, cancel: cancel)
+        for _ in 0..<ages {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
+            age.pass(line: settings.line, years: settings.years / F32(ages))
+            work.finish()
+        }
+
+        let ice = Field(made: age.ice, coarse)
+        let peak = age.sheet.top.reduce(settings.line) { $0.maximum($1) }
+        for step in 0..<settings.halts * halt {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
+            let line = settings.line + (peak - settings.line) * F32(step / halt + 1) / F32(settings.halts + 1)
+            age.pass(line: line, years: settings.years * 0.005)
+            work.finish()
+        }
+
+        age.end()
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        let fine = { (values: F32[]) in coarse == grid ? Field(made: values, grid) : Field(made: values, coarse).resampled(to: grid, threads: threads) }
+        let (smooth, worn, rubble) = (fine(age.rock), fine(age.worn), fine(age.till))
+        let width = grid.width
+        // Ice takes what stands out of its bed too, the more the longer it was there.
+        let wear = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                let deep = worn[x, z]
+                let round = (deep / 20).minimum(1)
+                let taken = deep + (clean[x, z] - deep - smooth[x, z]) * round
+                row[x] = isLand[x, z] > 0 && deep > 0 ? taken.maximum(0) * Drift.held(mask, z * width + x) : 0
+            }
+        }
+
+        let left = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                row[x] = isLand[x, z] > 0 && Drift.held(mask, z * width + x) > 0 ? rubble[x, z].maximum(0) : 0
+            }
+        }
+
+        // As much rubble on the ground's own grid as there is of the wear there.
+        let (all, there) = (wear.total, left.total)
+        let kept = age.keptShare
+        let moraine = there > 0 ? left.scaled(by: F32(all * kept / there), threads: threads) : left
+        let height = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                let change = moraine[x, z] - wear[x, z]
+                row[x] = change == 0 ? ground[x, z] : ground[x, z] + change
+            }
+        }
+
+        work.done()
+        return GlacialLand(height: height, wear: wear, moraine: moraine, ice: fine(ice.values).map(threads: threads) { $0.maximum(0) }, away: (all - moraine.total) * F64(grid.spacing) * F64(grid.spacing))
+    }
+
+    // The meters between samples that ice needs, and all it is worked out at.
+    private static let finest: F32 = 40
+
+    // The planes of the ice, twice while it is solved, and of the rock and rubble.
+    private static let bytesASample = 120
+}

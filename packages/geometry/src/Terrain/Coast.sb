@@ -1,0 +1,333 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// What waves and rivers make of a shore: cliffs that go back and leave a level platform,
+/// sand carried from where the waves break to where it is calm, a bar before the beach, and
+/// deltas.
+///
+/// ```sable
+/// let shore = Field(FieldGrid(width: 64, depth: 32, spacing: 10)) { at in (at.x - 300) * 0.1 }
+/// let land = try! Coast.shape(shore, CoastSettings(sea: 0, years: 500))
+/// // The shore went back, and what fell is sand or away.
+/// assert(land.height[33, 16] < 1 && land.cut.total > land.sand.total)
+/// ```
+public enum Coast {
+    /// The coast once the sea has been at it. `hardness` is how many times slower each place
+    /// goes back, 1 without it: hard rock stands out as headlands. `mask` is how much is cut,
+    /// from 0 to 1; where it is 0 the ground stays as it is, and nothing is laid on it.
+    ///
+    /// Ground that is no number is neither cut nor covered, and stops waves. The seed is for
+    /// the lobes of deltas. Throws `InvalidSetting`, `GridsDiffer`, `TooLarge` if it needs
+    /// more memory than `limits` allows, and `Canceled`.
+    public static fn shape(_ ground: Field, hardness: Field? = none, mask: Field? = none, _ settings: CoastSettings, seed: Seed = Seed(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> CoastalLand {
+        try settings.validate()
+        let grid = ground.grid
+        for other in [hardness, mask] {
+            if let other, other.grid != grid {
+                throw .GridsDiffer
+            }
+        }
+
+        let bytes = grid.count * bytesASample
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        let threads = limits.threads
+        let work = WorkProgress(progress, total: 4 + settings.rivers.count, cancel: cancel)
+        let reached = exposure(ground, settings, threads)
+        try next(work)
+        let left = cliffs(ground, hardness, mask, reached, settings)
+        try next(work)
+        let width = grid.width
+        // Where something may be cut or laid.
+        let isOpen = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                row[x] = ground[x, z].abs() < 1e6 && Drift.held(mask, z * width + x) > 0 ? 1 : 0
+            }
+        }
+
+        let cut = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                let over = ground[x, z] - left[x, z]
+                row[x] = over > 0 && isOpen[x, z] > 0 ? over * Drift.held(mask, z * width + x) : 0
+            }
+        }
+
+        let bare = try ground.combined(with: cut, threads: threads) { $0 - $1 }
+        let after = exposure(bare, settings, threads)
+        let broken = cut.total
+        let sand = beach(on: bare, isOpen, after, broken * F64(settings.sand), settings, threads)
+        try next(work)
+        var there = try bare.added(sand, threads: threads)
+        var silt = Field(grid)
+        var brought = 0.0
+        for (index, river) in settings.rivers.enumerated() {
+            let amount = F64(river.sediment) / (F64(grid.spacing) * F64(grid.spacing))
+            brought += amount
+            let more = delta(on: there, isOpen, river.at, amount, settings, seed.branch(index), threads)
+            there = try there.added(more, threads: threads)
+            silt = try silt.added(more, threads: threads)
+            try next(work)
+        }
+
+        let allSilt = silt
+        let height = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                let change = sand[x, z] + allSilt[x, z] - cut[x, z]
+                row[x] = change == 0 ? ground[x, z] : ground[x, z] + change
+            }
+        }
+
+        work.done()
+        return CoastalLand(height: height, cut: cut, sand: sand, silt: silt, exposure: after, away: (broken + brought - sand.total - silt.total) * F64(grid.spacing) * F64(grid.spacing))
+    }
+
+    private static fn next(_ work: WorkProgress) throws(FieldError) {
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.finish()
+    }
+
+    // How much of the waves comes to each sample of water: as the root of how much water lies
+    // up the way they come. Each way is swept line by line, from the side they come from, and
+    // waves bend a little round what stands in them, as each sample is between two before it.
+    private static fn exposure(_ ground: Field, _ settings: CoastSettings, _ threads: Int) -> Field {
+        let (grid, sea) = (ground.grid, settings.sea)
+        let (width, depth, spacing) = (grid.width, grid.depth, grid.spacing)
+        // Each comes a little from either side.
+        let spread = settings.waves.flatMap { wave in [Wind(toward: wave.toward - 25, share: wave.share * 0.25), Wind(toward: wave.toward, share: wave.share * 0.5), Wind(toward: wave.toward + 25, share: wave.share * 0.25)] }.toArray()
+        let ways = Wind.ways(spread)
+        if ways.isEmpty || grid.isEmpty {
+            return Field(grid)
+        }
+
+        let swept = (0..<ways.count).parallel.withDegree(threads).map { each in
+            let way = ways[each].way
+            let isAlongX = way.x.abs() >= way.y.abs()
+            let (lines, places) = isAlongX ? (width, depth) : (depth, width)
+            let (main, side) = isAlongX ? (way.x, way.y) : (way.y, way.x)
+            let slant = side / main.abs()
+            let step = spacing * (1 + slant * slant).squareRoot() / settings.fetch
+            var grown = F32[](repeating: 0, count: grid.count)
+            for turn in 0..<lines {
+                let line = main > 0 ? turn : lines - 1 - turn
+                let before = main > 0 ? line - 1 : line + 1
+                for place in 0..<places {
+                    let at = isAlongX ? place * width + line : line * width + place
+                    if !(ground.values[at] < sea) {
+                        continue
+                    }
+
+                    let from = F32(place) - slant
+                    let low = from.rounded(.Down)
+                    var share: F32 = 1
+                    if turn > 0 && from >= 0 && from <= F32(places - 1) {
+                        let first = Int(low)
+                        let second = (first + 1).min(places - 1)
+                        let (one, two) = isAlongX ? (grown[first * width + before], grown[second * width + before]) : (grown[before * width + first], grown[before * width + second])
+                        share = one + (two - one) * (from - low)
+                    }
+
+                    grown[at] = (share + step).minimum(1)
+                }
+            }
+
+            return grown
+        }
+
+        return .byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                let at = z * width + x
+                var (sum, before) = (0 as F32, 0 as F32)
+                for each in 0..<ways.count {
+                    sum += swept[each][at].squareRoot() * (ways[each].until - before)
+                    before = ways[each].until
+                }
+
+                row[x] = sum
+            }
+        }
+    }
+
+    // The height that is left of the ground. The waves go inland from every shore, slower where
+    // they are lower and where rock is hard. What they pass in time is a platform, and behind
+    // it the cliff comes down to its angle.
+    private static fn cliffs(_ ground: Field, _ hardness: Field?, _ mask: Field?, _ exposure: Field, _ settings: CoastSettings) -> Field {
+        let grid = ground.grid
+        let (width, depth, spacing) = (grid.width, grid.depth, grid.spacing)
+        var left = ground
+        if settings.years == 0 || settings.retreat == 0 {
+            return left
+        }
+
+        var arrived = F32[](repeating: .infinity, count: grid.count)
+        var waiting = PriorityQueue<ShoreStep>()
+        for at in 0..<grid.count where ground.values[at] < settings.sea {
+            arrived[at] = 0
+            waiting.push(ShoreStep(years: 0, at: at, exposure: exposure.values[at]))
+        }
+
+        var levels = F32[](repeating: .infinity, count: grid.count)
+        while let step = waiting.pop() {
+            if step.years > arrived[step.at] {
+                continue
+            }
+
+            let (x, z) = (step.at % width, step.at / width)
+            for (dx, dz) in Drainage.directions where grid.contains(x + dx, z + dz) {
+                let other = step.at + dz * width + dx
+                if !(ground.values[other].abs() < 1e6) || ground.values[other] < settings.sea {
+                    continue
+                }
+
+                let hard = hardness.map { $0.values[other] } ?? 1
+                // Higher cliffs have more to clear away.
+                let tall = 1 + (ground.values[other] - settings.sea) / 50
+                let speed = settings.retreat * step.exposure * step.exposure * Drift.held(mask, other) / (tall * (hard > 0 && hard.isFinite ? hard : 1))
+                let years = step.years + spacing * (dx * dz == 0 ? 1 : 1.4142135) / speed.maximum(1e-20)
+                if years < settings.years && years < arrived[other] {
+                    arrived[other] = years
+                    // The longer ago it was cut the farther it is from the cliff now.
+                    levels[other] = settings.sea - ((settings.years - years) * speed * settings.platform).minimum(settings.height * 2)
+                    waiting.push(ShoreStep(years: years, at: other, exposure: step.exposure))
+                }
+            }
+        }
+
+        // Down from every platform's edge, both ways over the grid.
+        let steep = settings.cliff * spacing
+        for turn in 0..<4 {
+            for each in 0..<grid.count {
+                let at = turn % 2 == 0 ? each : grid.count - 1 - each
+                let (x, z) = (at % width, at / width)
+                var level = levels[at]
+                for (dx, dz) in Drainage.directions where grid.contains(x + dx, z + dz) {
+                    level = level.minimum(levels[at + dz * width + dx] + steep * (dx * dz == 0 ? 1 : 1.4142135))
+                }
+
+                levels[at] = level
+            }
+        }
+
+        for z in 0..<depth {
+            for x in 0..<width where levels[z * width + x] < left[x, z] {
+                left[x, z] = levels[z * width + x]
+            }
+        }
+
+        return left
+    }
+
+    // So much sand along the shore, wide where it is calm and narrow where the waves are highest,
+    // as deep as sand lies under waves: h = A x^(2/3), with a bar where they break.
+    private static fn beach(on ground: Field, _ isOpen: Field, _ exposure: Field, _ amount: F64, _ settings: CoastSettings, _ threads: Int) -> Field {
+        let (grid, width, sea) = (ground.grid, ground.width, settings.sea)
+        let isSea = ground.map(threads: threads) { $0 < sea ? 1 : 0 }
+        // Less than 0 on land.
+        let shore = isSea.distances(threads: threads).map(threads: threads) { -$0 }
+        // What waves are about, on land beside the water too.
+        let (sum, share) = (exposure.blurred(radius: 100, threads: threads), isSea.blurred(radius: 100, threads: threads))
+        let calm = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                let waves = share[x, z] > 1e-4 ? sum[x, z] / share[x, z] : 1
+                let calm = (1 - waves).maximum(0)
+                // Some stays where the waves are highest too.
+                row[x] = 0.06 + calm * calm
+            }
+        }
+
+        let breaks = PortableMath.pow(settings.height * 1.3 / settings.grain, 1.5)
+        let ends = PortableMath.pow(settings.height * 2.5 / settings.grain, 1.5)
+        let berm = settings.height * 0.8
+        fn laid(_ wide: F32) -> Field {
+            return .byRows(grid, threads: threads) { z, row in
+                for x in 0..<width {
+                    let seaward = shore[x, z]
+                    let own = wide * calm[x, z]
+                    if !(isOpen[x, z] > 0) || !(seaward > -40) || !(own > 0) || !(seaward < own * 7 + 50) {
+                        row[x] = 0
+                        continue
+                    }
+
+                    let far = seaward - own
+                    // A beach goes out under water with its width, until waves do not reach the
+                    // bottom.
+                    let end = (own * 3).minimum(ends)
+                    var level: F32
+                    if far <= 0 {
+                        level = (-far * 0.08).minimum(berm)
+                    } else if far < end {
+                        let bar = (far - breaks) / (breaks * 0.25)
+                        level = -settings.grain * PortableMath.pow(far, 2.0 / 3) + (bar.abs() < 5 ? settings.height * 0.35 * PortableMath.exp(-bar * bar) : 0)
+                    } else {
+                        level = -settings.grain * PortableMath.pow(end, 2.0 / 3) - (far - end) * 0.2
+                    }
+
+                    // A narrow beach is a thin one.
+                    row[x] = (sea + level - ground[x, z]).maximum(0) * (own / 10).minimum(1)
+                }
+            }
+        }
+
+        return filled(amount, to: 4000, laid)
+    }
+
+    // So much of what a river brings about its mouth: a plain just over the sea, and its steep
+    // front under water, out in lobes.
+    private static fn delta(on ground: Field, _ isOpen: Field, _ mouth: Vector2, _ amount: F64, _ settings: CoastSettings, _ seed: Seed, _ threads: Int) -> Field {
+        let (grid, width) = (ground.grid, ground.width)
+        let waves = (0..<4).map { (count: F32([2, 3, 5, 9][$0]), turn: seed.unit($0) * 2 * .pi) }.toArray()
+        let lobes = Field.byRows(grid, threads: threads) { z, row in
+            for x in 0..<width {
+                let to = grid.position(x, z) - mouth
+                let angle = PortableMath.atan2(y: to.y, x: to.x)
+                row[x] = to.length / waves.reduce(1 as F32) { $0 + PortableMath.sin(angle * $1.count + $1.turn) * 0.13 }
+            }
+        }
+
+        let longest = grid.size.length * 2 + grid.spacing
+        return filled(amount, to: longest) { wide in
+            Field.byRows(grid, threads: threads) { z, row in
+                for x in 0..<width {
+                    let far = lobes[x, z]
+                    let level = settings.sea + 0.6 + (far < wide ? (wide - far) * 0.001 : (wide - far) * 0.12)
+                    row[x] = isOpen[x, z] > 0 ? (level.minimum(settings.sea + 0.6 + far * 0.12) - ground[x, z]).maximum(0) * (wide / 20).minimum(1) : 0
+                }
+            }
+        }
+    }
+
+    // The fill, of those that grow with a width, that comes to so many meters over all samples;
+    // the widest if none does.
+    private static fn filled(_ amount: F64, to most: F32, _ laid: (F32) -> Field) -> Field {
+        let widest = laid(amount > 0 ? most : 0)
+        if !(amount > 0) || widest.total <= amount {
+            return widest
+        }
+
+        var (low, high) = (0 as F32, most)
+        for _ in 0..<30 {
+            let middle = (low + high) * 0.5
+            if laid(middle).total < amount {
+                low = middle
+            } else {
+                high = middle
+            }
+        }
+
+        let last = laid(high)
+        return last.scaled(by: F32(amount / last.total))
+    }
+
+    // The ways the waves come from, the queue of the shore, and what is cut and laid.
+    private static let bytesASample = 120
+}
