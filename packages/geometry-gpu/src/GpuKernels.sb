@@ -7,7 +7,7 @@ import Platform.Graphics
 ///
 /// They are used from the thread the device is. A kernel is made ready when it is first
 /// used. Work is run alone, in frames of its own that are waited for, or recorded into
-/// the caller's frame (`GpuBlur.record`).
+/// the caller's frame (`GpuRecipe.record`).
 ///
 /// ```sable
 /// import Geometry.Fields
@@ -34,10 +34,15 @@ public final class GpuKernels {
     /// it has.
     public let memory: Int
 
-    /// How many bytes they hold there now.
+    /// How many bytes they hold there now, beside what is kept for the next transfer: up to
+    /// 64 MB each way, which is given back when the room is needed and by `dispose`.
     public private(set) var held: Int = 0
 
-    private var blurField: Kernel? = none
+    private var ready: Kernel[] = []
+
+    // The last transfer's buffers, to the device and from it: memory a host sees takes a
+    // driver milliseconds to have ready.
+    private var idle: (buffer: BufferHandle, size: Int)?[] = [none, none]
 
     /// The kernels on a device, held to `limits.memory` bytes there. Throws
     /// `Unsupported` where the device runs no compute shaders or takes none of the forms
@@ -62,18 +67,22 @@ public final class GpuKernels {
     /// Gives back what the kernels hold on the device. Fields and blurs are disposed of
     /// before it.
     public fn dispose() {
-        blurField?.dispose(on: device)
-        blurField = none
+        dropIdle()
+        for kernel in ready {
+            kernel.dispose(on: device)
+        }
+
+        ready = []
     }
 
-    fn blurKernel() throws(GpuError) -> Kernel {
-        if let ready = blurField {
-            return ready
+    fn kernel(_ code: KernelCode) throws(GpuError) -> Kernel {
+        if let made = ready.first(where: { $0.code.name == code.name }) {
+            return made
         }
 
         do {
-            let made = try Kernel(.blurField, on: device)
-            blurField = made
+            let made = try Kernel(code, on: device)
+            ready.append(made)
             return made
         } catch {
             throw GpuError(error)
@@ -82,6 +91,10 @@ public final class GpuKernels {
 
     // A buffer of so many bytes, counted.
     fn buffer(_ size: Int, _ usage: BufferUsage, _ access: MemoryAccess, _ name: String) throws(GpuError) -> BufferHandle {
+        if memory > 0 && held + idle.reduce(0, { $0 + ($1?.size ?? 0) }) + size > memory {
+            dropIdle()
+        }
+
         if memory > 0 && held + size > memory {
             throw .OutOfMemory("The \(name) takes \(size) bytes on the device beside the \(held) held there, and \(memory) are allowed.")
         }
@@ -92,6 +105,38 @@ public final class GpuKernels {
             return made
         } catch {
             throw GpuError(error)
+        }
+    }
+
+    // A buffer for a transfer, of so many bytes or more.
+    fn staging(_ size: Int, isUpload: Bool) throws(GpuError) -> (buffer: BufferHandle, size: Int) {
+        let way = isUpload ? 0 : 1
+        if let kept = idle[way] {
+            idle[way] = none
+            if kept.size >= size {
+                held += kept.size
+                return kept
+            }
+
+            device.destroy(kept.buffer)
+        }
+
+        // With room for what comes after, unless every byte is counted.
+        let most = memory > 0 ? size : size.max(1 << 20)
+        return (buffer: try buffer(most, isUpload ? .CopySource : .CopyDestination, isUpload ? .HostUpload : .HostReadback, "staging of a transfer"), size: most)
+    }
+
+    fn keep(_ staging: (buffer: BufferHandle, size: Int), isUpload: Bool) {
+        held -= staging.size
+        idle[isUpload ? 0 : 1] = staging
+    }
+
+    private fn dropIdle() {
+        for way in 0..<idle.count {
+            if let kept = idle[way] {
+                device.destroy(kept.buffer)
+                idle[way] = none
+            }
         }
     }
 

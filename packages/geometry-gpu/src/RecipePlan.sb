@@ -1,0 +1,167 @@
+module Geometry.Gpu
+
+import Geometry.Fields
+import Sable.Math
+import Sable.Math.Geometry
+
+// Which steps of a recipe are done together. A step's values are a field of their own on
+// the device only if they must be: where what is about a sample is read, where a step has
+// kernels of its own, where two dispatches read them, or where one dispatch would need
+// more fields or more values than the kernel has. Everything between is joined.
+package struct RecipePlan {
+    // The most fields one dispatch reads, and the most values it keeps for a sample.
+    static let mostFields: Int = 4
+    static let mostValues: Int = 12
+
+    // In the order they are done, the last the one asked for.
+    private(set) var parts: RecipePart[] = []
+
+    // How many dispatches of joined steps and how many steps with kernels of their own
+    // there are.
+    package var count: Int => parts.count
+
+    package init(_ recipe: FieldRecipe, _ value: RecipeValue) {
+        let last = value.index
+        let isNeeded = recipe.needed(for: last)
+        var isStored = Bool[](repeating: false, count: last + 1)
+        isStored[last] = true
+        for at in 0...last where isNeeded[at] {
+            if case .Input(_) = recipe.steps[at] {
+                isStored[at] = true
+            }
+
+            isStored[at] = isStored[at] || recipe.steps[at].isAlone
+            if recipe.steps[at].about >= 0 {
+                isStored[recipe.steps[at].about] = true
+            }
+        }
+
+        while true {
+            RecipePlan.storeShared(recipe, isNeeded, &isStored)
+            parts = []
+            var tooMuch = -1
+            for at in 0...last where isNeeded[at] && isStored[at] && tooMuch < 0 {
+                if case .Input(_) = recipe.steps[at], at != last {
+                    continue
+                }
+
+                if recipe.steps[at].isAlone {
+                    parts.append(RecipePart(value: at, fields: [recipe.steps[at].about]))
+                } else {
+                    let (part, other) = RecipePlan.joined(recipe, at, isStored)
+                    parts.append(part)
+                    tooMuch = other
+                }
+            }
+
+            if tooMuch < 0 {
+                return
+            }
+
+            isStored[tooMuch] = true
+        }
+    }
+
+    // What two dispatches read is made once. A constant is had again for nothing.
+    private static fn storeShared(_ recipe: FieldRecipe, _ isNeeded: Bool[], _ isStored: inout Bool[]) {
+        let last = isStored.count - 1
+        // The dispatch each is done in, by what that stores.
+        var owners = Int[](repeating: -1, count: last + 1)
+        for back in 0...last where isNeeded[last - back] {
+            let at = last - back
+            if isStored[at] {
+                owners[at] = at
+            }
+
+            for read in recipe.steps[at].here where !isStored[read] {
+                if case .Constant(_) = recipe.steps[read] {
+                    continue
+                }
+
+                if owners[read] >= 0 && owners[read] != owners[at] {
+                    isStored[read] = true
+                } else {
+                    owners[read] = owners[at]
+                }
+            }
+        }
+    }
+
+    // The steps that end in one value, as the kernel takes them; or a step that has to be
+    // a field of its own first, and -1 if none does.
+    private static fn joined(_ recipe: FieldRecipe, _ value: Int, _ isStored: Bool[]) -> (RecipePart, Int) {
+        var isIn = Bool[](repeating: false, count: value + 1)
+        isIn[value] = true
+        // Those read as fields, each once.
+        var fields: Int[] = []
+        var lastUse = Int[](repeating: value, count: value + 1)
+        for back in 0...value where isIn[value - back] {
+            let at = value - back
+            let isLoad = isStored[at] && at != value
+            var field = isLoad ? at : recipe.steps[at].about
+            if case .Input(_) = recipe.steps[at] {
+                field = at
+            }
+
+            if field >= 0 && !fields.contains(field) {
+                fields.append(field)
+            }
+
+            if isLoad {
+                continue
+            }
+
+            for read in recipe.steps[at].here {
+                if !isIn[read] {
+                    lastUse[read] = at
+                }
+
+                isIn[read] = true
+            }
+        }
+
+        var part = RecipePart(value: value, fields: fields)
+        var places = Int[](repeating: -1, count: value + 1)
+        var isFree = Bool[](repeating: true, count: mostValues)
+        var isTooMuch = fields.count > mostFields
+        for at in 0...value where isIn[at] && !isTooMuch {
+            let here = recipe.steps[at].here
+            let isLoad = isStored[at] && at != value
+            let reads = isLoad ? [] : here.map { places[$0] }.toArray()
+            // A place may be written by the step that reads it last.
+            for read in here where !isLoad && lastUse[read] == at {
+                isFree[places[read]] = true
+            }
+
+            guard let place = isFree.firstIndex(of: true) else {
+                isTooMuch = true
+                break
+            }
+
+            isFree[place] = false
+            places[at] = place
+            if isLoad {
+                part.load(at, into: place)
+            } else if case .Input(_) = recipe.steps[at] {
+                part.load(at, into: place)
+            } else {
+                part.add(recipe.steps[at], spacing: recipe.grids[at].spacing, into: place, reads)
+            }
+        }
+
+        if !isTooMuch {
+            return (part, -1)
+        }
+
+        // The latest step in the middle: about half of what is done goes with it.
+        let middle = (0..<value).filter { at in
+            if case .Constant(_) = recipe.steps[at] {
+                return false
+            }
+
+            return isIn[at] && !isStored[at]
+        }.toArray()
+
+        return (part, middle[middle.count - 1])
+    }
+}

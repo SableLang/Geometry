@@ -1,0 +1,311 @@
+module FieldRecipeTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Gpu
+import Geometry.Gpu.Testing
+import Platform.Graphics
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestDevices
+
+// Ground with slopes both ways and a flat part, off the lattice's middle.
+fn ground(_ width: Int = 61, _ depth: Int = 47, spacing: F32 = 2) -> Field {
+    let grid = FieldGrid(width: width, depth: depth, spacing: spacing, origin: Vector2(3, -8), x: 5, z: -7)
+    let noise = try! Noise(NoiseSettings(feature: 40, octaves: 3), seed: Seed(4))
+    return noise.field(grid).map { $0 < -0.2 ? -10 : $0 * 50 }
+}
+
+fn agrees(_ recipe: FieldRecipe, _ value: RecipeValue, _ kernels: GpuKernels, _ name: String) throws {
+    let made = try kernels.field(recipe, value)
+    let wrong = KernelCheck.difference(made, recipe.field(value), within: recipe.tolerance(value))
+    expect(wrong == none, "\(name): \(wrong ?? "")")
+}
+
+@test(arguments: Backend.all)
+fn everyNoiseAgrees(_ backend: Backend) throws {
+    try backend.run { kernels in
+        let grid = FieldGrid(width: 90, depth: 70, spacing: 1.7, origin: Vector2(-60, 20), x: -9, z: 3)
+        for kind in [.Perlin, .Simplex, .Value, .Nearest, .SecondNearest, .NearestDifference] as NoiseKind[] {
+            for (at, settings) in [
+                NoiseSettings(kind: kind, feature: 20),
+                NoiseSettings(kind: kind, style: .Ridged, feature: 60, octaves: 5, slopeDamping: 0.5, stretch: 2, direction: 0.4),
+                NoiseSettings(kind: kind, style: .Billowed, feature: 45, octaves: 4, heightDamping: 0.7, warp: 0.3),
+            ].enumerated() {
+                var recipe = FieldRecipe(grid)
+                let value = recipe.noise(try Noise(settings, seed: Seed(9)))
+                expect(recipe.tolerance(value) < 0.01, "\(recipe.tolerance(value))")
+                try agrees(recipe, value, kernels, "\(kind) \(at)")
+            }
+
+            if kind != .Simplex {
+                var recipe = FieldRecipe(grid)
+                let value = recipe.noise(try Noise(NoiseSettings(kind: kind, feature: 10, octaves: 3, repeats: 5)))
+                try agrees(recipe, value, kernels, "\(kind) that repeats")
+            }
+        }
+    }
+}
+
+@test(arguments: Backend.all)
+fn everyStepAgrees(_ backend: Backend) throws {
+    try backend.run { kernels in
+        let field = ground()
+        let other = Field(field.grid) { at in at.x * 0.3 - at.y * 0.2 }
+        let steps: (String, (inout FieldRecipe, RecipeValue, RecipeValue) throws -> RecipeValue)[] = [
+            ("scaled", { recipe, a, _ in recipe.scaled(a, by: -0.3, offset: 7) }),
+            ("remapped", { recipe, a, _ in recipe.remapped(a, FieldCurve([Vector2(-10, 3), Vector2(0, 0), Vector2(0, 5), Vector2(20, 9)])) }),
+            ("eased", { recipe, a, _ in recipe.remapped(a, FieldCurve([Vector2(-5, 3), Vector2(4, 0), Vector2(20, 9)], isEased: true)) }),
+            ("no curve", { recipe, a, _ in recipe.remapped(a, FieldCurve([])) }),
+            ("mask", { recipe, a, _ in recipe.mask(a, from: -4, to: 11) }),
+            ("mask turned over", { recipe, a, _ in recipe.mask(a, from: 11, to: -4) }),
+            ("mask with a step", { recipe, a, _ in recipe.mask(a, from: 3, to: 3) }),
+            ("minimum", { recipe, a, b in try recipe.minimum(a, b) }),
+            ("maximum", { recipe, a, b in try recipe.maximum(a, b) }),
+            ("multiplied", { recipe, a, b in try recipe.multiplied(a, b) }),
+            ("added", { recipe, a, b in try recipe.added(a, b) }),
+            ("soft minimum", { recipe, a, b in try recipe.softMinimum(a, b, softness: 6) }),
+            ("soft maximum", { recipe, a, b in try recipe.softMaximum(a, b, softness: 6) }),
+            ("hard maximum", { recipe, a, b in try recipe.softMaximum(a, b, softness: 0) }),
+            ("blended", { recipe, a, b in try recipe.blended(a, with: b, mask: recipe.mask(b, from: 0, to: 9)) }),
+            ("steepness", { recipe, a, _ in recipe.steepness(a) }),
+            ("facing", { recipe, a, _ in recipe.facing(a, 0.7) }),
+            ("bend along", { recipe, a, _ in recipe.bendAlong(a) }),
+            ("bend across", { recipe, a, _ in recipe.bendAcross(a) }),
+            ("openness", { recipe, a, _ in recipe.openness(a, within: 50) }),
+            ("openness of nothing", { recipe, a, _ in recipe.openness(a, within: 0, directions: 0) }),
+            ("horizon", { recipe, a, _ in recipe.horizon(a, 2.5, within: 60) }),
+            ("warped", { recipe, a, b in try recipe.warped(a, x: b, z: recipe.scaled(b, by: 0.5), amount: 0.8) }),
+            ("blurred", { recipe, a, _ in recipe.blurred(a, radius: 9) }),
+            ("not blurred", { recipe, a, _ in recipe.blurred(a, radius: 0) }),
+            ("standing out", { recipe, a, _ in recipe.standingOut(a, radius: 9) }),
+            ("coarser", { recipe, a, _ in recipe.resampled(a, to: FieldGrid(width: 17, depth: 13, spacing: 7.3, origin: Vector2(9, -20))) }),
+            ("finer", { recipe, a, _ in recipe.resampled(a, to: FieldGrid(width: 130, depth: 70, spacing: 0.77, origin: Vector2(9, -30))) }),
+            ("cropped", { recipe, a, _ in recipe.resampled(a, to: field.grid.window(x: -20, z: 0, width: 80, depth: 9)) }),
+        ]
+        for (name, step) in steps {
+            var recipe = FieldRecipe(field.grid)
+            let (a, b) = (recipe.input(field), recipe.input(other))
+            let value = try step(&recipe, a, b)
+            expect(recipe.tolerance(value) < 0.05, "\(name) within \(recipe.tolerance(value))")
+            try agrees(recipe, value, kernels, name)
+        }
+
+        expect(kernels.held == 0, "\(kernels.held) bytes were left on the device")
+    }
+}
+
+// Points at random, blobs and the lines between cells.
+fn mask(_ number: Int, _ side: Int) -> Field {
+    let seed = Seed(U64(number))
+    let grid = FieldGrid(width: 20 + seed.index(below: side, 1), depth: 20 + seed.index(below: side, 2), spacing: 0.5)
+    if number % 3 == 0 {
+        let share = PortableMath.pow(10 as F32, -1 - 3 * seed.unit(3))
+        var field = Field(grid)
+        for z in 0..<grid.depth {
+            for x in 0..<grid.width where seed.unit(x, z, 7) < share {
+                field[x, z] = 1
+            }
+        }
+
+        return field
+    }
+
+    let kind: NoiseKind = number % 3 == 1 ? .Perlin : .NearestDifference
+    let noise = try! Noise(NoiseSettings(kind: kind, feature: 4 + 30 * seed.unit(4), octaves: 3), seed: seed)
+    let edge = -0.4 + 0.8 * seed.unit(5)
+    return noise.field(grid).map { $0 > edge ? 1 : 0 }
+}
+
+// How many samples are off by more than rounding, and none by more than is said. Over a
+// thousand masks of up to 200 samples a side 9 in 12 million were off, by 0.09 samples
+// at most.
+@test(arguments: Backend.all, tags: ["property"])
+fn distancesAgree(_ backend: Backend) throws {
+    try backend.run { kernels in
+        var wrong = 0
+        var all = 0
+        forAll(cases: 100) { (number: U16) in
+            let field = mask(Int(number), 180)
+            var recipe = FieldRecipe(field.grid)
+            let value = recipe.distances(recipe.input(field))
+            let (made, cpu) = (try! kernels.field(recipe, value), recipe.field(value))
+            let difference = KernelCheck.difference(made, cpu, within: recipe.tolerance(value))
+            expect(difference == none, "\(number): \(difference ?? "")")
+            for at in 0..<cpu.values.count where made.values[at].isFinite && (made.values[at] - cpu.values[at]).abs() > 1e-3 {
+                wrong += 1
+            }
+
+            all += cpu.values.count
+        }
+
+        expect(wrong * 100_000 <= all, "\(wrong) of \(all) samples are off")
+    }
+}
+
+@test(arguments: Backend.all)
+fn aMaskWithNoEdgeIsEndlesslyFar(_ backend: Backend) throws {
+    try backend.run { kernels in
+        for kind in [0, 1] as F32[] {
+            let field = Field(FieldGrid(width: 9, depth: 5), repeating: kind)
+            var recipe = FieldRecipe(field.grid)
+            let value = recipe.distances(recipe.input(field))
+            let made = try kernels.field(recipe, value)
+            expect(made == field.distances())
+        }
+    }
+}
+
+// Rock where it is steep, snow where it is high and open, over hills pushed about.
+fn land(_ recipe: inout FieldRecipe) throws -> RecipeValue {
+    let hills = recipe.noise(try Noise(NoiseSettings(feature: 60, octaves: 4, slopeDamping: 0.3), seed: Seed(1)))
+    let push = recipe.scaled(recipe.noise(try Noise(NoiseSettings(kind: .Simplex, feature: 90), seed: Seed(2))), by: 12)
+    let raised = recipe.scaled(try recipe.maximum(hills, recipe.constant(-0.3)), by: 25, offset: 0.3)
+    let warped = try recipe.warped(raised, x: push, z: push)
+    let rock = recipe.mask(recipe.steepness(warped), from: 0.4, to: 0.9)
+    let snow = try recipe.multiplied(recipe.mask(warped, from: 12, to: 20), recipe.openness(warped, within: 30, directions: 8))
+    return try recipe.blended(snow, with: recipe.constant(0.2), mask: rock)
+}
+
+@test(arguments: Backend.all)
+fn stepsInARowAreOneDispatch(_ backend: Backend) throws {
+    var recipe = FieldRecipe(FieldGrid(width: 120, depth: 90, spacing: 2))
+    let value = try land(&recipe)
+    // What is warped, the warped ground, and all that is made of it.
+    expect(RecipePlan(recipe, value).count == 3)
+    try backend.run { kernels in
+        try agrees(recipe, value, kernels, "land")
+        // In slices of a few samples, and twice over.
+        let made = try GpuRecipe(kernels, recipe, value, workASlice: 100_000)
+        expect(made.passes == 3 && made.slices > 20, "\(made.slices)")
+        let device = kernels.device
+        for _ in 0..<2 {
+            device.beginFrame()
+            let list = device.beginCommandList(.Graphics, name: "the caller's")
+            for slice in 0..<made.slices {
+                made.record(slice, into: list)
+            }
+
+            list.finish()
+            device.graphicsQueue.submit([list])
+            device.endFrame()
+            device.waitIdle()
+        }
+
+        let wrong = KernelCheck.difference(try made.result.read(), recipe.field(value), within: recipe.tolerance(value))
+        expect(wrong == none, wrong ?? "")
+        made.dispose()
+        made.dispose()
+        expect(kernels.held == 0)
+    }
+}
+
+// More fields and more values than the kernel has places for, in one row.
+@test(arguments: Backend.all)
+fn aRecipeTooLongForOneDispatchIsCut(_ backend: Backend) throws {
+    var recipe = FieldRecipe(FieldGrid(width: 33, depth: 21))
+    var fields = (0..<9).map { number in
+        recipe.input(Field(recipe.grid) { at in at.x * F32(number) - at.y })
+    }.toArray()
+
+    var sum = fields[0]
+    for field in fields[1...] {
+        sum = try recipe.added(sum, field)
+    }
+
+    expect(RecipePlan(recipe, sum).count > 1)
+    // Thirty values that all wait for the last.
+    fields = (0..<30).map { number in recipe.scaled(fields[0], by: F32(number)) }.toArray()
+    var last = sum
+    for field in fields.reversed() {
+        last = try recipe.softMaximum(last, field, softness: 3)
+    }
+
+    try backend.run { kernels in
+        try agrees(recipe, sum, kernels, "nine fields")
+        try agrees(recipe, last, kernels, "thirty values")
+        expect(kernels.held == 0)
+    }
+}
+
+// Any steps in any order.
+@test(arguments: Backend.all, tags: ["property"])
+fn anyRecipeAgrees(_ backend: Backend) throws {
+    try backend.run { kernels in
+        forAll(cases: 60) { (number: U32) in
+            let seed = Seed(U64(number))
+            let field = ground(8 + seed.index(below: 60, 1), 1 + seed.index(below: 60, 2))
+            var recipe = FieldRecipe(field.grid)
+            var values = [recipe.input(field), recipe.noise(try! Noise(NoiseSettings(feature: 15, octaves: 2), seed: seed))]
+            for step in 0..<4 + seed.index(below: 14, 3) {
+                let (a, b, c) = (values[seed.index(below: values.count, 4, step)], values[seed.index(below: values.count, 5, step)], values[seed.index(below: values.count, 6, step)])
+                values.append(match seed.index(below: 11, 7, step) {
+                    case 0 => recipe.scaled(a, by: 0.4, offset: 1)
+                    case 1 => recipe.mask(a, from: -3, to: 12)
+                    case 2 => try! recipe.minimum(a, b)
+                    case 3 => try! recipe.added(a, b)
+                    case 4 => try! recipe.softMaximum(a, b, softness: 2)
+                    case 5 => try! recipe.blended(a, with: b, mask: c)
+                    case 6 => recipe.steepness(a)
+                    case 7 => recipe.openness(a, within: 20, directions: 5)
+                    case 8 => try! recipe.warped(a, x: b, z: c, amount: 0.3)
+                    case 9 => recipe.blurred(a, radius: 4)
+                    case _ => recipe.constant(F32(step))
+                })
+            }
+
+            let value = values[values.count - 1]
+            let made = recipe.field(value, on: kernels)
+            let wrong = KernelCheck.difference(made.value, recipe.field(value), within: recipe.tolerance(value))
+            expect(made.isFromDevice && wrong == none, "\(number): \(made.fellBack?.description() ?? "") \(wrong ?? "")")
+        }
+
+        expect(kernels.held == 0)
+    }
+}
+
+@test
+fn whatDoesNotFitIsTheProcessors() throws {
+    let kernels = try GpuKernels(TestDevices.null())
+    let field = ground()
+    // Two grids.
+    var recipe = FieldRecipe(field.grid)
+    let there = recipe.input(field)
+    let other = recipe.input(ground(5, 5))
+    expectThrows(FieldError.GridsDiffer) { _ = try recipe.added(there, other) }
+    expectThrows(FieldError.GridsDiffer) { _ = try recipe.warped(there, x: there, z: other) }
+    // What is no number, and nothing at all.
+    let endless = recipe.scaled(there, by: .infinity)
+    let made = recipe.field(endless, on: kernels)
+    if case .Unsuitable(_)? = made.fellBack { } else {
+        expect(false, "\(made.fellBack?.description() ?? "")")
+    }
+
+    var hollow = FieldRecipe(FieldGrid(width: 0, depth: 4))
+    let one = hollow.constant(1)
+    expect(hollow.field(one, on: kernels).fellBack == .Unsuitable("The field has no samples."))
+    // Too long a side for the distances' whole numbers.
+    var long = FieldRecipe(FieldGrid(width: 40_000, depth: 1))
+    let edge = long.distances(long.constant(1))
+    let far = long.field(edge, on: kernels)
+    expect(!far.isFromDevice && far.value[7, 0] == F32.infinity * -1)
+    // Too little memory for the steps between.
+    let small = try GpuKernels(TestDevices.null(), limits: GeneratorLimits(memory: field.grid.count * 4 * 2 + 100))
+    let blurred = recipe.blurred(there, radius: 3)
+    if case .OutOfMemory(_)? = recipe.field(blurred, on: small).fellBack { } else {
+        expect(false)
+    }
+
+    expect(small.held == 0)
+}
+
+@test
+fn whatHangsOnRoundingHasNoBound() {
+    let field = ground()
+    var recipe = FieldRecipe(field.grid)
+    let blurred = recipe.blurred(recipe.input(field), radius: 4)
+    for value in [recipe.facing(blurred, 0), recipe.bendAlong(blurred), recipe.distances(blurred), recipe.mask(blurred, from: 1, to: 1)] {
+        expect(recipe.tolerance(value) == .infinity)
+    }
+}

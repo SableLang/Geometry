@@ -1,0 +1,91 @@
+module Geometry.Gpu
+
+import Geometry.Fields
+import Platform.Graphics
+
+// One kernel over one field, cut into blocks short enough for any driver. Every kernel's
+// constants begin with the field's size and the block's place and size.
+package struct GpuPass {
+    let kernel: Kernel
+    let descriptors: DescriptorSetHandle
+    let reads: GpuNumbers[]
+    let write: GpuNumbers
+    let blocks: FieldGrid[]
+    private let grid: FieldGrid
+    private let constants: I32[]
+
+    // `cost` is how many numbers are read for each sample, and `constants` what a kernel
+    // has after the block. The last of the kernel's buffers is the one written.
+    init(_ kernels: GpuKernels, _ code: KernelCode, reads: GpuNumbers[], write: GpuNumbers, _ grid: FieldGrid, cost: Int, constants: I32[], workASlice: Int) throws(GpuError) {
+        assert(reads.count + 1 == code.buffers && (constants.count + 6) * 4 == code.constants)
+        self.reads = reads
+        self.write = write
+        self.grid = grid
+        self.constants = constants
+        blocks = GpuPass.blocks(grid, samples: workASlice / cost.max(1))
+        kernel = try kernels.kernel(code)
+        var buffers = reads.map { $0.buffer }.toArray()
+        buffers.append(write.buffer)
+        descriptors = try GpuPass.descriptors(kernels.device, kernel, buffers)
+    }
+
+    fn record(_ block: Int, into list: any CommandList) {
+        for numbers in reads {
+            numbers.use(list, for: .ShaderRead)
+        }
+
+        write.use(list, for: .ShaderWrite)
+        let part = blocks[block]
+        var all = [grid.width, grid.depth, part.x, part.z, part.width, part.depth].map { I32($0) }.toArray()
+        all.append(contentsOf: constants)
+        list.bindPipeline(kernel.pipeline)
+        list.bindDescriptorSet(.PerFrame, descriptors)
+        list.pushConstants(.Compute, offset: 0, all[0...].bytes)
+        list.dispatch((part.width + 7) / 8, (part.depth + 7) / 8)
+    }
+
+    // The two halves of a blur, through a field between them.
+    static fn blur(_ kernels: GpuKernels, _ from: GpuNumbers, _ to: GpuNumbers, between: GpuNumbers, bell: GpuNumbers, _ grid: FieldGrid, workASlice: Int) throws(GpuError) -> GpuPass[] {
+        let reach = bell.count - 1
+        let across = try GpuPass(kernels, .blurField, reads: [from, bell], write: between, grid, cost: 2 * reach + 1, constants: [I32(reach), 0], workASlice: workASlice)
+        do {
+            let along = try GpuPass(kernels, .blurField, reads: [between, bell], write: to, grid, cost: 2 * reach + 1, constants: [I32(reach), 1], workASlice: workASlice)
+            return [across, along]
+        } catch {
+            kernels.device.destroy(across.descriptors)
+            throw error
+        }
+    }
+
+    // The field cut into blocks of no more than so many samples, or of one group.
+    package static fn blocks(_ grid: FieldGrid, samples: Int) -> FieldGrid[] {
+        // The most groups a dispatch may have along a side, 65,535, in samples.
+        let most = 524_280
+        var rows = samples / grid.width / 8 * 8
+        var columns = grid.width.min(most)
+        if rows < 8 {
+            rows = 8
+            columns = (samples / 64 * 8).max(8).min(columns)
+        }
+
+        rows = rows.min(most)
+        var blocks: FieldGrid[] = []
+        for z in stride(from: 0, to: grid.depth, by: rows) {
+            for x in stride(from: 0, to: grid.width, by: columns) {
+                blocks.append(FieldGrid(width: columns.min(grid.width - x), depth: rows.min(grid.depth - z), x: x, z: z))
+            }
+        }
+
+        return blocks
+    }
+
+    private static fn descriptors(_ device: any GraphicsDevice, _ kernel: Kernel, _ buffers: BufferHandle[]) throws(GpuError) -> DescriptorSetHandle {
+        do {
+            let made = try device.createDescriptorSet(kernel.setLayout, name: kernel.code.name)
+            try device.updateDescriptorSet(made, (0..<buffers.count).map { at in DescriptorWrite.storage(U32(at), buffers[at]) }.toArray())
+            return made
+        } catch {
+            throw GpuError(error)
+        }
+    }
+}

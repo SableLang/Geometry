@@ -1,0 +1,391 @@
+module Geometry.Gpu
+
+import Geometry
+import Geometry.Fields
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Operations on fields in a row, to be worked out together: on the CPU one after the
+/// other, as `Geometry.Fields` has them, or on a graphics device, where those that need
+/// only the sample itself are joined into one dispatch with no field between them (#452).
+///
+/// Every method gives a value to be used by those after it. A value nothing asks for
+/// costs nothing.
+///
+/// ```sable
+/// import Geometry
+/// import Geometry.Fields
+///
+/// // Hills, flat below a third of the way up, and how much of the sky is seen there.
+/// var recipe = FieldRecipe(FieldGrid(width: 64, depth: 64, spacing: 4))
+/// let hills = recipe.noise(try! Noise(NoiseSettings(feature: 100, octaves: 4)))
+/// let raised = recipe.scaled(try! recipe.maximum(hills, recipe.constant(-0.3)), by: 50)
+/// let open = recipe.openness(raised, within: 40)
+/// // Without a device the CPU makes it, and the result says so.
+/// let made = recipe.field(open, on: none)
+/// assert(!made.isFromDevice && made.value.range.maximum <= 1)
+/// ```
+public struct FieldRecipe: Sendable {
+    /// Where the samples of noise and of constants are.
+    public let grid: FieldGrid
+
+    var steps: RecipeStep[] = []
+
+    // For each step its grid, the farthest from 0 its values can be, and how far a
+    // device's may be from the CPU's.
+    var grids: FieldGrid[] = []
+    private var bounds: F32[] = []
+    private var errors: F32[] = []
+
+    // For each step whether every number that goes in is one: a device need not carry on a
+    // NaN or an infinity as the CPU does.
+    private var isFinite: Bool[] = []
+
+    /// The most a distance by jump flooding is taken to be off, in samples. Over a thousand
+    /// random masks of up to 200 samples a side 9 samples in 12 million were off by more
+    /// than rounding, by 0.09 at most; over 48 of up to 2,100 a side 265 in 110 million,
+    /// by 0.26 at most. Nothing shows that no mask has more.
+    public static let floodError: F32 = 1
+
+    /// A recipe with nothing in it yet.
+    public init(_ grid: FieldGrid) {
+        self.grid = grid
+    }
+
+    /// How far any sample of a value may be from the CPU's when a device made it. It is
+    /// worked out from the steps, with the most that quotients and roots may be off on any
+    /// device: a bound, which results are well within. It is infinite where the device may
+    /// find another answer altogether, as a direction of ground that is flat but for
+    /// rounding, or a mask's edge taken at a value that is off itself.
+    public fn tolerance(_ value: RecipeValue) -> F32 => errors[value.index]
+
+    /// A field there is.
+    public mutating fn input(_ field: Field) -> RecipeValue {
+        let range = field.range
+        let isGood = field.values.allSatisfy { $0.isFinite }
+        return add(.Input(field), field.grid, range.maximum.abs().maximum(range.minimum.abs()), 0, isFinite: isGood)
+    }
+
+    /// The same number everywhere.
+    public mutating fn constant(_ value: F32) -> RecipeValue {
+        let isGood = value.isFinite
+        return add(.Constant(value), grid, value.abs(), 0, isFinite: isGood)
+    }
+
+    /// `Noise.field`.
+    public mutating fn noise(_ noise: Noise) -> RecipeValue {
+        let settings = noise.settings
+        // The number of cells from the lattice's middle, where places are rounded.
+        let far = FieldRecipe.farthest(grid)
+        let finest = PortableMath.pow(settings.fineness, F32(settings.octaves - 1)) / (settings.feature * settings.stretch.minimum(1))
+        let cells = 2 * far * finest + 256
+        // In cells of the finest octave: what rounding does to the place, and what
+        // another push does; and eight for each cell is steeper than any kind is.
+        let push = settings.warp > 0 ? settings.warp * settings.feature * finest * 4e-6 : 0
+        let damping = 1 + settings.slopeDamping + settings.heightDamping
+        return add(.Made(noise), grid, 1, ((cells * FieldRecipe.rounding + push) * 8 + 1e-5) * damping)
+    }
+
+    /// `Field.scaled`.
+    public mutating fn scaled(_ value: RecipeValue, by factor: F32, offset: F32 = 0) -> RecipeValue {
+        let isGood = factor.isFinite && offset.isFinite
+        let bound = (bounds[value.index] + offset.abs()) * factor.abs()
+        return add(.Scaled(value.index, by: factor, offset: offset), grids[value.index], bound, errors[value.index] * factor.abs() + bound * FieldRecipe.rounding, isFinite: isGood)
+    }
+
+    /// `Field.remapped`.
+    public mutating fn remapped(_ value: RecipeValue, _ curve: FieldCurve) -> RecipeValue {
+        let points = curve.points
+        var steepest: F32 = points.isEmpty ? 1 : 0
+        var bound = points.isEmpty ? bounds[value.index] : 0
+        for at in 0..<points.count {
+            bound = bound.maximum(points[at].y.abs())
+            if at > 0 && points[at].y != points[at - 1].y {
+                steepest = steepest.maximum((points[at].y - points[at - 1].y).abs() / (points[at].x - points[at - 1].x))
+            }
+        }
+
+        let error = errors[value.index]
+        return add(.Remapped(value.index, curve), grids[value.index], bound, (error > 0 ? error * steepest * 1.5 : 0) + bound * 16 * FieldRecipe.rounding)
+    }
+
+    /// `Field.mask`.
+    public mutating fn mask(_ value: RecipeValue, from: F32, to: F32) -> RecipeValue {
+        let isGood = from.isFinite && to.isFinite
+        let error = errors[value.index]
+        return add(.Mask(value.index, from: from, to: to), grids[value.index], 1, (error > 0 ? error * 1.5 / (to - from).abs() : 0) + 16 * FieldRecipe.rounding, isFinite: isGood)
+    }
+
+    /// `Field.minimum`. As all that take two, it throws `GridsDiffer` if the two have not
+    /// the same grid.
+    public mutating fn minimum(_ one: RecipeValue, _ other: RecipeValue) throws(FieldError) -> RecipeValue {
+        return add(.Minimum(one.index, other.index), try shared(one, other), larger(one, other), worse(one, other))
+    }
+
+    /// `Field.maximum`.
+    public mutating fn maximum(_ one: RecipeValue, _ other: RecipeValue) throws(FieldError) -> RecipeValue {
+        return add(.Maximum(one.index, other.index), try shared(one, other), larger(one, other), worse(one, other))
+    }
+
+    /// `Field.multiplied`.
+    public mutating fn multiplied(_ one: RecipeValue, _ other: RecipeValue) throws(FieldError) -> RecipeValue {
+        let (a, b) = (bounds[one.index], bounds[other.index])
+        let (da, db) = (errors[one.index], errors[other.index])
+        return add(.Product(one.index, other.index), try shared(one, other), a * b, (da > 0 ? da * (b + db) : 0) + (db > 0 ? db * a : 0) + a * b * FieldRecipe.rounding)
+    }
+
+    /// `Field.added`.
+    public mutating fn added(_ one: RecipeValue, _ other: RecipeValue) throws(FieldError) -> RecipeValue {
+        let bound = bounds[one.index] + bounds[other.index]
+        return add(.Sum(one.index, other.index), try shared(one, other), bound, errors[one.index] + errors[other.index] + bound * FieldRecipe.rounding)
+    }
+
+    /// `Field.softMinimum`.
+    public mutating fn softMinimum(_ one: RecipeValue, _ other: RecipeValue, softness: F32) throws(FieldError) -> RecipeValue {
+        return try soft(.SoftMinimum(one.index, other.index, softness), one, other, softness)
+    }
+
+    /// `Field.softMaximum`.
+    public mutating fn softMaximum(_ one: RecipeValue, _ other: RecipeValue, softness: F32) throws(FieldError) -> RecipeValue {
+        return try soft(.SoftMaximum(one.index, other.index, softness), one, other, softness)
+    }
+
+    /// `Field.blended`.
+    public mutating fn blended(_ one: RecipeValue, with other: RecipeValue, mask: RecipeValue) throws(FieldError) -> RecipeValue {
+        let place = try shared(one, other)
+        _ = try shared(one, mask)
+        let bound = bounds[one.index] + bounds[other.index]
+        let error = errors[mask.index]
+        return add(.Blended(one.index, other.index, mask: mask.index), place, larger(one, other), worse(one, other) + (error > 0 ? error * bound : 0) + bound * 4 * FieldRecipe.rounding)
+    }
+
+    /// `Field.steepness`.
+    public mutating fn steepness(_ value: RecipeValue) -> RecipeValue {
+        let bound = 3 * bounds[value.index] / grids[value.index].spacing
+        return add(.Steepness(value.index), grids[value.index], bound, 3 * errors[value.index] / grids[value.index].spacing + bound * 16 * FieldRecipe.rounding)
+    }
+
+    /// `Field.facing`.
+    public mutating fn facing(_ value: RecipeValue, _ direction: F32) -> RecipeValue {
+        let isGood = direction.isFinite
+        return add(.Facing(value.index, direction), grids[value.index], 1, errors[value.index] > 0 ? .infinity : 4e-6, isFinite: isGood)
+    }
+
+    /// `Field.bend`, of which this is how the ground bends along its slope.
+    public mutating fn bendAlong(_ value: RecipeValue) -> RecipeValue => bend(.BendAlong(value.index), value)
+
+    /// `Field.bend`, of which this is how the ground bends across its slope.
+    public mutating fn bendAcross(_ value: RecipeValue) -> RecipeValue => bend(.BendAcross(value.index), value)
+
+    /// `Field.openness`: how much of the sky is seen.
+    public mutating fn openness(_ value: RecipeValue, within distance: F32, directions: Int = 16) -> RecipeValue {
+        let isGood = distance.isFinite
+        return add(.Openness(value.index, within: distance, directions: directions), grids[value.index], 1, rise(value) + 1e-6, isFinite: isGood)
+    }
+
+    /// `Field.horizon`.
+    public mutating fn horizon(_ value: RecipeValue, _ direction: F32, within distance: F32) -> RecipeValue {
+        let isGood = direction.isFinite && distance.isFinite
+        return add(.Horizon(value.index, direction, within: distance), grids[value.index], 2 * bounds[value.index] / grids[value.index].spacing, rise(value), isFinite: isGood)
+    }
+
+    /// `Field.warped(by:amount:)`, by offsets along x and z in meters.
+    public mutating fn warped(_ value: RecipeValue, x: RecipeValue, z: RecipeValue, amount: F32 = 1) throws(FieldError) -> RecipeValue {
+        let isGood = amount.isFinite
+        let place = try shared(value, x)
+        _ = try shared(value, z)
+        let reach = larger(x, z) * amount.abs()
+        let off = worse(x, z) * amount.abs() + (FieldRecipe.farthest(place) + reach) * 4 * FieldRecipe.rounding
+        let bound = bounds[value.index]
+        // No smooth curve through samples is steeper than this between two of them.
+        return add(.Warped(value.index, x: x.index, z: z.index, amount: amount), place, 1.6 * bound, 1.6 * errors[value.index] + 12 * bound * off / place.spacing + 32 * bound * FieldRecipe.rounding, isFinite: isGood)
+    }
+
+    /// `Field.blurred`.
+    public mutating fn blurred(_ value: RecipeValue, radius: F32) -> RecipeValue {
+        let bound = bounds[value.index]
+        return add(.Blurred(value.index, radius), grids[value.index], bound, errors[value.index] + GpuBlur.tolerance(radius: radius, spacing: grids[value.index].spacing, largest: bound))
+    }
+
+    /// `Field.standingOut`: how high each sample is above what is about it.
+    public mutating fn standingOut(_ value: RecipeValue, radius: F32) -> RecipeValue {
+        let level = scaled(blurred(value, radius: radius), by: -1)
+        return try! added(value, level)
+    }
+
+    /// `Field.resampled(to:)`.
+    public mutating fn resampled(_ value: RecipeValue, to target: FieldGrid) -> RecipeValue {
+        let old = grids[value.index]
+        let bound = 1.6 * bounds[value.index]
+        // As many as are added up along both axes.
+        let terms = 2 * (target.spacing / old.spacing).maximum(1) + 16
+        return add(.Resampled(value.index, target), target, bound, 1.6 * errors[value.index] + bound * terms * FieldRecipe.rounding)
+    }
+
+    /// `Field.distances(edge:)`, by jump flooding: almost everywhere the distance to the
+    /// nearest sample across the edge, and here and there to one a little farther off
+    /// (`floodError`).
+    public mutating fn distances(_ value: RecipeValue, edge: F32 = 0.5) -> RecipeValue {
+        let isGood = edge.isFinite
+        let old = grids[value.index]
+        let bound = (F32(old.width) + F32(old.depth)) * old.spacing
+        return add(.Distances(value.index, edge: edge), old, bound, errors[value.index] > 0 ? .infinity : FieldRecipe.floodError * old.spacing + bound * 8 * FieldRecipe.rounding, isFinite: isGood)
+    }
+
+    /// A value worked out on the CPU.
+    public fn field(_ value: RecipeValue, threads: Int = 0) -> Field {
+        let isNeeded = needed(for: value.index)
+        // How often each is still to be read, so that none is kept longer.
+        var made = Field?[](repeating: none, count: value.index + 1)
+        var reads = Int[](repeating: 0, count: value.index + 1)
+        for at in 0...value.index where isNeeded[at] {
+            for read in inputs(of: at) {
+                reads[read] += 1
+            }
+        }
+
+        for at in 0...value.index where isNeeded[at] {
+            made[at] = work(at, made, threads)
+            for read in inputs(of: at) {
+                reads[read] -= 1
+                if reads[read] == 0 {
+                    made[read] = none
+                }
+            }
+        }
+
+        return made[value.index]!
+    }
+
+    /// A value worked out on the device where that can be, and on the CPU where not; the
+    /// result says which and why. From the device it is the CPU's within `tolerance`.
+    public fn field(_ value: RecipeValue, on kernels: GpuKernels?, threads: Int = 0) -> GpuResult<Field> {
+        var reason: GpuError = .Unsupported("There is no graphics device.")
+        if let kernels = kernels {
+            do {
+                return GpuResult(try kernels.field(self, value))
+            } catch {
+                reason = error
+            }
+        }
+
+        return GpuResult(field(value, threads: threads), fellBack: reason)
+    }
+
+    // Half again what one rounding does to a number, both on the CPU and on the device.
+    private static let rounding: F32 = 1.8e-7
+
+    // The largest coordinate of a grid's samples.
+    private static fn farthest(_ grid: FieldGrid) -> F32 {
+        let (one, other) = (grid.position(0, 0), grid.position(grid.width, grid.depth))
+        return one.x.abs().maximum(one.y.abs()).maximum(other.x.abs()).maximum(other.y.abs())
+    }
+
+    fn inputs(of step: Int) -> Int[] {
+        var all = steps[step].here
+        if steps[step].about >= 0 {
+            all.append(steps[step].about)
+        }
+
+        return all
+    }
+
+    // Which steps a value is made of.
+    fn needed(for value: Int) -> Bool[] {
+        precondition(value < steps.count, "The value is not of this recipe, or was added after it was copied.")
+        var isNeeded = Bool[](repeating: false, count: value + 1)
+        isNeeded[value] = true
+        for back in 0...value where isNeeded[value - back] {
+            for read in inputs(of: value - back) {
+                isNeeded[read] = true
+            }
+        }
+
+        return isNeeded
+    }
+
+    // Whether a device can be asked for a value: every number that goes in is one, and its
+    // whole numbers hold every grid.
+    fn check(_ value: RecipeValue) throws(GpuError) {
+        let isNeeded = needed(for: value.index)
+        for step in 0...value.index where isNeeded[step] {
+            if !isFinite[step] {
+                throw .Unsuitable("The recipe has a NaN or an infinity, which a device need not carry on as the CPU does.")
+            }
+
+            let (grid, far) = (grids[step], 1 << 30)
+            if grid.isEmpty {
+                throw .Unsuitable("The field has no samples.")
+            }
+
+            if grid.count > far || grid.x.abs() > far || grid.z.abs() > far {
+                throw .Unsuitable("A grid of the recipe is too large, or too far from its lattice's middle, for a device's whole numbers.")
+            }
+        }
+    }
+
+    private fn work(_ step: Int, _ made: Field?[], _ threads: Int) -> Field {
+        return match steps[step] {
+            case .Input(let field)                                  => field
+            case .Constant(let value)                               => Field(grid, repeating: value)
+            case .Made(let noise)                                   => noise.field(grid, threads: threads)
+            case .Scaled(let a, by: let factor, offset: let offset) => made[a]!.scaled(by: factor, offset: offset, threads: threads)
+            case .Remapped(let a, let curve)                        => made[a]!.remapped(curve, threads: threads)
+            case .Mask(let a, from: let from, to: let to)           => made[a]!.mask(from: from, to: to, threads: threads)
+            // The grids were compared as each was added.
+            case .Minimum(let a, let b)                                        => try! made[a]!.minimum(made[b]!, threads: threads)
+            case .Maximum(let a, let b)                                        => try! made[a]!.maximum(made[b]!, threads: threads)
+            case .Product(let a, let b)                                        => try! made[a]!.multiplied(made[b]!, threads: threads)
+            case .Sum(let a, let b)                                            => try! made[a]!.added(made[b]!, threads: threads)
+            case .SoftMinimum(let a, let b, let softness)                      => try! made[a]!.softMinimum(made[b]!, softness: softness, threads: threads)
+            case .SoftMaximum(let a, let b, let softness)                      => try! made[a]!.softMaximum(made[b]!, softness: softness, threads: threads)
+            case .Blended(let a, let b, mask: let mask)                        => try! made[a]!.blended(with: made[b]!, mask: made[mask]!, threads: threads)
+            case .Steepness(let a)                                             => made[a]!.steepness(threads: threads)
+            case .Facing(let a, let direction)                                 => made[a]!.facing(direction, threads: threads)
+            case .BendAlong(let a)                                             => made[a]!.bend(threads: threads).along
+            case .BendAcross(let a)                                            => made[a]!.bend(threads: threads).across
+            case .Openness(let a, within: let distance, directions: let count) => made[a]!.openness(within: distance, directions: count, threads: threads)
+            case .Horizon(let a, let direction, within: let distance)          => made[a]!.horizon(direction, within: distance, threads: threads)
+            case .Warped(let a, x: let x, z: let z, amount: let amount)        => try! made[a]!.warped(by: VectorField(x: made[x]!, z: made[z]!), amount: amount, threads: threads)
+            case .Blurred(let a, let radius)                                   => made[a]!.blurred(radius: radius, threads: threads)
+            case .Resampled(let a, let target)                                 => made[a]!.resampled(to: target, threads: threads)
+            case .Distances(let a, edge: let edge)                             => made[a]!.distances(edge: edge, threads: threads)
+        }
+    }
+
+    private mutating fn add(_ step: RecipeStep, _ place: FieldGrid, _ bound: F32, _ error: F32, isFinite isGood: Bool = true) -> RecipeValue {
+        steps.append(step)
+        isFinite.append(isGood)
+        grids.append(place)
+        bounds.append(bound)
+        // It is no farther off than the whole range.
+        errors.append(error.isNaN ? .infinity : error)
+        return RecipeValue(steps.count - 1)
+    }
+
+    private mutating fn soft(_ step: RecipeStep, _ one: RecipeValue, _ other: RecipeValue, _ softness: F32) throws(FieldError) -> RecipeValue {
+        let isGood = softness.isFinite
+        let bound = larger(one, other) + softness.maximum(0) * 0.25
+        return add(step, try shared(one, other), bound, 2 * worse(one, other) + (bound + softness.abs()) * 16 * FieldRecipe.rounding, isFinite: isGood)
+    }
+
+    private mutating fn bend(_ step: RecipeStep, _ value: RecipeValue) -> RecipeValue {
+        let spacing = grids[value.index].spacing
+        let bound = 10 * bounds[value.index] / (spacing * spacing)
+        return add(step, grids[value.index], bound, errors[value.index] > 0 ? .infinity : bound * 64 * FieldRecipe.rounding)
+    }
+
+    private fn rise(_ value: RecipeValue) -> F32 => (2 * errors[value.index] + bounds[value.index] * 12 * FieldRecipe.rounding) / grids[value.index].spacing
+
+    private fn larger(_ one: RecipeValue, _ other: RecipeValue) -> F32 => bounds[one.index].maximum(bounds[other.index])
+
+    private fn worse(_ one: RecipeValue, _ other: RecipeValue) -> F32 => errors[one.index].maximum(errors[other.index])
+
+    private fn shared(_ one: RecipeValue, _ other: RecipeValue) throws(FieldError) -> FieldGrid {
+        if grids[one.index] != grids[other.index] {
+            throw .GridsDiffer
+        }
+
+        return grids[one.index]
+    }
+}

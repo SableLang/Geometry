@@ -1,0 +1,189 @@
+module Geometry.Gpu
+
+import Geometry.Fields
+import Platform.Graphics
+import Sable.Math
+
+// What a recipe holds on the device: its passes, and the buffers between them.
+struct RecipeWork {
+    private(set) var passes: GpuPass[] = []
+
+    private let kernels: GpuKernels
+    private let workASlice: Int
+    private var held: GpuNumbers[] = []
+
+    // Fields that nothing after reads.
+    private var free: GpuNumbers[] = []
+
+    init(_ kernels: GpuKernels, _ workASlice: Int) {
+        self.kernels = kernels
+        self.workASlice = workASlice
+    }
+
+    fn dispose() {
+        for pass in passes {
+            kernels.device.destroy(pass.descriptors)
+        }
+
+        for numbers in held {
+            numbers.dispose()
+        }
+    }
+
+    mutating fn fill(_ recipe: FieldRecipe, _ value: RecipeValue, _ result: GpuNumbers) throws(GpuError) {
+        let plan = RecipePlan(recipe, value)
+        // The last part that reads each value.
+        var lastUse = Int[](repeating: -1, count: value.index + 1)
+        for at in 0..<plan.parts.count {
+            for field in plan.parts[at].fields {
+                lastUse[field] = at
+            }
+        }
+
+        var there = GpuNumbers?[](repeating: none, count: value.index + 1)
+        for at in 0..<plan.parts.count {
+            let part = plan.parts[at]
+            for field in part.fields {
+                if case .Input(let given) = recipe.steps[field] {
+                    if there[field] == none {
+                        // Not one used before: it stays as it is sent, so that the recipe
+                        // can be made again.
+                        let sent = try hold(given.grid.count, "field of a recipe")
+                        there[field] = sent
+                        try sent.upload(given.values)
+                    }
+                }
+            }
+
+            let grid = recipe.grids[part.value]
+            let to = part.value == value.index ? result : try room(grid.count)
+            there[part.value] = to
+            let from = part.fields.map { there[$0]! }.toArray()
+            if part.count > 0 {
+                try join(part, from, to, grid)
+            } else {
+                try alone(recipe.steps[part.value], from[0], recipe.grids[part.fields[0]], to, grid)
+            }
+
+            for field in part.fields where lastUse[field] == at {
+                if case .Input(_) = recipe.steps[field] {
+                    continue
+                }
+
+                free.append(there[field]!)
+            }
+        }
+    }
+
+    private mutating fn join(_ part: RecipePart, _ from: GpuNumbers[], _ to: GpuNumbers, _ grid: FieldGrid) throws(GpuError) {
+        let words = part.words
+        let program = try hold(words.count, "steps of a recipe")
+        try program.upload(words)
+        // A binding must have a buffer, so those of fewer than four fields have the steps.
+        var reads = [program]
+        for at in 0..<RecipePlan.mostFields {
+            reads.append(at < from.count ? from[at] : program)
+        }
+
+        let place = [I32(grid.x), I32(grid.z), RecipeWork.bits(grid.origin.x), RecipeWork.bits(grid.origin.y), RecipeWork.bits(grid.spacing), I32(part.count), I32(part.place)]
+        passes.append(try GpuPass(kernels, .fieldSteps, reads: reads, write: to, grid, cost: part.cost, constants: place, workASlice: workASlice))
+    }
+
+    private mutating fn alone(_ step: RecipeStep, _ from: GpuNumbers, _ old: FieldGrid, _ to: GpuNumbers, _ grid: FieldGrid) throws(GpuError) {
+        match step {
+            case .Blurred(_, let radius)       => try blur(radius, from, to, grid)
+            case .Resampled(_, _)              => try resample(from, old, to, grid)
+            case .Distances(_, edge: let edge) => try flood(edge, from, to, grid)
+            case _                             => assert(false)
+        }
+    }
+
+    private mutating fn blur(_ radius: F32, _ from: GpuNumbers, _ to: GpuNumbers, _ grid: FieldGrid) throws(GpuError) {
+        let shares = Field.blurBell(radius: radius, spacing: grid.spacing)
+        let bell = try hold(shares.count, "bell of a blur")
+        try bell.upload(shares)
+        let between = try room(grid.count)
+        passes.append(contentsOf: try GpuPass.blur(kernels, from, to, between: between, bell: bell, grid, workASlice: workASlice))
+        free.append(between)
+    }
+
+    private mutating fn resample(_ from: GpuNumbers, _ old: FieldGrid, _ to: GpuNumbers, _ grid: FieldGrid) throws(GpuError) {
+        let across = FieldGrid(width: grid.width, depth: old.depth)
+        let between = try room(across.count)
+        for alongZ in 0..<2 {
+            let spans = alongZ == 0 ? FieldSpan.columns(of: grid, from: old) : FieldSpan.rows(of: grid, from: old)
+            var words: U32[] = []
+            var begin = spans.count * 3
+            for span in spans {
+                // Beyond the border is the border, however far.
+                words.append(.truncating(span.first.max(-(1 << 29)).min(1 << 30)))
+                words.append(.truncating(span.shares.count))
+                words.append(.truncating(begin))
+                begin += span.shares.count
+            }
+
+            for span in spans {
+                for share in span.shares {
+                    words.append(share.bits)
+                }
+            }
+
+            let there = try hold(words.count, "shares of a resampling")
+            try there.upload(words)
+            let source = alongZ == 0 ? from : between
+            let width = alongZ == 0 ? old.width : grid.width
+            let cost = (words.count - spans.count * 3) / spans.count + 1
+            passes.append(try GpuPass(kernels, .spanField, reads: [source, there], write: alongZ == 0 ? between : to, alongZ == 0 ? across : grid, cost: cost, constants: [I32(width), I32(old.depth), I32(alongZ)], workASlice: workASlice))
+        }
+
+        free.append(between)
+    }
+
+    private mutating fn flood(_ edge: F32, _ from: GpuNumbers, _ to: GpuNumbers, _ grid: FieldGrid) throws(GpuError) {
+        let long = grid.width.max(grid.depth)
+        if long > 32768 {
+            throw .Unsuitable("Distances on a device are to be had over 32,768 samples each way and no more.")
+        }
+
+        var jumps: Int[] = []
+        var jump = 1
+        while jump < long {
+            jumps.insert(jump, at: 0)
+            jump *= 2
+        }
+
+        // Twice: the second time mends nearly all that the first got wrong.
+        jumps.append(contentsOf: jumps)
+        var (one, other) = (try room(grid.count), try room(grid.count))
+        try flood(0, 0, edge, from, one, grid)
+        for jump in jumps {
+            try flood(1, jump, edge, one, other, grid)
+            (one, other) = (other, one)
+        }
+
+        try flood(2, 0, edge, one, to, grid)
+        free.append(one)
+        free.append(other)
+    }
+
+    private mutating fn flood(_ stage: I32, _ jump: Int, _ edge: F32, _ from: GpuNumbers, _ to: GpuNumbers, _ grid: FieldGrid) throws(GpuError) {
+        passes.append(try GpuPass(kernels, .floodField, reads: [from], write: to, grid, cost: stage == 1 ? 9 : 1, constants: [stage, I32(jump), RecipeWork.bits(edge), RecipeWork.bits(grid.spacing)], workASlice: workASlice))
+    }
+
+    private static fn bits(_ value: F32) -> I32 => .truncating(value.bits)
+
+    // A field nothing uses any more, or a new one.
+    private mutating fn room(_ count: Int) throws(GpuError) -> GpuNumbers {
+        if let at = free.firstIndex(where: { $0.count == count }) {
+            return free.remove(at: at)
+        }
+
+        return try hold(count, "field of a recipe")
+    }
+
+    private mutating fn hold(_ count: Int, _ name: String) throws(GpuError) -> GpuNumbers {
+        let made = try GpuNumbers(kernels, count: count, name: name)
+        held.append(made)
+        return made
+    }
+}

@@ -134,6 +134,34 @@ only `Geometry`, and `Geometry.Remeshing` needs the last two as well.
 `Geometry.Terrain` needs
 `Geometry.Fields`. `Geometry.Testing` holds test meshes and comparisons, for tests of your own.
 
+## On a graphics device
+
+`packages/geometry-gpu` runs the kernels of `Geometry.Fields` on Vulkan or Metal, on a
+device you give it. A `FieldRecipe` lists the operations: noise, masks and blending,
+slope, bends, how much sky is seen, warping, blur, resampling and distances. Those that
+follow each other are joined into one dispatch. The same recipe runs on the CPU, which is
+what happens where there is no device or too little memory; the result says which it was.
+
+A device's result is within `recipe.tolerance(value)` of the CPU's, not the same bits.
+Distances come from jump flooding: over 100 million samples, 265 were farther off than
+rounding, by 0.26 of a sample at most.
+
+Whether it is faster hangs on your hardware. On an Intel i9-13900 (24 cores) and the
+graphics chip in it (UHD 770), with the fields' way there and back:
+
+| | 1,024² CPU | device | 4,096² CPU | device | 8,192² CPU | device |
+|---|---|---|---|---|---|---|
+| noise, 8 octaves | 9 ms | 11 ms | 128 ms | 178 ms | 0.59 s | 0.67 s |
+| slope | 1 ms | 5 ms | 10 ms | 82 ms | 0.11 s | 0.31 s |
+| blur over 61 samples | 2 ms | 11 ms | 53 ms | 209 ms | 0.31 s | 0.78 s |
+| sky seen within 100 samples | 202 ms | 191 ms | 1.5 s | 3.1 s | 4.3 s | 12.7 s |
+| distances | 7 ms | 23 ms | 111 ms | 425 ms | 0.88 s | 1.8 s |
+| rock and snow over warped hills, joined | 17 ms | 19 ms | 288 ms | 316 ms | 1.5 s | 1.2 s |
+
+So on that machine the device is worth it for long recipes from 8,192² on, or to leave
+the CPU free. Nobody has measured a graphics card yet: `sable bench GpuRecipeBench` in
+`packages/geometry-gpu` does.
+
 ## What you can rely on
 
 - **The same result every time.** The same mesh and settings give the same bits on

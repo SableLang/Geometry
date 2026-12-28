@@ -1,0 +1,80 @@
+module Geometry.Gpu
+
+import Platform.Graphics
+
+/// A recipe on the device, in slices: each a dispatch short enough that no driver takes
+/// the device for stuck. Record them in order, all into one frame or a few into each;
+/// `result` has the value once the last is done, and may be made again by recording them
+/// again. The fields between are held on the device until `dispose`.
+///
+/// ```sable
+/// fn make(_ recipe: FieldRecipe, _ value: RecipeValue, _ kernels: GpuKernels, _ list: any CommandList) throws(GpuError) -> GpuRecipe {
+///     let made = try GpuRecipe(kernels, recipe, value)
+///     for slice in 0..<made.slices {
+///         made.record(slice, into: list)
+///     }
+///     // Disposed of once the frame is done.
+///     return made
+/// }
+/// ```
+public final class GpuRecipe {
+    /// The value asked for. It is gone with `dispose`.
+    public let result: GpuField
+
+    /// How many slices there are.
+    public var slices: Int => order.count
+
+    /// How many times samples are gone over: joined steps count once.
+    public var passes: Int => work.passes.count
+
+    private let work: RecipeWork
+    private let order: (pass: Int, block: Int)[]
+    private var isDisposed: Bool = false
+
+    /// A recipe's value to be made on the device. Its fields are sent there in frames of
+    /// their own, so it is made before the caller's frame begins. `workASlice` is the most
+    /// samples times what is read for each that a slice does. Throws `Unsuitable` where a
+    /// number that goes in is none or a grid has no samples or too many, and
+    /// `OutOfMemory` where there is too little for the fields between.
+    public init(_ kernels: GpuKernels, _ recipe: FieldRecipe, _ value: RecipeValue, workASlice: Int = GpuKernels.workASlice) throws(GpuError) {
+        try recipe.check(value)
+        let field = try GpuField(kernels, recipe.grids[value.index])
+        var work = RecipeWork(kernels, workASlice)
+        do {
+            try work.fill(recipe, value, field.numbers)
+        } catch {
+            work.dispose()
+            field.dispose()
+            throw error
+        }
+
+        self.work = work
+        result = field
+        var order: (pass: Int, block: Int)[] = []
+        for pass in 0..<work.passes.count {
+            for block in 0..<work.passes[pass].blocks.count {
+                order.append((pass: pass, block: block))
+            }
+        }
+
+        self.order = order
+    }
+
+    /// Records one slice, outside a render pass, into a list that may dispatch. The result
+    /// is left as a shader wrote it: `GpuField.use` says what is next.
+    public fn record(_ slice: Int, into list: any CommandList) {
+        precondition(slice >= 0 && slice < slices, "A recipe of \(slices) slices was asked for slice \(slice).")
+        work.passes[order[slice].pass].record(order[slice].block, into: list)
+    }
+
+    /// Gives back what is held on the device, the result with it, once no frame uses it.
+    public fn dispose() {
+        if isDisposed {
+            return
+        }
+
+        isDisposed = true
+        work.dispose()
+        result.dispose()
+    }
+}

@@ -1,0 +1,634 @@
+package GeometryGpu
+
+// Several operations on fields in one dispatch: a list of steps, each of which gives every
+// sample a value from the values before it, from noise, or from what is about the sample
+// in a field that is there already. So operations in a row need no field between them.
+//
+// Each step does what `Geometry.Fields` does, in the same order; sums and products are
+// never fused, so they round as the CPU's do. What may differ is quotients and roots.
+
+/// One octave of each kind of noise, as `LatticeNoise` has it: the value, and how fast it
+/// rises along x and z.
+struct Lattice {
+    [NoContraction]
+    static func Held(x: float): float {
+        if (abs(x) < 1e9f) {
+            return x
+        }
+
+        return 0f
+    }
+
+    /// The remainder of a negative number is not the same on every device, so none is asked.
+    static func Wrapped(cell: int, repeats: int): uint {
+        if (repeats == 0) {
+            return uint(cell)
+        }
+
+        if (cell >= 0) {
+            return uint(cell % repeats)
+        }
+
+        return uint(repeats - 1 - (-(cell + 1)) % repeats)
+    }
+
+    static func Mixed(value: uint): uint {
+        var h = value
+        h = (h ^ (h >> 16)) * 0x7FEB352Du
+        h = (h ^ (h >> 15)) * 0x846CA68Bu
+        return h ^ (h >> 16)
+    }
+
+    static func Hash(x: uint, z: uint, key: uint): uint => Mixed(Mixed((x * 0x9E3779B1u) ^ key) + (z * 0x85EBCA77u))
+
+    [NoContraction]
+    static func Signed(hash: uint): float => float(hash >> 8) * 1.1920929e-7f - 1f
+
+    [NoContraction]
+    static func Direction(hash: uint): float2 {
+        val t = Signed(hash)
+        val x = abs(t) * 2f - 1f
+        var z = 1f - abs(x)
+        if (t < 0f) {
+            z = -z
+        }
+
+        val scale = 1f / sqrt((x * x) + (z * z))
+        return float2(x * scale, z * scale)
+    }
+
+    [NoContraction]
+    static func Share(t: float): float => ((t * t) * t) * ((t * ((t * 6f) - 15f)) + 10f)
+
+    [NoContraction]
+    static func Rise(t: float): float => ((t * t) * ((t * (t - 2f)) + 1f)) * 30f
+
+    [NoContraction]
+    static func Mix(a: float, b: float, share: float): float => a + ((b - a) * share)
+
+    [NoContraction]
+    static func Perlin(px: float, pz: float, key: uint, repeats: int): float3 {
+        val x = Held(px)
+        val z = Held(pz)
+        val cx = floor(x)
+        val cz = floor(z)
+        val fx = x - cx
+        val fz = z - cz
+        val x0 = Wrapped(int(cx), repeats)
+        val x1 = Wrapped(int(cx) + 1, repeats)
+        val z0 = Wrapped(int(cz), repeats)
+        val z1 = Wrapped(int(cz) + 1, repeats)
+        val a = Direction(Hash(x0, z0, key))
+        val b = Direction(Hash(x1, z0, key))
+        val c = Direction(Hash(x0, z1, key))
+        val d = Direction(Hash(x1, z1, key))
+        val gx = fx - 1f
+        val gz = fz - 1f
+        val na = (a.x * fx) + (a.y * fz)
+        val nb = (b.x * gx) + (b.y * fz)
+        val nc = (c.x * fx) + (c.y * gz)
+        val nd = (d.x * gx) + (d.y * gz)
+        val u = Share(fx)
+        val v = Share(fz)
+        val near = Mix(na, nb, u)
+        val far = Mix(nc, nd, u)
+        val root = 1.4142135f
+        return float3(
+            clamp(Mix(near, far, v) * root, -1f, 1f),
+            (Mix(Mix(a.x, b.x, u), Mix(c.x, d.x, u), v) + (Rise(fx) * Mix(nb - na, nd - nc, v))) * root,
+            (Mix(Mix(a.y, b.y, u), Mix(c.y, d.y, u), v) + (Rise(fz) * (far - near))) * root
+        )
+    }
+
+    [NoContraction]
+    static func Value(px: float, pz: float, key: uint, repeats: int): float3 {
+        val x = Held(px)
+        val z = Held(pz)
+        val cx = floor(x)
+        val cz = floor(z)
+        val x0 = Wrapped(int(cx), repeats)
+        val x1 = Wrapped(int(cx) + 1, repeats)
+        val z0 = Wrapped(int(cz), repeats)
+        val z1 = Wrapped(int(cz) + 1, repeats)
+        val a = Signed(Hash(x0, z0, key))
+        val b = Signed(Hash(x1, z0, key))
+        val c = Signed(Hash(x0, z1, key))
+        val d = Signed(Hash(x1, z1, key))
+        val u = Share(x - cx)
+        val v = Share(z - cz)
+        val near = Mix(a, b, u)
+        val far = Mix(c, d, u)
+        return float3(clamp(Mix(near, far, v), -1f, 1f), Rise(x - cx) * Mix(b - a, d - c, v), Rise(z - cz) * (far - near))
+    }
+
+    [NoContraction]
+    static func Corner(x: float, z: float, ix: int, iz: int, key: uint): float3 {
+        val g = Direction(Hash(uint(ix), uint(iz), key))
+        val t = max((0.5f - (x * x)) - (z * z), 0f)
+        val square = t * t
+        val along = (g.x * x) + (g.y * z)
+        val fall = ((square * t) * along) * 8f
+        val fourth = square * square
+        return float3(fourth * along, (fourth * g.x) - (fall * x), (fourth * g.y) - (fall * z))
+    }
+
+    [NoContraction]
+    static func Simplex(px: float, pz: float, key: uint): float3 {
+        val x = Held(px)
+        val z = Held(pz)
+        val skew = (x + z) * 0.36602542f
+        val cx = floor(x + skew)
+        val cz = floor(z + skew)
+        val back = (cx + cz) * 0.21132487f
+        val ax = (x - cx) + back
+        val az = (z - cz) + back
+        var mx = 0
+        if (az < ax) {
+            mx = 1
+        }
+
+        val mz = 1 - mx
+        val ix = int(cx)
+        val iz = int(cz)
+        var sum = Corner(ax, az, ix, iz, key)
+        sum = sum + Corner((ax - float(mx)) + 0.21132487f, (az - float(mz)) + 0.21132487f, ix + mx, iz + mz, key)
+        sum = sum + Corner(ax - 0.57735026f, az - 0.57735026f, ix + 1, iz + 1, key)
+        return float3(clamp(sum.x * 99.20433f, -1f, 1f), sum.y * 99.20433f, sum.z * 99.20433f)
+    }
+
+    /// The three kinds that go by the nearest points: how far the nearest counts, and the
+    /// second nearest.
+    [NoContraction]
+    static func Cellular(px: float, pz: float, key: uint, repeats: int, nearest: float, second: float): float3 {
+        val x = Held(px)
+        val z = Held(pz)
+        val cx = floor(x)
+        val cz = floor(z)
+        val fx = x - cx
+        val fz = z - cz
+        // Their squares, and how far off each is.
+        var one = 1e30f
+        var two = 1e30f
+        var first = float2(0f, 0f)
+        var other = float2(0f, 0f)
+        val gap = min(min(fx, 1f - fx), min(fz, 1f - fz)) + 1f
+        var ring = 1
+        while (ring <= 2) {
+            for (dz in -ring .. ring) {
+                for (dx in -ring .. ring) {
+                    if (ring == 2 && abs(dx) != 2 && abs(dz) != 2) {
+                        continue
+                    }
+
+                    val h = Hash(Wrapped(int(cx) + dx, repeats), Wrapped(int(cz) + dz, repeats), key)
+                    val ox = (fx - float(dx)) - (float(h >> 16) * 1.5258789e-5f)
+                    val oz = (fz - float(dz)) - (float(h & 0xFFFFu) * 1.5258789e-5f)
+                    val square = (ox * ox) + (oz * oz)
+                    if (square < one) {
+                        two = one
+                        other = first
+                        one = square
+                        first = float2(ox, oz)
+                    } else if (square < two) {
+                        two = square
+                        other = float2(ox, oz)
+                    }
+                }
+            }
+
+            // The next ring is looked at only where it could have a nearer point.
+            if (!(two - (gap * gap) > 0f)) {
+                break
+            }
+
+            ring += 1
+        }
+
+        val rootOne = sqrt(one)
+        val rootTwo = sqrt(two)
+        val a = nearest / max(rootOne, 1e-20f)
+        val b = second / max(rootTwo, 1e-20f)
+        return float3(
+            clamp(((rootOne * nearest) + (rootTwo * second)) - 1f, -1f, 1f),
+            (first.x * a) + (other.x * b),
+            (first.y * a) + (other.y * b)
+        )
+    }
+}
+
+shader FieldSteps {
+    /// How many samples the fields have along x, and along z.
+    [PushConstant] var width: int
+    [PushConstant] var depth: int
+
+    /// The block's first sample, and its size.
+    [PushConstant] var firstX: int
+    [PushConstant] var firstZ: int
+    [PushConstant] var columns: int
+    [PushConstant] var rows: int
+
+    /// Which of the lattice's samples is the fields' first, and where the lattice is.
+    [PushConstant] var gridX: int
+    [PushConstant] var gridZ: int
+    [PushConstant] var originX: float
+    [PushConstant] var originZ: float
+    [PushConstant] var spacing: float
+
+    /// How many steps there are, and in which of the values the result is.
+    [PushConstant] var count: int
+    [PushConstant] var result: int
+
+    /// The steps, eight words each, and after them what they need beside.
+    [PerFrame] var words: Buffer<uint>
+    [PerFrame] var one: Buffer<float>
+    [PerFrame] var two: Buffer<float>
+    [PerFrame] var three: Buffer<float>
+    [PerFrame] var four: Buffer<float>
+    [PerFrame] var target: RWBuffer<float>
+
+    func Number(at: int): float => asfloat(words[at])
+
+    /// A sample of a field, or the nearest one of those beyond its border.
+    func Tap(source: int, x: int, z: int): float {
+        val at = clamp(z, 0, depth - 1) * width + clamp(x, 0, width - 1)
+        if (source == 0) {
+            return one[at]
+        }
+
+        if (source == 1) {
+            return two[at]
+        }
+
+        if (source == 2) {
+            return three[at]
+        }
+
+        return four[at]
+    }
+
+    /// Noise's sum, whose octaves begin at `at` (`Noise.words`).
+    [NoContraction]
+    func Octave(at: int, kind: int, x: float, z: float): float3 {
+        val px = ((x * Number(at)) + (z * Number(at + 1))) + Number(at + 4)
+        val pz = ((x * Number(at + 2)) + (z * Number(at + 3))) + Number(at + 5)
+        val key = words[at + 7]
+        val repeats = int(words[at + 8])
+        if (kind == 0) {
+            return Lattice.Perlin(px, pz, key, repeats)
+        }
+
+        if (kind == 1) {
+            return Lattice.Simplex(px, pz, key)
+        }
+
+        if (kind == 2) {
+            return Lattice.Value(px, pz, key, repeats)
+        }
+
+        if (kind == 3) {
+            return Lattice.Cellular(px, pz, key, repeats, 2f / 1.4142135f, 0f)
+        }
+
+        if (kind == 4) {
+            return Lattice.Cellular(px, pz, key, repeats, 0f, 2f / 1.5811388f)
+        }
+
+        return Lattice.Cellular(px, pz, key, repeats, -2f / 1.5811388f, 2f / 1.5811388f)
+    }
+
+    [NoContraction]
+    func Noise(start: int, atX: float, atZ: float): float {
+        val kind = int(words[start])
+        val style = int(words[start + 1])
+        val octaves = int(words[start + 2])
+        val slopeDamping = Number(start + 4)
+        val heightDamping = Number(start + 5)
+        var x = atX
+        var z = atZ
+        if (words[start + 3] != 0u) {
+            val a = start + 6 + (octaves * 9)
+            x = atX + (Octave(a, 0, atX, atZ).x * Number(a + 6))
+            z = atZ + (Octave(a + 9, 0, atX, atZ).x * Number(a + 15))
+        }
+
+        var sum = float3(0f, 0f, 0f)
+        var weight = 1f
+        var octave = 0
+        while (octave < octaves) {
+            val at = start + 6 + (octave * 9)
+            var part = Octave(at, kind, x, z)
+            if (style != 0) {
+                var up = -1f
+                if (style == 2) {
+                    up = 1f
+                }
+
+                var twice = 2f * up
+                if (part.x < 0f) {
+                    twice = -twice
+                }
+
+                part = float3((part.x * twice) - up, part.y * twice, part.z * twice)
+            }
+
+            val strength = Number(at + 6)
+            val riseX = (part.y * Number(at)) + (part.z * Number(at + 2))
+            val riseZ = (part.y * Number(at + 1)) + (part.z * Number(at + 3))
+            sum = sum + float3((part.x * weight) * strength, (riseX * weight) * strength, (riseZ * weight) * strength)
+            weight = 1f
+            if (slopeDamping > 0f) {
+                weight = 1f / (1f + (((sum.y * sum.y) + (sum.z * sum.z)) * slopeDamping))
+            }
+
+            if (heightDamping > 0f) {
+                weight = weight * (1f - ((1f - sum.x) * heightDamping))
+            }
+
+            octave += 1
+        }
+
+        return sum.x
+    }
+
+    /// A curve of `points` points, which are at `at`.
+    [NoContraction]
+    func Curve(x: float, at: int, points: int, isEased: bool): float {
+        if (points == 0) {
+            return x
+        }
+
+        var low = 0
+        var high = points
+        while (low < high) {
+            val middle = (low + high) / 2
+            if (Number(at + (middle * 2)) > x) {
+                high = middle
+            } else {
+                low = middle + 1
+            }
+        }
+
+        if (low == 0) {
+            return Number(at + 1)
+        }
+
+        val from = at + ((low - 1) * 2)
+        if (low == points) {
+            return Number(from + 1)
+        }
+
+        var share = (x - Number(from)) / (Number(from + 2) - Number(from))
+        if (isEased) {
+            share = (share * share) * (3f - (2f * share))
+        }
+
+        return Number(from + 1) + ((Number(from + 3) - Number(from + 1)) * share)
+    }
+
+    /// How fast a field rises at a sample along x and z.
+    [NoContraction]
+    func Gradient(source: int, x: int, z: int): float2 {
+        val left = max(x - 1, 0)
+        val right = min(x + 1, width - 1)
+        val back = max(z - 1, 0)
+        val front = min(z + 1, depth - 1)
+        var rise = float2(0f, 0f)
+        if (right > left) {
+            rise.x = (Tap(source, right, z) - Tap(source, left, z)) / (float(right - left) * spacing)
+        }
+
+        if (front > back) {
+            rise.y = (Tap(source, x, front) - Tap(source, x, back)) / (float(front - back) * spacing)
+        }
+
+        return rise
+    }
+
+    /// How a field bends along its slope, or across it.
+    [NoContraction]
+    func Bend(source: int, x: int, z: int, isAcross: bool): float {
+        val middle = Tap(source, x, z)
+        val left = Tap(source, x - 1, z)
+        val right = Tap(source, x + 1, z)
+        val back = Tap(source, x, z - 1)
+        val front = Tap(source, x, z + 1)
+        val p = (right - left) / (2f * spacing)
+        val q = (front - back) / (2f * spacing)
+        val r = ((right - middle) - (middle - left)) / (spacing * spacing)
+        val t = ((front - middle) - (middle - back)) / (spacing * spacing)
+        val far = Tap(source, x + 1, z + 1) - Tap(source, x - 1, z + 1)
+        val near = Tap(source, x + 1, z - 1) - Tap(source, x - 1, z - 1)
+        val s = (far - near) / ((4f * spacing) * spacing)
+        val steep = (p * p) + (q * q)
+        if (!(steep > 1e-12f)) {
+            return -(r + t) * 0.5f
+        }
+
+        val root = sqrt(1f + steep)
+        val twist = ((2f * s) * p) * q
+        if (isAcross) {
+            return -((((r * q) * q) - twist) + ((t * p) * p)) / (steep * root)
+        }
+
+        return -((((r * p) * p) + twist) + ((t * q) * q)) / ((steep * (1f + steep)) * root)
+    }
+
+    /// How much sky a sample sees, or how high the ground stands one way: `ways` rays at
+    /// `start` (`FieldRay.words`).
+    [NoContraction]
+    func Sky(source: int, x: int, z: int, start: int, ways: int, isHorizon: bool): float {
+        val from = Tap(source, x, z)
+        var sum = 0f
+        var at = start
+        var way = 0
+        while (way < ways) {
+            val steps = int(words[at])
+            at += 1
+            var seen = 0f
+            var isSeen = false
+            var step = 0
+            while (step < steps) {
+                val nearX = x + int(words[at])
+                val nearZ = z + int(words[at + 1])
+                val shareX = Number(at + 2)
+                val shareZ = Number(at + 3)
+                var farX = nearX
+                var farZ = nearZ
+                if (shareX > 0f) {
+                    farX = nearX + 1
+                }
+
+                if (shareZ > 0f) {
+                    farZ = nearZ + 1
+                }
+
+                if (nearX >= 0 && nearZ >= 0 && farX < width && farZ < depth) {
+                    val a = Tap(source, nearX, nearZ)
+                    val c = Tap(source, nearX, farZ)
+                    val near = a + ((Tap(source, farX, nearZ) - a) * shareX)
+                    val far = c + ((Tap(source, farX, farZ) - c) * shareX)
+                    val rise = ((near + ((far - near) * shareZ)) - from) * Number(at + 4)
+                    if (!isSeen || rise > seen) {
+                        seen = rise
+                        isSeen = true
+                    }
+                }
+
+                at += 5
+                step += 1
+            }
+
+            if (isHorizon) {
+                return seen
+            }
+
+            val up = max(seen, 0f)
+            sum += 1f / (1f + (up * up))
+            way += 1
+        }
+
+        return sum / float(ways)
+    }
+
+    [NoContraction]
+    static func Spline(a: float, b: float, c: float, d: float, t: float): float {
+        if (t == 0f) {
+            return b
+        }
+
+        val inner = (t * (((3f * (b - c)) + d) - a))
+        return b + ((0.5f * t) * ((c - a) + (t * (((((2f * a) - (5f * b)) + (4f * c)) - d) + inner))))
+    }
+
+    func Row(source: int, x: int, z: int, share: float): float {
+        return Spline(Tap(source, x - 1, z), Tap(source, x, z), Tap(source, x + 1, z), Tap(source, x + 2, z), share)
+    }
+
+    /// A field at any place, smooth.
+    [NoContraction]
+    func Smooth(source: int, atX: float, atZ: float): float {
+        val placeX = clamp((atX - originX) / spacing, -1e9f, 1e9f)
+        val placeZ = clamp((atZ - originZ) / spacing, -1e9f, 1e9f)
+        val x = int(floor(placeX)) - gridX
+        val z = int(floor(placeZ)) - gridZ
+        val shareX = placeX - floor(placeX)
+        val shareZ = placeZ - floor(placeZ)
+        return Spline(Row(source, x, z - 1, shareX), Row(source, x, z, shareX), Row(source, x, z + 1, shareX), Row(source, x, z + 2, shareX), shareZ)
+    }
+
+    [ComputeShader(8, 8, 1)]
+    [NoContraction]
+    func Main([Semantic("SV_DispatchThreadID")] id: uint3) {
+        if (int(id.x) >= columns || int(id.y) >= rows) {
+            return
+        }
+
+        val x = firstX + int(id.x)
+        val z = firstZ + int(id.y)
+        val atX = originX + (float(gridX + x) * spacing)
+        val atZ = originZ + (float(gridZ + z) * spacing)
+        var values: float[12] = [0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f, 0f]
+        var step = 0
+        while (step < count) {
+            val at = step * 8
+            val a = int(words[at + 2])
+            val b = int(words[at + 3])
+            val c = int(words[at + 4])
+            val p = Number(at + 5)
+            val q = Number(at + 6)
+            val more = int(words[at + 7])
+            var made = 0f
+            switch (int(words[at])) {
+                case 0:
+                    made = Tap(a, x, z)
+                    break
+                case 1:
+                    made = p
+                    break
+                case 2:
+                    made = Noise(more, atX, atZ)
+                    break
+                case 3:
+                    made = (values[a] + q) * p
+                    break
+                case 4:
+                    made = Curve(values[a], more, b, c != 0)
+                    break
+                case 5:
+                    if (p == q) {
+                        if (values[a] >= q) {
+                            made = 1f
+                        }
+                    } else {
+                        made = clamp((values[a] - p) / (q - p), 0f, 1f)
+                    }
+
+                    made = (made * made) * (3f - (2f * made))
+                    break
+                case 6:
+                    made = min(values[a], values[b])
+                    break
+                case 7:
+                    made = max(values[a], values[b])
+                    break
+                case 8:
+                    made = values[a] * values[b]
+                    break
+                case 9:
+                    made = values[a] + values[b]
+                    break
+                case 10:
+                    var near = 0f
+                    if (p > 0f) {
+                        near = max(1f - (abs(values[a] - values[b]) / p), 0f)
+                    }
+
+                    val fillet = ((near * near) * max(p, 0f)) * 0.25f
+                    made = min(values[a], values[b]) - fillet
+                    if (c != 0) {
+                        made = max(values[a], values[b]) + fillet
+                    }
+
+                    break
+                case 11:
+                    val share = clamp(values[c], 0f, 1f)
+                    made = values[a]
+                    if (share == 1f) {
+                        made = values[b]
+                    } else if (share > 0f) {
+                        made = values[a] + ((values[b] - values[a]) * share)
+                    }
+
+                    break
+                case 12:
+                    val slope = Gradient(a, x, z)
+                    made = sqrt((slope.x * slope.x) + (slope.y * slope.y))
+                    break
+                case 13:
+                    val rise = Gradient(a, x, z)
+                    val steep = sqrt((rise.x * rise.x) + (rise.y * rise.y))
+                    if (steep > 0f) {
+                        made = -((rise.x * p) + (rise.y * q)) / steep
+                    }
+
+                    break
+                case 14:
+                    made = Bend(a, x, z, b != 0)
+                    break
+                case 15:
+                    made = Sky(a, x, z, more, b, c != 0)
+                    break
+                case 16:
+                    made = Smooth(a, atX + (values[b] * p), atZ + (values[c] * p))
+                    break
+                default:
+                    break
+            }
+
+            values[int(words[at + 1])] = made
+            step += 1
+        }
+
+        target[z * width + x] = values[result]
+    }
+}

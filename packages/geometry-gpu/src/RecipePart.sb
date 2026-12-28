@@ -1,0 +1,109 @@
+module Geometry.Gpu
+
+import Geometry
+import Geometry.Fields
+import Sable.Math
+import Sable.Math.Geometry
+
+// One part of a plan: which value it makes, which fields it reads, and if it is steps
+// joined, those steps as FieldSteps.rvn takes them.
+struct RecipePart {
+    // The value it makes.
+    let value: Int
+
+    // The values it reads as fields, in the order the kernel has them.
+    let fields: Int[]
+
+    // How many steps there are; 0 for one that has kernels of its own.
+    var count: Int => steps.count / 8
+
+    // Where the result is among the kernel's values.
+    private(set) var place: Int = 0
+
+    // How many numbers are read for each sample, or work that takes as long.
+    private(set) var cost: Int = 0
+
+    // Eight words for each step, the last of them where in `beside` its own begin.
+    private var steps: U32[] = []
+    private var beside: U32[] = []
+
+    init(value: Int, fields: Int[]) {
+        self.value = value
+        self.fields = fields
+    }
+
+    // The steps, and after them what they need beside.
+    var words: U32[] {
+        get {
+            var all = steps
+            for step in 0..<count {
+                all[step * 8 + 7] += .truncating(steps.count)
+            }
+
+            all.append(contentsOf: beside)
+            return all
+        }
+    }
+
+    // The value at `source` read as a field.
+    mutating fn load(_ source: Int, into place: Int) {
+        put(0, place, [fields.firstIndex(of: source)!], cost: 1)
+    }
+
+    // One step, whose values are at `reads`.
+    mutating fn add(_ step: RecipeStep, spacing: F32, into place: Int, _ reads: Int[]) {
+        let field = fields.firstIndex(of: step.about) ?? 0
+        match step {
+            case .Constant(let value)                                      => put(1, place, [], value, cost: 1)
+            case .Made(let noise)                                          => put(2, place, [], cost: RecipePart.cost(of: noise.settings), beside: noise.words)
+            case .Scaled(_, by: let factor, offset: let offset)            => put(3, place, reads, factor, offset, cost: 1)
+            case .Remapped(_, let curve)                                   => put(4, place, [reads[0], curve.points.count, curve.isEased ? 1 : 0], cost: 4, beside: curve.points.flatMap { [$0.x.bits, $0.y.bits] }.toArray())
+            case .Mask(_, from: let from, to: let to)                      => put(5, place, reads, from, to, cost: 1)
+            case .Minimum(_, _)                                            => put(6, place, reads, cost: 1)
+            case .Maximum(_, _)                                            => put(7, place, reads, cost: 1)
+            case .Product(_, _)                                            => put(8, place, reads, cost: 1)
+            case .Sum(_, _)                                                => put(9, place, reads, cost: 1)
+            case .SoftMinimum(_, _, let softness)                          => put(10, place, [reads[0], reads[1], 0], softness, cost: 1)
+            case .SoftMaximum(_, _, let softness)                          => put(10, place, [reads[0], reads[1], 1], softness, cost: 1)
+            case .Blended(_, _, mask: _)                                   => put(11, place, reads, cost: 1)
+            case .Steepness(_)                                             => put(12, place, [field], cost: 4)
+            case .Facing(_, let direction)                                 => face(place, field, direction)
+            case .BendAlong(_)                                             => put(14, place, [field, 0], cost: 9)
+            case .BendAcross(_)                                            => put(14, place, [field, 1], cost: 9)
+            case .Openness(_, within: let distance, directions: let count) => look(place, field, FieldRay.around(count, within: distance, spacing: spacing), isHorizon: false)
+            case .Horizon(_, let direction, within: let distance)          => look(place, field, [FieldRay(direction, within: distance, spacing: spacing)], isHorizon: true)
+            case .Warped(_, x: _, z: _, amount: let amount)                => put(16, place, [field, reads[0], reads[1]], amount, cost: 16)
+            // Those are loaded, or have kernels of their own.
+            case _ => assert(false)
+        }
+    }
+
+    private mutating fn face(_ place: Int, _ field: Int, _ direction: F32) {
+        let (sin, cos) = PortableMath.sinCos(direction)
+        put(13, place, [field], cos, sin, cost: 4)
+    }
+
+    private mutating fn look(_ place: Int, _ field: Int, _ rays: FieldRay[], isHorizon: Bool) {
+        put(15, place, [field, rays.count, isHorizon ? 1 : 0], cost: rays.reduce(1) { $0 + 4 * $1.count }, beside: rays.flatMap { $0.words }.toArray())
+    }
+
+    private mutating fn put(_ kind: U32, _ place: Int, _ reads: Int[], _ p: F32 = 0, _ q: F32 = 0, cost: Int, beside more: U32[] = []) {
+        self.place = place
+        self.cost += cost
+        steps.append(kind)
+        steps.append(.truncating(place))
+        for at in 0..<3 {
+            steps.append(at < reads.count ? .truncating(reads[at]) : 0)
+        }
+
+        steps.append(p.bits)
+        steps.append(q.bits)
+        steps.append(.truncating(beside.count))
+        beside.append(contentsOf: more)
+    }
+
+    private static fn cost(of settings: NoiseSettings) -> Int {
+        let isCellular = settings.kind != .Perlin && settings.kind != .Simplex && settings.kind != .Value
+        return settings.octaves * (isCellular ? 60 : 25) + (settings.warp > 0 ? 50 : 0)
+    }
+}
