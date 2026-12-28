@@ -36,6 +36,23 @@ person to judge: record it with `SABLE_UPDATE_SNAPSHOTS=1 sable test NAME`, look
 say in the commit what it shows. Each generator has a benchmark under `benches/`, which
 the nightly compares with the day before.
 
+## The showcase
+
+`examples/showcase` draws what the library makes. A new feature gets a row in README's
+table and a picture here: an `Entry` in one of the `src/*Scenes.sb`, with the types it
+shows, and a function that makes its `Scene`. The program says which types of the table no
+picture shows. While working on one, draw it small:
+
+```bash
+cd examples/showcase
+sable run --release -- target/quick --quick --only=coast,trees
+sable run --release -- target/showcase
+```
+
+The second makes all of them in 4K, which takes some minutes, and `index.html` beside them.
+`--only` draws a few again and leaves the others as they are. The folder can be put on any
+web server as it is. The nightly draws them small, so that none stops working.
+
 ## The kernels
 
 A kernel is a Raven file in `packages/geometry-gpu/shaders`. What it compiles to, for

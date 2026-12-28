@@ -64,6 +64,8 @@ are in `packages/geometry` unless they say otherwise.
   (Rikarin/Sable#5039). What is quoted keeps its own: the keywords and
   messages of the records in `tests/data`. The exceptions
   are listed in `tests/SpellingTests.sb`, which finds the rest.
+- **A new feature is shown.** It gets a row in README's table and a picture in
+  `examples/showcase` ([CONTRIBUTING.md](CONTRIBUTING.md) says how).
 - **One spelling for each thing.** Before adding API, look for what exists
   (here, and in Sable's library); extend it rather than add a rival.
 - **One public type per file, named after it.** A private type that exists

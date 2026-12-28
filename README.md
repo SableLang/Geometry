@@ -27,7 +27,7 @@ sable add geometry --git https://github.com/SableLang/Geometry
 There is no tagged release yet, so this takes the tip of `master`; your lock file
 pins the commit. The API may still change between commits.
 
-It needs Sable 0.27.0 or newer.
+It needs Sable 0.28.0 or newer.
 
 ## A first example
 
@@ -96,6 +96,14 @@ try! quads.setTexCoords(uvs)
 | find warmth, rain, moisture, soil and biomes of a map, and where a plant does well | `Climate`, `BiomeMap`, `PlantNeeds` | `Geometry.Climate` |
 | find the straight skeleton of a shape: roofs, strips along its sides, its middle line | `StraightSkeleton` | `Geometry.Planar` |
 | join places by roads, trails, railways and power lines over land | `RouteNetwork`, `RouteLink` | `Geometry.Roads` |
+| lay out a town: streets, blocks and the lots in them | `StreetPlan`, `LotPlan` | `Geometry.Roads` |
+| make roads with lanes, curbs, markings and junctions | `RoadNetwork`, `RoadSurface` | `Geometry.Roads` |
+| build bridges and tunnels, and fit the ground to a road | `RoadWorks`, `RoadGround` | `Geometry.Roads` |
+| put a building on a lot: walls, stairs, roofs, levels of detail | `Building`, `BuildingMass`, `BuildingStyle` | `Geometry.Buildings` |
+| lay out rooms and furnish them | `FloorPlan` | `Geometry.Buildings` |
+| divide a length, a wall or a box by rules written as text | `Grammar` | `Geometry.Layout` |
+| lay fences along a line, and bend meshes to it | `LineLayout`, `LinePath` | `Geometry.Layout` |
+| hang cables and chains, run pipes, lay stone walls and stairs | `Cable`, `PipeRun`, `StoneWall`, `StairPath` | `Geometry.Layout` |
 | join, cut and widen polygons, and lines into areas | `PlanarShape`, `PlanarArrangement` | `Geometry.Planar` |
 | work on lines in the plane, and find the cheapest way | `Polyline`, `ShortestPaths` | `Geometry.Planar` |
 | scatter points on ground, meshes, in space and along lines | `Scatter`, `PointSet` | `Geometry.Points` |
@@ -106,6 +114,14 @@ try! quads.setTexCoords(uvs)
 [`examples/mountain`](examples/mountain/src/main.sb) is a whole program: a mountain range
 from a short file, by uplift, layered rock, rain and slides, with its pictures, masks,
 rivers and mesh.
+
+[`examples/showcase`](examples/showcase/src/main.sb) draws a picture of each row of this
+table in 4K, and a page that shows them all:
+
+```bash
+cd examples/showcase
+sable run --release -- target/showcase
+```
 
 Every public type has a doc comment, most with an example that the tests run. You
 import only the modules you use: `Geometry.Clusters`, `Geometry.DistanceFields`,

@@ -1,0 +1,363 @@
+module Showcase
+
+import Geometry
+import Geometry.Baking
+import Geometry.Clusters
+import Geometry.DistanceFields
+import Geometry.Fields
+import Geometry.Navigation
+import Geometry.Remeshing
+import Geometry.Terrain
+import Geometry.Uv
+import Geometry.Volumes
+import Sable.Math
+import Sable.Math.Geometry
+
+enum SurfaceScenes {
+    static let all: Entry[] = [
+        Entry(id: "remesh", group: "Surfaces", title: "Quads from triangles", text: "A dense mesh of triangles on the left, and the few even quads made of it.", calls: ["Remesher"], make: remesh),
+        Entry(id: "uv", group: "Surfaces", title: "Unwrapping", text: "A mesh cut into charts, each flattened and packed into a square. The same color is the same chart.", calls: ["UvUnwrap"], make: unwrap),
+        Entry(id: "bake", group: "Surfaces", title: "Baked maps", text: "Detail of a dense mesh, baked for a light one. From the left: the dense mesh, the light one, and the light one with the baked normals. Behind: normals, occlusion, curvature and thickness.", calls: ["MapBaker"], make: bake),
+        Entry(id: "transfer", group: "Surfaces", title: "Colors carried across", text: "Paint on a dense mesh, carried to a new and much lighter one.", calls: ["AttributeTransfer"], make: transfer),
+        Entry(id: "clusters", group: "Surfaces", title: "Cluster levels of detail", text: "One mesh as clusters of at most 128 triangles, at four levels of detail. Neighbors of different levels still fit.", calls: ["MeshletBuilder"], make: clusters),
+        Entry(id: "distance", group: "Surfaces", title: "Distance field", text: "How far every place is from a surface, shown on a sheet through the middle.", calls: ["MeshDistanceFieldBaker"], make: distance),
+        Entry(id: "navigation", group: "Surfaces", title: "Navigation mesh", text: "Where a person can walk in a small level: around the walls, up the stairs and along the platform.", calls: ["NavMeshBaker"], make: navigation),
+    ]
+
+    // A figure with soft and sharp parts, used by most of these.
+    private static fn figure(_ spacing: F32) throws -> EditMesh {
+        var solid = Solid.torus(radius: 1, tube: 0.42)
+        solid = solid.union(Solid.sphere(radius: 0.62).moved(by: Vector3(1, 0.55, 0)), soft: 0.25)
+        solid = solid.union(Solid.sphere(radius: 0.42).moved(by: Vector3(-0.9, 0.5, 0.3)), soft: 0.3)
+        solid = solid.difference(Solid.sphere(radius: 0.4).moved(by: Vector3(1.05, 1.15, 0)), soft: 0.05)
+        return try Volume(solid, VolumeSettings(spacing: spacing)).mesh()
+    }
+
+    private static fn triangles(_ positions: Vector3[], _ corners: Int[]) throws -> EditMesh {
+        let mesh = EditMesh()
+        for at in positions {
+            _ = mesh.addPosition(at)
+        }
+
+        for face in 0..<corners.count / 3 {
+            _ = try mesh.addFace([corners[face * 3], corners[face * 3 + 1], corners[face * 3 + 2]])
+        }
+
+        return mesh
+    }
+
+    private static fn remesh() throws -> Scene {
+        let rough = try figure(0.05)
+        let before = try triangles(rough.positions.toArray(), rough.triangulate())
+        let after = Remesher.remesh(before, RemeshSettings(targetQuads: 2600)).mesh
+        var model = Model()
+        let low = rough.bounds.minimum.y
+        model.add(before, moved: Vector3(0, -low, 0), crease: 80) { _, _ in paint(0xE9A27A) }
+        model.add(after, moved: Vector3(3.6, -low, 0), crease: 80) { _, _ in paint(0x5CBCAE) }
+        var scene = Scene(model)
+        scene.lines = 2.2
+        scene.turn = 10
+        scene.height = 38
+        return scene
+    }
+
+    private static fn unwrap() throws -> Scene {
+        let mesh = Remesher.remesh(try figure(0.05), RemeshSettings(targetQuads: 2600)).mesh
+        let (uvs, _) = try UvUnwrap.all(mesh, packing: PackSettings(resolution: 1024))
+        // The faces of an island are those that share an edge and the places of its ends.
+        var island = (0..<mesh.faceCount).toArray()
+        fn root(_ of: Int) -> Int {
+            var at = of
+            while island[at] != at {
+                at = island[at]
+            }
+
+            return at
+        }
+
+        var seen: [U64: Int] = [:]
+        for face in 0..<mesh.faceCount {
+            let one = mesh.faces[face]
+            for corner in one.start..<one.start + one.count {
+                let at = uvs[corner]
+                let key = U64(at.x.bits) << 32 | U64(at.y.bits)
+                if let other = seen[key] {
+                    let (a, b) = (root(face), root(other))
+                    if a != b {
+                        island[a] = b
+                    }
+                } else {
+                    seen[key] = face
+                }
+            }
+        }
+
+        var numbers: [Int: Int] = [:]
+        let color = (0..<mesh.faceCount).map { face in
+            let at = root(face)
+            if numbers[at] == none {
+                numbers[at] = numbers.count
+            }
+
+            return piece(numbers[at] ?? 0)
+        }.toArray()
+
+        var model = Model()
+        model.add(mesh, moved: Vector3(0, -mesh.bounds.minimum.y, 0), crease: 80) { face, _ in color[face] }
+        // The atlas stands beside it.
+        let (corner, side) = (Vector3(2.3, 0.03, 0.3), 3.0 as F32)
+        let right = Vector3(0.92, 0, -0.39) * side
+        let up = Vector3(0, 1, 0) * side
+        model.quad(corner, corner + right, corner + right + up, corner + up, paint(0xFBF7EF))
+        let front = right.cross(up).normalized() * 0.01
+        let flatMesh = EditMesh()
+        for at in uvs {
+            _ = flatMesh.addPosition(corner + right * at.x + up * at.y + front)
+        }
+
+        for face in mesh.faces {
+            _ = try flatMesh.addFace((face.start..<face.start + face.count).toArray())
+        }
+
+        model.add(flatMesh, crease: 0) { face, _ in color[face] }
+        var scene = Scene(model)
+        scene.lines = 1.6
+        scene.turn = 8
+        scene.height = 24
+        return scene
+    }
+
+    private static fn bake() throws -> Scene {
+        let rough = try Noise(NoiseSettings(style: .Ridged, feature: 0.35, octaves: 4), seed: Seed(5))
+        var solid = Solid.sphere(radius: 1).displaced(by: rough, amount: 0.05)
+        solid = solid.union(.torus(radius: 1.02, tube: 0.13), soft: 0.05)
+        for turn in 0..<12 {
+            let angle = F32(turn) * .pi / 6
+            solid = solid.union(Solid.sphere(radius: 0.09).moved(by: Vector3(.cos(angle), 0, .sin(angle)) * 1.14), soft: 0.02)
+        }
+
+        let source = try Volume(solid, VolumeSettings(spacing: 0.012)).mesh()
+        let coarse = try Volume(Solid.sphere(radius: 1.03).union(.torus(radius: 1.02, tube: 0.14), soft: 0.1), VolumeSettings(spacing: 0.05)).mesh()
+        let target = Remesher.remesh(coarse, RemeshSettings(targetQuads: 420)).mesh
+        let side = 1024
+        let (uvs, _) = try UvUnwrap.all(target, packing: PackSettings(resolution: side))
+        try target.setTexCoords(uvs)
+        var settings = BakeSettings(resolution: side)
+        settings.space = .Object
+        settings.searchRadius = 0.12
+        settings.maps = [.AmbientOcclusion, .Curvature, .Thickness]
+        let maps = try MapBaker.bake(source, onto: target, settings)
+        var model = Model()
+        let lift = -source.bounds.minimum.y
+        model.add(source, moved: Vector3(0, lift, 0), crease: 70) { _, _ in paint(0xC9B79C) }
+        let corners = target.triangulateCorners()
+        model.add(target, moved: Vector3(2.9, lift, 0), crease: 0) { _, _ in paint(0xC9B79C) }
+        // Each triangle in small ones, whose corners have the normals of the map.
+        var worn = Model()
+        let count = 40
+        for triangle in 0..<corners.count / 3 {
+            let three = (0..<3).map { corners[triangle * 3 + $0] }.toArray()
+            fn add(_ i: Int, _ j: Int) -> (Vector3, Vector3) {
+                let (u, v) = (F32(i) / F32(count), F32(j) / F32(count))
+                let w = 1 - u - v
+                let at = target.positions[target.corners[three[0]]] * w + target.positions[target.corners[three[1]]] * u + target.positions[target.corners[three[2]]] * v
+                let uv = uvs[three[0]] * w + uvs[three[1]] * u + uvs[three[2]] * v
+                let (x, y) = (Int(uv.x * F32(side)).max(0).min(side - 1), Int(uv.y * F32(side)).max(0).min(side - 1))
+                return (at, maps.normals[y * side + x])
+            }
+
+            for j in 0..<count {
+                for i in 0..<count - j {
+                    var places = [(i, j), (i + 1, j), (i, j + 1)]
+                    if i + j < count - 1 {
+                        for one in [(i + 1, j), (i + 1, j + 1), (i, j + 1)] {
+                            places.append(one)
+                        }
+                    }
+
+                    for (a, b) in places {
+                        let (at, normal) = add(a, b)
+                        worn.positions.append(at)
+                        worn.normals.append(normal.length > 0.1 ? normal.normalized() : .up)
+                        worn.paints.append(paint(0xC9B79C))
+                    }
+
+                    for _ in 0..<places.count / 3 {
+                        worn.sides.append(0)
+                    }
+                }
+            }
+        }
+
+        model.append(worn, moved: Vector3(5.8, lift, 0))
+        let shown = 512
+        let step = side / shown
+        let bare = paint(0x2A3138)
+        let thick = maps.thickness ?? []
+        let most = thick.reduce(1e-6 as F32) { $0.maximum($1) }
+        let pictures: ((Int) -> Paint)[] = [
+            { at in
+                let normal = maps.normals[at] * 0.5 + Vector3(repeating: 0.5)
+                return Vector4(normal.x * normal.x, normal.y * normal.y, normal.z * normal.z, 0)
+            },
+            { at in mixed(paint(0x101418), paint(0xFFFFFF), .pow(maps.ambientOcclusion?[at] ?? 0, 2.4)) },
+            { at in mixed(paint(0x264653), paint(0xF4C77B), maps.curvature?[at] ?? 0) },
+            { at in heat(thick.isEmpty ? 0 : thick[at] / most) },
+        ]
+
+        for picture in 0..<pictures.count {
+            model.panel(Vector3(-1.4 + F32(picture) * 2.2, 2.35, -1.6), Vector3(2, 0, 0), Vector3(0, 2, 0), shown, shown) { x, y in
+                let at = y * step * side + x * step
+                return maps.coverage[at] ? pictures[picture](at) : bare
+            }
+        }
+
+        var scene = Scene(model)
+        scene.turn = 6
+        scene.height = 16
+        scene.sunTurn = -35
+        return scene
+    }
+
+    private static fn transfer() throws -> Scene {
+        let source = try figure(0.03)
+        let noise = try Noise(NoiseSettings(feature: 0.7, octaves: 3), seed: Seed(2))
+        let colors = source.corners.map { corner in
+            let value = noise.value(source.positions[corner]) * 3
+            let band = value - value.floor()
+            return band < 0.5 ? heat(source.positions[corner].x * 0.3 + 0.5) : paint(0xF7F2E8)
+        }.toArray()
+
+        let target = Remesher.remesh(source, RemeshSettings(targetQuads: 6000)).mesh
+        let made = try AttributeTransfer.transfer(source, SourceAttributes(colors: colors[0...]), onto: target)
+        var model = Model()
+        let lift = -source.bounds.minimum.y
+        fn show(_ mesh: EditMesh, _ colors: Vector4[], _ by: Vector3, _ model: inout Model) {
+            let first = model.paints.count
+            model.add(mesh, moved: by, crease: 80) { _, _ in .zero }
+            let corners = mesh.triangulateCorners()
+            for at in 0..<corners.count {
+                let color = colors[corners[at]]
+                model.paints[first + at] = Vector4(color.x, color.y, color.z, 0)
+            }
+        }
+
+        show(source, colors, Vector3(0, lift, 0), &model)
+        show(target, made.colors.toArray(), Vector3(3.6, lift, 0), &model)
+        var scene = Scene(model)
+        scene.lines = 1.2
+        scene.turn = 10
+        scene.height = 38
+        return scene
+    }
+
+    private static fn clusters() throws -> Scene {
+        let rock = try Rock.mesh(.Boulder, size: 2.2, detail: 110, seed: Seed(6))
+        let corners = rock.triangulate()
+        let made = try MeshletBuilder.build(MeshletBuildInput(positions: rock.positions.toArray(), indices: corners))
+        var model = Model()
+        for (at, share) in [1, 6, 36, 200].enumerated() {
+            let cut = share == 1 ? (0..<made.meshlets.count).filter { made.meshlets[$0].level == 0 }.toArray() : MeshletCut.selectByBudget(made, triangleBudget: corners.count / 3 / share)
+            for (number, one) in cut.enumerated() {
+                let mesh = try triangles(rock.positions.toArray(), made.corners(of: made.meshlets[one]))
+                model.add(mesh, moved: Vector3(F32(at) * 2.7, -rock.bounds.minimum.y, 0), crease: 0) { _, _ in piece(number * 5 + number / 12) }
+            }
+        }
+
+        var scene = Scene(model)
+        scene.lines = 0.8
+        scene.turn = 8
+        scene.height = 20
+        return scene
+    }
+
+    private static fn distance() throws -> Scene {
+        let mesh = try figure(0.04)
+        let field = try MeshDistanceFieldBaker.bake(vertices: mesh.positions, indices: mesh.triangulate()[0...])
+        let half = MeshBoolean.planeCut(mesh, plane: Plane(.unitZ, 0), keepFront: true) ?? mesh
+        let lift = -mesh.bounds.minimum.y
+        var model = Model()
+        model.add(half, moved: Vector3(0, lift, 0), crease: 70) { face, _ in half.faces[face].group == MeshBoolean.capGroup ? paint(0xF7F2E8) : paint(0xE9A24A) }
+        let box = field.bounds
+        model.panel(Vector3(box.minimum.x, box.minimum.y + lift, 0), Vector3(box.size.x, 0, 0), Vector3(0, box.size.y, 0), 900, 560) { x, y in
+            let at = Vector3(box.minimum.x + box.size.x * (F32(x) + 0.5) / 900, box.minimum.y + box.size.y * (F32(y) + 0.5) / 560, 0)
+            let far = field.sample(at)
+            let band = far / 0.06
+            let line = (band - band.rounded()).abs() < 0.09 ? 0.55 : 1 as F32
+            let color = far < 0 ? mixed(paint(0xF4C77B), paint(0xD1495B), -far / 0.35) : mixed(paint(0xBFE3DC), paint(0x1D4E63), far / 0.6)
+            return Vector4(color.x * line, color.y * line, color.z * line, 0)
+        }
+
+        var scene = Scene(model)
+        scene.turn = 28
+        scene.height = 22
+        return scene
+    }
+
+    private static fn navigation() throws -> Scene {
+        var parts: (mesh: EditMesh, paint: Paint)[] = []
+        fn box(_ low: Vector3, _ high: Vector3, _ color: Paint) -> (mesh: EditMesh, paint: Paint) {
+            let mesh = MeshShapes.create(ShapeParameters(kind: .Box, size: high - low))
+            let moved = EditMesh()
+            MeshOperations.append(moved, mesh, transform: Matrix4x4(translation: (low + high) * 0.5 - mesh.bounds.center))
+            return (mesh: moved, paint: color)
+        }
+
+        let (floor, wall, wood) = (paint(0xCFC8BA), paint(0x9A9488), paint(0xB98A5E))
+        parts.append(box(Vector3(0, -0.3, 0), Vector3(24, 0, 16), floor))
+        parts.append(box(Vector3(15, 0, 0), Vector3(24, 2.4, 6), paint(0xBDB4A3)))
+        for (low, high) in [(Vector3(0, 0, 0), Vector3(15, 1.2, 0.3)), (Vector3(5, 0, 0.3), Vector3(5.3, 2, 8)), (Vector3(9, 0, 5), Vector3(9.3, 2, 16)), (Vector3(0, 0, 11), Vector3(4, 2, 11.3))] {
+            parts.append(box(low, high, wall))
+        }
+
+        for (x, z, size) in [(2.5 as F32, 4 as F32, 1.2 as F32), (12, 9, 1.5), (13.2, 9.3, 0.9), (18, 11, 1.6), (6.8, 13, 1.1), (20.5, 3, 1.2)] {
+            let low: F32 = z < 6 && x > 15 ? 2.4 : 0
+            parts.append(box(Vector3(x, low, z), Vector3(x + size, low + size, z + size), wood))
+        }
+
+        for step in 0..<12 {
+            parts.append(box(Vector3(20, 0, 6 + F32(step) * 0.35), Vector3(22.5, 2.4 - F32(step + 1) * 0.185, 6.36 + F32(step) * 0.35), paint(0xBDB4A3)))
+        }
+
+        var (vertices, indices) = ([] as Vector3[], [] as Int[])
+        var model = Model()
+        for part in parts {
+            let first = vertices.count
+            for at in part.mesh.positions {
+                vertices.append(at)
+            }
+
+            for corner in part.mesh.triangulate() {
+                indices.append(corner + first)
+            }
+
+            model.add(part.mesh, crease: 0) { _, _ in part.paint }
+        }
+
+        var settings = NavMeshBuildSettings()
+        settings.cellSize = 0.1
+        settings.cellHeight = 0.05
+        settings.agentRadius = 0.4
+        settings.agentMaxClimb = 0.3
+        settings.minRegionArea = 80
+        if let tile = try NavMeshBaker.bake(vertices: vertices[0...], indices: indices[0...], settings: settings) {
+            let shown = EditMesh()
+            for at in tile.vertices {
+                _ = shown.addPosition(at + Vector3(0, 0.07, 0))
+            }
+
+            for poly in tile.polys {
+                let first = Int(poly.firstVertex)
+                _ = try? shown.addFace((first..<first + Int(poly.vertexCount)).map { Int(tile.polyVertices[$0]) }.toArray())
+            }
+
+            model.add(shown, crease: 0) { face, _ in mixed(paint(0x2E86AB), paint(0x54C6B8), F32((face * 7) % 10) / 9) }
+        }
+
+        var scene = Scene(model)
+        scene.lines = 2
+        scene.turn = 28
+        scene.height = 42
+        return scene
+    }
+}

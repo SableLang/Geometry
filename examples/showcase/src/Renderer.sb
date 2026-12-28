@@ -1,0 +1,441 @@
+module Showcase
+
+import Sable.Concurrency
+import Sable.Drawing
+import Sable.Math
+import Sable.Math.Geometry
+
+// What a ray meets.
+struct Hit {
+    var distance: F32 = .infinity
+    var placed: Int = -1
+    var triangle: Int = 0
+    var weights: Vector3 = .zero
+}
+
+struct Surface {
+    let position: Vector3
+    let normal: Vector3
+    let paint: Paint
+}
+
+// What is seen in a pixel before its light is made even.
+struct Seen {
+    // The color of what is there, how much light of the sky and of the sun comes to it.
+    var color: Vector3 = .zero
+    var sky: Vector3 = .zero
+    var sun: F32 = 0
+
+    // Light that is not of it: the sky itself, what shines in water.
+    var other: Vector3 = .zero
+    var normal: Vector3 = .zero
+    var distance: F32 = 0
+}
+
+// Numbers from 0 to 1 that look like chance, the same for the same pixel.
+struct Chance {
+    private var state: U32
+
+    init(_ x: Int, _ y: Int, _ sample: Int) {
+        state = .truncating(x &* 73_856_093 ^ y &* 19_349_663 ^ sample &* 83_492_791)
+        _ = next()
+        _ = next()
+    }
+
+    mutating fn next() -> F32 {
+        state = state &* 747_796_405 &+ 2_891_336_453
+        let word = ((state >> ((state >> 28) &+ 4)) ^ state) &* 277_803_737
+        return F32(((word >> 22) ^ word) >> 8) * 5.9604645e-8
+    }
+}
+
+// Follows light: the sun and the sky, and once from what they light on to what is beside it.
+struct Renderer: Sendable {
+    let scene: Scene
+    private let trees: TriangleTree[]
+    private let top: BoundingVolumeHierarchy<Int>
+    private let eye: Vector3
+    private let ahead: Vector3
+    private let right: Vector3
+    private let up: Vector3
+    private let sun: Vector3
+    private let floor: F32
+    private let size: F32
+    private let from: F32
+    private let tangent: F32
+    private let sunlight: Vector3
+    private let zenith: Vector3
+    private let horizon: Vector3
+
+    init(_ scene: Scene, width: Int, height: Int) {
+        self.scene = scene
+        trees = scene.models.map { TriangleTree(vertices: $0.positions, indices: (0..<$0.positions.count).toArray(), degree: 0) }.toArray()
+        let each = scene.models.map { $0.bounds }.toArray()
+        let boxes = scene.placed.map { one in
+            var box = BoundingBox.empty
+            for corner in each[one.model].corners {
+                box = box.merged(with: one.rotation.transform(corner * one.scale) + one.position)
+            }
+
+            return box
+        }.toArray()
+
+        top = BoundingVolumeHierarchy((0..<scene.placed.count).toArray(), bounds: boxes[0...], leafSize: 1)
+        let all = scene.bounds
+        let focus = scene.focus.isEmpty ? all : scene.focus
+        // A hair lower, or what lies flat on it would be in it.
+        floor = all.minimum.y - all.size.length * 2e-4
+        size = focus.size.length
+        fn way(_ turn: F32, _ height: F32) -> Vector3 {
+            let (a, b) = (turn * F32.pi / 180, height * F32.pi / 180)
+            return Vector3(F32.sin(a) * F32.cos(b), .sin(b), F32.cos(a) * F32.cos(b))
+        }
+
+        ahead = -way(scene.turn, scene.height)
+        right = ahead.cross(.up).normalized()
+        up = right.cross(ahead)
+        sun = way(scene.turn + scene.sunTurn, scene.sunHeight)
+        tangent = .tan(scene.view * F32.pi / 360)
+        // As near as all corners of what is looked at allow.
+        let aspect = F32(width) / F32(height)
+        var seen: Vector3[] = []
+        if scene.focus.isEmpty {
+            for one in scene.placed {
+                let places = scene.models[one.model].positions
+                let step = (places.count / 30000).max(1)
+                for at in (0..<places.count / step).map({ $0 * step }) {
+                    seen.append(one.rotation.transform(places[at] * one.scale) + one.position - focus.center)
+                }
+            }
+        } else {
+            seen = focus.corners.map { $0 - focus.center }.toArray()
+        }
+
+        // Moved aside until as much is left free on one side as on the other.
+        var (far, shift) = (0 as F32, Vector2.zero)
+        for _ in 0..<6 {
+            var (low, high) = (Vector2(repeating: .infinity), Vector2(repeating: -F32.infinity))
+            far = 0
+            for to in seen {
+                let (x, y, z) = (to.dot(right) - shift.x, to.dot(up) - shift.y, to.dot(ahead))
+                far = far.maximum(x.abs() / (tangent * aspect) - z).maximum(y.abs() / tangent - z)
+            }
+
+            for to in seen {
+                let deep = to.dot(ahead) + far
+                let at = Vector2(to.dot(right) - shift.x, to.dot(up) - shift.y) / deep.maximum(1e-6)
+                (low, high) = (low.min(at), high.max(at))
+            }
+
+            shift = shift + (low + high) * 0.5 * far
+        }
+
+        far = 0
+        for to in seen {
+            let (x, y, z) = (to.dot(right) - shift.x, to.dot(up) - shift.y, to.dot(ahead))
+            far = far.maximum(x.abs() / (tangent * aspect) - z).maximum(y.abs() / tangent - z)
+        }
+
+        from = far * 1.12 / scene.zoom
+        eye = focus.center + right * shift.x + up * shift.y - ahead * from
+        let isLow = scene.sunHeight < 25
+        sunlight = isLow ? Vector3(3.6, 2.7, 1.8) : Vector3(3.1, 2.85, 2.5)
+        zenith = scene.studio == none ? Vector3(0.16, 0.32, 0.68) : Vector3(0.80, 0.86, 0.95)
+        horizon = scene.studio == none ? (isLow ? Vector3(0.95, 0.72, 0.50) : Vector3(0.72, 0.82, 0.93)) : Vector3(0.92, 0.92, 0.90)
+    }
+
+    // The first thing on a ray.
+    private fn hit(_ origin: Vector3, _ way: Vector3, within: F32 = .infinity) -> Hit {
+        var best = Hit()
+        _ = top.cast(Ray(origin, way), within: within) { (index, limit) in
+            let one = scene.placed[index]
+            let back = one.rotation.conjugate
+            let ray = Ray(back.transform(origin - one.position) / one.scale, back.transform(way))
+            if let met = trees[one.model].raycast(ray, within: limit / one.scale) {
+                let distance = met.distance * one.scale
+                if distance < best.distance {
+                    best = Hit(distance: distance, placed: index, triangle: met.triangle, weights: met.barycentric)
+                }
+
+                return distance
+            }
+
+            return none
+        }
+
+        if scene.studio != none && way.y < -1e-5 {
+            let distance = (floor - origin.y) / way.y
+            if distance > 0 && distance < best.distance && distance < within {
+                best = Hit(distance: distance, placed: -2)
+            }
+        }
+
+        return best
+    }
+
+    // How much of the sun comes past what is in the way: leaves let some through.
+    private fn isShaded(_ origin: Vector3, _ way: Vector3) -> Bool {
+        var isMet = false
+        _ = top.cast(Ray(origin, way)) { (index, limit) in
+            let one = scene.placed[index]
+            let back = one.rotation.conjugate
+            if trees[one.model].intersects(Ray(back.transform(origin - one.position) / one.scale, back.transform(way)), within: limit / one.scale) {
+                isMet = true
+                return 0
+            }
+
+            return none
+        }
+
+        return isMet
+    }
+
+    private fn surface(_ hit: Hit, _ origin: Vector3, _ way: Vector3, lines pixel: F32) -> Surface {
+        let at = origin + way * hit.distance
+        if hit.placed == -2 {
+            return Surface(position: at, normal: .up, paint: scene.studio ?? .zero)
+        }
+
+        let one = scene.placed[hit.placed]
+        let model = scene.models[one.model]
+        let (a, b, c) = (hit.triangle * 3, hit.triangle * 3 + 1, hit.triangle * 3 + 2)
+        let w = hit.weights
+        var normal = one.rotation.transform(model.normals[a] * w.x + model.normals[b] * w.y + model.normals[c] * w.z)
+        normal = normal.length > 1e-6 ? normal.normalized() : .up
+        let (p, q, r) = (model.positions[a], model.positions[b], model.positions[c])
+        let cross = one.rotation.transform((q - p).cross(r - p))
+        // Both sides of a face are seen.
+        if cross.dot(way) > 0 {
+            normal = -normal
+        }
+
+        if normal.dot(way) > -0.02 {
+            normal = (normal - way * (normal.dot(way) + 0.02)).normalized()
+        }
+
+        var paint = model.paints[a] * w.x + model.paints[b] * w.y + model.paints[c] * w.z
+        paint = Vector4(paint.x * one.tint.x, paint.y * one.tint.y, paint.z * one.tint.z, paint.w)
+        if pixel > 0 {
+            let double = cross.length
+            let sides = model.sides[hit.triangle]
+            var near: F32 = .infinity
+            for (side, share, length) in [(0, w.z, (q - p).length), (1, w.x, (r - q).length), (2, w.y, (p - r).length)] where (sides & (1 << U8(side))) != 0 {
+                near = near.minimum(share * double / length.maximum(1e-12) * one.scale)
+            }
+
+            // Foreshortened as the face is.
+            let wide = pixel * hit.distance
+            if near < wide {
+                paint = Vector4(scene.lineColor.x, scene.lineColor.y, scene.lineColor.z, 0)
+            }
+        }
+
+        return Surface(position: at, normal: normal, paint: paint)
+    }
+
+    private fn sky(_ way: Vector3) -> Vector3 {
+        let share = way.y.maximum(0).squareRoot()
+        let plain = horizon.lerp(to: zenith, by: share)
+        if scene.studio != none {
+            return plain
+        }
+
+        let near = way.dot(sun).maximum(0)
+        return plain + Vector3(1, 0.8, 0.55) * (F32.pow(near, 400) * 6 + F32.pow(near, 12) * 0.22)
+    }
+
+    // What the wall of a studio looks like, lighter in the middle.
+    private fn wall(_ way: Vector3) -> Vector3 {
+        guard let studio = scene.studio else {
+            return sky(way)
+        }
+
+        let aside = (way - ahead).length
+        return studio.xyz * (1.12 - aside * aside * 1.1)
+    }
+
+    // Light that comes to a place in chance's way of the half sky over it.
+    private fn around(_ normal: Vector3, _ chance: inout Chance) -> Vector3 {
+        let (turn, share) = (chance.next() * 2 * .pi, chance.next())
+        let far = share.squareRoot()
+        let side = (normal.y.abs() < 0.9 ? .up : Vector3.right).cross(normal).normalized()
+        return (side * (F32.cos(turn) * far) + normal.cross(side) * (F32.sin(turn) * far) + normal * (1 - share).maximum(0).squareRoot()).normalized()
+    }
+
+    private fn sunward(_ chance: inout Chance) -> Vector3 {
+        let (x, y, z) = (chance.next() - 0.5, chance.next() - 0.5, chance.next() - 0.5)
+        return (sun + Vector3(x, y, z) * 0.035).normalized()
+    }
+
+    private fn lit(_ normal: Vector3, _ way: Vector3, _ paint: Paint) -> F32 {
+        let share = normal.dot(way)
+        return paint.w < 0 ? (share > 0 ? share * 0.75 + 0.1 : -share * 0.45 + 0.1) : share.maximum(0)
+    }
+
+    private fn sample(_ x: F32, _ y: F32, _ width: Int, _ height: Int, _ chance: inout Chance) -> Seen {
+        let across = (x / F32(width) * 2 - 1) * tangent * F32(width) / F32(height)
+        let down = (1 - y / F32(height) * 2) * tangent
+        let way = (ahead + right * across + up * down).normalized()
+        let pixel = 2 * tangent / F32(height) * scene.lines * F32(height) / 2160 * 0.5
+        var seen = Seen()
+        let first = hit(eye, way)
+        if first.placed == -1 {
+            seen.other = wall(way)
+            seen.distance = 1e9
+            return seen
+        }
+
+        let there = surface(first, eye, way, lines: pixel)
+        seen.normal = there.normal
+        seen.distance = first.distance
+        let lift = (first.distance * 1e-4).maximum(size * 1e-6)
+        let start = there.position + there.normal * lift
+        var color = there.paint.xyz
+        var other = Vector3.zero
+        if there.paint.w > 0.01 {
+            // Still water shines more the flatter one looks at it.
+            let bare = 1 - (-way.dot(there.normal)).maximum(0)
+            let shine = there.paint.w * (0.04 + 0.96 * bare * bare * bare * bare * bare).minimum(1)
+            let mirrored = way.reflected(normal: there.normal)
+            let back = hit(start, mirrored)
+            var shown = scene.studio == none ? sky(mirrored) : horizon
+            if back.placed != -1 {
+                let far = surface(back, start, mirrored, lines: 0)
+                shown = far.paint.xyz * (sunlight * lit(far.normal, sun, far.paint) + zenith) * 0.6
+            }
+
+            color = color * (1 - shine)
+            other = shown * shine
+        }
+
+        let toSun = sunward(&chance)
+        let light = lit(there.normal, toSun, there.paint)
+        seen.sun = light > 0 && !isShaded(start, toSun) ? light : 0
+        let aside = around(there.normal, &chance)
+        let second = hit(start, aside)
+        if second.placed == -1 {
+            seen.sky = sky(aside)
+        } else {
+            let beside = surface(second, start, aside, lines: 0)
+            let onward = beside.position + beside.normal * (second.distance * 1e-4 + lift)
+            let share = lit(beside.normal, sun, beside.paint)
+            let isLit = share > 0 && !isShaded(onward, sun)
+            seen.sky = beside.paint.xyz * ((isLit ? sunlight * share : .zero) + zenith * 0.35)
+        }
+
+        // The floor of a studio runs into its wall, and what is far into the haze.
+        var fade: F32 = 0
+        if first.placed == -2 {
+            fade = smooth((there.position - (eye + ahead * from)).length, size * 0.9, size * 2.6)
+        } else if scene.haze > 0 {
+            fade = 1 - F32.exp(-(first.distance - from * 0.5).maximum(0) / scene.haze)
+        }
+
+        seen.color = color * (1 - fade)
+        let behind = scene.studio == none ? horizon * 0.92 : wall(way)
+        seen.other = other * (1 - fade) + behind * fade
+        return seen
+    }
+
+    fn picture(width: Int, height: Int, samples: Int) -> Image<Rgb8> {
+        let rows = (0..<height).parallel.map { y in
+            return (0..<width).map { x in
+                var sum = Seen()
+                for sample in 0..<samples {
+                    var chance = Chance(x, y, sample)
+                    // Each sample from its own part of the pixel.
+                    let (a, b) = ((F32(sample) + 0.5) / F32(samples), F32(sample) * 0.618034)
+                    let one = self.sample(F32(x) + a, F32(y) + b - b.floor(), width, height, &chance)
+                    sum.color = sum.color + one.color
+                    sum.sky = sum.sky + one.sky
+                    sum.sun += one.sun
+                    sum.other = sum.other + one.other
+                    sum.normal = sum.normal + one.normal
+                    sum.distance += one.distance
+                }
+
+                let share = 1 / F32(samples)
+                return Seen(color: sum.color * share, sky: sum.sky * share, sun: sum.sun * share, other: sum.other * share, normal: sum.normal * share, distance: sum.distance * share)
+            }.toArray()
+        }
+
+        var seen = rows.flatMap { $0 }.toArray()
+        // Light changes little from pixel to pixel but at edges, so its grain is taken out.
+        for step in [1, 2, 4, 8] {
+            seen = even(seen, width, height, step)
+        }
+
+        let light = sunlight
+        let final = seen
+        let pixels = (0..<height).parallel.map { y in
+            return (0..<width).map { x in
+                let one = final[y * width + x]
+                let color = one.color * (one.sky * 0.95 + light * one.sun) + one.other
+                return Renderer.toned(color)
+            }.toArray()
+        }
+
+        return Image(width: width, height: height, pixels: pixels.flatMap { $0 }.toArray())
+    }
+
+    private fn even(_ seen: Seen[], _ width: Int, _ height: Int, _ step: Int) -> Seen[] {
+        let bell: F32[] = [0.0625, 0.25, 0.375, 0.25, 0.0625]
+        // The sun's edge is kept sharper than the sky's.
+        let sunny: F32 = step <= 2 ? 1 : 0
+        let rows = (0..<height).parallel.map { y in
+            return (0..<width).map { x in
+                let here = seen[y * width + x]
+                if here.distance > 1e8 {
+                    return here
+                }
+
+                var (sky, skyShare, sun, sunShare) = (Vector3.zero, 0 as F32, 0 as F32, 0 as F32)
+                for dy in -2...2 {
+                    let row = y + dy * step
+                    if row < 0 || row >= height {
+                        continue
+                    }
+
+                    for dx in -2...2 {
+                        let column = x + dx * step
+                        if column < 0 || column >= width {
+                            continue
+                        }
+
+                        let there = seen[row * width + column]
+                        let turned = (1 - (here.normal - there.normal).lengthSquared * 6).maximum(0)
+                        let apart = (here.distance - there.distance).abs() / (here.distance * 0.004 * F32(step))
+                        let share = bell[dy + 2] * bell[dx + 2] * turned * turned * (1 - apart).maximum(0)
+                        sky = sky + there.sky * share
+                        skyShare += share
+                        let same = share * (1 - (there.sun - here.sun).abs() * 2.2).maximum(0) * sunny
+                        sun += there.sun * same
+                        sunShare += same
+                    }
+                }
+
+                var made = here
+                made.sky = skyShare > 1e-6 ? sky / skyShare : here.sky
+                made.sun = sunShare > 1e-6 ? sun / sunShare : here.sun
+                return made
+            }.toArray()
+        }
+
+        return rows.flatMap { $0 }.toArray()
+    }
+
+    // Bright light is pressed together as film does.
+    private static fn toned(_ given: Vector3) -> Rgb8 {
+        // What is bright loses some of its color, as it does on film.
+        let gray = given.x * 0.2126 + given.y * 0.7152 + given.z * 0.0722
+        let color = given.lerp(to: Vector3(repeating: gray), by: 0.14)
+        fn part(_ given: F32) -> U8 {
+            let light = given.maximum(0) * 0.52
+            let film = (light * (2.51 * light + 0.03) / (light * (2.43 * light + 0.59) + 0.14)).minimum(1)
+            let coded = film <= 0.0031308 ? film * 12.92 : 1.055 * F32.pow(film, 1 / 2.4) - 0.055
+            return U8((coded * 255).rounded().maximum(0).minimum(255))
+        }
+
+        return Rgb8(r: part(color.x), g: part(color.y), b: part(color.z))
+    }
+}

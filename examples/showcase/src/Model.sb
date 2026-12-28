@@ -1,0 +1,219 @@
+module Showcase
+
+import Geometry
+import Geometry.Fields
+import Sable.Math
+import Sable.Math.Geometry
+
+// Triangles to draw: each corner has its own place, normal and paint.
+struct Model: Sendable {
+    var positions: Vector3[] = []
+    var normals: Vector3[] = []
+    var paints: Paint[] = []
+
+    // Which sides of each triangle are sides of a face, for lines along them.
+    var sides: U8[] = []
+
+    var bounds: BoundingBox => BoundingBox(containing: positions)
+
+    init() { }
+
+    init(_ mesh: EditMesh, _ paint: Paint, crease: F32 = 35) {
+        add(mesh, crease: crease) { _, _ in paint }
+    }
+
+    // A mesh, painted by its face and place. Where faces meet at less than `crease` degrees
+    // it is shaded round.
+    mutating fn add(_ mesh: EditMesh, moved by: Vector3 = .zero, crease: F32 = 35, _ paint: (Int, Vector3) -> Paint) {
+        let corners = mesh.triangulate()
+        let normals = (0..<mesh.faceCount).map { mesh.normal($0) }.toArray()
+        var around = Int[][](repeating: [], count: crease > 0 ? mesh.positionCount : 0)
+        if crease > 0 {
+            for face in 0..<mesh.faceCount {
+                for corner in mesh.corners(of: face) {
+                    around[corner].append(face)
+                }
+            }
+        }
+
+        let least = F32.cos(crease * F32.pi / 180)
+        var first = 0
+        for face in 0..<mesh.faceCount {
+            let loop = mesh.corners(of: face).toArray()
+            let count = (loop.count - 2).max(0)
+            for triangle in 0..<count {
+                let three = (0..<3).map { corners[first + triangle * 3 + $0] }.toArray()
+                var side: U8 = 0
+                for each in 0..<3 {
+                    let place = mesh.positions[three[each]]
+                    var normal = normals[face]
+                    if crease > 0 {
+                        var sum = Vector3.zero
+                        for other in around[three[each]] where normals[other].dot(normals[face]) > least {
+                            sum = sum + normals[other]
+                        }
+
+                        normal = sum.length > 1e-6 ? sum.normalized() : normal
+                    }
+
+                    positions.append(place + by)
+                    self.normals.append(normal)
+                    paints.append(paint(face, place))
+                    for at in 0..<loop.count where loop[at] == three[each] && loop[(at + 1) % loop.count] == three[(each + 1) % 3] {
+                        side = side | (1 << U8(each))
+                    }
+                }
+
+                sides.append(side)
+            }
+
+            first += count * 3
+        }
+    }
+
+    // Ground, shaded by its own slope and painted by place.
+    mutating fn add(ground: Field, without isGone: (Int, Int) -> Bool = { _, _ in false }, _ paint: (Int, Int) -> Paint) {
+        let grid = ground.grid
+        let slopes = ground.gradients()
+        for z in 0..<grid.depth - 1 {
+            for x in 0..<grid.width - 1 {
+                if !(ground[x, z] + ground[x + 1, z] + ground[x, z + 1] + ground[x + 1, z + 1]).isFinite || isGone(x, z) {
+                    continue
+                }
+
+                for (dx, dz) in [(0, 0), (0, 1), (1, 1), (0, 0), (1, 1), (1, 0)] {
+                    let (i, k) = (x + dx, z + dz)
+                    let at = grid.position(i, k)
+                    positions.append(Vector3(at.x, ground[i, k], at.y))
+                    normals.append(Vector3(-slopes.x[i, k], 1, -slopes.z[i, k]).normalized())
+                    paints.append(paint(i, k))
+                }
+
+                sides.append(3)
+                sides.append(6)
+            }
+        }
+    }
+
+    // The sides of a block of ground, down to a level.
+    mutating fn add(skirt ground: Field, to bottom: F32, _ paint: Paint) {
+        let grid = ground.grid
+        var rim: (x: Int, z: Int)[] = []
+        for x in 0..<grid.width {
+            rim.append((x: x, z: grid.depth - 1))
+        }
+
+        for z in 0..<grid.depth {
+            rim.append((x: grid.width - 1, z: grid.depth - 1 - z))
+        }
+
+        for x in 0..<grid.width {
+            rim.append((x: grid.width - 1 - x, z: 0))
+        }
+
+        for z in 0..<grid.depth {
+            rim.append((x: 0, z: z))
+        }
+
+        for at in 0..<rim.count - 1 {
+            let (one, two) = (grid.position(rim[at].x, rim[at].z), grid.position(rim[at + 1].x, rim[at + 1].z))
+            let (a, b) = (Vector3(one.x, ground[rim[at].x, rim[at].z], one.y), Vector3(two.x, ground[rim[at + 1].x, rim[at + 1].z], two.y))
+            quad(Vector3(a.x, bottom, a.z), Vector3(b.x, bottom, b.z), b, a, paint)
+        }
+    }
+
+    mutating fn triangle(_ a: Vector3, _ b: Vector3, _ c: Vector3, _ paint: Paint) {
+        let cross = (b - a).cross(c - a)
+        let normal = cross.length > 1e-20 ? cross.normalized() : .up
+        for at in [a, b, c] {
+            positions.append(at)
+            normals.append(normal)
+            paints.append(paint)
+        }
+
+        sides.append(7)
+    }
+
+    mutating fn quad(_ a: Vector3, _ b: Vector3, _ c: Vector3, _ d: Vector3, _ paint: Paint) {
+        triangle(a, b, c, paint)
+        triangle(a, c, d, paint)
+        sides[sides.count - 2] = 3
+        sides[sides.count - 1] = 6
+    }
+
+    mutating fn box(_ low: Vector3, _ high: Vector3, _ paint: Paint) {
+        let mesh = MeshShapes.create(ShapeParameters(kind: .Box, size: high - low))
+        let by = (low + high) * 0.5 - mesh.bounds.center
+        add(mesh, moved: by, crease: 0) { _, _ in paint }
+    }
+
+    // A round line through places.
+    mutating fn tube(_ points: Vector3[], _ radius: F32, _ paint: Paint, sides count: Int = 8) {
+        if points.count < 2 {
+            return
+        }
+
+        var rings: Vector3[][] = []
+        var across = Vector3.zero
+        for at in 0..<points.count {
+            let way = (points[(at + 1).min(points.count - 1)] - points[(at - 1).max(0)])
+            let along = way.length > 1e-9 ? way.normalized() : .up
+            if at == 0 {
+                across = along.cross(along.y.abs() < 0.9 ? .up : .right).normalized()
+            } else {
+                let turned = across - along * across.dot(along)
+                across = turned.length > 1e-6 ? turned.normalized() : across
+            }
+
+            let other = along.cross(across)
+            rings.append((0..<count).map { turn in
+                let angle = F32(turn) * 2 * .pi / F32(count)
+                return across * F32.cos(angle) + other * F32.sin(angle)
+            }.toArray())
+        }
+
+        for at in 0..<points.count - 1 {
+            for turn in 0..<count {
+                let next = (turn + 1) % count
+                for (ring, side) in [(at, turn), (at + 1, next), (at + 1, turn), (at, turn), (at, next), (at + 1, next)] {
+                    positions.append(points[ring] + rings[ring][side] * radius)
+                    normals.append(rings[ring][side])
+                    paints.append(paint)
+                }
+
+                sides.append(0)
+                sides.append(0)
+            }
+        }
+    }
+
+    mutating fn ball(_ at: Vector3, _ radius: F32, _ paint: Paint) {
+        let mesh = MeshShapes.create(ShapeParameters(kind: .Sphere, size: Vector3(repeating: radius * 2), sides: 24, steps: 12))
+        add(mesh, moved: at - mesh.bounds.center, crease: 80) { _, _ in paint }
+    }
+
+    mutating fn append(_ other: Model, moved by: Vector3 = .zero, turned: Quaternion = .identity, scaled: F32 = 1, painted: Paint? = none) {
+        for at in 0..<other.positions.count {
+            positions.append(turned.transform(other.positions[at] * scaled) + by)
+            normals.append(turned.transform(other.normals[at]))
+            paints.append(painted ?? other.paints[at])
+        }
+
+        for side in other.sides {
+            sides.append(side)
+        }
+    }
+}
+
+extension Model {
+    // A picture that stands or lies somewhere: `right` and `up` are its sides.
+    mutating fn panel(_ corner: Vector3, _ right: Vector3, _ up: Vector3, _ width: Int, _ height: Int, _ paint: (Int, Int) -> Paint) {
+        for y in 0..<height {
+            for x in 0..<width {
+                let a = corner + right * (F32(x) / F32(width)) + up * (F32(y) / F32(height))
+                let (dx, dy) = (right / F32(width), up / F32(height))
+                quad(a, a + dx, a + dx + dy, a + dy, paint(x, y))
+            }
+        }
+    }
+}
