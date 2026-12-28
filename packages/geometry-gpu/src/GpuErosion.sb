@@ -1,0 +1,254 @@
+module Geometry.Gpu
+
+import Geometry.Fields
+import Geometry.Terrain
+import Platform.Graphics
+
+/// Erosion by water on the device, to be watched while it runs: an `ErosionRun` taken
+/// over where it is. Everything is sent there as it is made, so steps are recorded into
+/// the caller's frame, as many as there is time for, and nothing waits.
+///
+/// The passes go from coarse to fine, and `surface` has the height of the ground's own
+/// samples in the middle of any of them: a preview is there after the first steps.
+///
+/// It takes the CPU's steps. Rounding differs, and where water finds its way over ground
+/// that is nearly level it may find another: the landforms are the CPU's, not every
+/// sample. README.md has by how much.
+///
+/// ```sable
+/// import Geometry.Terrain
+///
+/// // In a frame of the caller's, over and over until it is done.
+/// fn watch(_ erosion: GpuErosion, _ list: any CommandList) {
+///     erosion.record(into: list, steps: 4)
+///     erosion.recordSurface(into: list)
+///     erosion.surface.use(list, for: .ShaderRead)
+/// }
+/// ```
+public final class GpuErosion {
+    /// The height of the ground on its own grid, as `recordSurface` made it last.
+    public let surface: GpuField
+
+    /// How many finer passes come after the one it is in.
+    public private(set) var level: Int
+
+    /// How many steps of the pass are recorded.
+    public private(set) var step: Int
+
+    private let kernels: GpuKernels
+    private let run: ErosionRun
+    private let begun: ErosionState
+    private let stages: ErosionStage[]
+    private var held: GpuNumbers[] = []
+    private var kept: GpuNumbers[] = []
+    private var states: GpuNumbers[] = []
+    private var pipes: GpuNumbers[] = []
+
+    // Of each pass: its steps, the way to the next, and to the surface.
+    private var steps: GpuStage[] = []
+    private var refines: GpuStage[] = []
+    private var shows: GpuStage[] = []
+    private var isDisposed: Bool = false
+
+    // About how many numbers a step reads for each sample.
+    private static let cost = 120
+
+    /// A run gone on with on the device. The run itself stays where it is. The fields are
+    /// sent in frames of their own, so it is made before the caller's frame begins.
+    ///
+    /// Throws `Unsuitable` for ground with no samples or with rock that is harder in
+    /// patches, which only the CPU works out, and `OutOfMemory` where there is too little:
+    /// a sample of the ground takes about 130 bytes.
+    public init(_ kernels: GpuKernels, _ run: ErosionRun) throws(GpuError) {
+        guard let stages = run.stages() else {
+            throw .Unsuitable("The rock is harder in patches, which only the CPU works out.")
+        }
+
+        self.kernels = kernels
+        self.run = run
+        self.stages = stages
+        begun = run.state
+        (level, step) = (begun.level, begun.step)
+        surface = try GpuField(kernels, stages[stages.count - 1].grid)
+        do {
+            try fill()
+        } catch {
+            dispose()
+            throw error
+        }
+    }
+
+    /// Whether every step is recorded.
+    public var isDone: Bool => level == lastLevel && step == run.settings.steps
+
+    /// The grid of the pass it is in.
+    public var grid: FieldGrid => stages[place].grid
+
+    /// Records so many steps, or as many as there are left, outside a render pass, into a
+    /// list that may dispatch. A list that is recorded is submitted, in order: the steps
+    /// count as taken.
+    public fn record(into list: any CommandList, steps count: Int = 1) {
+        for _ in 0..<count where !isDone {
+            if step == run.settings.steps {
+                refines[place].record(list, reads: [0, 1, 2], writes: [3, 4], refining(place, place + 1, 0))
+                level -= 1
+                step = 0
+            }
+
+            let force = ErosionRun.force(level: level, step: step, run.settings)
+            let (at, constants) = (place, constants(force))
+            fn one(_ stage: I32, reads: Int[], writes: Int[]) {
+                var all = constants
+                all[2] = stage
+                steps[at].record(list, reads: reads, writes: writes, all)
+            }
+
+            // As the CPU: a bed is worn through slowly, so it is asked for now and then.
+            if step % 5 == 0 && !stages[at].hardness.isEmpty {
+                one(6, reads: [0, 1, 3], writes: [2])
+            }
+
+            one(0, reads: [2, 3], writes: [5])
+            one(1, reads: [3, 5], writes: [4])
+            one(2, reads: [2, 3, 4], writes: [6])
+            one(3, reads: [2, 4, 5, 6], writes: [3])
+            one(0, reads: [2, 3], writes: [5])
+            one(4, reads: [2, 3, 5], writes: [6])
+            one(5, reads: [2, 5, 6], writes: [3])
+            step += 1
+        }
+    }
+
+    /// Records how `surface` is made anew, from the steps recorded before it.
+    public fn recordSurface(into list: any CommandList) {
+        shows[place].record(list, reads: [0, 2], writes: [3], refining(place, stages.count - 1, 1))
+    }
+
+    /// Takes so many steps, or as many as there are left, in frames of its own that are
+    /// waited for, each short enough for any driver.
+    public fn advance(steps: Int = 1) throws(GpuError) {
+        var left = steps
+        while left > 0 && !isDone {
+            let together = (4 * GpuKernels.workASlice / (grid.count * GpuErosion.cost)).max(1).min(left)
+            try kernels.alone("erosion") { list in record(into: list, steps: together) }
+            left -= together
+        }
+    }
+
+    /// `surface` as it is now, made and read in frames of its own.
+    public fn preview() throws(GpuError) -> Field {
+        try kernels.alone("surface of erosion") { list in recordSurface(into: list) }
+        return try surface.read()
+    }
+
+    /// Where it is, once the device has done what was submitted: what an `ErosionRun` goes
+    /// on from. Read in frames of its own.
+    public fn state() throws(GpuError) -> ErosionState {
+        let (grid, at) = (self.grid, place)
+        let planes = try states[at].read()
+        var values: F32[] = []
+        values.reserveCapacity(grid.count * ErosionState.planes)
+        values.append(contentsOf: planes[..<5 * grid.count])
+        // Of what does not change only this does.
+        values.append(contentsOf: (try kept[at].read())[grid.count..<2 * grid.count])
+        values.append(contentsOf: try pipes[at].read())
+        let gone = planes[5 * grid.count..<6 * grid.count].reduce(0.0) { $0 + F64($1) }
+        let before = level == begun.level ? begun.left : 0
+        return ErosionState(grid: grid, level: level, step: step, values: values, left: before + gone * F64(grid.spacing) * F64(grid.spacing))
+    }
+
+    /// The land as it is now, on the grid of the pass it is in, once the device has done
+    /// what was submitted. Read in frames of its own.
+    public fn land() throws(GpuError) -> ErodedLand => run.land(of: try state())
+
+    /// Gives back what is held on the device, `surface` with it, once no frame uses it.
+    public fn dispose() {
+        if isDisposed {
+            return
+        }
+
+        isDisposed = true
+        for all in [steps, refines, shows] {
+            for stage in all {
+                stage.dispose(kernels)
+            }
+        }
+
+        for numbers in held {
+            numbers.dispose()
+        }
+
+        surface.dispose()
+    }
+
+    // The coarsest pass there is comes first.
+    private var place: Int => begun.level - level
+
+    private var lastLevel: Int => begun.level - (stages.count - 1)
+
+    private fn hold(_ count: Int, _ name: String) throws(GpuError) -> GpuNumbers {
+        let numbers = try GpuNumbers(kernels, count: count, name: name)
+        held.append(numbers)
+        return numbers
+    }
+
+    private fn fill() throws(GpuError) {
+        // Between the stages of a step: all the passes use the same.
+        let most = stages[stages.count - 1].grid.count
+        let (levels, moved) = (try hold(most * 2, "surface of erosion"), try hold(most * 3, "flow of erosion"))
+        for at in 0..<stages.count {
+            let stage = stages[at]
+            let count = stage.grid.count
+            let own = stage.planes[count..<2 * count].toArray()
+            let isRock = !stage.hardness.isEmpty
+            let lifts = try hold(isRock ? 2 * count : 1, "lie of the rock")
+            try lifts.upload(isRock ? GpuErosion.joined(stage.lifts, own) : [0 as F32])
+            let beds = try hold(isRock ? stage.bottoms.count + stage.hardness.count : 1, "beds of the rock")
+            try beds.upload(isRock ? GpuErosion.joined(stage.bottoms, stage.hardness) : [0 as F32])
+            kept.append(try hold(6 * count, "ground of erosion"))
+            states.append(try hold(6 * count, "state of erosion"))
+            pipes.append(try hold(8 * count, "pipes of erosion"))
+            var planes = stage.planes
+            if at == 0 {
+                let values = begun.values
+                planes.replaceSubrange(count..<2 * count, with: values[5 * count..<6 * count])
+                try states[0].upload(GpuErosion.joined(values[..<5 * count].toArray(), F32[](repeating: 0, count: count)))
+                try pipes[0].upload(values[6 * count..<14 * count].toArray())
+            }
+
+            try kept[at].upload(planes)
+            steps.append(try GpuStage(kernels, .waterErosion, [lifts, beds, kept[at], states[at], pipes[at], levels, moved], width: stage.grid.width, depth: stage.grid.depth))
+        }
+
+        let own = stages[stages.count - 1].grid
+        for at in 0..<stages.count {
+            if at + 1 < stages.count {
+                let next = stages[at + 1].grid
+                refines.append(try GpuStage(kernels, .erosionRefine, [states[at], pipes[at], kept[at + 1], states[at + 1], pipes[at + 1]], width: next.width, depth: next.depth))
+            }
+
+            // The pipes are bound where nothing is written.
+            shows.append(try GpuStage(kernels, .erosionRefine, [states[at], pipes[at], kept[stages.count - 1], surface.numbers, moved], width: own.width, depth: own.depth))
+        }
+    }
+
+    // A step's constants, but for the stage.
+    private fn constants(_ force: F32) -> I32[] {
+        let (settings, stage) = (run.settings, stages[place])
+        let numbers = [stage.grid.spacing, 0.1 * stage.grid.spacing, settings.carrying, settings.pickup, settings.settling, settings.sedimentHardness, settings.debrisHardness, force]
+        var all = [I32(stage.grid.width), I32(stage.grid.depth), 0, I32(stage.hardness.count)]
+        all.append(contentsOf: numbers.map { RecipeWork.bits($0) })
+        return all
+    }
+
+    private static fn joined(_ first: F32[], _ second: F32[]) -> F32[] {
+        var all = first
+        all.append(contentsOf: second)
+        return all
+    }
+
+    private fn refining(_ from: Int, _ to: Int, _ stage: I32) -> I32[] {
+        let (coarse, fine) = (stages[from].grid, stages[to].grid)
+        return [I32(coarse.width), I32(coarse.depth), I32(fine.width), I32(fine.depth), I32(1 << (to - from)), stage]
+    }
+}

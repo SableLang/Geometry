@@ -1,0 +1,128 @@
+package GeometryGpu
+
+// Loose material that slides until it rests at its angle, as `LooseGround` has it on the
+// CPU: each sample gives to sixteen about it.
+
+shader LooseGround {
+    [PushConstant] var width: int
+    [PushConstant] var depth: int
+
+    /// 0: how high the ground is. 1: what share of what would slide off each sample
+    /// there is. 2: what is there once it has slid.
+    [PushConstant] var stage: int
+
+    /// How far it may fall to the next sample, and how much more without sliding.
+    [PushConstant] var angle: float
+    [PushConstant] var slack: float
+
+    /// How large the pieces are, or 0.
+    [PushConstant] var piece: float
+
+    /// The ground that does not move; a hole is higher than anything.
+    [PerFrame] var firm: Buffer<float>
+
+    [PerFrame] var loose: RWBuffer<float>
+
+    /// The height of the ground with what lies on it, and the shares.
+    [PerFrame] var between: RWBuffer<float>
+
+    /// Whether anything slid: more than 0.
+    [PerFrame] var slid: RWBuffer<uint>
+
+    // The sixteen: four a sample away, four across, and eight a knight's move.
+    func WayX(way: int): int {
+        val ways: int[16] = [1, 0, -1, 0, 1, -1, -1, 1, 2, 1, -1, -2, -2, -1, 1, 2]
+        return ways[way]
+    }
+
+    func WayZ(way: int): int {
+        val ways: int[16] = [0, 1, 0, -1, 1, 1, -1, -1, 1, 2, 2, 1, -1, -2, -2, -1]
+        return ways[way]
+    }
+
+    func Far(way: int): float {
+        if (way < 4) {
+            return 1.0f
+        }
+
+        if (way < 8) {
+            return 1.4142135f
+        }
+
+        return 2.236068f
+    }
+
+    // The height of a sample, with a wall all round.
+    func Height(x: int, z: int): float {
+        if (x < 0 || z < 0 || x >= width || z >= depth) {
+            return 1e31f
+        }
+
+        return between[z * width + x]
+    }
+
+    // What of a difference of height slides over.
+    [NoContraction]
+    func Sliding(fall: float, far: float): float {
+        val excess = fall - angle * far
+        if (!(excess > slack * far) || excess >= 1e30f) {
+            return 0.0f
+        }
+
+        val amount = excess * 0.058f
+        if (piece > 0.0f) {
+            return floor(amount * (1.0f / piece)) * piece
+        }
+
+        return amount
+    }
+
+    [ComputeShader(8, 8, 1)]
+    [NoContraction]
+    func Main([Semantic("SV_DispatchThreadID")] id: uint3) {
+        val x = int(id.x)
+        val z = int(id.y)
+        if (x >= width || z >= depth) {
+            return
+        }
+
+        val at = z * width + x
+        val count = width * depth
+        if (stage == 0) {
+            between[at] = firm[at] + loose[at]
+            return
+        }
+
+        val own = between[at]
+        val there = loose[at]
+        if (stage == 1) {
+            var total = 0.0f
+            if (there > 0.0f) {
+                for (way in 0 .. 15) {
+                    total = total + Sliding(own - Height(x + WayX(way), z + WayZ(way)), Far(way))
+                }
+            }
+
+            between[count + at] = min(there / max(total, 1e-20f), 1.0f)
+            return
+        }
+
+        val part = between[count + at]
+        var change = 0.0f
+        for (way in 0 .. 15) {
+            val nearX = x + WayX(way)
+            val nearZ = z + WayZ(way)
+            if (nearX >= 0 && nearZ >= 0 && nearX < width && nearZ < depth) {
+                val near = nearZ * width + nearX
+                val fall = between[near] - own
+                change = change + Sliding(fall, Far(way)) * between[count + near] - Sliding(-fall, Far(way)) * part
+            }
+        }
+
+        val after = max(there + change, 0.0f)
+        if (after != there) {
+            loose[at] = after
+            atomicMax(slid[0], 1u)
+        }
+    }
+}

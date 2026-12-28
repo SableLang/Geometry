@@ -84,7 +84,7 @@ public enum Erosion {
             var pass = started(source(window), settings, grids, 0, 1)
             pass.start(from: last)
             for step in 0..<settings.steps where !work.isCanceled {
-                pass.step(force: force(step, settings))
+                pass.step(force: ErosionRun.force(level: 0, step: step, settings))
             }
 
             if work.isCanceled {
@@ -111,19 +111,8 @@ public enum Erosion {
 
     // As `wear`, and how many cubic meters left over the border in the last pass.
     package static fn worn(_ ground: ErosionGround, _ settings: ErosionSettings, _ limits: GeneratorLimits, _ progress: @escaping @Sendable (F32) -> Void, _ cancel: CancellationToken) throws(FieldError) -> (land: ErodedLand, left: F64) {
-        try settings.validate()
+        try check(ground, settings, limits)
         let grid = ground.height.grid
-        for mask in ground.masks {
-            if let mask, mask.grid != grid {
-                throw .GridsDiffer
-            }
-        }
-
-        let bytes = grid.count * bytesASample
-        if !limits.allows(bytes: bytes) {
-            throw .TooLarge(bytes: bytes, limit: limits.memory)
-        }
-
         if grid.isEmpty {
             return (land: ErodedLand(height: ground.height, sediment: Field(grid), debris: Field(grid), wear: Field(grid), water: Field(grid), carried: Field(grid), flow: VectorField(grid)), left: 0)
         }
@@ -133,49 +122,34 @@ public enum Erosion {
         return (land: pass.land(grid), left: pass.left)
     }
 
-    // The last pass ends as a storm does: over its last half water carries less and
-    // less, so that what it has is laid down along the way.
-    private static fn force(_ step: Int, _ settings: ErosionSettings) -> F32 {
-        return (F32(settings.steps - 1 - step) * 2 / F32(settings.steps)).minimum(1)
+    // Throws where `wear` does before it starts.
+    static fn check(_ ground: ErosionGround, _ settings: ErosionSettings, _ limits: GeneratorLimits) throws(FieldError) {
+        try settings.validate()
+        for mask in ground.masks {
+            if let mask, mask.grid != ground.height.grid {
+                throw .GridsDiffer
+            }
+        }
+
+        let bytes = ground.height.grid.count * bytesASample
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
     }
 
     // All the passes down to one of the grids, whose ground is given.
     private static fn passed(_ ground: ErosionGround, _ settings: ErosionSettings, _ grids: FieldGrid[], _ last: Int, _ threads: Int, _ cancel: CancellationToken, _ progress: (F32) -> Void) throws(FieldError) -> ErosionPass {
-        // Each has four times the samples of the one before it.
-        let total = grids[last...].reduce(0.0) { $0 + F64($1.count) }
-        // Each coarser ground is made of the one before it, so that a map that starts from a
-        // coarser one has the same.
-        var grounds = [ground]
-        for level in last + 1..<grids.count.max(last + 1) {
-            grounds.append(grounds[grounds.count - 1].map { $0.resampled(to: grids[level], threads: threads) })
-        }
-
-        var before = 0.0
-        var pass: ErosionPass? = none
-        for back in 0..<grids.count - last {
-            let level = grids.count - 1 - back
-            var next = started(grounds[level - last], settings, grids, level, threads)
-            if let pass {
-                next.start(from: pass)
-            } else {
-                try next.fill(cancel: cancel)
+        var run = try ErosionRun(ground, settings, grids, last, threads, none, cancel)
+        while !run.isDone {
+            if cancel.isCancellationRequested {
+                throw .Canceled
             }
 
-            let (done, share) = (before, F64(grids[level].count) / total)
-            for step in 0..<settings.steps {
-                if cancel.isCancellationRequested {
-                    throw .Canceled
-                }
-
-                next.step(force: level == 0 ? force(step, settings) : 1)
-                progress(F32(done + share * F64(step + 1) / F64(settings.steps)))
-            }
-
-            before += share
-            pass = next
+            run.advance()
+            progress(run.done)
         }
 
-        return pass!
+        return run.pass
     }
 
     // The planes of a pass, twice while a step makes the next, and those between.
@@ -183,12 +157,14 @@ public enum Erosion {
 
     // What is smaller is worn less deep, so that all the passes together come to the same
     // however many there are.
-    private static fn started(_ ground: ErosionGround, _ settings: ErosionSettings, _ grids: FieldGrid[], _ level: Int, _ threads: Int) -> ErosionPass {
-        return ErosionPass(ground, settings, share: grids[level].spacing / grids[grids.count - 1].spacing, threads: threads)
+    static fn started(_ ground: ErosionGround, _ settings: ErosionSettings, _ grids: FieldGrid[], _ level: Int, _ threads: Int) -> ErosionPass {
+        return ErosionPass(ground, settings, share: share(grids, level), threads: threads)
     }
 
+    static fn share(_ grids: FieldGrid[], _ level: Int) -> F32 => grids[level].spacing / grids[grids.count - 1].spacing
+
     // The grids of the passes, the ground's own first.
-    private static fn passes(_ grid: FieldGrid, _ settings: ErosionSettings) -> FieldGrid[] {
+    static fn passes(_ grid: FieldGrid, _ settings: ErosionSettings) -> FieldGrid[] {
         var grids = [grid]
         while grids[grids.count - 1].spacing * 8 <= settings.feature && grids[grids.count - 1].width.min(grids[grids.count - 1].depth) >= 32 {
             let last = grids[grids.count - 1]

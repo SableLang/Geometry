@@ -77,7 +77,7 @@ try! quads.setTexCoords(uvs)
 | make noise and patterns, on the ground or in space | `Noise`, `FieldPattern` | `Geometry.Fields` |
 | find ridges, valleys, sun, shelter and distances | `Field.forms`, `sunlight`, `distances` | `Geometry.Fields` |
 | raise mountains that rivers cut into | `Uplift` | `Geometry.Terrain` |
-| wear ground down with rain: gullies, fans and valley floors | `Erosion` | `Geometry.Terrain` |
+| wear ground down with rain: gullies, fans and valley floors, at once or while you watch | `Erosion`, `ErosionRun` | `Geometry.Terrain` |
 | cut cliffs back, lay beaches and bars, build deltas | `Coast` | `Geometry.Terrain` |
 | blow sand into dunes, by its amount and the winds | `Dunes` | `Geometry.Terrain` |
 | let it snow: drifts, hollows filled, faces bare | `Snow` | `Geometry.Terrain` |
@@ -136,8 +136,8 @@ only `Geometry`, and `Geometry.Remeshing` needs the last two as well.
 
 ## On a graphics device
 
-`packages/geometry-gpu` runs the kernels of `Geometry.Fields` on Vulkan or Metal, on a
-device you give it. A `FieldRecipe` lists the operations: noise, masks and blending,
+`packages/geometry-gpu` runs kernels of `Geometry.Fields` and `Geometry.Terrain` on Vulkan
+or Metal, on a device you give it. A `FieldRecipe` lists the operations: noise, masks and blending,
 slope, bends, how much sky is seen, warping, blur, resampling and distances. Those that
 follow each other are joined into one dispatch. The same recipe runs on the CPU, which is
 what happens where there is no device or too little memory; the result says which it was.
@@ -161,6 +161,28 @@ graphics chip in it (UHD 770), with the fields' way there and back:
 So on that machine the device is worth it for long recipes from 8,192² on, or to leave
 the CPU free. Nobody has measured a graphics card yet: `sable bench GpuRecipeBench` in
 `packages/geometry-gpu` does.
+
+Erosion runs there too, to be watched: `GpuErosion` takes over an `ErosionRun`, records
+as many steps into your frame as you ask for, and has the whole ground's height ready to
+draw after any of them, coarse landforms first. It can be stopped, kept and gone on with,
+on the device or the CPU. `GpuLooseGround` does the same for sand and rubble that slides.
+On the same machine, from a changed setting to a height the CPU can read:
+
+| | 1,025² CPU | device | 2,049² CPU | device |
+|---|---|---|---|---|
+| the first ten steps | 18 ms | 52 ms | 66 ms | 226 ms |
+| landforms at a quarter of the detail | 0.30 s | 0.19 s | 0.64 s | 0.78 s |
+| all of it | 2.1 s | 2.5 s | 8.0 s | 10.2 s |
+
+The target for a 2,048² preview on that chip is a first picture within 0.25 s and a
+quarter of the detail within 1 s, which it meets. `sable bench GpuErosionBench` measures
+yours. The landforms are the CPU's, but not every sample is: over two maps of 1,025²,
+worn 2 m deep on average, 99% of the samples were within 30 cm and the worst 2.7 m off,
+and the total worn off agreed to 0.2%.
+
+Rivers (`Drainage`) and mountain ranges (`Uplift`) stay on the CPU. They follow water
+from each sample to the next in order; a device would go over the whole map once for each
+sample of the longest river, 1,700 times on a 2,049² map the CPU does in 0.4 s.
 
 ## What you can rely on
 

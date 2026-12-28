@@ -101,22 +101,36 @@ struct ErosionPass: Sendable {
         state = F32[](repeating: 0, count: rows * stride * ErosionPass.states)
         pipes = F32[](repeating: 0, count: rows * stride * 8)
         holes = (0..<grid.count).filter { !ground.height.values[$0].isFinite }.toArray()
-        let (all, masks, grid, stride) = (ground.height, ground.masks, self.grid, self.stride)
-        fn mask(_ which: Int, _ at: Int) -> F32 {
-            if let field = masks[which] {
-                let value = field.values[at]
-                return value.isFinite ? value.maximum(0).minimum(1e6) : 1
+        kept = ErosionPass.kept(ground, settings, share: share, threads: threads)
+        if rock != none {
+            hard = (0..<grid.count).map { kept[place(kept: ErosionPass.ease, $0)] }.toArray()
+        }
+    }
+
+    // The planes of what does not change.
+    private static fn kept(_ ground: ErosionGround, _ settings: ErosionSettings, share: F32, threads: Int) -> F32[] {
+        let grid = ground.height.grid
+        let stride = (grid.width + 7) / 8 * 8 + 16
+        let (all, height) = (ground.height, ground.height.values[0...])
+        // The values of each mask, and none where there is none.
+        let masks = ground.masks.map { $0?.values ?? F32[]() }.toArray()
+        let (hardness, rain, banks, strength) = (masks[0][0...], masks[1][0...], masks[2][0...], masks[3][0...])
+        @inline(always)
+        fn mask(_ values: F32[:], _ at: Int) -> F32 {
+            if values.isEmpty {
+                return 1
             }
 
-            return 1
+            let value = values[at]
+            return value.isFinite ? value.maximum(0).minimum(1e6) : 1
         }
 
         let perHour: F32 = 1 / 3_600_000
-        kept = ErosionPass.made(rows, stride, ErosionPass.fixed, threads) { z, row in
+        return ErosionPass.made(grid.depth + 2, stride, ErosionPass.fixed, threads) { z, row in
             let line = (z - 1).max(0).min(grid.depth - 1)
             for x in 0..<grid.width {
                 let at = grid.index(x, line)
-                let value = all.values[at]
+                let value = height[at]
                 var low = F32.infinity
                 if !value.isFinite {
                     // A hole is as low as the lowest beside it.
@@ -128,22 +142,19 @@ struct ErosionPass: Sendable {
                 let to = x + 8
                 // Higher than anything on a planet is held, so that no sum is infinite.
                 row[ErosionPass.base * stride + to] = (value.isFinite ? value : (low < .infinity ? low : 0)).maximum(-1e5).minimum(1e5)
-                row[ErosionPass.ease * stride + to] = 1 / mask(0, at).maximum(1e-3)
-                row[ErosionPass.gain * stride + to] = (settings.rain * mask(1, at) - settings.evaporation) * perHour
-                row[ErosionPass.bank * stride + to] = settings.steepest * mask(2, at) * grid.spacing
-                row[ErosionPass.strength * stride + to] = value.isFinite ? (settings.strength * mask(3, at) * share).minimum(10) : 0
+                row[ErosionPass.ease * stride + to] = 1 / mask(hardness, at).maximum(1e-3)
+                row[ErosionPass.gain * stride + to] = (settings.rain * mask(rain, at) - settings.evaporation) * perHour
+                row[ErosionPass.bank * stride + to] = settings.steepest * mask(banks, at) * grid.spacing
+                row[ErosionPass.strength * stride + to] = value.isFinite ? (settings.strength * mask(strength, at) * share).minimum(10) : 0
                 row[ErosionPass.open * stride + to] = value.isFinite ? 1 : 0
             }
 
             ErosionPass.hold(&row, ErosionPass.fixed, stride, grid.width)
-            // Nothing slides over the border: only water takes material there.
+            // Nothing slides over the border, out or in: only water takes material there.
             for x in 0..<stride where z != line + 1 || x < 8 || x >= 8 + grid.width {
                 row[ErosionPass.open * stride + x] = 0
+                row[ErosionPass.strength * stride + x] = 0
             }
-        }
-
-        if rock != none {
-            hard = (0..<grid.count).map { kept[place(kept: ErosionPass.ease, $0)] }.toArray()
         }
     }
 
@@ -227,6 +238,80 @@ struct ErosionPass: Sendable {
                 row[x] = all[from + x]
             }
         }
+    }
+
+    // By how much the ground is higher than it was.
+    fn change() -> Field {
+        let (state, stride) = (self.state[0...], self.stride)
+        return .byRows(grid, threads: threads) { z, row in
+            let from = (z + 1) * ErosionPass.states * stride + 8
+            for x in 0..<row.count {
+                row[x] = state[from + stride + x] + state[from + 2 * stride + x] - state[from + x]
+            }
+        }
+    }
+
+    // What an `ErosionState` holds.
+    fn values() -> F32[] {
+        let all = fields()
+        var values: F32[] = []
+        values.reserveCapacity(grid.count * ErosionState.planes)
+        for plane in 0..<ErosionPass.states {
+            values.append(contentsOf: all[plane].values)
+        }
+
+        values.append(contentsOf: field(kept, ErosionPass.fixed, ErosionPass.ease).values)
+        for plane in ErosionPass.states..<all.count {
+            values.append(contentsOf: all[plane].values)
+        }
+
+        return values
+    }
+
+    mutating fn restore(_ from: ErosionState) {
+        let (values, grid, stride) = (from.values[0...], self.grid, self.stride)
+        fn read(_ first: Int, _ planes: Int) -> F32[] {
+            return ErosionPass.made(rows, stride, planes, threads) { z, row in
+                if z == 0 || z > grid.depth {
+                    return
+                }
+
+                for plane in 0..<planes {
+                    let at = (first + plane) * grid.count + (z - 1) * grid.width
+                    for x in 0..<grid.width {
+                        row[plane * stride + x + 8] = values[at + x]
+                    }
+                }
+            }
+        }
+
+        state = read(0, ErosionPass.states)
+        pipes = read(ErosionPass.states + 1, 8)
+        let first = ErosionPass.states * grid.count
+        for at in 0..<grid.count {
+            kept[place(kept: ErosionPass.ease, at)] = values[first + at]
+        }
+
+        steps = from.step
+        left = from.left
+    }
+
+    // What never changes, for a graphics device.
+    static fn stage(_ ground: ErosionGround, _ settings: ErosionSettings, share: F32, threads: Int) -> ErosionStage {
+        let (grid, rock) = (ground.height.grid, ground.rock)
+        let (width, depth) = (grid.width, grid.depth)
+        let (all, stride) = (ErosionPass.kept(ground, settings, share: share, threads: threads), (width + 7) / 8 * 8 + 16)
+        let kept = all[0...]
+        var planes = F32[](repeating: 0, count: grid.count * ErosionPass.fixed)
+        planes.parallelModifyChunks(of: width, degree: threads) { row in
+            let line = row.startIndex / width
+            let from = ((line % depth + 1) * ErosionPass.fixed + line / depth) * stride + 8
+            for x in 0..<width {
+                row[x] = kept[from + x]
+            }
+        }
+
+        return ErosionStage(grid: grid, planes: planes, lifts: rock?.lifts(grid, threads: threads).values ?? [], bottoms: rock?.bottoms ?? [], hardness: rock?.beds.map { $0.hardness }.toArray() ?? [])
     }
 
     private fn place(_ plane: Int, _ at: Int) -> Int => ((at / grid.width + 1) * ErosionPass.states + plane) * stride + at % grid.width + 8
@@ -416,9 +501,9 @@ struct ErosionPass: Sendable {
         return sum
     }
 
-    // Water picks up what it can carry more and drops what it cannot.
+    // Water picks up what it can carry more and drops what it cannot. The ground is as it
+    // was when the water began to run.
     private mutating fn wear(_ force: F32) {
-        level()
         let (ground, flow, old, kept, stride, width, depth) = (surface[0...], moved[0...], state[0...], self.kept[0...], self.stride, grid.width, grid.depth)
         let settings = self.settings
         let spacing = grid.spacing

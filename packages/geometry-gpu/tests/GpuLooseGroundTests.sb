@@ -1,0 +1,111 @@
+module GpuLooseGroundTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Gpu
+import Geometry.Terrain
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestDevices
+
+// How much steeper than its angle any loose material lies.
+fn excess(_ ground: LooseGround) -> F32 {
+    let (surface, loose) = (ground.surface, ground.loose)
+    var most = -F32.infinity
+    for z in 0..<surface.depth {
+        for x in 0..<surface.width where loose[x, z] > 0 {
+            for dz in -2...2 {
+                for dx in -2...2 where (dx.abs() + dz.abs() < 4 && (dx.abs() < 2 || dz.abs() == 1) && (dz.abs() < 2 || dx.abs() == 1) && (dx != 0 || dz != 0)) && ground.grid.contains(x + dx, z + dz) {
+                    let far = Vector2(F32(dx), F32(dz)).length * ground.grid.spacing
+                    let other = surface[x + dx, z + dz]
+                    if other.isFinite {
+                        most = most.maximum((surface[x, z] - other) / far - ground.rest)
+                    }
+                }
+            }
+        }
+    }
+
+    return most
+}
+
+@test(arguments: Backend.all)
+fn aPileIsARoundConeAndNoneIsLost(_ backend: Backend) throws {
+    try backend.run { kernels in
+        for rest in [0.3 as F32, 0.7, 1.4] {
+            var ground = LooseGround(Field(FieldGrid(width: 81, depth: 77, spacing: 0.5)), rest: rest)
+            ground.pour(300, at: Vector2(20, 19))
+            var cpu = ground
+            let made = ground.settle(on: kernels)
+            expect(made.isFromDevice && made.value && cpu.settle())
+            expect((ground.volume - 300).abs() < 0.01, "\(ground.volume)")
+            expect(excess(ground) <= rest * 0.0101 + 1e-4)
+            // As far one way as another, to a sixteenth, as the CPU's.
+            let height = ground.loose
+            var (least, most) = (F32.infinity, 0 as F32)
+            for turn in 0..<32 {
+                let way = Vector2(PortableMath.cos(F32(turn) * F32.pi / 16), PortableMath.sin(F32(turn) * F32.pi / 16))
+                var far: F32 = 0
+                while height.sample(Vector2(20, 19) + way * far) > 0.02 {
+                    far += 0.05
+                }
+
+                least = least.minimum(far)
+                most = most.maximum(far)
+            }
+
+            expect(most / least < 1 + 1.0 / 16 + 0.05, "\(least) to \(most)")
+            expect(zip(height.values, cpu.loose.values).allSatisfy { ($0.0 - $0.1).abs() < 0.01 })
+        }
+    }
+}
+
+@test(arguments: Backend.all)
+fn holesArePiecesAndBordersAreAsTheCpus(_ backend: Backend) throws {
+    try backend.run { kernels in
+        var firm = Field(FieldGrid(width: 37, depth: 29)) { at in at.x > 25 ? 12 : at.y * 0.2 }
+        firm[10, 12] = .nan
+        for piece in [0 as F32, 0.05] {
+            var ground = LooseGround(firm, loose: Field(firm.grid) { at in at.x > 22 ? 3 : 0.1 }, piece: piece)
+            var cpu = ground
+            for steps in [1, 3, 200] {
+                expect(ground.settle(steps: steps, on: kernels).value == cpu.settle(steps: steps))
+                expect(zip(ground.loose.values, cpu.loose.values).allSatisfy { ($0.0 - $0.1).abs() < 1e-3 })
+            }
+
+            expect((ground.volume / cpu.volume - 1).abs() < 1e-6)
+        }
+    }
+}
+
+@test(arguments: Backend.all)
+fn aSlideRunsAsTheCpus(_ backend: Backend) throws {
+    try backend.run { kernels in
+        let slope = Field(FieldGrid(width: 65, depth: 65, spacing: 2)) { at in (100 - at.x).maximum(20) * 0.6 }
+        let slide = Landslide(at: Vector2(30, 64), length: 40, width: 30, depth: 5)
+        var ground = LooseGround(slope)
+        var cpu = ground
+        let made = try ground.slide(slide, on: kernels)
+        let volume = try cpu.slide(slide)
+        expect(made.isFromDevice && (made.value - volume).abs() < 1e-3 * volume)
+        expect((ground.volume / cpu.volume - 1).abs() < 1e-4)
+        expect(zip(ground.surface.values, cpu.surface.values).allSatisfy { ($0.0 - $0.1).abs() < 0.02 })
+        expect((try? ground.slide(Landslide(at: .zero, length: -1, width: 1, depth: 1), on: kernels)) == none)
+    }
+}
+
+@test
+fn whatTheDeviceCannotDoTheCpuDoes() throws {
+    var ground = LooseGround(Field(FieldGrid(width: 21, depth: 21)))
+    ground.pour(20, at: Vector2(10, 10))
+    let kernels = try GpuKernels(TestDevices.null(), limits: GeneratorLimits(memory: 21 * 21 * 4 * 3))
+    var right = ground
+    _ = right.settle()
+    let made = ground.settle(on: kernels)
+    expect(!made.isFromDevice && made.value && ground.loose == right.loose && kernels.held == 0)
+    kernels.dispose()
+
+    var empty = LooseGround(Field(FieldGrid(width: 0, depth: 4)))
+    expect(empty.settle(on: none).value)
+}

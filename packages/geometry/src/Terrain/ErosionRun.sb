@@ -1,0 +1,166 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+
+/// `Erosion.wear`, a few steps at a time, so that it can be watched, stopped, and gone on
+/// with later. Its steps come to the same, to the bit, however they are taken.
+///
+/// It goes from a coarse grid to the ground's own. `surface` has the ground's own detail
+/// from the first step on, so the coarse passes are a preview.
+///
+/// ```sable
+/// let hill = ErosionGround(Field(FieldGrid(width: 65, depth: 65, spacing: 10)) { at in at.x * 0.3 })
+/// var run = try! ErosionRun(hill, ErosionSettings(steps: 20))
+/// while !run.isDone {
+///     run.advance(steps: 10)
+///     assert(run.surface.grid == hill.height.grid && run.done > 0)
+/// }
+/// assert(run.land == (try! Erosion.wear(hill, ErosionSettings(steps: 20))))
+/// ```
+public struct ErosionRun: Sendable {
+    /// The settings.
+    public let settings: ErosionSettings
+
+    /// How many finer passes come after the one it is in.
+    public private(set) var level: Int
+
+    /// How many steps of the pass are done.
+    public private(set) var step: Int
+
+    // The ground's own grid first. The last pass is of the first grid that has a ground,
+    // and is the whole map's last unless it is a coarser part of a tiling.
+    private let grids: FieldGrid[]
+    private let grounds: ErosionGround[]
+    private let last: Int
+    private let threads: Int
+    private(set) var pass: ErosionPass
+
+    /// Erosion at its beginning, or from where `state` was kept. Throws as
+    /// `Erosion.wear`, and `InvalidSetting` if the state is not one of this ground's and
+    /// these settings'.
+    public init(_ ground: ErosionGround, _ settings: ErosionSettings = ErosionSettings(), from state: ErosionState? = none, limits: GeneratorLimits = GeneratorLimits(), cancel: CancellationToken = .never) throws(FieldError) {
+        try Erosion.check(ground, settings, limits)
+        try self.init(ground, settings, Erosion.passes(ground.height.grid, settings), 0, limits.threads, state, cancel)
+    }
+
+    // All the passes down to one of the grids, whose ground is given.
+    init(_ ground: ErosionGround, _ settings: ErosionSettings, _ grids: FieldGrid[], _ last: Int, _ threads: Int, _ state: ErosionState?, _ cancel: CancellationToken) throws(FieldError) {
+        // Each coarser ground is made of the one before it, so that a map that starts from a
+        // coarser one has the same.
+        var grounds = [ground]
+        for level in last + 1..<grids.count.max(last + 1) {
+            grounds.append(grounds[grounds.count - 1].map { $0.resampled(to: grids[level], threads: threads) })
+        }
+
+        if let state {
+            let isLevel = state.level >= last && state.level < grids.count && grids[state.level] == state.grid
+            if !isLevel || state.values.count != state.grid.count * ErosionState.planes || state.step < 0 || state.step > settings.steps || !state.left.isFinite || !state.values.allSatisfy({ $0.isFinite }) {
+                throw .InvalidSetting(name: "state", reason: "must be one kept from the same ground and settings")
+            }
+        }
+
+        level = state?.level ?? grids.count - 1
+        step = state?.step ?? 0
+        var pass = Erosion.started(grounds[level - last], settings, grids, level, threads)
+        if let state {
+            pass.restore(state)
+        } else if !ground.height.grid.isEmpty {
+            try pass.fill(cancel: cancel)
+        }
+
+        self.pass = pass
+        self.settings = settings
+        self.grids = grids
+        self.grounds = grounds
+        self.last = last
+        self.threads = threads
+    }
+
+    /// Whether every step is taken.
+    public var isDone: Bool => grid.isEmpty || level == last && step == settings.steps
+
+    /// The grid of the pass it is in.
+    public var grid: FieldGrid => grids[level]
+
+    /// What share of the work is done, 0 to 1.
+    public var done: F32 => isDone ? 1 : done(level: level, step: step)
+
+    /// What share of it is done after so many steps of a pass.
+    public fn done(level: Int, step: Int) -> F32 {
+        // Each pass has four times the samples of the one before it.
+        var (total, before) = (0.0, 0.0)
+        for each in last..<grids.count {
+            total += F64(grids[each].count)
+            before += each > level ? F64(grids[each].count) : 0
+        }
+
+        return total == 0 ? 1 : F32((before + F64(grids[level].count) * F64(step) / F64(settings.steps)) / total)
+    }
+
+    /// Takes so many steps, or as many as there are left. Where one pass ends the next
+    /// begins at the first step after it.
+    public mutating fn advance(steps: Int = 1) {
+        for _ in 0..<steps where !isDone {
+            if step == settings.steps {
+                level -= 1
+                step = 0
+                var next = Erosion.started(grounds[level - last], settings, grids, level, threads)
+                next.start(from: pass)
+                pass = next
+            }
+
+            pass.step(force: ErosionRun.force(level: level, step: step, settings))
+            step += 1
+        }
+    }
+
+    /// The land as it is now, on the grid of the pass it is in.
+    public var land: ErodedLand => pass.land(grid)
+
+    /// The land of a state of this ground, on the state's grid.
+    public fn land(of state: ErosionState) -> ErodedLand {
+        precondition(state.level >= last && state.level < grids.count && grids[state.level] == state.grid && state.values.count == state.grid.count * ErosionState.planes, "The state is of another ground.")
+        var pass = Erosion.started(grounds[state.level - last], settings, grids, state.level, threads)
+        pass.restore(state)
+        return pass.land(state.grid)
+    }
+
+    /// The height of the ground's own samples as they are now: its own detail, with what the
+    /// passes so far have done to it.
+    public var surface: Field {
+        get {
+            let ground = grounds[0].height
+            let change = pass.change()
+            return .byRows(ground.grid, threads: threads) { z, row in
+                for x in 0..<row.count {
+                    row[x] = ground[x, z] + change.sample(ground.grid.position(x, z))
+                }
+            }
+        }
+    }
+
+    /// Where it is, to be gone on from.
+    public var state: ErosionState => ErosionState(grid: grid, level: level, step: step, values: pass.values(), left: pass.left)
+
+    /// What this pass and those after it have and never change, for a graphics device.
+    /// None if rock is harder in patches, which only the CPU works out.
+    public fn stages() -> ErosionStage[]? {
+        if let rock = grounds[0].rock, rock.patchiness != 0 {
+            return none
+        }
+
+        return (0...level - last).map { back in
+            let at = level - last - back
+            return ErosionPass.stage(grounds[at], settings, share: Erosion.share(grids, at + last), threads: threads)
+        }.toArray()
+    }
+
+    /// Of what water can carry, the share it has at a step of a pass. The last pass ends as
+    /// a storm does: over its last half water carries less and less, so that what it has
+    /// is laid down along the way.
+    public static fn force(level: Int, step: Int, _ settings: ErosionSettings) -> F32 {
+        return level > 0 ? 1 : (F32(settings.steps - 1 - step) * 2 / F32(settings.steps)).minimum(1)
+    }
+}

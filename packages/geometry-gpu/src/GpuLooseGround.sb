@@ -1,0 +1,121 @@
+module Geometry.Gpu
+
+import Geometry.Fields
+import Geometry.Terrain
+import Platform.Graphics
+
+/// `LooseGround` on the device, that slides until it rests while it is watched.
+///
+/// It takes the CPU's steps, and rests as the CPU's does: from no sample to any of the
+/// sixteen about it does it fall by more than its angle allows. Rounding differs, and none
+/// is lost but by it.
+///
+/// ```sable
+/// import Geometry.Terrain
+///
+/// fn settled(_ ground: LooseGround, _ kernels: GpuKernels) throws(GpuError) -> LooseGround {
+///     let sliding = try GpuLooseGround(kernels, ground)
+///     defer { sliding.dispose() }
+///     _ = try sliding.settle()
+///     return try sliding.ground()
+/// }
+/// ```
+public final class GpuLooseGround {
+    /// How deep the loose material is, in meters, as the steps recorded last left it.
+    public let loose: GpuField
+
+    private let kernels: GpuKernels
+    private let begun: LooseGround
+    private var held: GpuNumbers[] = []
+    private var stage: GpuStage? = none
+    private var isDisposed: Bool = false
+
+    // About how many numbers a step reads for each sample.
+    private static let cost = 80
+
+    // How many steps are taken before it is asked whether anything still slides.
+    private static let together = 64
+
+    /// The ground sent to the device, in frames of its own. Throws `Unsuitable` where
+    /// there are no samples, and `OutOfMemory` where there is too little: a sample takes 16
+    /// bytes.
+    public init(_ kernels: GpuKernels, _ ground: LooseGround) throws(GpuError) {
+        self.kernels = kernels
+        begun = ground
+        loose = try GpuField(kernels, ground.loose)
+        do {
+            try fill()
+        } catch {
+            dispose()
+            throw error
+        }
+    }
+
+    /// Records so many steps, outside a render pass, into a list that may dispatch.
+    public fn record(into list: any CommandList, steps: Int = 1) {
+        let grid = begun.grid
+        let angle = begun.rest * grid.spacing
+        let numbers = [angle, (angle * 0.01).maximum(grid.spacing * 1e-4), begun.piece].map { RecipeWork.bits($0) }.toArray()
+        for _ in 0..<steps {
+            for (which, reads, writes) in [(0, [0, 1], [2]), (1, [1], [2]), (2, [2], [1, 3])] as (I32, Int[], Int[])[] {
+                stage!.record(list, reads: reads, writes: writes, [I32(grid.width), I32(grid.depth), which, numbers[0], numbers[1], numbers[2]])
+            }
+        }
+    }
+
+    /// Lets it slide for so many steps at the most, in frames of its own that are waited
+    /// for, and says whether all of it rests.
+    public fn settle(steps: Int = 20_000) throws(GpuError) -> Bool {
+        var left = steps
+        let most = (4 * GpuKernels.workASlice / (begun.grid.count * GpuLooseGround.cost)).max(1)
+        while left > 0 {
+            let slid = held[2]
+            try slid.upload([0 as U32])
+            var turn = left.min(GpuLooseGround.together)
+            left -= turn
+            while turn > 0 {
+                let count = turn.min(most)
+                try kernels.alone("loose ground") { list in record(into: list, steps: count) }
+                turn -= count
+            }
+
+            if (try slid.read())[0].bits == 0 {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    /// The ground as it is now, once the device has done what was submitted. Read in frames
+    /// of its own.
+    public fn ground() throws(GpuError) -> LooseGround {
+        return LooseGround(begun.firm, loose: try loose.read(), rest: begun.rest, piece: begun.piece)
+    }
+
+    /// Gives back what is held on the device, `loose` with it, once no frame uses it.
+    public fn dispose() {
+        if isDisposed {
+            return
+        }
+
+        isDisposed = true
+        stage?.dispose(kernels)
+        for numbers in held {
+            numbers.dispose()
+        }
+
+        loose.dispose()
+    }
+
+    private fn fill() throws(GpuError) {
+        let grid = begun.grid
+        for (count, name) in [(grid.count, "firm ground"), (2 * grid.count, "surface of loose ground"), (1, "whether ground slid")] {
+            held.append(try GpuNumbers(kernels, count: count, name: name))
+        }
+
+        // A hole is a wall.
+        try held[0].upload(begun.firm.values.map { $0.isFinite ? $0 : 1e31 }.toArray())
+        stage = try GpuStage(kernels, .looseGround, [held[0], loose.numbers, held[1], held[2]], width: grid.width, depth: grid.depth)
+    }
+}

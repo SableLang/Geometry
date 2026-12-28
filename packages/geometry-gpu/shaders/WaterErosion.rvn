@@ -1,0 +1,335 @@
+package GeometryGpu
+
+// One pass of erosion by water, as `ErosionPass` takes it on the CPU: shallow water in
+// pipes between each sample and its eight neighbors (Mei and others, 2007), what it
+// carries moved with it, and banks that slide. Each stage reads of a sample's neighbors
+// only what it does not write, so there is one of every plane.
+//
+// A plane is all samples of the grid, row by row; a buffer is its planes one after the
+// other.
+
+shader WaterErosion {
+    [PushConstant] var width: int
+    [PushConstant] var depth: int
+
+    /// 0: how high ground and water are. 1: what runs through each pipe. 2: water and
+    /// load once it has moved on. 3: what is picked up and dropped. 4: what slides off
+    /// each sample. 5: the ground once it has slid. 6: which bed is at the surface.
+    [PushConstant] var stage: int
+
+    /// How many beds the rock has.
+    [PushConstant] var bedCount: int
+
+    /// Meters between samples, and seconds of a step.
+    [PushConstant] var spacing: float
+    [PushConstant] var seconds: float
+
+    [PushConstant] var carrying: float
+    [PushConstant] var pickup: float
+    [PushConstant] var settling: float
+    [PushConstant] var sedimentHardness: float
+    [PushConstant] var debrisHardness: float
+
+    /// What share water has of what it can carry: a storm ends by it.
+    [PushConstant] var force: float
+
+    /// How high the beds lie, and then how much the ground eases their wear beside them.
+    [PerFrame] var lifts: Buffer<float>
+
+    /// The bottom of each bed, the top of the last, and how hard each is.
+    [PerFrame] var beds: Buffer<float>
+
+    /// Base, ease, gain, bank, strength and open: what does not change, but for ease.
+    [PerFrame] var kept: RWBuffer<float>
+
+    /// Cut, sediment, debris, water, load, and what has left the map, in meters.
+    [PerFrame] var state: RWBuffer<float>
+
+    /// What runs to each neighbor, in cubic meters a second.
+    [PerFrame] var pipes: RWBuffer<float>
+
+    /// The height of the ground, and of the water on it.
+    [PerFrame] var surface: RWBuffer<float>
+
+    /// Water, load and flow between stages 2 and 3; what slides, and how much of it is
+    /// sediment, between 4 and 5.
+    [PerFrame] var moved: RWBuffer<float>
+
+    // The neighbors, in the order of the CPU's.
+    func WayX(way: int): int {
+        return ((0x8246 >> (way * 2)) & 3) - 1
+    }
+
+    func WayZ(way: int): int {
+        return ((0x0A19 >> (way * 2)) & 3) - 1
+    }
+
+    // The way back across a sample.
+    func Back(way: int): int {
+        return (way & 4) | ((way + 2) & 3)
+    }
+
+    func Far(way: int): float {
+        if (way < 4) {
+            return 1.0f
+        }
+
+        return 1.4142135f
+    }
+
+    func Near(way: int): float {
+        if (way < 4) {
+            return 1.0f
+        }
+
+        return 0.70710677f
+    }
+
+    // A sample of the grid: the border goes on outside it.
+    func Held(x: int, z: int): int {
+        return clamp(z, 0, depth - 1) * width + clamp(x, 0, width - 1)
+    }
+
+    func IsInside(x: int, z: int): bool {
+        return x >= 0 && z >= 0 && x < width && z < depth
+    }
+
+    // How thick the load is in the water.
+    [NoContraction]
+    func Thickness(at: int, count: int): float {
+        val water = state[3 * count + at]
+        if (water > 1e-9f) {
+            return state[4 * count + at] / water
+        }
+
+        return 0.0f
+    }
+
+    [NoContraction]
+    func Level(at: int, count: int) {
+        val ground = kept[at] - state[at] + state[count + at] + state[2 * count + at]
+        surface[at] = ground
+        surface[count + at] = ground + state[3 * count + at]
+    }
+
+    [NoContraction]
+    func Run(x: int, z: int, at: int, count: int) {
+        val one = spacing * spacing
+        // No more than levels a ninth of the difference.
+        val most = one / (9.0f * seconds)
+        val own = surface[count + at]
+        val water = state[3 * count + at]
+        val push = min(water, 2.0f) * (seconds * 9.81f * 0.41421356f)
+        val slowed = 1.0f / (1.0f + (0.3f * seconds) / sqrt(max(water, 1e-6f)))
+        var held: float[8] = [0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f]
+        var total = 0.0f
+        for (way in 0 .. 7) {
+            val nearX = x + WayX(way)
+            val nearZ = z + WayZ(way)
+            val near = Held(nearX, nearZ)
+            // No water stands outside.
+            var level = surface[near]
+            if (IsInside(nearX, nearZ)) {
+                level = surface[count + near]
+            }
+
+            val fall = own - level
+            val running = (pipes[way * count + at] + push * fall * Near(way)) * slowed
+            held[way] = max(min(running, fall * most), 0.0f)
+            total = total + held[way]
+        }
+
+        // And no more than there is.
+        val share = min(water * (one / seconds) / max(total, 1e-12f), 1.0f)
+        for (way in 0 .. 7) {
+            pipes[way * count + at] = held[way] * share
+        }
+    }
+
+    [NoContraction]
+    func Carry(x: int, z: int, at: int, count: int) {
+        val share = seconds / (spacing * spacing)
+        val own = Thickness(at, count)
+        var water = 0.0f
+        var load = 0.0f
+        var east = 0.0f
+        var south = 0.0f
+        for (way in 0 .. 7) {
+            val dx = WayX(way)
+            val dz = WayZ(way)
+            val away = pipes[way * count + at]
+            var near = 0.0f
+            var thick = 0.0f
+            if (IsInside(x + dx, z + dz)) {
+                val there = (z + dz) * width + x + dx
+                near = pipes[Back(way) * count + there]
+                thick = Thickness(there, count)
+            }
+
+            water = water + near - away
+            load = load + near * thick - away * own
+            val net = (away - near) * Near(way)
+            east = east + net * float(dx)
+            south = south + net * float(dz)
+        }
+
+        moved[at] = max(state[3 * count + at] + water * share + kept[2 * count + at] * seconds, 0.0f)
+        moved[count + at] = max(state[4 * count + at] + load * share, 0.0f)
+        moved[2 * count + at] = sqrt(east * east + south * south) * (0.5f / (2.0f * 0.41421356f * spacing))
+    }
+
+    [NoContraction]
+    func Wear(x: int, z: int, at: int, count: int) {
+        val own = surface[at]
+        val level = surface[count + at]
+        var steep = 0.0f
+        var falling = 0.0f
+        var lowest = own
+        var highest = own
+        var left = 0.0f
+        for (way in 0 .. 7) {
+            val nearX = x + WayX(way)
+            val nearZ = z + WayZ(way)
+            val there = Held(nearX, nearZ)
+            val near = surface[there]
+            var wet = near
+            if (IsInside(nearX, nearZ)) {
+                wet = surface[count + there]
+            } else {
+                left = left + pipes[way * count + at]
+            }
+
+            steep = max(steep, (own - near) * (Near(way) / spacing))
+            falling = max(falling, (level - wet) * (Near(way) / spacing))
+            lowest = min(lowest, near)
+            highest = max(highest, near)
+        }
+
+        // What leaves over the border, and into a hole.
+        val open = kept[5 * count + at]
+        state[5 * count + at] = state[5 * count + at] + left * Thickness(at, count) * (seconds / (spacing * spacing)) + moved[count + at] * (1.0f - open)
+
+        val water = moved[at] * open
+        val load = moved[count + at] * open
+        val running = moved[2 * count + at]
+        val strength = kept[4 * count + at]
+        val gathered = sqrt(running) * min(sqrt(running * (1.0f / 0.03f)), 1.0f)
+        val room = min(min(steep, falling), 1.0f) * gathered * strength * (carrying * 100.0f * force)
+        val want = max(room - load, 0.0f) * pickup
+        val deep = min((own - lowest) * 0.4f, water * 5.0f)
+        val sediment = state[count + at]
+        val debris = state[2 * count + at]
+        val fromSediment = min(min(min(want / sedimentHardness, sediment), deep), room)
+        val rest = max(want - fromSediment * sedimentHardness, 0.0f)
+        val fromDebris = min(min(min(rest / debrisHardness, debris), deep - fromSediment), max(room - load - fromSediment, 0.0f))
+        val last = max(rest - fromDebris * debrisHardness, 0.0f)
+        val fromRock = min(min(last * kept[count + at], deep - fromSediment - fromDebris), max(room - load - fromSediment - fromDebris, 0.0f))
+        val dropped = min(min(max(load - room, 0.0f) * settling, highest - own + 0.01f * spacing), water * 0.05f)
+        state[at] = state[at] + fromRock
+        state[count + at] = sediment - fromSediment + dropped
+        state[2 * count + at] = debris - fromDebris
+        state[3 * count + at] = water
+        state[4 * count + at] = load + fromSediment + fromDebris + fromRock - dropped
+    }
+
+    // How much leaves each sample, and what share of it is sediment.
+    [NoContraction]
+    func Leave(x: int, z: int, at: int, count: int) {
+        val own = surface[at]
+        val bank = kept[3 * count + at]
+        var total = 0.0f
+        for (way in 0 .. 7) {
+            val nearX = x + WayX(way)
+            val nearZ = z + WayZ(way)
+            if (IsInside(nearX, nearZ)) {
+                val there = nearZ * width + nearX
+                total = total + max(own - surface[there] - bank * Far(way), 0.0f) * kept[5 * count + there]
+            }
+        }
+
+        val gone = total * 0.0625f * min(kept[4 * count + at], 1.0f)
+        moved[at] = gone
+        moved[count + at] = min(state[count + at] / max(gone, 1e-12f), 1.0f)
+    }
+
+    [NoContraction]
+    func Slide(x: int, z: int, at: int, count: int) {
+        val own = surface[at]
+        val open = kept[5 * count + at]
+        var fine = 0.0f
+        var coarse = 0.0f
+        for (way in 0 .. 7) {
+            val nearX = x + WayX(way)
+            val nearZ = z + WayZ(way)
+            if (IsInside(nearX, nearZ)) {
+                val there = nearZ * width + nearX
+                val coming = max(surface[there] - own - kept[3 * count + there] * Far(way), 0.0f) * open * 0.0625f * min(kept[4 * count + there], 1.0f)
+                val part = moved[count + there]
+                fine = fine + coming * part
+                coarse = coarse + coming * (1.0f - part)
+            }
+        }
+
+        val gone = moved[at]
+        val part = moved[count + at]
+        val debris = state[2 * count + at]
+        val loose = gone * (1.0f - part)
+        val fromDebris = min(loose, debris)
+        state[at] = state[at] + (loose - fromDebris)
+        state[count + at] = max(state[count + at] - gone * part + fine, 0.0f)
+        state[2 * count + at] = debris - fromDebris + coarse
+    }
+
+    // Which bed is at the surface, and so how hard the rock is there. After the lifts
+    // comes the ground's own ease.
+    [NoContraction]
+    func Harden(at: int, count: int) {
+        val above = kept[at] - state[at] - lifts[at]
+        val whole = beds[bedCount]
+        val within = above - floor(above / whole) * whole
+        var bed = bedCount - 1
+        for (each in 1 .. bedCount - 1) {
+            if (within < beds[each]) {
+                bed = each - 1
+                break
+            }
+        }
+
+        kept[count + at] = lifts[count + at] / beds[bedCount + 1 + bed]
+    }
+
+    [ComputeShader(8, 8, 1)]
+    func Main([Semantic("SV_DispatchThreadID")] id: uint3) {
+        val x = int(id.x)
+        val z = int(id.y)
+        if (x >= width || z >= depth) {
+            return
+        }
+
+        val at = z * width + x
+        val count = width * depth
+        switch (stage) {
+            case 0:
+                Level(at, count)
+                break
+            case 1:
+                Run(x, z, at, count)
+                break
+            case 2:
+                Carry(x, z, at, count)
+                break
+            case 3:
+                Wear(x, z, at, count)
+                break
+            case 4:
+                Leave(x, z, at, count)
+                break
+            case 5:
+                Slide(x, z, at, count)
+                break
+            default:
+                Harden(at, count)
+                break
+        }
+    }
+}
