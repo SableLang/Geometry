@@ -1,0 +1,180 @@
+module Geometry.Buildings
+
+import Geometry
+import Geometry.Layout
+import Geometry.Planar
+import Sable.Math
+import Sable.Math.Geometry
+
+// Which doors rooms get so that each is reached.
+struct RoomWays {
+    private let rooms: Room[]
+    private let cores: BuildingCore?[]
+    private let settings: InteriorSettings
+    private let seed: Seed
+
+    // Two rooms with a place for a door between them: where that begins on the first's side.
+    private var ways: (a: Int, b: Int, from: Vector2, along: Vector2, thick: F32)[] = []
+
+    init(_ rooms: Room[], _ cores: BuildingCore?[], _ settings: InteriorSettings, _ seed: Seed) {
+        self.rooms = rooms
+        self.cores = cores
+        self.settings = settings
+        self.seed = seed
+        find()
+    }
+
+    private mutating fn find() {
+        let bounds = rooms.map { BuildingMass.bounds($0.shape) }.toArray()
+        for a in 0..<rooms.count {
+            for b in a + 1..<rooms.count {
+                let (one, other) = (bounds[a], bounds[b])
+                if one.high.x + 0.3 < other.low.x || other.high.x + 0.3 < one.low.x || one.high.y + 0.3 < other.low.y || other.high.y + 0.3 < one.low.y {
+                    continue
+                }
+
+                if let found = RoomWays.between(sides(a), sides(b), settings.wall * 1.5 + 0.03), (found.to - found.from).length >= settings.doorWidth + 0.2 {
+                    let along = (found.to - found.from) / (found.to - found.from).length
+                    if let at = place(a, b, found.from, along, (found.to - found.from).length, found.thick) {
+                        ways.append((a: a, b: b, from: found.from + along * at, along: along, thick: found.thick))
+                    }
+                }
+            }
+        }
+    }
+
+    // How far along a stretch a door begins that has room to stand at both its sides: near one end,
+    // so that much of the wall is left, or in the middle for stairs.
+    private fn place(_ a: Int, _ b: Int, _ from: Vector2, _ along: Vector2, _ long: F32, _ thick: F32) -> F32? {
+        let (wide, beyond) = (settings.doorWidth, Vector2(along.y, -along.x))
+        let spare = long - wide - 0.2
+        let count = Int((spare / 0.2).minimum(1000)) + 1
+        let isMiddle = cores[a] != none || cores[b] != none
+        let isLast = seed.unit(a, b, 5) < 0.5
+        for number in 0..<count + 1 {
+            let far = spare * F32(number) / F32(count)
+            let at = 0.1 + (isMiddle ? spare * 0.5 + (number % 2 == 0 ? far * 0.5 : -far * 0.5) : isLast ? spare - far : far)
+            fn isClear(_ room: Int, _ near: F32, _ deep: F32) -> Bool {
+                let (left, right) = (from + along * at + beyond * near, from + along * (at + wide) + beyond * near)
+                return PlanFrame.isInside([left, right, right + beyond * deep, left + beyond * deep], rooms[room].shape)
+            }
+
+            if (cores[a] != none || isClear(a, -0.01, -0.75)) && (cores[b] != none || isClear(b, thick + 0.01, 0.75)) {
+                return at
+            }
+        }
+
+        return none
+    }
+
+    // The edges where a door may be.
+    private fn sides(_ room: Int) -> (Vector2, Vector2)[] {
+        if let core = cores[room] {
+            return [(core.outline[core.door], core.outline[(core.door + 1) % 4])]
+        }
+
+        return rooms[room].shape.rings.flatMap { ring in
+            (0..<ring.count).map { (ring[$0], ring[($0 + 1) % ring.count]) }
+        }.toArray()
+    }
+
+    // The longest stretch of the first's edges with one of the second's behind it, no farther
+    // than so much.
+    static fn between(_ one: (Vector2, Vector2)[], _ other: (Vector2, Vector2)[], _ most: F32) -> (from: Vector2, to: Vector2, thick: F32)? {
+        var (best, long): ((from: Vector2, to: Vector2, thick: F32)?, F32) = (none, 0.01)
+        for (from, to) in one {
+            let size = (to - from).length
+            let along = (to - from) / size.maximum(1e-9)
+            let beyond = Vector2(along.y, -along.x)
+            if size <= long {
+                continue
+            }
+
+            for (start, end) in other {
+                let (near, far) = ((end - from).dot(along), (start - from).dot(along))
+                let (first, last) = (near.maximum(0), far.minimum(size))
+                if last - first <= long {
+                    continue
+                }
+
+                let (high, low) = ((end - from).dot(beyond), (start - from).dot(beyond))
+                if high.minimum(low) < -0.03 || high.maximum(low) > most || (high - low).abs() > 0.02 * (far - near) {
+                    continue
+                }
+
+                (best, long) = ((from: from + along * first, to: from + along * last, thick: high.maximum(low)), last - first)
+            }
+        }
+
+        return best
+    }
+
+    // How much it is to be avoided to go to a room from another.
+    private fn cost(_ from: Int, _ to: Int) -> F32 {
+        let (a, b) = (rooms[from], rooms[to])
+        var sum = 1 as F32
+        match a.use {
+            case .Corridor | .Stairs => { }
+            case .Living             => { sum += 3 }
+            case .Bath | .Bedroom    => { sum += 40 }
+            case _                   => { sum += 12 }
+        }
+
+        if a.flat != b.flat {
+            // Into a flat by its living room, and from one to another only if nothing else goes.
+            sum += a.flat >= 0 ? 1000 : b.use == .Living ? 0 : 60
+        }
+
+        // Not through a room to the stairs, or through those to a room, if there is another way.
+        return b.use == .Stairs && a.use != .Corridor || a.use == .Stairs && b.use != .Corridor ? sum + 8 : sum
+    }
+
+    // The rooms reached from some, and the doors for that.
+    fn from(_ roots: Int[], _ bottom: F32) -> (isReached: Bool[], doors: RoomDoor[]) {
+        var costs = F32[](repeating: .infinity, count: rooms.count)
+        var (way, isDone) = (Int[](repeating: -1, count: rooms.count), Bool[](repeating: false, count: rooms.count))
+        for root in roots {
+            costs[root] = 0
+        }
+
+        var doors: RoomDoor[] = []
+        while true {
+            var next = -1
+            for at in 0..<rooms.count where !isDone[at] && costs[at] < .infinity && (next < 0 || costs[at] < costs[next]) {
+                next = at
+            }
+
+            if next < 0 {
+                break
+            }
+
+            isDone[next] = true
+            if way[next] >= 0 {
+                doors.append(door(way[next], next, bottom))
+            }
+
+            for at in 0..<ways.count where ways[at].a == next || ways[at].b == next {
+                let other = ways[at].a == next ? ways[at].b : ways[at].a
+                let sum = costs[next] + cost(next, other)
+                if !isDone[other] && sum < costs[other] {
+                    (costs[other], way[other]) = (sum, at)
+                }
+            }
+        }
+
+        return (isReached: isDone, doors: doors)
+    }
+
+    private fn door(_ number: Int, _ to: Int, _ bottom: F32) -> RoomDoor {
+        let way = ways[number]
+        let (along, from) = (way.along, way.from)
+        let end = from + along * settings.doorWidth
+        let beyond = Vector2(along.y, -along.x)
+        let size = Vector3(settings.doorWidth, settings.doorHeight, way.thick)
+        // Seen from the other room, with the first's wall at the back.
+        let box = way.a == to
+            ? LayoutBox(corner: Prism.up(end, bottom), right: Prism.up(-along, 0), front: Prism.up(beyond, 0), size: size)
+            : LayoutBox(corner: Prism.up(from + beyond * way.thick, bottom), right: Prism.up(along, 0), front: Prism.up(-beyond, 0), size: size)
+        return RoomDoor(from: way.a == to ? way.b : way.a, to: to, box: box)
+    }
+}

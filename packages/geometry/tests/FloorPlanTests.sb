@@ -1,0 +1,440 @@
+module FloorPlanTests
+
+import Geometry
+import Geometry.Buildings
+import Geometry.Layout
+import Geometry.Navigation
+import Geometry.Planar
+import Geometry.Roads
+import Geometry.Testing
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn lot(_ wide: F32, _ deep: F32) -> Lot => (try! LotPlan([Vector2(0, 0), Vector2(wide, 0), Vector2(wide, deep), Vector2(0, deep)], LotSettings(rule: .Whole, road: 0))).lots[0]
+
+let interiors: (name: String, style: BuildingStyle, settings: InteriorSettings)[] = [("house", .house, .house), ("flats", .flats, .flats), ("offices", .offices, .offices), ("hall", .hall, .hall), ("villa", .villa, .house), ("town house", .townHouse, .flats)]
+
+// Someone 0.6 m wide who walks on a floor, on a grid of 10 cm: what they come near to is taken
+// from the walls and the furniture as they are, and not from the rooms.
+struct Walker {
+    let low: Vector2
+    let columns: Int
+    let rows: Int
+    var isFree: Bool[]
+    var isSeen: Bool[]
+
+    init(_ walls: PlanarShape, _ boxes: Vector2[][]) {
+        var (low, high) = (Vector2(1e9, 1e9), Vector2(-1e9, -1e9))
+        for at in walls.rings.flatMap({ $0 }) {
+            (low, high) = (low.min(at), high.max(at))
+        }
+
+        self.low = low
+        columns = Int((high.x - low.x) / 0.1) + 1
+        rows = Int((high.y - low.y) / 0.1) + 1
+        isFree = Bool[](repeating: true, count: columns * rows)
+        isSeen = Bool[](repeating: false, count: columns * rows)
+        for ring in [walls.rings, boxes].flatMap({ $0 }) {
+            for at in 0..<ring.count {
+                block(ring[at], ring[(at + 1) % ring.count])
+            }
+        }
+
+        // The middle of what is larger is no floor either.
+        for box in boxes {
+            let steps = Int((box[3] - box[0]).length / 0.4) + 1
+            for step in 1..<steps {
+                let share = F32(step) / F32(steps)
+                block(box[0] + (box[3] - box[0]) * share, box[1] + (box[2] - box[1]) * share)
+            }
+        }
+    }
+
+    mutating fn block(_ a: Vector2, _ b: Vector2) {
+        let (from, to) = ((a.min(b) - low) / 0.1, (a.max(b) - low) / 0.1)
+        let way = b - a
+        for row in (Int(from.y) - 4).max(0)..<(Int(to.y) + 5).min(rows).max((Int(from.y) - 4).max(0)) {
+            for column in (Int(from.x) - 4).max(0)..<(Int(to.x) + 5).min(columns).max((Int(from.x) - 4).max(0)) {
+                let at = place(row * columns + column) - a
+                let share = (at.dot(way) / way.lengthSquared.maximum(1e-12)).maximum(0).minimum(1)
+                if (at - way * share).length < 0.3 {
+                    isFree[row * columns + column] = false
+                }
+            }
+        }
+    }
+
+    fn place(_ cell: Int) -> Vector2 => low + Vector2(F32(cell % columns), F32(cell / columns)) * 0.1
+
+    mutating fn walk(_ from: Vector2) {
+        // From the free cell next to there.
+        var (best, least) = (-1, 0.5 as F32)
+        for cell in 0..<isFree.count where isFree[cell] && (place(cell) - from).length < least {
+            (best, least) = (cell, (place(cell) - from).length)
+        }
+
+        if best < 0 || isSeen[best] {
+            return
+        }
+
+        var next = [best]
+        isSeen[best] = true
+        var at = 0
+        while at < next.count {
+            let cell = next[at]
+            at += 1
+            let column = cell % columns
+            for (isThere, other) in [(column > 0, cell - 1), (column + 1 < columns, cell + 1), (cell >= columns, cell - columns), (cell + columns < isFree.count, cell + columns)] where isThere && isFree[other] && !isSeen[other] {
+                isSeen[other] = true
+                next.append(other)
+            }
+        }
+    }
+
+    // How much of a room they can be in, of what they fit into.
+    fn share(_ room: PlanarShape) -> F32 {
+        var (seen, all) = (0, 0)
+        let bounds = room.rings.flatMap { $0 }.reduce((Vector2(1e9, 1e9), Vector2(-1e9, -1e9))) { ($0.0.min($1), $0.1.max($1)) }
+        let (from, to) = ((bounds.0 - low) / 0.1, (bounds.1 - low) / 0.1)
+        for row in Int(from.y).max(0)..<(Int(to.y) + 1).min(rows) {
+            for column in Int(from.x).max(0)..<(Int(to.x) + 1).min(columns) {
+                let cell = row * columns + column
+                if isFree[cell] && room.contains(place(cell)) {
+                    all += 1
+                    seen += isSeen[cell] ? 1 : 0
+                }
+            }
+        }
+
+        return all == 0 ? 0 : F32(seen) / F32(all)
+    }
+}
+
+fn outline(_ box: LayoutBox) -> Vector2[] => [Vector3.zero, Vector3(box.size.x, 0, 0), Vector3(box.size.x, 0, box.size.z), Vector3(0, 0, box.size.z)].map {
+    let at = box.place($0)
+    return Vector2(at.x, at.z)
+}.toArray()
+
+// Whether two convex outlines are in each other by more than 1 mm.
+fn overlap(_ a: Vector2[], _ b: Vector2[]) -> Bool => (try! PlanarShape([PlanarShape.area(a) > 0 ? a : a.reversed().toArray()]).intersection(PlanarShape([PlanarShape.area(b) > 0 ? b : b.reversed().toArray()]))).area > 1e-3
+
+// What is wrong with a floor, with furniture or without.
+fn problems(_ building: Building, _ plan: FloorPlan, isFurnished: Bool) -> String[] {
+    var wrong: String[] = []
+    var furniture: Furniture[] = []
+    if isFurnished {
+        for room in 0..<plan.rooms.count {
+            furniture.append(contentsOf: try! plan.furniture(of: room, seed: Seed(5)))
+        }
+    }
+
+    var walker = Walker(plan.walls, furniture.map { outline($0.box) }.toArray())
+    if plan.level == 0 {
+        for door in plan.doors where door.from < 0 {
+            let inside = door.box.center - door.box.front * 0.6
+            walker.walk(Vector2(inside.x, inside.z))
+        }
+    } else {
+        for core in building.cores where core.lowest <= plan.level && core.highest >= plan.level {
+            // On the landing.
+            let (a, b, c) = (core.outline[core.door], core.outline[(core.door + 1) % 4], core.outline[(core.door + 2) % 4])
+            walker.walk((a + b) * 0.5 + (c - b) / (c - b).length * 0.4)
+        }
+    }
+
+    for (number, room) in plan.rooms.enumerated() {
+        let share = walker.share(room.shape)
+        // A sharp corner is of no use, and nor is one that furniture leaves.
+        if share < (isFurnished ? 0.5 : 0.9) {
+            wrong.append("room \(number) (\(room.use), \(room.shape.area) m²) is reached to \(share)")
+        }
+
+        if room.doors.isEmpty {
+            wrong.append("room \(number) has no door")
+        }
+    }
+
+    for (number, one) in furniture.enumerated() {
+        let own = outline(one.box)
+        let middle = (own[0] + own[2]) * 0.5
+        let reach = (own[2] - own[0]).length * 0.5 + 0.8
+        if !(0..<walker.isSeen.count).contains(where: { walker.isSeen[$0] && (walker.place($0) - middle).length < reach && plan.rooms[one.room].shape.contains(walker.place($0)) }) {
+            wrong.append("nobody can come to \(one.name)")
+        }
+
+        for door in plan.doors {
+            // Half a door's width before it and behind.
+            let box = LayoutBox(corner: door.box.place(Vector3(0, 0, -0.45)), right: door.box.right, front: door.box.front, size: Vector3(door.box.size.x, 2, door.box.size.z + 0.9))
+            if overlap(own, outline(box)) {
+                wrong.append("\(one.name) blocks a door")
+            }
+        }
+
+        for window in plan.windows where window.box.corner.y < plan.bottom + one.box.size.y - 1e-3 {
+            let box = LayoutBox(corner: window.box.place(Vector3(0, 0, -0.75)), right: window.box.right, front: window.box.front, size: Vector3(window.box.size.x, 2, 0.45))
+            if overlap(own, outline(box)) {
+                wrong.append("\(one.name) blocks a window")
+            }
+        }
+
+        for other in furniture[(number + 1)...] where other.room == one.room && other.name != "chair" && one.name != "chair" && overlap(own, outline(other.box)) {
+            wrong.append("\(one.name) stands in \(other.name)")
+        }
+
+        if !own.allSatisfy({ corner in plan.rooms[one.room].shape.contains(corner) }) {
+            wrong.append("\(one.name) stands out of its room")
+        }
+    }
+
+    return wrong
+}
+
+fn reach(_ forms: (Int) -> (MassKind, F32, F32)[]) throws {
+    var (windows, blind, closed, area) = (0, 0, 0 as F64, 0 as F64)
+    for (number, (name, style, settings)) in interiors.enumerated() {
+        for (kind, wide, deep) in forms(number) {
+            let building = try Building(on: lot(wide, deep), MassSettings(kind: kind, fewest: 3, most: 3), style, seed: Seed(2))
+            for level in [0, 1, 2] {
+                let plan = try FloorPlan(building, level: level, settings, seed: Seed(3))
+                let wrong = [problems(building, plan, isFurnished: false), problems(building, plan, isFurnished: true)].flatMap { $0 }.toArray()
+                expect(wrong.isEmpty, "\(name) \(kind) \(level): \(wrong.prefix(4).toArray())")
+                // Rooms of 60 m² or less on average, or 100 in a hall.
+                expect(F64(plan.rooms.count) > building.mass.levels[level].shape.area / (number == 3 ? 100 : 60) && plan.rooms.allSatisfy { $0.shape.area > 1 }, "\(name) \(kind) \(level) \(plan.rooms.count)")
+                windows += plan.windows.count
+                blind += plan.blind.count
+                closed += plan.closed.reduce(0 as F64) { $0 + $1.area }
+                area += building.mass.levels[level].shape.area
+                let report = plan.mesh().validate()
+                expect(report.boundary.isEmpty && report.nonFinite == 0, "\(name) \(kind) \(level): \(report.boundary.count)")
+            }
+        }
+    }
+
+    expect(F64(blind) < 0.04 * F64(windows) && closed < 0.01 * area, "\(blind) of \(windows) windows, \(closed) of \(area) m²")
+}
+
+let forms: (MassKind, F32, F32)[] = [(.Bar, 20, 28), (.Wings, 32, 34), (.Block, 24, 30), (.Court, 40, 42)]
+
+@test
+fn everyRoomOfEveryStyleIsReached() throws {
+    try reach { [forms[$0 % 3]] }
+}
+
+@test(tags: ["nightly"])
+fn everyRoomOfEveryStyleAndFormIsReached() throws {
+    try reach { _ in forms }
+    try reach { _ in [(.Wings, 45, 55), (.Court, 60, 70), (.Stepped, 40, 60)] }
+}
+
+@test
+fn flatsAreReachedByTheirLivingRooms() throws {
+    let building = try Building(on: lot(45, 40), MassSettings(kind: .Bar, fewest: 3, most: 3, depth: 13), .flats, seed: Seed(1))
+    let plan = try FloorPlan(building, level: 1, .flats, seed: Seed(1))
+    let flats = (plan.rooms.map { $0.flat }.max() ?? -1) + 1
+    expect(flats >= 4)
+    for flat in 0..<flats {
+        let own = plan.rooms.filter { $0.flat == flat }.toArray()
+        expect(own.count { $0.use == .Living } == 1, "\(flat): \(own.map { $0.use }.toArray())")
+        // One way in, and to no other flat.
+        let ways = plan.doors.filter { $0.from >= 0 && (plan.rooms[$0.from].flat == flat) != (plan.rooms[$0.to].flat == flat) }.toArray()
+        expect(ways.count == 1 && plan.rooms[ways[0].to].use == .Living && plan.rooms[ways[0].from].use == .Corridor, "\(flat): \(ways)")
+    }
+
+    for room in plan.rooms where room.use == .Living || room.use == .Bedroom {
+        expect(!room.windows.isEmpty)
+    }
+}
+
+@test
+fn aHouseIsWalkedFromTheDoorToTheTop() throws {
+    let building = try Building(on: lot(20, 28), MassSettings(kind: .Bar, fewest: 3, most: 3, depth: 10), .house, seed: Seed(4))
+    let meshes = EditMesh()
+    var goals: Vector3[] = []
+    for level in 0..<3 {
+        let plan = try FloorPlan(building, level: level, .house, seed: Seed(4))
+        MeshOperations.append(meshes, plan.mesh())
+        for room in 0..<plan.rooms.count where plan.rooms[room].use != .Stairs {
+            MeshOperations.append(meshes, FloorPlan.mesh(of: try plan.furniture(of: room, seed: Seed(4))))
+        }
+
+        for door in plan.doors {
+            // On both sides of each door.
+            for far in [-0.5, 0.6] as F32[] {
+                goals.append(door.box.place(Vector3(door.box.size.x * 0.5, 0, far)))
+            }
+        }
+    }
+
+    var settings = NavMeshBuildSettings()
+    (settings.cellSize, settings.cellHeight, settings.agentRadius, settings.agentHeight, settings.agentMaxClimb, settings.agentMaxSlope) = (0.06, 0.05, 0.29, 1.8, 0.3, 45)
+    settings.minRegionArea = 0
+    let tile = try NavMeshBaker.bake(vertices: meshes.positions[0...], indices: meshes.triangulate()[0...], settings: settings)!
+    // From the entrance's inner side over all that is joined.
+    fn nearest(_ at: Vector3) -> (Int, F32) {
+        var (best, least) = (-1, F32.infinity)
+        for (number, poly) in tile.polys.enumerated() {
+            let corners = (0..<Int(poly.vertexCount)).map { tile.vertices[Int(tile.polyVertices[Int(poly.firstVertex) + $0])] }.toArray()
+            for corner in 0..<corners.count {
+                let (a, b) = (corners[corner], corners[(corner + 1) % corners.count])
+                let share = ((at - a).dot(b - a) / (b - a).lengthSquared.maximum(1e-9)).maximum(0).minimum(1)
+                let far = (at - a - (b - a) * share).length
+                if far < least {
+                    (best, least) = (number, far)
+                }
+            }
+        }
+
+        return (best, least)
+    }
+
+    var isSeen = Bool[](repeating: false, count: tile.polys.count)
+    var next = [nearest(goals[0]).0]
+    isSeen[next[0]] = true
+    var at = 0
+    while at < next.count {
+        let poly = tile.polys[next[at]]
+        at += 1
+        for side in 0..<Int(poly.vertexCount) {
+            let other = Int(tile.polyNeighbors[Int(poly.firstVertex) + side])
+            if other >= 0 && other < isSeen.count && !isSeen[other] {
+                isSeen[other] = true
+                next.append(other)
+            }
+        }
+    }
+
+    // The first is outside of the first door, where there is no floor.
+    for goal in goals[1...] {
+        let (poly, far) = nearest(goal)
+        expect(isSeen[poly] && far < 1.5, "\(goal): \(far) \(isSeen[poly])")
+    }
+
+    expect(goals.contains { $0.y > 5 })
+}
+
+@test
+fn stairsGoAllTheWay() throws {
+    // Every size of stairs: each step is so high at most and beside the last, inside the core.
+    for (wide, deep) in [(12, 9), (6, 9), (5, 5), (3.4, 3.4), (2.6, 2.6), (2.6, 12)] as (F32, F32)[] {
+        let floor = PlanarShape(box: .zero, Vector2(wide, deep))
+        let building = try Building(BuildingMass([(shape: floor, height: 4), (shape: floor, height: 3), (shape: floor, height: 3)]), .house)
+        expect(building.cores.count == 1)
+        for level in 0..<2 {
+            let mesh = (try FloorPlan(building, level: level, .house)).mesh()
+            // Tops of steps, from the faces that look up.
+            var tops: F32[] = []
+            for face in mesh.faces where face.group == FloorPlan.stairGroup {
+                let own = mesh.corners[face.start..<face.start + face.count].map { mesh.positions[$0] }.toArray()
+                if (own[1] - own[0]).cross(own[2] - own[0]).y > 1e-6 && own.allSatisfy({ $0.y == own[0].y }) && !tops.contains(own[0].y) {
+                    tops.append(own[0].y)
+                }
+            }
+
+            let high = building.mass.levels[level]
+            tops = tops.filter { ($0 - high.bottom - 0.9).abs() > 1e-4 || level == 0 }.toArray().sorted().toArray()
+            tops.insert(high.bottom, at: 0)
+            tops.append(high.top)
+            for at in 1..<tops.count {
+                expect(tops[at] - tops[at - 1] < 0.2001 && tops[at] > tops[at - 1], "\(wide) \(deep) \(level): \(tops)")
+            }
+        }
+    }
+}
+
+@test
+fn floorsOfAnyForm() throws {
+    // Turned, askew, tiny, round, and with two parts.
+    let (sin, cos) = PortableMath.sinCos(0.5 as F32)
+    let turned = PlanarShape([[Vector2(0, 0), Vector2(16, 0), Vector2(16, 11), Vector2(0, 11)].map { Vector2($0.x * cos - $0.y * sin, $0.x * sin + $0.y * cos) }.toArray()])
+    let askew = PlanarShape([[Vector2(0, 0), Vector2(18, 3), Vector2(15, 14), Vector2(-2, 9)]])
+    let round = PlanarShape([(0..<20).map {
+        let (y, x) = PortableMath.sinCos(F32($0) * 0.31415927)
+        return Vector2(x, y) * 9
+    }.toArray()])
+
+    let two = try PlanarShape(box: .zero, Vector2(10, 9)).union(PlanarShape(box: Vector2(20, 0), Vector2(32, 12)))
+    let tiny = PlanarShape(box: .zero, Vector2(4.4, 4.4))
+    for (number, shape) in [turned, askew, round, two, tiny].enumerated() {
+        let building = try Building(BuildingMass([(shape: shape, height: 3.2), (shape: shape, height: 3)], front: Vector2(0.3, 1)), .villa)
+        for level in 0..<2 {
+            let plan = try FloorPlan(building, level: level, .house)
+            let wrong = [problems(building, plan, isFurnished: false), problems(building, plan, isFurnished: true)].flatMap { $0 }.toArray()
+            expect(wrong.isEmpty && !plan.rooms.isEmpty, "\(number) \(level): \(wrong.prefix(4).toArray())")
+        }
+    }
+}
+
+@test
+fn badSettingsAreRefused() throws {
+    let mass = try BuildingMass([(shape: PlanarShape(box: .zero, Vector2(12, 9)), height: 3)])
+    let building = try Building(mass, .house)
+    for change in [{ $0.ground = [] }, { $0.rooms = [] }, { $0.ground[0].area = 0 }, { $0.flat = 1 }, { $0.depth = 1 }, { $0.corridor = .nan }, { $0.wall = 1 }, { $0.doorWidth = 0.5 }, { $0.doorHeight = 1 }] as ((inout InteriorSettings) -> Void)[] {
+        var settings = InteriorSettings.house
+        change(&settings)
+        expectThrows(BuildingError.self) { _ = try FloorPlan(building, level: 0, settings) }
+    }
+
+    expectThrows(BuildingError.self) { _ = try FloorPlan(building, level: 1, .house) }
+    expectThrows(BuildingError.self) { _ = try FloorPlan(building, level: -1, .house) }
+    let plan = try FloorPlan(building, level: 0, .house)
+    expectThrows(BuildingError.self) { _ = try plan.furniture(of: plan.rooms.count) }
+    for rule in [FurnitureRule("a", in: .Bath, Vector3(0, 1, 1)), FurnitureRule("a", in: .Bath, Vector3(1, 1, 1), room: -1), FurnitureRule("a", in: .Bath, Vector3(1, 1, 1), area: .nan), FurnitureRule("a", in: .Bath, Vector3(1, 1, 1), with: [FurnitureCompanion("b", Vector3(1, 1, .nan))]), FurnitureRule("a", in: .Bath, Vector3(1, 1, 1), with: [FurnitureCompanion("b", Vector3(1, 1, 1), ahead: 90)])] {
+        expectThrows(BuildingError.self) { _ = try plan.furniture(of: 0, [rule]) }
+    }
+
+    // What does not fit is not there.
+    expect((try plan.furniture(of: 0, [FurnitureRule("ship", in: plan.rooms[0].use, Vector3(15, 1, 15))])).isEmpty)
+}
+
+@test
+fn itKeepsAGeneratorsPromises() throws {
+    let building = try Building(on: lot(45, 40), MassSettings(kind: .Bar, fewest: 2, most: 2, depth: 13), .flats, seed: Seed(1))
+    fn numbers(_ seed: Seed) throws -> F32[] {
+        let plan = try FloorPlan(building, level: 1, .flats, seed: seed)
+        let furniture = (0..<plan.rooms.count).flatMap { try! plan.furniture(of: $0, seed: seed) }.toArray()
+        return [plan.mesh().positions, FloorPlan.mesh(of: furniture).positions].flatMap { $0 }.flatMap { [$0.x, $0.y, $0.z] }.toArray()
+    }
+
+    GeneratorChecks.expectSeedMatters { try numbers($0) }
+    GeneratorChecks.expectSameOnEverySystem(try numbers(Seed(1)), named: "a floor of flats")
+}
+
+@test(tags: ["property"])
+fn roomsOfBuildingsOnAnyLot() {
+    forAll(cases: 12) { (value: U32) in
+        let seed = Seed(U64(value))
+        let (name, style, settings) = interiors[seed.index(below: interiors.count, 1)]
+        let kind = [MassKind.Bar, .Block, .Wings, .Court, .Stepped][seed.index(below: 5, 2)]
+        let place = lot(12 + seed.unit(3) * 35, 18 + seed.unit(4) * 40)
+        let building = try! Building(on: place, MassSettings(kind: kind, fewest: 1, most: 5, side: seed.unit(5) * 3, depth: 7 + seed.unit(6) * 8, step: 2), style, seed: seed)
+        for level in 0..<building.mass.levels.count.min(4) {
+            let plan = try! FloorPlan(building, level: level, settings, seed: seed)
+            let wrong = [problems(building, plan, isFurnished: false), problems(building, plan, isFurnished: true)].flatMap { $0 }.toArray()
+            expect(wrong.isEmpty, "\(value) \(name) \(kind) \(level): \(wrong.prefix(4).toArray())")
+            expect(!plan.rooms.isEmpty)
+        }
+    }
+}
+
+@test
+fn plansLookLikePlans() throws {
+    let pictures = ([(0, MassKind.Bar, 24, 28, 0), (0, .Bar, 24, 28, 1), (1, .Wings, 45, 46, 1), (2, .Block, 34, 40, 1)] as (Int, MassKind, F32, F32, Int)[]).map { which, kind, wide, deep, level in
+        let (_, style, settings) = interiors[which]
+        let building = try! Building(on: lot(wide, deep), MassSettings(kind: kind, fewest: 2, most: 2, depth: 13), style, seed: Seed(6))
+        let plan = try! FloorPlan(building, level: level, settings, seed: Seed(6))
+        let mesh = plan.mesh()
+        // Cut 1.2 m above the floor.
+        for at in 0..<mesh.positions.count where mesh.positions[at].y > plan.bottom + 1.2 {
+            mesh.movePosition(at, to: Vector3(mesh.positions[at].x, plan.bottom + 1.2, mesh.positions[at].z))
+        }
+
+        for room in 0..<plan.rooms.count {
+            MeshOperations.append(mesh, FloorPlan.mesh(of: try! plan.furniture(of: room, seed: Seed(6))))
+        }
+
+        return GroundPicture(mesh: mesh, size: 640)
+    }.toArray()
+
+    GroundPicture.sheet(pictures, columns: 2).expectLooksLike(named: "floor plans")
+}

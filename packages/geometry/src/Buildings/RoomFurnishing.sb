@@ -1,0 +1,302 @@
+module Geometry.Buildings
+
+import Geometry
+import Geometry.Layout
+import Geometry.Planar
+import Sable.Math
+import Sable.Math.Geometry
+
+// Puts furniture in a room, and keeps the ways through it.
+struct RoomFurnishing {
+    private(set) var furniture: Furniture[] = []
+    private let room: Int
+    private let shape: PlanarShape
+    private let bottom: F32
+
+    // What has to stay free: boxes in the plan with the height things may have there.
+    private var kept: (loop: Vector2[], high: F32)[] = []
+    private var taken: Vector2[][] = []
+
+    // Where someone can be: cells of 10 cm with 0.3 m and more round their middles.
+    private let low: Vector2
+    private let columns: Int
+    private let rows: Int
+    private var isFree: Bool[] = []
+    private var spots: Int[] = []
+    private var isFull: Bool = false
+
+    private static let cell: F32 = 0.1
+
+    // 0.3 m, and no way between two cells is nearer to anything.
+    private static let near: F32 = 0.36
+
+    init(_ plan: FloorPlan, _ room: Int) {
+        self.room = room
+        shape = plan.rooms[room].shape
+        bottom = plan.bottom
+        let bounds = BuildingMass.bounds(shape)
+        low = bounds.low
+        columns = Int(((bounds.high.x - bounds.low.x) / RoomFurnishing.cell).minimum(4000)) + 1
+        rows = Int(((bounds.high.y - bounds.low.y) / RoomFurnishing.cell).minimum(4000)) + 1
+        start(plan)
+    }
+
+    private mutating fn start(_ plan: FloorPlan) {
+        clear()
+        for number in plan.rooms[room].doors {
+            let door = plan.doors[number]
+            // Its front is out of the room it leads to.
+            let (from, to) = door.to == room ? (-1 as F32, door.box.size.z) : (0 as F32, door.box.size.z + 1)
+            kept.append((loop: RoomFurnishing.loop(door.box, -0.05, door.box.size.x + 0.05, from, to), high: 0))
+            let at = door.box.place(Vector3(door.box.size.x * 0.5, 0, door.to == room ? -0.5 : door.box.size.z + 0.5))
+            if let spot = nearest(Vector2(at.x, at.z)) {
+                spots.append(spot)
+            } else {
+                // No room to stand inside it: nothing more can be put there.
+                isFull = true
+            }
+        }
+
+        for number in plan.rooms[room].windows {
+            let box = plan.windows[number].box
+            kept.append((loop: RoomFurnishing.loop(box, 0, box.size.x, -FloorPlan.outer - 0.5, 0), high: box.corner.y - bottom))
+        }
+    }
+
+    private static fn loop(_ box: LayoutBox, _ left: F32, _ right: F32, _ from: F32, _ to: F32) -> Vector2[] {
+        return [Vector2(left, from), Vector2(right, from), Vector2(right, to), Vector2(left, to)].map {
+            let at = box.place(Vector3($0.x, 0, $0.y))
+            return Vector2(at.x, at.z)
+        }.toArray()
+    }
+
+    // Which cells are far enough from the walls: line by line, as walls cross it.
+    private mutating fn clear() {
+        isFree = Bool[](repeating: false, count: columns * rows)
+        for row in 0..<rows {
+            let y = low.y + F32(row) * RoomFurnishing.cell
+            var crossings: F32[] = []
+            for ring in shape.rings {
+                for at in 0..<ring.count {
+                    let (a, b) = (ring[at], ring[(at + 1) % ring.count])
+                    if (a.y > y) != (b.y > y) {
+                        crossings.append(a.x + (b.x - a.x) * ((y - a.y) / (b.y - a.y)))
+                    }
+                }
+            }
+
+            crossings.sort()
+            for pair in 0..<crossings.count / 2 {
+                let first = Int(((crossings[pair * 2] - low.x) / RoomFurnishing.cell).rounded(.Up)).max(0)
+                let last = Int((crossings[pair * 2 + 1] - low.x) / RoomFurnishing.cell).min(columns - 1)
+                for column in first..<(last + 1).max(first) {
+                    isFree[row * columns + column] = true
+                }
+            }
+        }
+
+        for ring in shape.rings {
+            for at in 0..<ring.count {
+                let (a, b) = (ring[at], ring[(at + 1) % ring.count])
+                let along = (b - a) / (b - a).length.maximum(1e-9)
+                let across = Vector2(-along.y, along.x)
+                block([a - across * 1e-3, b - across * 1e-3, b + across * 1e-3, a + across * 1e-3], &isFree)
+            }
+        }
+    }
+
+    // Takes the cells too near to a box.
+    private fn block(_ loop: Vector2[], _ cells: inout Bool[]) {
+        let near = RoomFurnishing.near
+        let middle = (loop[0] + loop[2]) * 0.5
+        let (wide, deep) = ((loop[1] - loop[0]).length, (loop[3] - loop[0]).length)
+        let (x, y) = ((loop[1] - loop[0]) / wide.maximum(1e-9), (loop[3] - loop[0]) / deep.maximum(1e-9))
+        let reach = Vector2((x.x * wide).abs() + (y.x * deep).abs(), (x.y * wide).abs() + (y.y * deep).abs()) * 0.5 + Vector2(near, near)
+        let (from, to) = ((middle - reach - low) / RoomFurnishing.cell, (middle + reach - low) / RoomFurnishing.cell)
+        let (left, right) = (Int(from.x.maximum(0)), Int(to.x.minimum(F32(columns - 1)).maximum(-1)))
+        for row in Int(from.y.maximum(0))..<(Int(to.y.minimum(F32(rows - 1)).maximum(-1)) + 1).max(Int(from.y.maximum(0))) {
+            for column in left..<(right + 1).max(left) {
+                let off = low + Vector2(F32(column), F32(row)) * RoomFurnishing.cell - middle
+                let (u, v) = ((off.dot(x).abs() - wide * 0.5).maximum(0), (off.dot(y).abs() - deep * 0.5).maximum(0))
+                if u * u + v * v < near * near {
+                    cells[row * columns + column] = false
+                }
+            }
+        }
+    }
+
+    // The free cell next to a place, within 0.4 m.
+    private fn nearest(_ at: Vector2) -> Int? {
+        let own = (at - low) / RoomFurnishing.cell
+        var (best, least): (Int?, F32) = (none, 16.5)
+        for row in (Int(own.y.maximum(0).minimum(1e6)) - 4).max(0)..<(Int(own.y.maximum(0).minimum(1e6)) + 6).min(rows).max((Int(own.y.maximum(0).minimum(1e6)) - 4).max(0)) {
+            for column in (Int(own.x.maximum(0).minimum(1e6)) - 4).max(0)..<(Int(own.x.maximum(0).minimum(1e6)) + 6).min(columns).max((Int(own.x.maximum(0).minimum(1e6)) - 4).max(0)) {
+                let far = (Vector2(F32(column), F32(row)) - own).lengthSquared
+                if far < least && isFree[row * columns + column] {
+                    (best, least) = (row * columns + column, far)
+                }
+            }
+        }
+
+        return best
+    }
+
+    // Two boxes that are turned, with nothing in both.
+    private static fn isApart(_ a: Vector2[], _ b: Vector2[]) -> Bool {
+        for loop in [a, b] {
+            for side in 0..<2 {
+                let axis = loop[side + 1] - loop[side]
+                let (one, other) = (a.map { $0.dot(axis) }.toArray(), b.map { $0.dot(axis) }.toArray())
+                if one.max()! <= other.min()! || other.max()! <= one.min()! {
+                    return true
+                }
+            }
+        }
+
+        return false
+    }
+
+    // Puts one of a rule, with what goes with it, at the first place that is free of those a seed
+    // orders.
+    mutating fn put(_ rule: FurnitureRule, _ seed: Seed) -> Bool {
+        var places: (middle: Vector2, front: Vector2)[] = []
+        for ring in shape.rings {
+            for at in 0..<ring.count {
+                let (a, b) = (ring[at], ring[(at + 1) % ring.count])
+                let long = (b - a).length
+                let (along, half) = ((b - a) / long.maximum(1e-9), rule.size.x * 0.5 + 0.01)
+                let inward = Vector2(-along.y, along.x)
+                if long < rule.size.x + 0.02 {
+                    continue
+                }
+
+                match rule.place {
+                    case .Corner => {
+                        places.append((middle: a + along * half + inward * (rule.size.z * 0.5 + 0.01), front: inward))
+                        places.append((middle: b - along * half + inward * (rule.size.z * 0.5 + 0.01), front: inward))
+                    }
+                    case .Wall => {
+                        let count = Int(((long - 2 * half) / 0.25).minimum(400)) + 1
+                        for step in 0..<count + 1 {
+                            places.append((middle: a + along * (half + (long - 2 * half) * F32(step) / F32(count)) + inward * (rule.size.z * 0.5 + 0.01), front: inward))
+                        }
+                    }
+                    case .Middle => {
+                        for step in 0..<8 {
+                            for row in 0..<8 {
+                                places.append((middle: a + along * (half + (long - 2 * half) * (F32(step) + 0.5) / 8) + inward * (rule.size.z * 0.5 + 0.7 + F32(row) * 0.5), front: inward))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // From a random place on with a step that reaches all of them once.
+        let count = places.count
+        if count == 0 || isFull {
+            return false
+        }
+
+        let start = seed.index(below: count, 1)
+        var stride = count * 5 / 13 + 1
+        while RoomFurnishing.divisor(stride, count) != 1 {
+            stride += 1
+        }
+
+        for number in 0..<count.min(600) {
+            let place = places[(start + number * stride) % count]
+            if put(rule, place.middle, place.front) {
+                return true
+            }
+        }
+
+        return false
+    }
+
+    private static fn divisor(_ a: Int, _ b: Int) -> Int => b == 0 ? a : divisor(b, a % b)
+
+    private mutating fn put(_ rule: FurnitureRule, _ middle: Vector2, _ front: Vector2) -> Bool {
+        // Seen from before it.
+        let right = Vector2(front.y, -front.x)
+        fn loop(_ at: Vector2, _ wide: F32, _ deep: F32) -> Vector2[] {
+            let (x, y) = (right * (wide * 0.5), front * (deep * 0.5))
+            return [at - x - y, at + x - y, at + x + y, at - x + y]
+        }
+
+        var pieces = [(name: rule.name, at: middle, size: rule.size, front: front)]
+        for one in rule.with {
+            pieces.append((name: one.name, at: middle + right * one.right + front * one.ahead, size: one.size, front: one.isTurned ? -front : front))
+        }
+
+        let loops = pieces.map { loop($0.at, $0.size.x, $0.size.z) }.toArray()
+        for at in 0..<pieces.count {
+            if taken.contains(where: { !RoomFurnishing.isApart($0, loops[at]) }) || kept.contains(where: { $0.high < pieces[at].size.y && !RoomFurnishing.isApart($0.loop, loops[at]) }) || !PlanFrame.isInside(loops[at], shape) {
+                return false
+            }
+        }
+
+        // Room before it, but for what stands with it.
+        if rule.room > 0 {
+            let before = loop(middle + front * ((rule.size.z + rule.room) * 0.5 + 0.01), rule.size.x * 0.9, rule.room)
+            if taken.contains(where: { !RoomFurnishing.isApart($0, before) }) || !PlanFrame.isInside(before, shape) {
+                return false
+            }
+        }
+
+        var cells = isFree
+        for own in loops {
+            block(own, &cells)
+        }
+
+        // Next to each piece there is somewhere that one can come to, from every door.
+        let before = isFree
+        isFree = cells
+        var own: Int[] = []
+        for piece in pieces {
+            let side = Vector2(piece.front.y, -piece.front.x)
+            let (deep, wide) = (piece.front * (piece.size.z * 0.5 + 0.45), side * (piece.size.x * 0.5 + 0.45))
+            if let spot = [deep, -deep, wide, -wide].reduce(none as Int?, { $0 ?? nearest(piece.at + $1) }) {
+                own.append(spot)
+            }
+        }
+
+        if own.count < pieces.count || !isJoined([spots, own].flatMap { $0 }.toArray(), cells.count { $0 }) {
+            isFree = before
+            return false
+        }
+
+        spots.append(contentsOf: own)
+        for at in 0..<pieces.count {
+            let one = pieces[at]
+            let (across, side) = (Vector2(one.front.y, -one.front.x), one.size)
+            furniture.append(Furniture(name: one.name, room: room, box: LayoutBox(corner: Prism.up(one.at - across * (side.x * 0.5) - one.front * (side.z * 0.5), bottom), right: Prism.up(across, 0), front: Prism.up(one.front, 0), size: side)))
+            taken.append(loops[at])
+        }
+
+        return true
+    }
+
+    // Whether all of some cells are in one part of the free ones, with nine tenths of those.
+    private fn isJoined(_ spots: Int[], _ count: Int) -> Bool {
+        if !isFree[spots[0]] {
+            return false
+        }
+
+        var isSeen = Bool[](repeating: false, count: isFree.count)
+        var next = [spots[0]]
+        isSeen[spots[0]] = true
+        var at = 0
+        while at < next.count {
+            let cell = next[at]
+            at += 1
+            let column = cell % columns
+            for (isThere, other) in [(column > 0, cell - 1), (column + 1 < columns, cell + 1), (cell >= columns, cell - columns), (cell + columns < isFree.count, cell + columns)] where isThere && isFree[other] && !isSeen[other] {
+                isSeen[other] = true
+                next.append(other)
+            }
+        }
+
+        return spots.allSatisfy { isSeen[$0] } && next.count * 10 >= count * 9
+    }
+}

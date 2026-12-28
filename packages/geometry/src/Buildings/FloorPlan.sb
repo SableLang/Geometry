@@ -1,0 +1,321 @@
+module Geometry.Buildings
+
+import Geometry
+import Geometry.Layout
+import Geometry.Planar
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The rooms of one floor of a building.
+///
+/// It is worked out from the building, the floor's number, the settings and a seed alone, so a
+/// floor can be made when someone comes to it. A corridor runs inside the outer walls where the
+/// floor is deep enough, rooms lie between both, and walls meet the outer one beside its windows
+/// and not behind them. Doors lead from the entrance, or from the stairs, to every room; one wide
+/// 0.6 m and less can walk through all of them.
+/// A floor so small that nothing is left beside its stairs has no other room.
+///
+/// ```sable
+/// import Geometry.Planar
+/// import Sable.Math.Geometry
+///
+/// let floor = PlanarShape(box: .zero, Vector2(13, 10))
+/// let house = try! Building(BuildingMass([(shape: floor, height: 3.2), (shape: floor, height: 3)]), .house)
+/// let plan = try! FloorPlan(house, level: 1, .house)
+/// assert(plan.rooms.contains { $0.use == .Bedroom } && plan.rooms.allSatisfy { !$0.doors.isEmpty })
+/// ```
+public struct FloorPlan: Sendable {
+    /// Which floor it is.
+    public let level: Int
+
+    /// How high its floor and its ceiling are, in meters up.
+    public let bottom: F32
+    public let ceiling: F32
+
+    /// Its rooms, stairs and corridors among them.
+    public private(set) var rooms: Room[] = []
+
+    /// Its doors. Those from outside are the building's entrances.
+    public private(set) var doors: RoomDoor[] = []
+
+    /// The openings of the outer wall that a room looks out of.
+    public private(set) var windows: RoomWindow[] = []
+
+    /// Openings of the outer wall with a wall behind them, seen from outside.
+    public private(set) var blind: LayoutBox[] = []
+
+    /// What is no room though it is as large as one, as no door can be made to it: walls.
+    public private(set) var closed: PlanarShape[] = []
+
+    /// The walls, with gaps where doors and windows are.
+    public private(set) var walls: PlanarShape = PlanarShape()
+
+    // The floor, with a hole where stairs come up, and what is in the stairs' room.
+    private var slab: PlanarShape = PlanarShape()
+    private var steps: (shape: PlanarShape, top: F32)[] = []
+    private var rails: PlanarShape[] = []
+
+    /// How thick floors are, in meters.
+    public static let slabHeight: F32 = 0.25
+
+    // Where the inside of the outer wall is, and where that wall begins inside the facade.
+    static let outer: F32 = 0.3
+    static let facade: F32 = 0.2
+
+    // No room is narrower than twice that.
+    private static let half: F32 = 0.45
+
+    /// The rooms of a floor. Throws `BuildingError` for settings out of range or a floor that is
+    /// not there.
+    public init(_ building: Building, level: Int, _ settings: InteriorSettings, seed: Seed = Seed(0)) throws {
+        try settings.validate()
+        if level < 0 || level >= building.mass.levels.count {
+            throw BuildingError.InvalidSetting(name: "level", reason: "must be that of a floor")
+        }
+
+        let own = building.mass.levels[level]
+        self.level = level
+        bottom = own.bottom
+        ceiling = own.top - FloorPlan.slabHeight
+        let walls = (0..<building.walls.count).filter { building.walls[$0].level == level }.toArray()
+        let cores = building.cores.filter { $0.lowest <= level && $0.highest >= level }.toArray()
+        for (number, part) in (try own.shape.parts()).enumerated() {
+            let whole = walls.filter { at in
+                part.rings.contains { ring in
+                    ring.contains { corner in
+                        let left = building.walls[at].box.corner
+                        return corner.x == left.x && corner.y == left.z
+                    }
+                }
+            }.toArray()
+
+            try add(part, building, whole, cores.filter { part.contains($0.center) }.toArray(), settings, seed.branch(level * 1009 + number))
+        }
+    }
+
+    private mutating fn add(_ part: PlanarShape, _ building: Building, _ walls: Int[], _ cores: BuildingCore[], _ settings: InteriorSettings, _ seed: Seed) throws {
+        let inside = try part.offset(by: settings.wall * 0.5 - FloorPlan.outer, join: .Miter)
+        if inside.isEmpty {
+            return
+        }
+
+        let entrances = level == 0 ? building.entrances.filter { walls.contains($0.wall) }.toArray() : []
+        let front = PlanFrame(building.mass.front)
+        let boxes = entrances.map { building.walls[$0.wall].parts[$0.part].box }.toArray()
+        var cells = try PlanCells(inside, walls.map { building.walls[$0] }.toArray(), cores, boxes, front, isGround: level == 0, settings, seed)
+
+        var made = try FloorPlan.rooms(cells, cores, settings, seed)
+        // What no way leads to is given to its neighbors, where that helps.
+        var found = made.ways.from(roots(made.rooms, cores, boxes).map { $0.room }.toArray(), bottom)
+        for _ in 0..<12 {
+            let left = (0..<made.rooms.count).filter { !found.isReached[$0] && made.cells[$0] >= 0 }.map { made.cells[$0] }.toArray()
+            // Not the parts of cells of which another is reached.
+            var whole = left.filter { cell in
+                !(0..<made.rooms.count).contains { made.cells[$0] == cell && found.isReached[$0] }
+            }.toArray()
+
+            // If nothing is, the least of them.
+            if whole.count == cells.cells.count {
+                whole = whole.sorted { cells.cells[$0].shape.area < cells.cells[$1].shape.area }.prefix(1).toArray()
+            }
+
+            if whole.isEmpty || !(try cells.join(cells: whole)) {
+                break
+            }
+
+            made = try FloorPlan.rooms(cells, cores, settings, seed)
+            found = made.ways.from(roots(made.rooms, cores, boxes).map { $0.room }.toArray(), bottom)
+        }
+
+        let own = made.rooms
+        let outside = roots(own, cores, boxes).filter { $0.box != none }.toArray()
+        // The rooms there are ways to, and what is left.
+        var numbers = Int[](repeating: -1, count: own.count)
+        let (first, firstDoor) = (rooms.count, doors.count)
+        for at in 0..<own.count {
+            if found.isReached[at] {
+                numbers[at] = rooms.count
+                rooms.append(own[at])
+            } else {
+                closed.append(own[at].shape)
+            }
+        }
+
+        for door in outside {
+            doors.append(RoomDoor(from: -1, to: numbers[door.room], box: door.box!))
+        }
+
+        for door in found.doors {
+            doors.append(RoomDoor(from: numbers[door.from], to: numbers[door.to], box: door.box))
+        }
+
+        for at in firstDoor..<doors.count {
+            rooms[doors[at].to].doors.append(at)
+            if doors[at].from >= 0 {
+                rooms[doors[at].from].doors.append(at)
+            }
+        }
+
+        // What each opening of the outer wall has behind it.
+        for wall in walls {
+            for opening in building.walls[wall].parts where opening.use.isOpening {
+                let (box, wide) = (opening.box, opening.box.size.x)
+                fn behind(_ x: F32) -> Int? {
+                    let at = box.place(Vector3(x, 0, -FloorPlan.outer - 0.05))
+                    return (first..<rooms.count).first { rooms[$0].shape.contains(Vector2(at.x, at.z)) }
+                }
+
+                if doors.contains(where: { $0.from < 0 && ($0.box.center - box.center).length < 0.5 }) {
+                    continue
+                }
+
+                if let room = behind(wide * 0.5), behind(0.02) == room && behind(wide - 0.02) == room {
+                    rooms[room].windows.append(windows.count)
+                    windows.append(RoomWindow(room: room, use: opening.use, box: box))
+                } else {
+                    blind.append(box)
+                }
+            }
+        }
+
+        // Nobody sleeps in a room without a window.
+        for at in first..<rooms.count where rooms[at].use == .Bedroom && rooms[at].windows.isEmpty {
+            rooms[at].use = .Storage
+        }
+
+        try build(part, first, cores, building)
+    }
+
+    // What is clear between the walls, each with its cell, or -1 for stairs.
+    private static fn rooms(_ cells: PlanCells, _ cores: BuildingCore[], _ settings: InteriorSettings, _ seed: Seed) throws -> (rooms: Room[], cells: Int[], ways: RoomWays) {
+        var (own, numbers, isCore): (Room[], Int[], BuildingCore?[]) = ([], [], [])
+        for core in cores {
+            own.append(Room(use: .Stairs, shape: PlanarShape([core.outline]), flat: -1))
+            numbers.append(-1)
+            isCore.append(core)
+        }
+
+        for (number, cell) in cells.cells.enumerated() {
+            let clear = try cell.shape.offset(by: -settings.wall * 0.5, join: .Miter)
+            let wide = try clear.offset(by: -half, join: .Miter).offset(by: half, join: .Miter).intersection(clear)
+            for (at, one) in (try wide.parts()).sorted(by: { $0.area > $1.area }).enumerated() where one.area > 1.5 {
+                let shape = PlanarShape(one.rings.map { BuildingMass.straight($0, off: 0.002, short: 0.002) }.filter { $0.count > 2 }.toArray())
+                own.append(Room(use: at == 0 || cell.use == .Corridor ? cell.use : .Storage, shape: shape, flat: cell.flat))
+                numbers.append(number)
+                isCore.append(none)
+            }
+        }
+
+        return (rooms: own, cells: numbers, ways: RoomWays(own, isCore, settings, seed))
+    }
+
+    // Where one comes in: from outside by the doors there, or by the stairs.
+    private fn roots(_ rooms: Room[], _ cores: BuildingCore[], _ entrances: LayoutBox[]) -> (room: Int, box: LayoutBox?)[] {
+        var made: (room: Int, box: LayoutBox?)[] = []
+        if level > 0 {
+            for at in 0..<cores.count {
+                made.append((room: at, box: none))
+            }
+
+            return made
+        }
+
+        for box in entrances {
+            let at = box.center - box.front * (FloorPlan.outer + 0.4)
+            if let room = (0..<rooms.count).first(where: { rooms[$0].shape.contains(Vector2(at.x, at.z)) }) {
+                made.append((room: room, box: LayoutBox(corner: box.place(Vector3(0, 0, -FloorPlan.outer)), right: box.right, front: box.front, size: Vector3(box.size.x, box.size.y, FloorPlan.outer - FloorPlan.facade))))
+            }
+        }
+
+        return made
+    }
+
+    // Walls round the rooms, the floor and the stairs.
+    private mutating fn build(_ part: PlanarShape, _ first: Int, _ cores: BuildingCore[], _ building: Building) throws {
+        let whole = try part.offset(by: -FloorPlan.facade, join: .Miter)
+        var gaps: Vector2[][] = []
+        for door in doors where door.to >= first {
+            gaps.append(FloorPlan.gap(door.box, -0.02, door.box.size.z + 0.02))
+        }
+
+        for window in windows where window.room >= first {
+            gaps.append(FloorPlan.gap(window.box, -FloorPlan.outer - 0.02, 0))
+        }
+
+        let clear = PlanarShape(rooms[first...].flatMap { $0.shape.rings }.toArray())
+        walls = PlanarShape([walls.rings, try whole.difference(clear.union(PlanarShape(gaps))).rings].flatMap { $0 }.toArray())
+        var holes = PlanarShape()
+        for core in cores {
+            let rise = (core.lowest..<core.highest).reduce(0 as F32) { $0.maximum(building.mass.levels[$1].top - building.mass.levels[$1].bottom) }
+            let stairs = BuildingStairs(core, rise: rise)
+            if level > core.lowest {
+                holes = try holes.union(stairs.well)
+            }
+
+            if level < core.highest {
+                steps.append(contentsOf: stairs.steps(from: bottom, to: building.mass.levels[level].top))
+            }
+
+            if level > core.lowest, let rail = stairs.rail(isHighest: level == core.highest) {
+                rails.append(rail)
+            }
+        }
+
+        slab = PlanarShape([slab.rings, try whole.difference(holes).rings].flatMap { $0 }.toArray())
+    }
+
+    // The outline of a box between two depths, against the clock.
+    private static fn gap(_ box: LayoutBox, _ from: F32, _ to: F32) -> Vector2[] {
+        let made = [Vector2(0, from), Vector2(box.size.x, from), Vector2(box.size.x, to), Vector2(0, to)].map {
+            let at = box.place(Vector3($0.x, 0, $0.y))
+            return Vector2(at.x, at.z)
+        }.toArray()
+
+        return PlanarShape.area(made) > 0 ? made : made.reversed().toArray()
+    }
+
+    /// The groups of the faces of `mesh`: walls, floors, and stairs with their rails.
+    public static let wallGroup: Int = 0
+    public static let floorGroup: Int = 1
+    public static let stairGroup: Int = 2
+
+    /// The floor, its walls with openings, and the stairs up from it, as closed solids beside each
+    /// other. The outer wall begins 0.2 m inside the facade, whose windows are set back less.
+    ///
+    /// ```sable
+    /// import Geometry.Planar
+    /// import Sable.Math.Geometry
+    ///
+    /// let mass = try! BuildingMass([(shape: PlanarShape(box: .zero, Vector2(13, 10)), height: 3)])
+    /// let plan = try! FloorPlan(Building(mass, .house), level: 0, .house)
+    /// assert(plan.mesh().validate().boundary.isEmpty)
+    /// ```
+    public fn mesh() -> EditMesh {
+        var made = [Prism.between(slab, bottom - FloorPlan.slabHeight, bottom, group: FloorPlan.floorGroup), Prism.between(walls, bottom, ceiling, group: FloorPlan.wallGroup)]
+        fn fill(_ ring: Vector2[], _ low: F32, _ high: F32) {
+            if high - low > 0.02 {
+                made.append(Prism.between(PlanarShape([ring]), low, high, group: FloorPlan.wallGroup))
+            }
+        }
+
+        for door in doors {
+            fill(FloorPlan.gap(door.box, 0, door.box.size.z), bottom + door.box.size.y, ceiling)
+        }
+
+        for window in windows {
+            let ring = FloorPlan.gap(window.box, -FloorPlan.outer, -FloorPlan.facade)
+            fill(ring, bottom, window.box.corner.y)
+            fill(ring, window.box.corner.y + window.box.size.y, ceiling)
+        }
+
+        for step in steps {
+            made.append(Prism.between(step.shape, (step.top - 0.25).maximum(bottom), step.top, group: FloorPlan.stairGroup))
+        }
+
+        for rail in rails {
+            made.append(Prism.between(rail, bottom, bottom + 0.9, group: FloorPlan.stairGroup))
+        }
+
+        return JoinedMeshes.of(made)
+    }
+}

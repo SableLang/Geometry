@@ -102,6 +102,7 @@ try! quads.setTexCoords(uvs)
 | build walls of fitted stones, and stairs on slopes | `StoneWall`, `StairPath` | `Geometry.Layout` |
 | make a building of a lot, or of a rough mesh: walls, windows, doors toward the street, stairs, roofs, and a mesh for each level of detail | `Building`, `BuildingMass`, `BuildingStyle` | `Geometry.Buildings` |
 | put a gable, hip, mansard, shed or flat roof on any plan, with dormers, chimneys and gutters | `BuildingRoof` | `Geometry.Buildings` |
+| divide a floor into rooms, flats and corridors with doors, stairs one can walk, and furniture that leaves the ways free | `FloorPlan`, `InteriorSettings`, `FurnitureRule` | `Geometry.Buildings` |
 | join, cut and widen polygons, and lines into areas | `PlanarShape`, `PlanarArrangement` | `Geometry.Planar` |
 | work on lines in the plane, and find the cheapest way | `Polyline`, `ShortestPaths` | `Geometry.Planar` |
 | scatter points on ground, meshes, in space and along lines | `Scatter`, `PointSet` | `Geometry.Points` |

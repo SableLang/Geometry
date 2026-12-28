@@ -1,0 +1,392 @@
+module Geometry.Buildings
+
+import Geometry
+import Geometry.Layout
+import Geometry.Planar
+import Sable.Math
+import Sable.Math.Geometry
+
+// What a floor is divided into, up to the middle of the walls between: ways, then rooms along the
+// outer walls, and what is deeper inside.
+struct PlanCells {
+    private(set) var cells: (shape: PlanarShape, use: RoomUse, flat: Int)[] = []
+    private let settings: InteriorSettings
+    private let seed: Seed
+    private let isGround: Bool
+
+    // Where cells begin inside the facade.
+    private let edge: F32
+    private var flats: Int = 0
+    private var used: Int = 0
+
+    init(_ inside: PlanarShape, _ walls: BuildingWall[], _ cores: BuildingCore[], _ entrances: LayoutBox[], _ frame: PlanFrame, isGround: Bool, _ settings: InteriorSettings, _ seed: Seed) throws {
+        self.settings = settings
+        self.seed = seed
+        self.isGround = isGround
+        edge = FloorPlan.outer - settings.wall * 0.5
+        try divide(inside, walls, cores, entrances, frame)
+        for wall in walls {
+            try widen(wall)
+        }
+    }
+
+    // A box on a line: from so far to so far along it, and so far to the left of it.
+    private static fn box(_ from: Vector2, _ along: Vector2, _ low: Vector2, _ high: Vector2) -> PlanarShape {
+        let left = Vector2(-along.y, along.x)
+        return PlanarShape([[from + along * low.x + left * low.y, from + along * high.x + left * low.y, from + along * high.x + left * high.y, from + along * low.x + left * high.y]])
+    }
+
+    private mutating fn divide(_ inside: PlanarShape, _ walls: BuildingWall[], _ cores: BuildingCore[], _ entrances: LayoutBox[], _ frame: PlanFrame) throws {
+        let wide = settings.corridor
+        let skeleton = try? StraightSkeleton(inside)
+        let most = skeleton?.heights.reduce(0 as F32) { $0.maximum($1) } ?? 0
+        let depth = settings.depth.minimum(most - wide * 0.5)
+        var ways = PlanarShape()
+        if depth >= 2.3 {
+            ways = try inside.offset(by: -depth, join: .Miter).difference(inside.offset(by: -depth - wide, join: .Miter))
+        }
+
+        let half = settings.wall * 0.5
+        var lobbies: PlanarShape[] = []
+        var stairs = PlanarShape()
+        for core in cores {
+            let (from, to) = (core.outline[0], core.outline[1])
+            let along = (to - from) / (to - from).length
+            stairs = try stairs.union(PlanCells.box(from, along, Vector2(-half, -half), Vector2((to - from).length + half, (core.outline[2] - to).length + half)))
+        }
+
+        if !ways.isEmpty {
+            var joins: (Vector2, Vector2, F32, F32)[] = []
+            for core in cores {
+                // Out of the door, and past the stairs at both sides where they are in the way.
+                let (from, to) = (core.outline[core.door], core.outline[(core.door + 1) % 4])
+                let long = (to - from).length
+                let along = (to - from) / long
+                let isCut = (try stairs.intersection(ways)).area > 0.1
+                if isCut {
+                    ways = try ways.union(PlanCells.box(from, along, Vector2(-wide - half, -wide - half), Vector2(long + wide + half, 0)))
+                }
+
+                joins.append((from, along, long * 0.5 - wide * 0.5, long * 0.5 + wide * 0.5))
+            }
+
+            for door in entrances {
+                // Seen from outside right is against the way of the ring, whose left is inside.
+                let corner = door.place(Vector3(door.size.x, 0, -edge))
+                let room = (wide.maximum(door.size.x + 0.3) - door.size.x) * 0.5
+                joins.append((Vector2(corner.x, corner.z), Vector2(door.right.x, door.right.z), -room, door.size.x + room))
+            }
+
+            for (number, join) in joins.enumerated() {
+                let isEntrance = number >= cores.count
+                // Away from a core's side, and into the floor from the outer wall.
+                let along = isEntrance ? -join.1 : join.1
+                var isJoined = false
+                for step in 1..<41 {
+                    let far = F32(step) * 0.5
+                    let own = isEntrance ? PlanCells.box(join.0, along, Vector2(join.2, 0), Vector2(join.3, far)) : PlanCells.box(join.0, along, Vector2(join.2, -far - half), Vector2(join.3, 0))
+                    if (try own.intersection(ways)).area > F64(wide) * 0.45 {
+                        // Only where nothing is between, as a courtyard.
+                        isJoined = (try own.difference(inside)).area < 0.3 && (try own.intersection(stairs)).area < 0.3
+                        ways = isJoined ? try ways.union(own) : ways
+                        break
+                    }
+                }
+
+                if !isJoined && !isEntrance {
+                    // A lobby, with doors to what is beside it.
+                    let long = join.2 + join.3
+                    lobbies.append(PlanCells.box(join.0, along, Vector2(-half, -wide - half), Vector2(long + half, 0)))
+                    // And from there to one side, if a way is there.
+                    for step in 1..<61 {
+                        let far = F32(step / 2 + 1) * 0.5
+                        let beside = step % 2 == 0 ? PlanCells.box(join.0, along, Vector2(-far, -wide - half), Vector2(0, -half)) : PlanCells.box(join.0, along, Vector2(long, -wide - half), Vector2(long + far, -half))
+                        if (try beside.intersection(ways)).area > F64(wide) * 0.45 && (try beside.difference(inside)).area < 0.05 {
+                            lobbies.append(beside)
+                            break
+                        }
+                    }
+                }
+            }
+        }
+
+        for lobby in lobbies {
+            ways = try ways.union(lobby)
+        }
+
+        ways = try ways.intersection(inside).difference(stairs)
+        var rest = try inside.difference(stairs).difference(ways)
+        // Short walls first: the ends of a building have rooms from side to side, and how deep
+        // those are is where the longer walls beside have no window. Without a way inside, rooms
+        // go through from the longest.
+        let hasWays = !ways.isEmpty
+        let order = (0..<walls.count).filter { walls[$0].box.size.x >= 2.6 }.sorted {
+            let (a, b) = (walls[$0].box.size.x, walls[$1].box.size.x)
+            return (a - b).abs() < 0.01 ? $0 < $1 : (a < b) == hasWays
+        }.toArray()
+
+        var isDone = Bool[](repeating: false, count: walls.count)
+        for at in order {
+            let box = walls[at].box
+            isDone[at] = true
+            let deep = hasWays ? snapped(depth, box, (0..<walls.count).filter { !isDone[$0] }.map { walls[$0] }.toArray()) : 1000
+            let left = box.place(Vector3(box.size.x, 0, 0))
+            let along = Vector2(-box.right.x, -box.right.z)
+            let strip = PlanCells.box(Vector2(left.x, left.z), along, Vector2(-deep, 0), Vector2(box.size.x + deep, edge + deep))
+            let own = try rest.intersection(strip)
+            if own.area < 3 {
+                continue
+            }
+
+            rest = try rest.difference(strip)
+            for piece in try own.parts() {
+                try rooms(piece, walls[at], deep)
+            }
+        }
+
+        for part in try ways.parts() where part.area > 0.5 {
+            cells.append((shape: part, use: .Corridor, flat: -1))
+        }
+
+        // What is deeper inside, in rooms of about 7 m; what is too narrow is its neighbor's.
+        for part in try rest.parts() {
+            if part.area < 0.05 {
+                continue
+            }
+
+            if part.area < 5 || (try part.offset(by: -0.75, join: .Miter)).isEmpty {
+                _ = try join(part)
+                continue
+            }
+
+            let (low, high) = frame.bounds(part)
+            let (columns, rows) = (Int((high.x - low.x) / 7).max(1), Int((high.y - low.y) / 7).max(1))
+            let size = Vector2((high.x - low.x) / F32(columns), (high.y - low.y) / F32(rows))
+            for column in 0..<columns {
+                for row in 0..<rows {
+                    let from = low + Vector2(size.x * F32(column), size.y * F32(row))
+                    for own in columns * rows == 1 ? [part] : try part.intersection(frame.box(from, from + size)).parts() {
+                        if own.area < 5 || (try own.offset(by: -0.75, join: .Miter)).isEmpty {
+                            _ = try join(own)
+                        } else {
+                            cells.append((shape: own, use: settings.inner, flat: -1))
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // As deep as asked for or up to 1.6 m less, so that the line there meets the walls beside this
+    // one at no opening, of those whose rooms are still to be made.
+    private fn snapped(_ depth: F32, _ box: LayoutBox, _ walls: BuildingWall[]) -> F32 {
+        let (left, right) = (box.corner, box.place(Vector3(box.size.x, 0, 0)))
+        // Of those beside: openings by how far they are from the corner.
+        var taken: (F32, F32)[] = []
+        for wall in walls {
+            let (from, to) = (wall.box.corner, wall.box.place(Vector3(wall.box.size.x, 0, 0)))
+            let isRight = (from - right).length < 0.01
+            if !isRight && (to - left).length > 0.01 {
+                continue
+            }
+
+            for part in wall.parts where part.use.isOpening {
+                let near = (part.box.corner - from).dot(wall.box.right)
+                let end = near + part.box.size.x
+                taken.append(isRight ? (near, end) : (wall.box.size.x - end, wall.box.size.x - near))
+            }
+        }
+
+        for step in 0..<33 {
+            let deep = depth - F32(step) * 0.05
+            if deep < 2.2 {
+                break
+            }
+
+            if PlanCells.isFree(deep + edge, taken, settings.wall) {
+                return deep
+            }
+        }
+
+        return depth
+    }
+
+    private static fn isFree(_ at: F32, _ taken: (F32, F32)[], _ wall: F32) -> Bool => taken.allSatisfy { at < $0.0 - wall * 0.5 - 0.02 || at > $0.1 + wall * 0.5 + 0.02 }
+
+    // Rooms side by side along an outer wall.
+    private mutating fn rooms(_ piece: PlanarShape, _ wall: BuildingWall, _ deep: F32) throws {
+        let (corner, right) = (Vector2(wall.box.corner.x, wall.box.corner.z), Vector2(wall.box.right.x, wall.box.right.z))
+        var (low, high, below) = (F32.infinity, -F32.infinity, 0 as F32)
+        for at in piece.rings.flatMap({ $0 }) {
+            (low, high) = (low.minimum((at - corner).dot(right)), high.maximum((at - corner).dot(right)))
+            below = below.maximum(-(at - corner).dot(Vector2(wall.box.front.x, wall.box.front.z)) - edge)
+        }
+
+        let taken = wall.parts.filter { $0.use.isOpening }.map { part in
+            let near = (part.box.corner - wall.box.corner).dot(wall.box.right)
+            return (near, near + part.box.size.x)
+        }.toArray()
+
+        let (long, own) = (high - low, deep.minimum(below))
+        // Widths, what each is, and whether it is a side room of a flat, which has another
+        // behind it without a window.
+        var plan: (wide: F32, use: RoomUse, back: RoomUse?, flat: Int)[] = []
+        if settings.hasFlats && !isGround {
+            let count = Int((long / settings.flat).rounded()).max(1)
+            let each = long / F32(count)
+            for _ in 0..<count {
+                let isSplit = own >= 4.3
+                var flat: (wide: F32, use: RoomUse, back: RoomUse?, flat: Int)[] = []
+                if each >= 7.6 {
+                    flat = [(wide: each * 0.3, use: .Bedroom, back: isSplit ? .Bath : none, flat: flats), (wide: each * 0.42, use: .Living, back: none, flat: flats), (wide: each * 0.28, use: isSplit ? .Kitchen : .Bath, back: isSplit ? .Storage : none, flat: flats)]
+                } else if each >= 5 {
+                    flat = [(wide: each * 0.58, use: .Living, back: none, flat: flats), (wide: each * 0.42, use: .Bedroom, back: isSplit ? .Bath : none, flat: flats)]
+                } else {
+                    flat = [(wide: each, use: .Living, back: none, flat: flats)]
+                }
+
+                plan.append(contentsOf: seed.unit(flats, 3) < 0.5 ? flat : flat.reversed().toArray())
+                flats += 1
+            }
+        } else {
+            let rules = isGround || settings.rooms.isEmpty ? settings.ground : settings.rooms
+            var sum = 0 as F32
+            while sum < long && plan.count < 1000 {
+                let rule = rules[used % rules.count]
+                let width = (rule.area / own.maximum(1)).maximum(2.4)
+                // The last is there if more than half of it is.
+                if !plan.isEmpty && sum + width * 0.5 > long {
+                    break
+                }
+
+                plan.append((wide: width, use: rule.use, back: none, flat: -1))
+                used += 1
+                sum += width
+            }
+
+            plan = plan.map { (wide: $0.wide * long / sum, use: $0.use, back: $0.back, flat: $0.flat) }.toArray()
+        }
+
+        var from = low
+        var sum = low
+        for at in 0..<plan.count {
+            sum += plan[at].wide
+            var to = high + 1
+            if at + 1 < plan.count {
+                // The nearest place without an opening.
+                to = sum
+                for step in 0..<41 {
+                    if let free = [sum - F32(step) * 0.05, sum + F32(step) * 0.05].first(where: { $0 > from + 1.6 && $0 < high - 1.6 && PlanCells.isFree($0, taken, settings.wall) }) {
+                        to = free
+                        break
+                    }
+                }
+            }
+
+            let start = at == 0 ? low - 1 : from
+            fn cut(_ near: F32, _ far: F32) throws -> PlanarShape {
+                // Along the ring's way, from the right end seen from outside.
+                return try piece.intersection(PlanCells.box(corner, -right, Vector2(-to, near), Vector2(-start, far)))
+            }
+
+            if let back = plan[at].back {
+                add(try cut(-1, edge + own - 2.05), plan[at].use, plan[at].flat)
+                add(try cut(edge + own - 2.05, 1000), back, plan[at].flat)
+            } else {
+                add(try cut(-1, 1000), plan[at].use, plan[at].flat)
+            }
+
+            from = to
+        }
+    }
+
+    private mutating fn add(_ shape: PlanarShape, _ use: RoomUse, _ flat: Int) {
+        if shape.area > 0.05 {
+            cells.append((shape: shape, use: use, flat: flat))
+        }
+    }
+
+    // Where a wall between cells still ends at an opening, the cell with the middle of that takes
+    // all its width, a meter deep, and the wall goes round.
+    private mutating fn widen(_ wall: BuildingWall) throws {
+        for part in wall.parts where part.use.isOpening {
+            let (box, wide) = (part.box, part.box.size.x)
+            fn behind(_ x: F32) -> Int? {
+                let at = box.place(Vector3(x, 0, -FloorPlan.outer - 0.05))
+                return (0..<cells.count).first { cells[$0].shape.contains(Vector2(at.x, at.z)) }
+            }
+
+            let side = settings.wall * 0.5 + 0.02
+            guard let own = behind(wide * 0.5) else {
+                continue
+            }
+
+            let ends = [behind(-side), behind(wide + side)]
+            if ends.allSatisfy({ $0 == own }) {
+                continue
+            }
+
+            // Not where it is stairs that are in the way.
+            let low = ends[0] == none ? 0.01 : -side
+            let high = ends[1] == none ? wide - 0.01 : wide + side
+            let left = box.place(Vector3(high, 0, 0))
+            let niche = PlanCells.box(Vector2(left.x, left.z), Vector2(-box.right.x, -box.right.z), Vector2(0, edge), Vector2(high - low, edge + 1.05))
+            var taken = PlanarShape()
+            for at in [ends[0] ?? own, ends[1] == ends[0] ? own : ends[1] ?? own] where at != own {
+                taken = try taken.union(cells[at].shape.intersection(niche))
+                cells[at].shape = try cells[at].shape.difference(niche)
+            }
+
+            if !taken.isEmpty {
+                cells[own].shape = try PlanCells.joined(cells[own].shape, taken)
+            }
+        }
+    }
+
+    // Gives cells that no way leads to to those beside them. Whether any was.
+    mutating fn join(cells numbers: Int[]) throws -> Bool {
+        let own = numbers.map { cells[$0].shape }.toArray()
+        cells = (0..<cells.count).filter { !numbers.contains($0) }.map { cells[$0] }.toArray()
+        var isAny = false
+        for shape in own {
+            if try join(shape) {
+                isAny = true
+            } else {
+                cells.append((shape: shape, use: .Storage, flat: -1))
+            }
+        }
+
+        return isAny
+    }
+
+    // Two shapes beside each other as one, without a gap from rounding between them, or the short
+    // edges that would add up from one time to the next.
+    private static fn joined(_ a: PlanarShape, _ b: PlanarShape) throws -> PlanarShape {
+        let whole = try a.offset(by: 0.02, join: .Miter).union(b.offset(by: 0.02, join: .Miter)).offset(by: -0.02, join: .Miter)
+        return PlanarShape(whole.rings.map { BuildingMass.straight($0, off: 0.002, short: 0.005) }.filter { $0.count > 2 }.toArray())
+    }
+
+    // Gives a piece to the cell it has the most of its edge with; a way rather than a room.
+    mutating fn join(_ piece: PlanarShape) throws -> Bool {
+        fn sides(_ shape: PlanarShape) -> (Vector2, Vector2)[] => shape.rings.flatMap { ring in
+            (0..<ring.count).map { (ring[$0], ring[($0 + 1) % ring.count]) }
+        }.toArray()
+
+        let own = sides(piece)
+        var (best, most) = (-1, 0.3 as F32)
+        for at in 0..<cells.count {
+            if let found = RoomWays.between(own, sides(cells[at].shape), 0.03) {
+                let long = (found.to - found.from).length * (cells[at].use == .Corridor ? 1.5 : 1)
+                if long > most {
+                    (best, most) = (at, long)
+                }
+            }
+        }
+
+        if best >= 0 {
+            cells[best].shape = try PlanCells.joined(cells[best].shape, piece)
+        }
+
+        return best >= 0
+    }
+}
