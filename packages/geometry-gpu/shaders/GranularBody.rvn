@@ -1,0 +1,680 @@
+package GeometryGpu
+
+// Snow, wet soil or sand in motion, as `GranularBody` has it on the CPU: points that move each
+// other through a grid of nodes. What they add to a node is added up in whole numbers, so it is
+// the same in whichever order a device comes to them.
+
+shader GranularBody {
+    /// 0: before a step. 1: which blocks have points. 2: which blocks get something. 3: what
+    /// the points carry, to the nodes. 4: the nodes move. 5: back to the points, which give way.
+    /// 6: the nodes are cleared. 7 to 10: what rests, found every few steps: how fast each
+    /// block's points are, which blocks are slow for long, which of those are among others, and
+    /// their points stopped.
+    [PushConstant] var stage: int
+
+    /// How many points there are, and blocks each way.
+    [PushConstant] var count: int
+    [PushConstant] var blocksX: int
+    [PushConstant] var blocksY: int
+    [PushConstant] var blocksZ: int
+
+    /// Which step it is, from 1.
+    [PushConstant] var step: uint
+
+    /// Where the step's poses of the obstacles that move begin, and how many there are.
+    [PushConstant] var pose: int
+    [PushConstant] var movers: int
+
+    /// How often a block must be found slow until it rests.
+    [PushConstant] var enough: float
+
+    /// The spacing, the box's corner, and the seconds of a step.
+    [PushConstant] var h: float
+    [PushConstant] var lowX: float
+    [PushConstant] var lowY: float
+    [PushConstant] var lowZ: float
+    [PushConstant] var dt: float
+    [PushConstant] var density: float
+    [PushConstant] var mu: float
+    [PushConstant] var lambda: float
+    [PushConstant] var sine: float
+
+    /// The pull it bears and what it bears before it is crushed, as strains; less than 0 for
+    /// one that is not.
+    [PushConstant] var pull: float
+    [PushConstant] var hold: float
+    [PushConstant] var crush: float
+    [PushConstant] var hardening: float
+    [PushConstant] var gravityX: float
+    [PushConstant] var gravityY: float
+    [PushConstant] var gravityZ: float
+
+    /// Five for each node: how far the standing obstacles are, which way is away, and how it
+    /// slides there. And then one for each block, 1 where it is at an obstacle.
+    [PerFrame] var walls: Buffer<float>
+
+    /// Ten for each obstacle that moves: how it slides, its corner, one over its spacing, how many
+    /// nodes there are each way, and where they begin; and then the distances at them.
+    [PerFrame] var shapes: Buffer<float>
+
+    /// Twenty for each obstacle in each step: where it is, how it is turned back, where it is
+    /// next, and how it is turned then; and for what rests, where it was, how far about it things
+    /// are kept awake, or less than 0.
+    [PerFrame] var poses: Buffer<float>
+
+    /// 28 for each point: its place, velocity, and how that changes about it; its strain, stress,
+    /// and how much it is pressed.
+    [PerFrame] var grains: RWBuffer<float>
+
+    /// Four for each node: momentum and mass as whole numbers, and then its velocity.
+    [PerFrame] var nodes: RWBuffer<int>
+
+    /// Five for each block: the speed, how often it was slow, whether it rests, the same with
+    /// what is about it, and the step in which it last had points.
+    [PerFrame] var blocks: RWBuffer<uint>
+
+    /// How many blocks get something, the last step in which something was awake, and the blocks.
+    [PerFrame] var list: RWBuffer<uint>
+
+    /// How many groups go over them.
+    [PerFrame] var groups: RWBuffer<uint>
+
+    // The whole number that stands for one point's mass, or for its moving one cell in a step.
+    static func Unit(): float => 4194304f
+
+    func Load(at: int): float3 => float3(grains[at], grains[at + 1], grains[at + 2])
+
+    func Store(at: int, value: float3) {
+        grains[at] = value.x
+        grains[at + 1] = value.y
+        grains[at + 2] = value.z
+    }
+
+    func Low(): float3 => float3(lowX, lowY, lowZ)
+
+    // Which block a point is in: that of the first node it adds to.
+    func Key(place: float3): int {
+        val cell = (place - Low()) / h - float3(0.5f, 0.5f, 0.5f)
+        return (int(cell.z) / 4 * blocksY + int(cell.y) / 4) * blocksX + int(cell.x) / 4
+    }
+
+    func Block(at: int): int3 => int3(at % blocksX, at / blocksX % blocksY, at / (blocksX * blocksY))
+
+    // Where a node is, by how many there are before it each way.
+    func Node(x: int, y: int, z: int): int {
+        return ((z / 4 * blocksY + y / 4) * blocksX + x / 4) * 64 + (z % 4 * 4 + y % 4) * 4 + x % 4
+    }
+
+    static func Weights(far: float): float3 {
+        val a = 1.5f - far
+        val b = far - 1f
+        val c = far - 0.5f
+        return float3(0.5f * a * a, 0.75f - b * b, 0.5f * c * c)
+    }
+
+    static func Slide(v: float3, outward: float3, friction: float): float3 {
+        val into = dot(v, outward)
+        if (friction < 0f) {
+            return float3(0f, 0f, 0f)
+        }
+
+        if (into >= 0f) {
+            return v
+        }
+
+        val along = v - outward * into
+        val speed = length(along)
+        if (speed <= -into * friction || speed < 1e-9f) {
+            return float3(0f, 0f, 0f)
+        }
+
+        return along * (1f + into * friction / speed)
+    }
+
+    static func Turned(v: float3, x: float, y: float, z: float, w: float): float3 {
+        val axis = float3(x, y, z)
+        val t = cross(axis, v) * 2f
+        return v + t * w + cross(axis, t)
+    }
+
+    // How far a place is from an obstacle that moves, in the obstacle's own space.
+    func Shape(one: int, place: float3): float {
+        val at = (place - float3(shapes[one + 1], shapes[one + 2], shapes[one + 3])) * shapes[one + 4]
+        val wide = int(shapes[one + 5])
+        val high = int(shapes[one + 6])
+        val deep = int(shapes[one + 7])
+        if (!(at.x >= 0f && at.y >= 0f && at.z >= 0f && at.x < float(wide - 1) && at.y < float(high - 1) && at.z < float(deep - 1))) {
+            return 1e9f
+        }
+
+        val x = int(at.x)
+        val y = int(at.y)
+        val z = int(at.z)
+        val fx = at.x - float(x)
+        val fy = at.y - float(y)
+        val fz = at.z - float(z)
+        // The start is two whole numbers, as one float has not enough places.
+        val first = int(shapes[one + 8]) * 4096 + int(shapes[one + 9]) + (z * high + y) * wide + x
+        val slab = wide * high
+        val a = lerp(lerp(shapes[first], shapes[first + 1], fx), lerp(shapes[first + wide], shapes[first + wide + 1], fx), fy)
+        val b = lerp(lerp(shapes[first + slab], shapes[first + slab + 1], fx), lerp(shapes[first + slab + wide], shapes[first + slab + wide + 1], fx), fy)
+        return lerp(a, b, fz)
+    }
+
+    // How the velocity at a place is changed by the obstacles that move.
+    func Pushed(velocity: float3, place: float3): float3 {
+        var v = velocity
+        var mover = 0
+        while (mover < movers) {
+            val one = mover * 10
+            val now = pose + mover * 20
+            val own = Turned(place - float3(poses[now], poses[now + 1], poses[now + 2]), poses[now + 3], poses[now + 4], poses[now + 5], poses[now + 6])
+            if (Shape(one, own) < 0f) {
+                val e = h * 0.5f
+                var away = float3(
+                    Shape(one, own + float3(e, 0f, 0f)) - Shape(one, own - float3(e, 0f, 0f)),
+                    Shape(one, own + float3(0f, e, 0f)) - Shape(one, own - float3(0f, e, 0f)),
+                    Shape(one, own + float3(0f, 0f, e)) - Shape(one, own - float3(0f, 0f, e))
+                )
+                val size = length(away)
+                if (size > 1e-9f && size < 1e8f) {
+                    away = away / size
+                } else {
+                    away = float3(0f, 1f, 0f)
+                }
+
+                val outward = Turned(away, -poses[now + 3], -poses[now + 4], -poses[now + 5], poses[now + 6])
+                val next = float3(poses[now + 7], poses[now + 8], poses[now + 9]) + Turned(own, poses[now + 10], poses[now + 11], poses[now + 12], poses[now + 13])
+                val speed = (next - place) / dt
+                v = speed + Slide(v - speed, outward, shapes[one])
+            }
+
+            mover += 1
+        }
+
+        return v
+    }
+
+    // The natural logarithm of a number near 1, to more places than a device's own.
+    static func Log(x: float): float {
+        if (x > 0.6f && x < 1.6f) {
+            val s = (x - 1f) / (x + 1f)
+            val t = s * s
+            return 2f * s * (1f + t * (0.33333333f + t * (0.2f + t * (0.14285714f + t * (0.11111111f + t * 0.09090909f)))))
+        }
+
+        return log(x)
+    }
+
+    static func HalfLog(x: float): float => 0.5f * Log(max(x, 1e-6f))
+
+    // Cosine, sine and tangent of the turn that takes an entry beside the diagonal away.
+    static func Turn(a: float, b: float, off: float): float3 {
+        if (abs(off) < 1e-12f) {
+            return float3(1f, 0f, 0f)
+        }
+
+        val share = (b - a) / (2f * off)
+        var tangent = 1f / (abs(share) + sqrt(share * share + 1f))
+        if (share < 0f) {
+            tangent = -tangent
+        }
+
+        val cosine = 1f / sqrt(tangent * tangent + 1f)
+        return float3(cosine, cosine * tangent, tangent)
+    }
+
+    // Writes a symmetric tensor with these values along three ways.
+    func Join(at: int, value: float3, x: float3, y: float3, z: float3) {
+        val a = x * value.x
+        val b = y * value.y
+        val c = z * value.z
+        grains[at] = a.x * x.x + b.x * y.x + c.x * z.x
+        grains[at + 1] = a.y * x.y + b.y * y.y + c.y * z.y
+        grains[at + 2] = a.z * x.z + b.z * y.z + c.z * z.z
+        grains[at + 3] = a.x * x.y + b.x * y.y + c.x * z.y
+        grains[at + 4] = a.x * x.z + b.x * y.z + c.x * z.z
+        grains[at + 5] = a.y * x.z + b.y * y.z + c.y * z.z
+    }
+
+    // How the stuff gives way: strains it does not bear are taken back.
+    func Yield(grain: int, c1: float3, c2: float3, c3: float3) {
+        val f1 = float3(1f + c1.x * dt, c1.y * dt, c1.z * dt)
+        val f2 = float3(c2.x * dt, 1f + c2.y * dt, c2.z * dt)
+        val f3 = float3(c3.x * dt, c3.y * dt, 1f + c3.z * dt)
+        val s = grain + 15
+        val b1 = float3(grains[s], grains[s + 3], grains[s + 4])
+        val b2 = float3(grains[s + 3], grains[s + 1], grains[s + 5])
+        val b3 = float3(grains[s + 4], grains[s + 5], grains[s + 2])
+        val t1 = b1 * f1.x + b2 * f1.y + b3 * f1.z
+        val t2 = b1 * f2.x + b2 * f2.y + b3 * f2.z
+        val t3 = b1 * f3.x + b2 * f3.y + b3 * f3.z
+        val straight = float3(dot(t1, f1), dot(t2, f2), dot(t3, f3))
+        val aside = float3(dot(t1, f2), dot(t1, f3), dot(t2, f3))
+
+        // The principal strains and their ways, by Jacobi's turns.
+        var a = straight.x
+        var b = straight.y
+        var c = straight.z
+        var d = aside.x
+        var e = aside.y
+        var f = aside.z
+        var x = float3(1f, 0f, 0f)
+        var y = float3(0f, 1f, 0f)
+        var z = float3(0f, 0f, 1f)
+        var turn = 0
+        while (turn < 4 && abs(d) + abs(e) + abs(f) >= 1e-9f) {
+            var by = Turn(a, b, d)
+            a = a - by.z * d
+            b = b + by.z * d
+            d = 0f
+            var kept = e
+            e = by.x * e - by.y * f
+            f = by.y * kept + by.x * f
+            var way = x
+            x = x * by.x - y * by.y
+            y = way * by.y + y * by.x
+            by = Turn(a, c, e)
+            a = a - by.z * e
+            c = c + by.z * e
+            e = 0f
+            kept = d
+            d = by.x * d - by.y * f
+            f = by.y * kept + by.x * f
+            way = x
+            x = x * by.x - z * by.y
+            z = way * by.y + z * by.x
+            by = Turn(b, c, f)
+            b = b - by.z * f
+            c = c + by.z * f
+            f = 0f
+            kept = d
+            d = by.x * d - by.y * e
+            e = by.y * kept + by.x * e
+            way = y
+            y = y * by.x - z * by.y
+            z = way * by.y + z * by.x
+            turn += 1
+        }
+
+        var strain = float3(HalfLog(a), HalfLog(b), HalfLog(c))
+        var sum = strain.x + strain.y + strain.z
+        var pressed = grains[grain + 27]
+        var isChanged = false
+        if (sum >= pull || (sum >= 0f && pressed > 0f)) {
+            // Torn: it bears nothing until it is together again.
+            grains[grain + 27] = pressed + sum
+            for (at in 0 .. 11) {
+                grains[s + at] = 0f
+            }
+
+            grains[s] = 1f
+            grains[s + 1] = 1f
+            grains[s + 2] = 1f
+            return
+        }
+
+        if (pressed > 0f && sum < 0f) {
+            val less = min(pressed, -sum)
+            pressed = pressed - less
+            strain = strain + float3(1f, 1f, 1f) * (less / 3f)
+            sum = sum + less
+            isChanged = true
+        }
+
+        if (crush >= 0f) {
+            val bears = -crush * exp(clamp(-pressed * hardening, -2f, 6f))
+            if (sum < bears) {
+                pressed = pressed + sum - bears
+                strain = strain + float3(1f, 1f, 1f) * ((bears - sum) / 3f)
+                sum = bears
+                isChanged = true
+            }
+        }
+
+        // Mohr and Coulomb's law.
+        val own = strain - float3(1f, 1f, 1f) * (sum / 3f)
+        val most = max(own.x, max(own.y, own.z))
+        val least = min(own.x, min(own.y, own.z))
+        val shear = 2f * mu * (most - least + (most + least) * sine)
+        val bears = 2f * (lambda + mu * 0.6666667f) * (pull - sum) * sine + hold
+        if (shear > bears) {
+            strain = float3(1f, 1f, 1f) * (sum / 3f) + own * (bears / shear)
+            isChanged = true
+        }
+
+        grains[grain + 27] = pressed
+        Join(grain + 21, strain * (2f * mu) + float3(1f, 1f, 1f) * (lambda * (strain.x + strain.y + strain.z)), x, y, z)
+        if (isChanged) {
+            Join(s, float3(exp(2f * strain.x), exp(2f * strain.y), exp(2f * strain.z)), x, y, z)
+        } else {
+            Store(s, straight)
+            Store(s + 3, aside)
+        }
+    }
+
+    func Scatter(grain: int) {
+        val place = Load(grain)
+        if (blocks[Key(place) * 5 + 3] >= 2u) {
+            return
+        }
+
+        val c1 = Load(grain + 6)
+        val c2 = Load(grain + 9)
+        val c3 = Load(grain + 12)
+        val s = Load(grain + 21)
+        val t = Load(grain + 24)
+        // It bears a little more while it is loaded than while it is let go.
+        val power = s.x * c1.x + s.y * c2.y + s.z * c3.z + t.x * (c1.y + c2.x) + t.y * (c1.z + c3.x) + t.z * (c2.z + c3.y)
+        val size = abs(s.x) + abs(s.y) + abs(s.z) + 1e-3f
+        val scale = -dt * 4f / (h * h * density) * (1f + 0.05f * clamp(power / (size * 0.5f), -1f, 1f))
+        val q1 = c1 + float3(s.x, t.x, t.y) * scale
+        val q2 = c2 + float3(t.x, s.y, t.z) * scale
+        val q3 = c3 + float3(t.y, t.z, s.z) * scale
+        val cell = (place - Low()) / h
+        val x = int(cell.x - 0.5f)
+        val y = int(cell.y - 0.5f)
+        val z = int(cell.z - 0.5f)
+        val far = cell - float3(float(x), float(y), float(z))
+        val wx = Weights(far.x)
+        val wy = Weights(far.y)
+        val wz = Weights(far.z)
+        // In cells for each step, of the mass of one point.
+        val over = dt / h
+        val v = Load(grain + 3)
+        for (k in 0 .. 2) {
+            for (j in 0 .. 2) {
+                for (i in 0 .. 2) {
+                    val off = (float3(float(i), float(j), float(k)) - far) * h
+                    val share = wx[i] * wy[j] * wz[k] * Unit()
+                    val moved = (v + float3(dot(q1, off), dot(q2, off), dot(q3, off))) * (over * share)
+                    val to = Node(x + i, y + j, z + k) * 4
+                    atomicAdd(nodes[to], int(round(moved.x)))
+                    atomicAdd(nodes[to + 1], int(round(moved.y)))
+                    atomicAdd(nodes[to + 2], int(round(moved.z)))
+                    atomicAdd(nodes[to + 3], int(round(share)))
+                }
+            }
+        }
+    }
+
+    func Move(block: int, at: int) {
+        val to = (block * 64 + at) * 4
+        val mass = nodes[to + 3]
+        if (mass <= 0) {
+            return
+        }
+
+        var v = float3(float(nodes[to]), float(nodes[to + 1]), float(nodes[to + 2])) * (h / dt / float(mass))
+        v = v + float3(gravityX, gravityY, gravityZ) * dt
+        val wall = (block * 64 + at) * 5
+        if (walls[wall] < h * 0.001f) {
+            v = Slide(v, float3(walls[wall + 1], walls[wall + 2], walls[wall + 3]), walls[wall + 4])
+        }
+
+        val corner = Block(block)
+        val x = corner.x * 4 + at % 4
+        val y = corner.y * 4 + at / 4 % 4
+        val z = corner.z * 4 + at / 16
+        if (movers > 0) {
+            v = Pushed(v, Low() + float3(float(x), float(y), float(z)) * h)
+        }
+
+        // The sides of the box, three cells in.
+        if (x < 3) {
+            v.x = max(v.x, 0f)
+        }
+
+        if (y < 3) {
+            v = float3(0f, 0f, 0f)
+        }
+
+        if (z < 3) {
+            v.z = max(v.z, 0f)
+        }
+
+        if (x > blocksX * 4 - 6) {
+            v.x = min(v.x, 0f)
+        }
+
+        if (y > blocksY * 4 - 6) {
+            v.y = min(v.y, 0f)
+        }
+
+        if (z > blocksZ * 4 - 6) {
+            v.z = min(v.z, 0f)
+        }
+
+        nodes[to] = asint(v.x)
+        nodes[to + 1] = asint(v.y)
+        nodes[to + 2] = asint(v.z)
+    }
+
+    func Gather(grain: int) {
+        val place = Load(grain)
+        val key = Key(place)
+        if (blocks[key * 5 + 3] > 0u) {
+            // Asleep.
+            blocks[key * 5 + 4] = step + 1u
+            return
+        }
+
+        val cell = (place - Low()) / h
+        val x = int(cell.x - 0.5f)
+        val y = int(cell.y - 0.5f)
+        val z = int(cell.z - 0.5f)
+        val far = cell - float3(float(x), float(y), float(z))
+        val wx = Weights(far.x)
+        val wy = Weights(far.y)
+        val wz = Weights(far.z)
+        var v = float3(0f, 0f, 0f)
+        var c1 = float3(0f, 0f, 0f)
+        var c2 = float3(0f, 0f, 0f)
+        var c3 = float3(0f, 0f, 0f)
+        for (k in 0 .. 2) {
+            for (j in 0 .. 2) {
+                for (i in 0 .. 2) {
+                    val from = Node(x + i, y + j, z + k) * 4
+                    val one = float3(asfloat(nodes[from]), asfloat(nodes[from + 1]), asfloat(nodes[from + 2])) * (wx[i] * wy[j] * wz[k])
+                    val off = (float3(float(i), float(j), float(k)) - far) * (4f / h)
+                    v = v + one
+                    c1 = c1 + off * one.x
+                    c2 = c2 + off * one.y
+                    c3 = c3 + off * one.z
+                }
+            }
+        }
+
+        val fastest = 0.9f * h / dt
+        val speed = length(v)
+        if (speed > fastest) {
+            v = v * (fastest / speed)
+        }
+
+        var way = v * dt
+        if (walls[blocksX * blocksY * blocksZ * 320 + key] > 0f) {
+            // No farther than to the surface, which lies between the nodes, and along it no more
+            // than its friction lets it.
+            val target = (place + way - Low()) / h
+            val tx = int(target.x)
+            val ty = int(target.y)
+            val tz = int(target.z)
+            val share = target - float3(float(tx), float(ty), float(tz))
+            var near = 0f
+            var away = float3(0f, 0f, 0f)
+            for (each in 0 .. 7) {
+                val a = each % 2
+                val b = each / 2 % 2
+                val c = each / 4
+                val part = abs(float(1 - a) - share.x) * abs(float(1 - b) - share.y) * abs(float(1 - c) - share.z)
+                val wall = Node(tx + a, ty + b, tz + c) * 5
+                near = near + walls[wall] * part
+                away = away + float3(walls[wall + 1], walls[wall + 2], walls[wall + 3]) * part
+            }
+
+            if (near < 0f && dot(away, away) > 0.01f) {
+                val outer = normalize(away)
+                val friction = walls[Node(int(target.x + 0.5f), int(target.y + 0.5f), int(target.z + 0.5f)) * 5 + 4]
+                v = Slide(v, outer, friction)
+                way = v * dt + outer * min(-near, 0.02f * h)
+            }
+        }
+
+        val highest = Low() + float3(float(blocksX * 4 - 5), float(blocksY * 4 - 5), float(blocksZ * 4 - 5)) * h
+        val next = min(max(place + way, Low() + float3(2.5f, 2.5f, 2.5f) * h), highest)
+        Store(grain, next)
+        Store(grain + 3, v)
+        Store(grain + 6, c1)
+        Store(grain + 9, c2)
+        Store(grain + 12, c3)
+        blocks[Key(next) * 5 + 4] = step + 1u
+        Yield(grain, c1, c2, c3)
+    }
+
+    // How fast the points of a block are, squared, or an obstacle that moves near it.
+    func Speed(block: int, corner: int3): float {
+        val most = asfloat(blocks[block * 5])
+        var mover = 0
+        while (mover < movers) {
+            val now = pose + mover * 20
+            val reach = poses[now + 17]
+            val middle = Low() + (float3(float(corner.x), float(corner.y), float(corner.z)) * 4f + float3(2f, 2f, 2f)) * h
+            if (reach > 0f && length(middle - float3(poses[now + 14], poses[now + 15], poses[now + 16])) < reach) {
+                return max(most, 1f)
+            }
+
+            mover += 1
+        }
+
+        return most
+    }
+
+    func Inside(at: int3): bool => at.x >= 0 && at.y >= 0 && at.z >= 0 && at.x < blocksX && at.y < blocksY && at.z < blocksZ
+
+    // Which blocks are slow for long, and which of those lie among others.
+    func Rest(block: int) {
+        val corner = Block(block)
+        var most = 0f
+        var isInside = true
+        for (each in 0 .. 26) {
+            val there = corner + int3(each % 3 - 1, each / 3 % 3 - 1, each / 9 - 1)
+            if (Inside(there)) {
+                val at = (there.z * blocksY + there.y) * blocksX + there.x
+                if (stage == 8) {
+                    most = max(most, Speed(at, there))
+                } else if (blocks[at * 5 + 2] == 0u) {
+                    isInside = false
+                }
+            }
+        }
+
+        val at = block * 5
+        if (stage == 9) {
+            var nap = blocks[at + 2]
+            if (nap > 0u && isInside) {
+                nap = 2u
+            }
+
+            blocks[at + 3] = nap
+            blocks[at] = 0u
+            return
+        }
+
+        val slow = 0.25f * h * h
+        if (most > slow * 9f || (most > slow && blocks[at + 2] == 0u)) {
+            blocks[at + 1] = 0u
+            blocks[at + 2] = 0u
+        } else if (blocks[at + 2] == 0u) {
+            blocks[at + 1] = blocks[at + 1] + 1u
+            if (float(blocks[at + 1]) >= enough) {
+                blocks[at + 2] = 1u
+            }
+        }
+    }
+
+    // A block gets something if it has points, or one of the seven before it.
+    func List(block: int) {
+        val corner = Block(block)
+        for (each in 0 .. 7) {
+            val there = corner - int3(each % 2, each / 2 % 2, each / 4)
+            if (Inside(there)) {
+                val at = ((there.z * blocksY + there.y) * blocksX + there.x) * 5
+                if (blocks[at + 4] == step && blocks[at + 3] < 2u) {
+                    val slot = int(atomicAdd(list[0], 1u))
+                    list[slot + 2] = uint(block)
+                    atomicMax(groups[1], uint(slot / 1024 + 1))
+                    return
+                }
+            }
+        }
+    }
+
+    [ComputeShader(8, 8, 1)]
+    func Main([Semantic("SV_DispatchThreadID")] id: uint3, [Semantic("SV_GroupID")] group: uint3, [Semantic("SV_GroupIndex")] index: uint) {
+        if (stage == 0) {
+            if (id.x == 0u && id.y == 0u) {
+                list[0] = 0u
+                groups[0] = 1024u
+                groups[1] = 0u
+                groups[2] = 1u
+            }
+
+            return
+        }
+
+        if (stage == 4 || stage == 6) {
+            // A group for each block that gets something.
+            val slot = int(group.y) * 1024 + int(group.x)
+            if (slot < int(list[0])) {
+                val block = int(list[slot + 2])
+                if (stage == 4) {
+                    Move(block, int(index))
+                } else {
+                    for (each in 0 .. 3) {
+                        nodes[(block * 64 + int(index)) * 4 + each] = 0
+                    }
+                }
+            }
+
+            return
+        }
+
+        val at = int(id.y) * 2048 + int(id.x)
+        if (stage == 2 || stage == 8 || stage == 9) {
+            if (at < blocksX * blocksY * blocksZ) {
+                if (stage == 2) {
+                    List(at)
+                } else {
+                    Rest(at)
+                }
+            }
+
+            return
+        }
+
+        if (at >= count) {
+            return
+        }
+
+        val grain = at * 28
+        if (stage == 3) {
+            Scatter(grain)
+        } else if (stage == 5) {
+            Gather(grain)
+        } else {
+            val key = Key(Load(grain)) * 5
+            if (stage == 1) {
+                blocks[key + 4] = step
+            } else if (stage == 7) {
+                val v = Load(grain + 3)
+                atomicMax(blocks[key], asuint(dot(v, v)))
+            } else if (blocks[key + 3] > 0u) {
+                for (each in 3 .. 14) {
+                    grains[grain + each] = 0f
+                }
+            } else {
+                atomicMax(list[1], step)
+            }
+        }
+    }
+}

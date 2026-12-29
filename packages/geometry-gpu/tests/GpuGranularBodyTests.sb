@@ -1,0 +1,159 @@
+module GpuGranularBodyTests
+
+import Geometry
+import Geometry.Gpu
+import Geometry.Granular
+import Geometry.Volumes
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestDevices
+
+private let ground = GranularObstacle(Solid.box(Vector3(9, 1, 9)).moved(by: Vector3(0, -0.5, 0)))
+
+private fn room(_ half: F32, _ height: F32, _ spacing: F32) -> GranularSettings => GranularSettings(bounds: BoundingBox(Vector3(-half, -spacing * 5, -half), Vector3(half, height, half)), spacing: spacing)
+
+private fn middle(_ body: GranularBody) -> Vector3 => body.places.reduce(Vector3.zero) { $0 + $1 } * (1 / F32(body.count))
+
+// Its places in an order of their own.
+private fn sorted(_ body: GranularBody) -> Vector3[] => body.places.sorted { $0.x < $1.x || $0.x == $1.x && ($0.y < $1.y || $0.y == $1.y && $0.z < $1.z) }
+
+// How far from its middle it reaches, on average.
+private fn spread(_ body: GranularBody) -> F32 {
+    let center = middle(body)
+    return body.places.reduce(0 as F32) { $0 + ($1 - center).length } / F32(body.count)
+}
+
+@test(arguments: Backend.all)
+fn momentumAndMassAreKept(_ backend: Backend) throws {
+    try backend.run { kernels in
+        for (number, stuff) in [GranularMaterial.snow, .mud, .sand].enumerated() {
+            // Two lumps that meet in the air, with nothing else about.
+            var body = try GranularBody(stuff, GranularSettings(bounds: BoundingBox(Vector3(repeating: -1), Vector3(repeating: 1)), spacing: 0.1, gravity: .zero))
+            try body.fill(Vector3(-0.45, -0.2, -0.2), Vector3(-0.05, 0.2, 0.2), velocity: Vector3(2.5, 0.3, 0), seed: Seed(U64(number)))
+            try body.fill(Vector3(0.05, -0.1, -0.2), Vector3(0.45, 0.3, 0.2), velocity: Vector3(-0.5, 0, 0.4), seed: Seed(9))
+            let momentum = body.momentum
+            var cpu = body
+            let made = try body.run(0.1, on: kernels)
+            expect(made.isFromDevice, made.fellBack?.description() ?? "")
+            try cpu.run(0.1)
+            let share = (body.momentum - momentum).length / (F32(body.mass) * 2.5)
+            expect(share < 1e-3 && body.count == 1024, "\(number): \(share)")
+            // As long as they have not had time to part, they are the CPU's.
+            expect((middle(body) - middle(cpu)).length < 1e-3 && (spread(body) - spread(cpu)).abs() < 2e-3, "\(number): \(middle(body)) and \(middle(cpu)), \(spread(body)) and \(spread(cpu))")
+            expect((body.time - cpu.time).abs() < 1e-5)
+        }
+    }
+}
+
+@test(arguments: Backend.all)
+fn itIsTheSameEachTime(_ backend: Backend) throws {
+    try backend.run { kernels in
+        fn made() throws -> Vector3[] {
+            var body = try GranularBody(.snow, room(0.6, 0.8, 0.08), obstacles: [ground])
+            try body.fill(Vector3(-0.2, 0.05, -0.2), Vector3(0.2, 0.4, 0.2), velocity: Vector3(1, -1, 0), seed: Seed(1))
+            _ = try body.run(0.15, on: kernels)
+            return body.places
+        }
+
+        expect(try made() == made())
+    }
+}
+
+@test(arguments: Backend.all)
+fn whatRestsIsLeftOutUntilABladePushesIt(_ backend: Backend) throws {
+    try backend.run { kernels in
+        let blade = GranularObstacle(.box(Vector3(0.24, 0.8, 2)), motion: GranularMotion { time in (offset: Vector3(-0.75 + (time - 1.5).maximum(0) * 0.8, 0.4, 0), turn: .identity) })
+        var body = try GranularBody(.sand, room(1.1, 0.8, 0.1), obstacles: [ground, blade])
+        try body.fill(Vector3(-0.3, 0, -0.3), Vector3(0.3, 0.2, 0.3), seed: Seed(1))
+        var cpu = body
+        let still = try body.settle(within: 1.4, on: kernels)
+        expect(still.isFromDevice && still.value, "resting \(body.resting) of \(body.count)")
+        expect(body.resting == body.count && body.fastest == 0)
+        let before = sorted(body)
+        _ = try body.run(0.1, on: kernels)
+        expect(sorted(body) == before)
+        _ = try body.run(2.7 - body.time, on: kernels)
+        try cpu.run(2.7)
+        expect(body.places.allSatisfy { $0.x > -0.35 } && (middle(body) - middle(cpu)).length < 0.03, "\(middle(body)) and \(middle(cpu))")
+    }
+}
+
+@test(arguments: Backend.all)
+fn snowLiesOnATable(_ backend: Backend) throws {
+    try backend.run { kernels in
+        let table = GranularObstacle(Solid.box(Vector3(0.9, 0.2, 0.9)).moved(by: Vector3(0, 0.6, 0)), friction: 0.9)
+        let settings = GranularSettings(bounds: BoundingBox(Vector3(-1.1, -0.5, -1.1), Vector3(1.1, 1.9, 1.1)), spacing: 0.1)
+        var body = try GranularBody(.snow, settings, obstacles: [ground, table])
+        let made = try body.snow(depth: 0.25, seconds: 0.8, seed: Seed(1), on: kernels)
+        expect(made.isFromDevice, made.fellBack?.description() ?? "")
+        let fell = 0.25 as F32 * 1.2 * 1.2 * 150
+        expect((F32(body.mass) - fell).abs() < fell * 0.05)
+        _ = try body.run(0.6, on: kernels)
+        let places = body.places
+        let on = places.filter { $0.x.abs() < 0.4 && $0.z.abs() < 0.4 && $0.y > 0.7 }.count
+        let under = places.filter { $0.x.abs() < 0.3 && $0.z.abs() < 0.3 && $0.y < 0.45 }.count
+        expect(on > places.count / 4 && under < on / 10, "\(on) on it, \(under) under it, of \(places.count)")
+        expect(places.allSatisfy { table.solid.distance($0) > -0.08 && $0.y > -0.08 })
+    }
+}
+
+// How steep the flank of a heap is, in degrees, as the CPU's test has it.
+private fn slope(_ body: GranularBody) -> F32 {
+    let h = body.settings.spacing
+    var tops = F32[](repeating: 0, count: 80)
+    for at in body.places {
+        let ring = Int((at.x * at.x + at.z * at.z).squareRoot() / h)
+        if ring < 80 {
+            tops[ring] = tops[ring].maximum(at.y)
+        }
+    }
+
+    let foot = tops.firstIndex { $0 < h * 1.2 } ?? 79
+    let (a, b) = (foot / 2, foot * 9 / 10)
+    return PortableMath.atan2(y: tops[a] - tops[b], x: F32(b - a) * h) * 180 / F32.pi
+}
+
+@test(arguments: Backend.all)
+fn aHeapRestsAtTheProcessorsAngle(_ backend: Backend) throws {
+    try backend.run { kernels in
+        for friction in [25, 40] {
+            // A cone put down far steeper than its angle: the one slumps, and the other, which
+            // is a few cells high, stays.
+            var stuff = GranularMaterial.sand
+            stuff.friction = F32(friction)
+            var body = try GranularBody(stuff, room(0.9, 0.7, 0.06), obstacles: [ground])
+            try body.fill(Vector3(-0.3, 0, -0.3), Vector3(0.3, 0.6, 0.3), seed: Seed(1)) { at in at.y < (0.3 - (at.x * at.x + at.z * at.z).squareRoot()) * 1.8 }
+            var cpu = body
+            let still = try body.settle(within: 3, on: kernels)
+            expect(still.isFromDevice)
+            _ = try cpu.settle(within: 3)
+            expect((slope(body) - slope(cpu)).abs() < 2, "\(friction): \(slope(body)) and \(slope(cpu))")
+        }
+    }
+}
+
+@test
+fn whatADeviceCannotIsTheProcessors() throws {
+    let kernels = try GpuKernels(TestDevices.null())
+    // Nothing in it.
+    var body = try GranularBody(.sand, room(0.6, 0.8, 0.1))
+    expect(!(try body.run(0.01, on: kernels)).isFromDevice)
+    expect(!(try body.run(0.01, on: none)).isFromDevice)
+    expect((try? body.run(-1, on: kernels)) == none)
+    // An obstacle without bounds.
+    let endless = GranularObstacle(Solid(bounds: BoundingBox(Vector3(repeating: -F32.infinity), Vector3(repeating: .infinity))) { _ in 1 }, motion: GranularMotion { _ in (offset: .zero, turn: .identity) })
+    var other = try GranularBody(.sand, room(0.6, 0.8, 0.1), obstacles: [endless])
+    try other.fill(Vector3(-0.1, 0, -0.1), Vector3(0.1, 0.2, 0.1), seed: Seed(1))
+    if case .Unsuitable(_)? = (try other.run(0.01, on: kernels)).fellBack { } else {
+        expect(false)
+    }
+
+    let source = CancellationTokenSource()
+    source.cancel()
+    var last = try GranularBody(.sand, room(0.6, 0.8, 0.1))
+    try last.fill(Vector3(-0.1, 0, -0.1), Vector3(0.1, 0.2, 0.1), seed: Seed(1))
+    expect((try? last.run(0.01, on: kernels, cancel: source.token)) == none)
+    kernels.dispose()
+}

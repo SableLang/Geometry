@@ -141,8 +141,8 @@ only `Geometry`, and `Geometry.Remeshing` needs the last two as well.
 
 ## On a graphics device
 
-`packages/geometry-gpu` runs kernels of `Geometry.Fields`, `Geometry.Terrain` and
-`Geometry.Points` on Vulkan or Metal, on a device you give it. A `FieldRecipe` lists the operations: noise, masks and blending,
+`packages/geometry-gpu` runs kernels of `Geometry.Fields`, `Geometry.Terrain`,
+`Geometry.Points` and `Geometry.Granular` on Vulkan or Metal, on a device you give it. A `FieldRecipe` lists the operations: noise, masks and blending,
 slope, bends, how much sky is seen, warping, blur, resampling and distances. Those that
 follow each other are joined into one dispatch. The same recipe runs on the CPU, which is
 what happens where there is no device or too little memory; the result says which it was.
@@ -195,6 +195,16 @@ at half a meter, take 2 ms of a frame:
 |---|---|---|---|---|
 | CPU | 0.5 ms | 1.6 ms | 4.9 ms | 20 ms |
 | device | 0.5 ms | 0.6 ms | 1.8 ms | 6.4 ms |
+
+`GpuGranularBody` moves snow, wet soil and sand by the CPU's laws among the same obstacles, and
+`run`, `settle` and `snow` take a device as well. No point is lost, momentum is kept to 0.1%, and
+in the tests a heap rested within half a degree of the CPU's. A step of falling snow, of which a
+second has 1,800 at a spacing of 4 cm:
+
+| points | CPU | device |
+|---|---|---|
+| 200,000 | 7 ms | 14 ms |
+| 2,000,000 | 131 ms | 137 ms |
 
 Rivers (`Drainage`) and mountain ranges (`Uplift`) stay on the CPU. They follow water
 from each sample to the next in order; a device would go over the whole map once for each

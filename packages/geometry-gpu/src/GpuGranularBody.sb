@@ -1,0 +1,305 @@
+module Geometry.Gpu
+
+import Geometry.Granular
+import Platform.Graphics
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A `GranularBody` on the device: snow, wet soil or sand that moves by the CPU's laws, among the
+/// same obstacles.
+///
+/// It is not the CPU's to the bit, and two flows that begin alike do not stay so: they agree in
+/// what can be measured. No point is lost, momentum is kept to 0.1% of what is in motion, and a
+/// heap rests within two degrees of the CPU's. On one device it is the same each time, as what the
+/// points add up to is summed in whole numbers.
+///
+/// An obstacle that moves is taken as its distances every half a cell, so its edges are round by
+/// as much.
+///
+/// ```sable
+/// import Geometry.Granular
+///
+/// fn later(_ body: GranularBody, _ kernels: GpuKernels) throws(GpuError) -> GranularBody {
+///     let there = try GpuGranularBody(kernels, body)
+///     defer { there.dispose() }
+///     _ = try there.run(2)
+///     return try there.body()
+/// }
+/// ```
+public final class GpuGranularBody {
+    private let kernels: GpuKernels
+    private var begun: GranularBody
+    private let movers: GranularObstacle[]
+    private var held: GpuNumbers[] = []
+    private var stage: GpuStage? = none
+    private var isDisposed: Bool = false
+
+    // The seconds and steps since `begun`, and the step at which it was last asked what rests.
+    private var seconds: F32 = 0
+    private var step: Int = 0
+    private var asked: Int = 0
+
+    // About what a step does for each point, and how many steps the obstacles' poses are sent for
+    // at a time.
+    private static let cost = 1200
+    private static let together = 64
+
+    /// The body sent to the device, in frames of its own.
+    ///
+    /// Throws `Unsuitable` for one with no points, and for an obstacle that moves and has no
+    /// bounds; and `OutOfMemory`: a point takes 112 bytes and a cell of the box 36.
+    public init(_ kernels: GpuKernels, _ body: GranularBody) throws(GpuError) {
+        if body.count == 0 {
+            throw .Unsuitable("There are no points.")
+        }
+
+        self.kernels = kernels
+        begun = body
+        movers = body.obstacles.filter { $0.motion != none }.toArray()
+        do {
+            try fill()
+        } catch {
+            dispose()
+            throw error
+        }
+    }
+
+    /// How many points there are.
+    public var count: Int => begun.count
+
+    /// How many seconds have passed, with those before it came to the device.
+    public var time: F32 => begun.time + seconds
+
+    /// Goes on for so many seconds, 0 to 100,000, in frames of its own that are waited for. False
+    /// if it was canceled, and then it is where it was stopped. Throws `Unsuitable` for a time out
+    /// of its range.
+    public fn run(_ seconds: F32, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(GpuError) -> Bool {
+        if !(seconds >= 0 && seconds <= 100_000) {
+            throw .Unsuitable("The seconds must be from 0 to 100,000.")
+        }
+
+        let steps = Int((seconds / begun.step).rounded(.Up))
+        let dt = seconds / F32(steps.max(1))
+        let most = (GpuKernels.workASlice / (count * GpuGranularBody.cost)).max(1).min(GpuGranularBody.together)
+        var done = 0
+        while done < steps {
+            if cancel.isCancellationRequested {
+                return false
+            }
+
+            let block = (steps - done).min(GpuGranularBody.together)
+            if !movers.isEmpty {
+                try held[2].upload(poses(block, dt))
+            }
+
+            var part = 0
+            while part < block {
+                let turn = (block - part).min(most)
+                try kernels.alone("stuff in motion") { list in
+                    for at in part..<part + turn {
+                        record(list, pose: at * movers.count * 20, dt)
+                    }
+                }
+
+                part += turn
+            }
+
+            self.seconds += dt * F32(block)
+            done += block
+            progress(F32(done) / F32(steps))
+        }
+
+        return true
+    }
+
+    /// Goes on until everything rests, for so many seconds at the most. False where it does not by
+    /// then.
+    public fn settle(within seconds: F32) throws(GpuError) -> Bool {
+        let end = time + seconds
+        while !(try isAtRest()) {
+            if time >= end {
+                return false
+            }
+
+            _ = try run(0.1)
+        }
+
+        return true
+    }
+
+    /// The body as it is now, on the CPU, to go on with there or to make its meshes. Its points are
+    /// in another order. Read in frames of its own.
+    public fn body() throws(GpuError) -> GranularBody {
+        var made = begun
+        let blocks = try held[5].readWords()
+        // The buffer may have room for more.
+        let words = (try held[3].read())[0..<count * GranularBody.wordsAPoint].toArray()
+        made.take(words, quiet: (0..<blocks.count / 5).map { F32(blocks[$0 * 5 + 1]) }.toArray(), naps: (0..<blocks.count / 5).map { U8(blocks[$0 * 5 + 3]) }.toArray(), after: seconds, steps: step)
+        return made
+    }
+
+    /// Gives back what is held on the device, once no frame uses it.
+    public fn dispose() {
+        if isDisposed {
+            return
+        }
+
+        isDisposed = true
+        stage?.dispose(kernels)
+        for numbers in held {
+            numbers.dispose()
+        }
+    }
+
+    // Goes on with a body that has got points, or lost some, among the same obstacles.
+    fn replace(_ body: GranularBody) throws(GpuError) {
+        begun = body
+        (seconds, step, asked) = (0, 0, 0)
+        if body.count * GranularBody.wordsAPoint > held[3].count {
+            stage?.dispose(kernels)
+            stage = none
+            held[3].dispose()
+            // With room for more.
+            held[3] = try GpuNumbers(kernels, count: body.count * 3 / 2 * GranularBody.wordsAPoint, name: "points in motion")
+        }
+
+        try send()
+    }
+
+    private fn isAtRest() throws(GpuError) -> Bool {
+        if asked == 0 {
+            return begun.resting == begun.count
+        }
+
+        return Int((try held[6].readWords())[1]) < asked
+    }
+
+    private fn fill() throws(GpuError) {
+        let blocks = Int(begun.blocks.volume)
+        let shapes = try shapes()
+        let points = begun.count * GranularBody.wordsAPoint
+        for (count, name) in [(blocks * 321, "obstacles that stand"), (shapes.count, "obstacles that move"), ((movers.count * 20 * GpuGranularBody.together).max(1), "poses of obstacles"), (points, "points in motion"), (blocks * 256, "nodes of a body"), (blocks * 5, "blocks of a body"), (blocks + 2, "blocks in motion"), (3, "groups in motion")] {
+            held.append(try GpuNumbers(kernels, count: count, name: name, isIndirect: count == 3))
+        }
+
+        try held[0].upload(begun.wallWords)
+        try held[1].upload(shapes)
+        try held[4].upload(U32[](repeating: 0, count: blocks * 256))
+        try send()
+    }
+
+    // The points, and what rests.
+    private fn send() throws(GpuError) {
+        var words = begun.words
+        words.append(contentsOf: F32[](repeating: 0, count: held[3].count - words.count))
+        try held[3].upload(words)
+        let (quiet, naps) = begun.restWords
+        try held[5].upload((0..<naps.count).flatMap { [0 as U32, U32(quiet[$0]), naps[$0] > 0 ? 1 : 0, U32(naps[$0]), 0] }.toArray())
+        try held[6].upload(U32[](repeating: 0, count: held[6].count))
+        if stage == none {
+            stage = try GpuStage(kernels, .granularBody, held, width: 8, depth: 8)
+        }
+    }
+
+    // The distances of the obstacles that move, in their own places.
+    private fn shapes() throws(GpuError) -> F32[] {
+        var heads: F32[] = []
+        var all: F32[] = []
+        for one in movers {
+            let box = one.solid.bounds
+            let h = begun.settings.spacing
+            let (low, size) = (box.minimum - Vector3(repeating: h), box.size + Vector3(repeating: 2 * h))
+            if !low.isFinite || !size.isFinite || !(size.x > 0 && size.y > 0 && size.z > 0) {
+                throw .Unsuitable("An obstacle that moves must have bounds.")
+            }
+
+            var step = h * 0.5
+            while (size.x / step + 2) * (size.y / step + 2) * (size.z / step + 2) > 16_000_000 {
+                step *= 1.25
+            }
+
+            let (wide, high, deep) = (Int(size.x / step) + 2, Int(size.y / step) + 2, Int(size.z / step) + 2)
+            let start = movers.count * 10 + all.count
+            let friction = one.isSticky ? -1 : one.friction.minimum(1e30)
+            heads.append(contentsOf: [friction, low.x, low.y, low.z, 1 / step, F32(wide), F32(high), F32(deep), F32(start / 4096), F32(start % 4096)])
+            let (solid, wideStep) = (one.solid, step)
+            var made = F32[](repeating: 0, count: wide * high * deep)
+            made.parallelModifyChunks(of: wide, degree: begun.threads) { row in
+                let (y, z) = (row.startIndex / wide % high, row.startIndex / (wide * high))
+                for x in 0..<wide {
+                    let far = solid.distance(low + Vector3(F32(x), F32(y), F32(z)) * wideStep)
+                    row[x] = far.isNaN ? 1e9 : far.maximum(-1e9).minimum(1e9)
+                }
+            }
+
+            all.append(contentsOf: made)
+        }
+
+        heads.append(contentsOf: all)
+        return heads.isEmpty ? [0] : heads
+    }
+
+    // Where the obstacles are in each of the next steps, and in the one after it.
+    private fn poses(_ steps: Int, _ dt: F32) -> F32[] {
+        var made: F32[] = []
+        for number in 0..<steps {
+            let before = time + F32(number) * dt
+            let now = before + dt
+            for one in movers {
+                let motion = one.motion!
+                let (here, next, was) = (motion.at(now), motion.at(now + dt), motion.at(before))
+                let soon = motion.at(before + 0.01)
+                let isMoving = soon.offset != was.offset || soon.turn != was.turn
+                let reach = one.solid.bounds.center.length + one.solid.bounds.size.length * 0.5 + begun.settings.spacing * 4
+                let back = here.turn.conjugate
+                made.append(contentsOf: [here.offset.x, here.offset.y, here.offset.z, back.x, back.y, back.z, back.w])
+                made.append(contentsOf: [next.offset.x, next.offset.y, next.offset.z, next.turn.x, next.turn.y, next.turn.z, next.turn.w])
+                made.append(contentsOf: [was.offset.x, was.offset.y, was.offset.z, isMoving ? reach : -1, 0, 0])
+            }
+        }
+
+        made.append(contentsOf: F32[](repeating: 0, count: held[2].count - made.count))
+        return made
+    }
+
+    private fn record(_ list: any CommandList, pose: Int, _ dt: F32) {
+        let (settings, material) = (begun.settings, begun.material)
+        let (e, n) = (material.stiffness, material.widening)
+        let (mu, lambda) = (e / (2 * (1 + n)), e * n / ((1 + n) * (1 - 2 * n)))
+        let law = Yield(material, mu, lambda)
+        let blocks = begun.blocks
+        step += 1
+        let numbers = [begun.restAfter, settings.spacing, settings.bounds.minimum.x, settings.bounds.minimum.y, settings.bounds.minimum.z, dt, material.density, mu, lambda, law.sine, law.pull, law.hold, law.crush < 1e30 ? law.crush : -1, law.hardening, settings.gravity.x, settings.gravity.y, settings.gravity.z].map { RecipeWork.bits($0) }.toArray()
+        let rows = (count + 2047) / 2048
+        let blockRows = (Int(blocks.volume) + 2047) / 2048
+        fn go(_ which: Int, reads: Int[], writes: Int[], rows: Int) {
+            var constants = [which, count, Int(blocks.x), Int(blocks.y), Int(blocks.z), step, pose, movers.count].map { I32($0) }.toArray()
+            constants.append(contentsOf: numbers)
+            if rows == 0 {
+                stage!.record(list, reads: reads, writes: writes, constants, groups: 7)
+            } else {
+                stage!.record(list, reads: reads, writes: writes, constants, width: which == 0 ? 8 : 2048, depth: rows)
+            }
+        }
+
+        if (step - 1) % GranularBody.restEvery == 0 {
+            asked = step
+            go(7, reads: [], writes: [3, 5], rows: rows)
+            go(8, reads: [2], writes: [5], rows: blockRows)
+            go(9, reads: [], writes: [5], rows: blockRows)
+            go(10, reads: [], writes: [3, 5, 6], rows: rows)
+        }
+
+        if step == 1 {
+            go(1, reads: [], writes: [3, 5], rows: rows)
+        }
+
+        go(0, reads: [], writes: [6, 7], rows: 8)
+        go(2, reads: [], writes: [5, 6, 7], rows: blockRows)
+        go(3, reads: [], writes: [3, 4, 5], rows: rows)
+        go(4, reads: [0, 1, 2], writes: [4, 6], rows: 0)
+        go(5, reads: [0], writes: [3, 4, 5], rows: rows)
+        go(6, reads: [], writes: [4, 6], rows: 0)
+    }
+}
