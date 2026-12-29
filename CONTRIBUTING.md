@@ -29,7 +29,7 @@ benchmarks are run from their package's directory,** `packages/geometry` or
 
 A generator has no recorded result to be compared with, so its tests check what must be
 true: `GeneratorChecks` has the seeds, threads, tiles, limits and bits, and
-`GroundChecks`, `GroundMeasures` and `Invariants` what is made. `GroundShapes` is ground
+`GroundChecks`, `GroundMeasures`, `ValleyMeasures` and `Invariants` what is made. `GroundShapes` is ground
 whose answers are known, and some that is real. `GroundChecksTests.aGeneratorWithItsChecks`
 is one with all its checks, to copy. A `GroundPicture` in `tests/data/pictures` is for a
 person to judge: record it with `SABLE_UPDATE_SNAPSHOTS=1 sable test NAME`, look at it, and
