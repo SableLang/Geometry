@@ -1,0 +1,445 @@
+module Geometry.Gpu
+
+import Geometry
+import Geometry.Volumes
+import Platform.Graphics
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A `Sculpture` on the device: brushes change its samples there, and the pieces of the mesh
+/// they reach are made there again, in buffers that can be drawn as they are.
+///
+/// It keeps the CPU's laws: the same blocks have samples, no sample is off by more than a
+/// thousandth of the spacing, and the mesh is closed and manifold with the borders of its pieces
+/// bit for bit the same. Where a sample is 0 but for rounding, a corner may be on its other side.
+/// Faces are triangles here.
+///
+/// How large each piece will be is counted first, so no room is wasted on what may be.
+///
+/// ```sable
+/// import Geometry.Volumes
+/// import Sable.Math.Geometry
+///
+/// fn carve(_ rock: Sculpture, _ kernels: GpuKernels) throws(GpuError) -> SculptPiece[] {
+///     let there = try GpuSculpture(kernels, rock)
+///     defer { there.dispose() }
+///     _ = try there.apply([.ball(Vector3(1, 0, 0), radius: 0.4, isAdded: false)])
+///     return there.pieces
+/// }
+/// ```
+public final class GpuSculpture {
+    private let kernels: GpuKernels
+
+    // Its states are the CPU's too; its samples are on the device.
+    private var shape: Sculpture
+    private var made: [Int: SculptPiece] = [:]
+    private var held: GpuNumbers[] = []
+    private var stage: GpuStage? = none
+    private var cornerRoom: GpuRanges = GpuRanges(0)
+    private var indexRoom: GpuRanges = GpuRanges(0)
+    private var isDisposed: Bool = false
+
+    // A failure left pieces out.
+    private var isStale: Bool = false
+
+    // How many blocks, and pieces, are done at a time; and how many brushes.
+    private static let batch: Int = 512
+    private static let brushesAtOnce: Int = 1024
+
+    private static let work = 0
+    private static let brushes = 1
+    private static let states = 2
+    private static let samples = 3
+    private static let rows = 4
+    private static let cells = 5
+    private static let results = 6
+    private static let corners = 7
+    private static let indices = 8
+
+    /// A sculpture sent to the device, and its mesh made there, in frames of its own. A block
+    /// near the surface takes 16 KB. Throws `OutOfMemory`.
+    public init(_ kernels: GpuKernels, _ sculpture: Sculpture) throws(GpuError) {
+        self.kernels = kernels
+        shape = sculpture
+        do {
+            let count = shape.states.count
+            let slots = shape.samples.count.max(64) * 5 / 4
+            let sizes = [(1 << 14, "what brushes do"), (1 << 10, "brushes"), (count, "blocks of a solid"), (slots * 4096, "samples of a solid"), (GpuSculpture.batch * 578, "rows of pieces"), (GpuSculpture.batch * 4913, "cells of pieces"), (GpuSculpture.batch * 3, "counts of pieces"), (1 << 15, "corners of pieces"), (1 << 16, "indices of pieces")]
+            for (size, name) in sizes {
+                held.append(try GpuNumbers(kernels, count: size, name: name, isMesh: name == "indices of pieces" || name == "corners of pieces"))
+            }
+
+            try held[GpuSculpture.states].upload(shape.states.map { U32.truncating($0) }.toArray())
+            var all: F32[] = []
+            all.reserveCapacity(shape.samples.count * 4096)
+            for slot in 0..<shape.samples.count {
+                if shape.samples[slot].isEmpty {
+                    all.append(contentsOf: F32[](repeating: 0, count: 4096))
+                } else {
+                    all.append(contentsOf: shape.samples[slot])
+                    shape.set(slot, [])
+                }
+            }
+
+            try held[GpuSculpture.samples].upload(all)
+            cornerRoom = GpuRanges(held[GpuSculpture.corners].count / 8)
+            indexRoom = GpuRanges(held[GpuSculpture.indices].count)
+            try prepare()
+            try meshAll()
+        } catch {
+            dispose()
+            throw error
+        }
+    }
+
+    /// How many meters one sample is from the next.
+    public var spacing: F32 => shape.spacing
+
+    /// How many blocks have samples.
+    public var blockCount: Int => shape.blockCount
+
+    /// Where the pieces are, in the order of their blocks.
+    public var pieces: SculptPiece[] => made.keys.sorted().map { made[$0]! }.toArray()
+
+    /// The corners of all pieces, for the caller's own shaders once `use` has been recorded:
+    /// eight 32-bit floats each, its place, a number of its own in the piece, which way is out,
+    /// and 0. It is another buffer when it has grown, which `apply` may do.
+    public var cornerBuffer: BufferHandle => held[GpuSculpture.corners].buffer
+
+    /// The indices of all pieces, 32 bits each, counted from the first corner of theirs.
+    public var indexBuffer: BufferHandle => held[GpuSculpture.indices].buffer
+
+    /// Records that what comes next in the caller's list draws the pieces: `corners` says how it
+    /// reads those, in a shader or as vertices.
+    public fn use(_ list: any CommandList, corners: ResourceState = .ShaderRead) {
+        held[GpuSculpture.corners].use(list, for: corners)
+        held[GpuSculpture.indices].use(list, for: .VertexInput)
+    }
+
+    /// Does what `Sculpture.apply` does, in frames of its own that are waited for, and says which
+    /// blocks' pieces may be others now. No frame that draws the pieces may be on its way.
+    ///
+    /// Throws `Unsuitable` for a brush the CPU's throws for, and then it is as it was; and
+    /// `OutOfMemory`, and then a later call makes the pieces that are left out.
+    public fn apply(_ strokes: SculptBrush[]) throws(GpuError) -> Int3[] {
+        var changed: [Int: Bool] = [:]
+        // All that is wrong is found before anything is done.
+        var trial = shape
+        do {
+            _ = try trial.plan(strokes)
+        } catch {
+            throw .Unsuitable(error.description())
+        }
+
+        if isStale {
+            try meshAll()
+        }
+
+        var at = 0
+        while at < strokes.count {
+            let end = (at + GpuSculpture.brushesAtOnce).min(strokes.count)
+            let part = strokes[at..<end].toArray()
+            var next = shape
+            let plan: SculptPlan
+            do {
+                plan = try next.plan(part)
+            } catch {
+                throw .Unsuitable(error.description())
+            }
+
+            let old = shape
+            shape = next
+            isStale = true
+            try change(plan, part, from: old)
+
+            isStale = false
+            for block in plan.touched {
+                changed[block] = true
+            }
+
+            at = end
+        }
+
+        return changed.keys.sorted().map { shape.place($0) }.toArray()
+    }
+
+    /// A piece as the CPU has them, but of triangles. Fetched in frames of its own.
+    public fn read(_ piece: SculptPiece) throws(GpuError) -> VolumePiece {
+        let corners = try held[GpuSculpture.corners].read(piece.firstCorner * 8, piece.corners * 8)
+        return GpuSculpture.piece(piece.block, corners[0...], (try held[GpuSculpture.indices].readWords(piece.firstIndex, piece.indices))[0...])
+    }
+
+    /// The whole surface as one mesh, fetched in frames of its own.
+    public fn mesh() throws(GpuError) -> EditMesh {
+        let corners = try held[GpuSculpture.corners].read()
+        let indices = try held[GpuSculpture.indices].readWords()
+        return VolumePiece.joined(pieces.map { GpuSculpture.piece($0.block, corners[$0.firstCorner * 8..<($0.firstCorner + $0.corners) * 8], indices[$0.firstIndex..<$0.firstIndex + $0.indices]) }.toArray())
+    }
+
+    /// The solid as it is now, on the CPU, fetched in frames of its own.
+    public fn sculpture() throws(GpuError) -> Sculpture {
+        let all = try held[GpuSculpture.samples].read(0, shape.samples.count * 4096)
+        var made = shape
+        for slot in shape.states where slot >= 0 {
+            made.set(Int(slot), all[Int(slot) * 4096..<(Int(slot) + 1) * 4096].toArray())
+        }
+
+        return made
+    }
+
+    /// Gives back what is held on the device, once no frame uses it.
+    public fn dispose() {
+        if isDisposed {
+            return
+        }
+
+        isDisposed = true
+        stage?.dispose(kernels)
+        for numbers in held {
+            numbers.dispose()
+        }
+    }
+
+    // MARK: Its own
+
+    private static fn piece(_ block: Int3, _ corners: F32[:], _ indices: U32[:]) -> VolumePiece {
+        let (from, first) = (corners.startIndex, indices.startIndex)
+        let count = corners.count / 8
+        let positions = (0..<count).map { Vector3(corners[from + $0 * 8], corners[from + $0 * 8 + 1], corners[from + $0 * 8 + 2]) }.toArray()
+        let names = (0..<count).map { number in
+            let name = I32(corners[from + number * 8 + 3])
+            let cell = name / 32
+            return VolumeCorner(cell: block * 16 + Int3(cell % 17 - 1, cell / 17 % 17 - 1, cell / 289 - 1), part: Int(name % 32))
+        }.toArray()
+
+        let faces = (0..<indices.count / 3).map { [Int(indices[first + $0 * 3]), Int(indices[first + $0 * 3 + 1]), Int(indices[first + $0 * 3 + 2])] }.toArray()
+        return VolumePiece(block: block, positions: positions, corners: names, faces: faces)
+    }
+
+    private fn prepare() throws(GpuError) {
+        stage?.dispose(kernels)
+        stage = none
+        stage = try GpuStage(kernels, .sculpture, held, width: 8, depth: 8)
+    }
+
+    // Has room for so many numbers in a buffer; what is in it is kept if it says so.
+    private fn grow(_ which: Int, _ count: Int, isKept: Bool) throws(GpuError) {
+        let old = held[which]
+        if old.count >= count {
+            return
+        }
+
+        let more = try GpuNumbers(kernels, count: count.max(old.count * 3 / 2), name: "more of a solid", isMesh: which >= GpuSculpture.corners)
+        if isKept {
+            do {
+                try kernels.alone("more room") { list in old.copy(list, to: more) }
+            } catch {
+                more.dispose()
+                throw error
+            }
+        }
+
+        stage?.dispose(kernels)
+        stage = none
+        old.dispose()
+        held[which] = more
+        try prepare()
+    }
+
+    private fn meshAll() throws(GpuError) {
+        for block in made.keys.toArray() {
+            forget(block)
+        }
+
+        // The states are sent whole: what failed may have left them behind.
+        try held[GpuSculpture.states].upload(shape.states.map { U32.truncating($0) }.toArray())
+        isStale = true
+        try mesh((0..<shape.states.count).filter { shape.states[$0] >= 0 }.toArray(), after: none)
+        isStale = false
+    }
+
+    private fn forget(_ block: Int) {
+        if let old = made[block] {
+            cornerRoom.give(old.firstCorner, old.corners)
+            indexRoom.give(old.firstIndex, old.indices)
+            made[block] = none
+        }
+    }
+
+    private fn change(_ plan: SculptPlan, _ strokes: SculptBrush[], from old: Sculpture) throws(GpuError) {
+        try grow(GpuSculpture.samples, shape.samples.count * 4096, isKept: true)
+        var numbers: F32[] = []
+        for brush in strokes {
+            let back = brush.turn.conjugate
+            let soft = 1 + brush.soft / spacing
+            numbers.append(contentsOf: [brush.place.x, brush.place.y, brush.place.z, back.x, back.y, back.z, back.w, brush.half.x, brush.half.y, brush.half.z, brush.round, brush.isAdded ? soft : -soft])
+        }
+
+        try grow(GpuSculpture.brushes, numbers.count, isKept: false)
+        try held[GpuSculpture.brushes].upload(numbers)
+        let blocks = plan.touched.filter { shape.states[$0] >= 0 }.toArray()
+        for block in plan.touched {
+            forget(block)
+        }
+
+        var words: I32[] = []
+        // Which blocks have other places now.
+        for block in plan.touched where shape.states[block] != old.states[block] {
+            words.append(contentsOf: [I32(block), shape.states[block]])
+        }
+
+        let table = words.count / 2
+        // Batches of so many blocks, and of so much work.
+        var ends: Int[] = []
+        var (count, work) = (0, 0)
+        for number in 0..<plan.edits.count {
+            let own = 4096 * 40 * (plan.edits[number].brushes.count + 1)
+            if count == GpuSculpture.batch || count > 0 && work + own > GpuKernels.workASlice {
+                ends.append(number)
+                (count, work) = (0, 0)
+            }
+
+            count += 1
+            work += own
+        }
+
+        ends.append(plan.edits.count)
+        let edits = words.count
+        var brush = edits + plan.edits.count * 5
+        for edit in plan.edits {
+            words.append(contentsOf: [I32(edit.block), I32(edit.slot), I32(edit.start), I32(brush), I32(edit.brushes.count)])
+            brush += edit.brushes.count
+        }
+
+        for edit in plan.edits {
+            words.append(contentsOf: edit.brushes.map { I32($0) }.toArray())
+        }
+
+        let pieces = words.count
+        for block in blocks.prefix(GpuSculpture.batch) {
+            words.append(contentsOf: [I32(block), 0, 0])
+        }
+
+        try send(words)
+        var begin = 0
+        for end in ends {
+            try kernels.alone("brushes on a solid") { list in
+                go(list, 0, reads: [0], writes: [2, 6], 0, begin == 0 ? table : 0, at: 0, other: GpuSculpture.batch)
+                go(list, 1, reads: [0, 1], writes: [3, 6], 0, (end - begin) * 4096, at: edits + begin * 5, other: 0)
+                if end == plan.edits.count {
+                    look(list, blocks.count.min(GpuSculpture.batch), at: pieces)
+                }
+            }
+
+            let results = try held[GpuSculpture.results].readWords()
+            for number in begin..<end {
+                let block = plan.edits[number].block
+                // All of it outside, or inside.
+                if results[number - begin] == 1 {
+                    shape.drop(block, -1)
+                } else if results[number - begin] == 2 && !shape.isAtBorder(block) {
+                    shape.drop(block, -2)
+                }
+            }
+
+            if end == plan.edits.count {
+                try mesh(blocks, after: results, dropped: plan.edits.map { $0.block }.filter { shape.states[$0] < 0 }.toArray())
+            }
+
+            begin = end
+        }
+    }
+
+    // Counts the corners and triangles of so many pieces.
+    private fn look(_ list: any CommandList, _ count: Int, at: Int) {
+        go(list, 2, reads: [0, 2, 3], writes: [GpuSculpture.rows, GpuSculpture.cells], 0, count * 289, at: at, other: 0)
+        go(list, 3, reads: [], writes: [4, 6], 0, count, at: at, other: GpuSculpture.batch)
+    }
+
+    // The pieces of blocks, the first of which are counted already if there are `results`; and
+    // blocks let go are written to the device.
+    private fn mesh(_ blocks: Int[], after results: U32[]?, dropped gone: Int[] = []) throws(GpuError) {
+        var begin = 0
+        while begin < blocks.count || begin == 0 {
+            let now = blocks[begin..<(begin + GpuSculpture.batch).min(blocks.count)].toArray()
+            var counts: U32[] = []
+            if begin == 0, let results {
+                counts = results
+            } else if !now.isEmpty {
+                try send(now.flatMap { [I32($0), 0, 0] }.toArray())
+                try kernels.alone("counts of pieces") { list in look(list, now.count, at: 0) }
+                counts = try held[GpuSculpture.results].readWords()
+            }
+
+            var words: I32[] = []
+            if begin == 0 {
+                for block in gone {
+                    words.append(contentsOf: [I32(block), shape.states[block]])
+                }
+            }
+
+            let table = words.count / 2
+            var total = 0
+            for number in 0..<now.count {
+                let points = Int(counts[GpuSculpture.batch + number * 2])
+                let indices = Int(counts[GpuSculpture.batch + number * 2 + 1])
+                var (corner, index) = (0, 0)
+                if indices > 0 {
+                    corner = try room(GpuSculpture.corners, points)
+                    index = try room(GpuSculpture.indices, indices)
+                    made[now[number]] = SculptPiece(block: shape.place(now[number]), firstCorner: corner, corners: points, firstIndex: index, indices: indices)
+                    total += indices
+                }
+
+                words.append(contentsOf: [I32(now[number]), I32(corner), I32(index)])
+            }
+
+            if table > 0 || total > 0 {
+                try send(words)
+                try kernels.alone("pieces of a solid") { list in
+                    if table > 0 {
+                        go(list, 0, reads: [0], writes: [2, 6], 0, table, at: 0, other: 0)
+                    }
+
+                    go(list, 4, reads: [0, 2, 3, 4], writes: [7], 0, now.count * 289, at: table * 2, other: 0)
+                    go(list, 5, reads: [0, 2, 3, 4, 5], writes: [8], 0, now.count * 289, at: table * 2, other: 0)
+                }
+            }
+
+            begin += GpuSculpture.batch
+        }
+    }
+
+    // Where a piece's corners or indices go; the buffer grows where it is full.
+    private fn room(_ which: Int, _ count: Int) throws(GpuError) -> Int {
+        let isCorner = which == GpuSculpture.corners
+        if let at = isCorner ? cornerRoom.take(count) : indexRoom.take(count) {
+            return at
+        }
+
+        let before = held[which].count
+        try grow(which, before + count * (isCorner ? 8 : 1), isKept: true)
+        let more = held[which].count - before
+        if isCorner {
+            // A corner is eight numbers, and none is torn at the end.
+            cornerRoom.give(before / 8, (before + more) / 8 - before / 8)
+            return cornerRoom.take(count)!
+        }
+
+        indexRoom.give(before, more)
+        return indexRoom.take(count)!
+    }
+
+    private fn send(_ words: I32[]) throws(GpuError) {
+        try grow(GpuSculpture.work, words.count, isKept: false)
+        try held[GpuSculpture.work].upload(words.map { U32.truncating($0) }.toArray())
+    }
+
+    private fn go(_ list: any CommandList, _ which: Int, reads: Int[], writes: Int[], _ begin: Int, _ count: Int, at: Int, other: Int) {
+        let samples = (count - begin).max(other)
+        let constants = [I32(which), I32(begin), I32(count), shape.size.x, shape.size.y, shape.size.z, shape.first.x, shape.first.y, shape.first.z, RecipeWork.bits(spacing), RecipeWork.bits(spacing * Sculpture.band), I32(at), I32(other)]
+        stage!.record(list, reads: reads, writes: writes, constants, width: 2048, depth: (samples + 2047) / 2048)
+    }
+}

@@ -1,0 +1,448 @@
+module Geometry.Volumes
+
+import Geometry
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A solid that is changed by hand: brushes put something on or take it away, and only the
+/// blocks a brush reaches are done again, and only their pieces of the mesh.
+///
+/// It is distances on a grid, in blocks of 16 samples a side, kept only near the surface. How it
+/// came to be is not kept, so the thousandth brush takes no longer than the first. Its mesh is
+/// closed and manifold, as a `Volume`'s is, and closed at the bounds. Edges are cut off by up to
+/// half the spacing.
+///
+/// ```sable
+/// import Sable.Math.Geometry
+///
+/// var rock = try! Sculpture(bounds: BoundingBox(Vector3(repeating: -2), Vector3(repeating: 2)), spacing: 0.1)
+/// _ = try! rock.apply([.ball(.zero, radius: 1)])
+/// let changed = try! rock.apply([.stroke(Vector3(-2, 0, 0), Vector3(2, 0, 0), radius: 0.3, soft: 0.2, isAdded: false)])
+/// assert(!changed.isEmpty && rock.mesh().validate().boundary.isEmpty)
+/// ```
+public struct Sculpture: Sendable {
+    // How far from the surface the distances go on, in spacings.
+    package static let band: F32 = 8
+
+    /// How many meters one sample is from the next.
+    public let spacing: F32
+
+    /// The first block, in blocks from the origin, and how many there are each way.
+    public let first: Int3
+    public let size: Int3
+
+    // For each block where its samples are, or -1 where all of it is outside and -2 where it is
+    // inside.
+    package private(set) var states: I32[]
+
+    // The samples of blocks, 16 each way; empty where `free`.
+    package private(set) var samples: F32[][] = []
+    private var free: Int[] = []
+    private let limit: GeneratorLimits
+
+    private static let bytesABlock: Int = 16 * 16 * 16 * 4 + 64
+
+    /// Nothing, in a room: the blocks that `bounds` is in. Throws `InvalidSetting` where the
+    /// bounds are no place or farther than a million spacings from the origin, and `TooLarge` for
+    /// more than sixteen million blocks or more than the limits allow.
+    public init(bounds: BoundingBox, spacing: F32, limits: GeneratorLimits = GeneratorLimits()) throws(VolumeError) {
+        try VolumeSettings(spacing: spacing).validate()
+        let (low, high) = (bounds.minimum / spacing, bounds.maximum / spacing)
+        if !(low.length < 1e6) || !(high.length < 1e6) || !(low.x < high.x && low.y < high.y && low.z < high.z) {
+            throw .InvalidSetting(name: "bounds", reason: "must have a size and be within a million spacings of the origin")
+        }
+
+        fn block(_ at: F32) -> I32 => I32((at / 16).rounded(.Down))
+        fn end(_ at: F32) -> I32 => I32((at / 16).rounded(.Up))
+        first = Int3(block(low.x), block(low.y), block(low.z))
+        size = Int3(end(high.x), end(high.y), end(high.z)) - first
+        let count = Int(size.x) * Int(size.y) * Int(size.z)
+        if count > 1 << 24 || !limits.allows(bytes: count * 4) {
+            throw .TooLarge(bytes: count * 4, limit: limits.memory)
+        }
+
+        self.spacing = spacing
+        limit = limits
+        states = I32[](repeating: -1, count: count)
+    }
+
+    /// A solid to go on from, in a room of its bounds or of others.
+    public init(_ solid: Solid, bounds: BoundingBox? = none, spacing: F32, limits: GeneratorLimits = GeneratorLimits()) throws(VolumeError) {
+        try self.init(bounds: bounds ?? solid.bounds, spacing: spacing, limits: limits)
+        let own = self
+        // No steeper than a true distance, whatever the solid's is.
+        let scale = 1 / solid.steepness
+        fn far(_ at: Vector3) -> F32 {
+            let found = solid.distance(at) * scale
+            return found == found ? found : .infinity
+        }
+
+        let starts = (0..<states.count).parallel.withDegree(limits.threads).map { block in own.start(far(own.middle(block)), 0) }.toArray()
+        let near = (0..<states.count).filter { starts[$0] == 0 || starts[$0] == -2 && own.isAtBorder($0) }.toArray()
+        for block in 0..<states.count {
+            states[block] = I32(starts[block].min(-1))
+        }
+
+        try allow(near.count)
+        let made = (0..<near.count).parallel.withDegree(limits.threads).map { number in
+            var values = F32[](repeating: 0, count: 4096)
+            for at in 0..<4096 {
+                values[at] = own.kept(far(own.position(near[number], at)), near[number], at)
+            }
+
+            return values
+        }.toArray()
+
+        for number in 0..<near.count {
+            put(near[number], made[number])
+        }
+    }
+
+    /// Puts brushes on, or takes them away, one after another, and says which blocks' pieces of
+    /// the mesh may be others now, some of which may have none. What goes beyond the room is
+    /// left out.
+    ///
+    /// Throws `InvalidSetting` for a brush that is no shape, and `TooLarge`; it is as it was then.
+    public mutating fn apply(_ brushes: SculptBrush[]) throws(VolumeError) -> Int3[] {
+        let plan = try plan(brushes)
+        let own = self
+        let made = (0..<plan.edits.count).parallel.withDegree(limit.threads).map { own.worked(plan.edits[$0], brushes) }.toArray()
+        for number in 0..<made.count {
+            put(plan.edits[number].block, made[number])
+        }
+
+        return plan.touched.map { place($0) }.toArray()
+    }
+
+    /// How many blocks have samples.
+    public var blockCount: Int => samples.count - free.count
+
+    /// The piece of the surface that a block has, or none where it has none. Pieces meet without
+    /// a crack, as those of a `Volume`.
+    public fn piece(_ block: Int3) -> VolumePiece? {
+        let at = block - first
+        if at.x < 0 || at.y < 0 || at.z < 0 || at.x >= size.x || at.y >= size.y || at.z >= size.z {
+            return none
+        }
+
+        let number = index(at)
+        if states[number] < 0 {
+            return none
+        }
+
+        // Its samples and one more before and after.
+        let wide = 18
+        var near = F32[](repeating: 0, count: wide * wide * wide)
+        for z in 0..<wide {
+            for y in 0..<wide {
+                let (blockY, blockZ) = ((y + 15) / 16 - 1, (z + 15) / 16 - 1)
+                let row = (z * wide + y) * wide
+                let from = ((z + 15) % 16 * 16 + (y + 15) % 16) * 16
+                near[row] = value(at + Int3(-1, I32(blockY), I32(blockZ)), from + 15)
+                near[row + 17] = value(at + Int3(1, I32(blockY), I32(blockZ)), from)
+                let beside = at + Int3(0, I32(blockY), I32(blockZ))
+                let slot = state(beside)
+                if slot >= 0 {
+                    let all = samples[slot]
+                    near.store(SIMD<F32, 16>.load(from: all[0...], at: from), at: row + 1)
+                } else {
+                    near.store(SIMD<F32, 16>(repeating: value(beside, 0)), at: row + 1)
+                }
+            }
+        }
+
+        var values = F32[](repeating: 0, count: 17 * 17 * 17)
+        for z in 0..<17 {
+            for y in 0..<17 {
+                for x in 0..<17 {
+                    values[(z * 17 + y) * 17 + x] = near[((z + 1) * wide + y + 1) * wide + x + 1]
+                }
+            }
+        }
+
+        let (baseX, baseY, baseZ) = (Int(block.x) * 16 - 1, Int(block.y) * 16 - 1, Int(block.z) * 16 - 1)
+        let spacing = spacing
+        fn cut(_ values: F32[], _ edge: Int, _ x: Int, _ y: Int, _ z: Int) -> Vector3 {
+            let (from, to) = VolumeCell.ends[edge]
+            let share = values[from] / (values[from] - values[to])
+            let start = Vector3(F32(x + from % 2), F32(y + from / 2 % 2), F32(z + from / 4))
+            return (start + Vector3(edge < 4 ? share : 0, edge >= 4 && edge < 8 ? share : 0, edge >= 8 ? share : 0)) * spacing
+        }
+
+        let made = VolumePiece(block, values) { x, y, z in
+            let start = ((z - baseZ) * wide + y - baseY) * wide + x - baseX
+            return (0..<8).map { near[start + ($0 / 4 * wide + $0 / 2 % 2) * wide + $0 % 2] }.toArray()
+        } place: { cell, values, sheet, x, y, z in
+            var (sum, count): (Vector3, F32) = (.zero, 0)
+            for edge in 0..<12 where cell.sheets[edge] == sheet {
+                sum += cut(values, edge, x, y, z)
+                count += 1
+            }
+
+            return sum / count
+        } cut: { values, edge, x, y, z in cut(values, edge, x, y, z) }
+
+        return made.faces.isEmpty ? none : made
+    }
+
+    /// The surface in pieces, one for each block that has some.
+    public fn blocks() -> VolumePiece[] {
+        let own = self
+        return (0..<states.count).filter { states[$0] >= 0 }.toArray().parallel.withDegree(limit.threads).map { own.piece(own.place($0)) }.toArray().compactMap { $0 }.toArray()
+    }
+
+    /// The whole surface as one mesh, its faces outward.
+    public fn mesh() -> EditMesh => VolumePiece.joined(blocks())
+
+    // MARK: What a device does as well
+
+    // Which blocks brushes change, with a place for the samples of each. Blocks that a brush
+    // leaves with nothing or fills are known without looking, and are let go here.
+    package mutating fn plan(_ brushes: SculptBrush[]) throws(VolumeError) -> SculptPlan {
+        for brush in brushes {
+            try brush.validate(spacing: spacing)
+        }
+
+        var reached: [Int: Int[]] = [:]
+        for number in 0..<brushes.count {
+            let brush = brushes[number]
+            // Turned, it is nowhere farther out than this.
+            let room = (brush.half.length + brush.round) / spacing + Sculpture.band + brush.soft / spacing + 1
+            let center = brush.place / spacing
+            fn from(_ at: F32, _ first: I32) -> I32 => I32(((at - room) / 16).rounded(.Down).maximum(-1e6)) - first
+            fn to(_ at: F32, _ first: I32) -> I32 => I32(((at + room) / 16).rounded(.Down).minimum(1e6)) - first
+            let low = Int3(from(center.x, first.x).max(0), from(center.y, first.y).max(0), from(center.z, first.z).max(0))
+            let high = Int3(to(center.x, first.x).min(size.x - 1), to(center.y, first.y).min(size.y - 1), to(center.z, first.z).min(size.z - 1))
+            if low.x > high.x || low.y > high.y || low.z > high.z {
+                continue
+            }
+
+            for z in low.z...high.z {
+                for y in low.y...high.y {
+                    for x in low.x...high.x {
+                        let block = index(Int3(x, y, z))
+                        if start(brush.distance(middle(block)), brush.soft) != -1 {
+                            reached[block, default: []].append(number)
+                        }
+                    }
+                }
+            }
+        }
+
+        var plan = SculptPlan()
+        var work: (block: Int, start: Int, brushes: Int[])[] = []
+        var gone: (block: Int, state: Int)[] = []
+        for block in reached.keys.sorted() {
+            var now = Int(states[block]).min(0)
+            var left: Int[] = []
+            for number in reached[block]! {
+                let brush = brushes[number]
+                if start(brush.distance(middle(block)), brush.soft) == -2 {
+                    now = brush.isAdded ? -2 : -1
+                    left = []
+                } else if now != (brush.isAdded ? -2 : -1) || !left.isEmpty {
+                    left.append(number)
+                }
+            }
+
+            if left.isEmpty && (now == -1 || now == -2 && !isAtBorder(block)) {
+                if Int(states[block]) != now {
+                    gone.append((block: block, state: now))
+                }
+            } else if !left.isEmpty || now < 0 {
+                work.append((block: block, start: now, brushes: left))
+            }
+        }
+
+        try allow(work.filter { states[$0.block] < 0 }.count)
+        for (block, state) in gone {
+            drop(block, state)
+        }
+
+        for (block, start, left) in work {
+            if states[block] < 0 {
+                states[block] = I32(room())
+            }
+
+            plan.edits.append(SculptPlan.Edit(block: block, slot: Int(states[block]), start: start, brushes: left))
+        }
+
+        // A piece looks at the samples of the blocks about it.
+        var seen: [Int: Bool] = [:]
+        for block in [gone.map { $0.block }.toArray(), work.map { $0.block }.toArray()].flatMap({ $0 }) {
+            let at = corner(block)
+            for number in (0 as I32)..<27 {
+                let there = at + Int3(number % 3 - 1, number / 3 % 3 - 1, number / 9 - 1)
+                if state(there) != -3 {
+                    seen[index(there)] = true
+                }
+            }
+        }
+
+        plan.touched = seen.keys.sorted()
+        return plan
+    }
+
+    // Lets the samples of a block go that is all outside (-1) or inside (-2).
+    package mutating fn drop(_ block: Int, _ state: Int) {
+        let slot = Int(states[block])
+        if slot >= 0 {
+            samples[slot] = []
+            free.append(slot)
+        }
+
+        states[block] = I32(state)
+    }
+
+    // Whether a block is at the end of the room, where its faces are even if it is all inside.
+    package fn isAtBorder(_ block: Int) -> Bool {
+        let at = corner(block)
+        return at.x == 0 || at.y == 0 || at.z == 0 || at.x == size.x - 1 || at.y == size.y - 1 || at.z == size.z - 1
+    }
+
+    package fn place(_ block: Int) -> Int3 => corner(block) + first
+
+    // The samples of a block, as a device has worked them out; or empty.
+    package mutating fn set(_ slot: Int, _ values: F32[]) {
+        samples[slot] = values
+    }
+
+    // MARK: Its own
+
+    private fn corner(_ block: Int) -> Int3 => Int3(I32(block) % size.x, I32(block) / size.x % size.y, I32(block) / (size.x * size.y))
+
+    private fn index(_ at: Int3) -> Int => (Int(at.z) * Int(size.y) + Int(at.y)) * Int(size.x) + Int(at.x)
+
+    // -3 for a block beyond the room.
+    private fn state(_ at: Int3) -> Int {
+        if at.x < 0 || at.y < 0 || at.z < 0 || at.x >= size.x || at.y >= size.y || at.z >= size.z {
+            return -3
+        }
+
+        return Int(states[index(at)])
+    }
+
+    private fn value(_ at: Int3, _ sample: Int) -> F32 {
+        let slot = state(at)
+        return slot >= 0 ? samples[slot][sample] : (slot == -2 ? -Sculpture.band : Sculpture.band) * spacing
+    }
+
+    private fn middle(_ block: Int) -> Vector3 {
+        let at = place(block)
+        return (Vector3(F32(at.x), F32(at.y), F32(at.z)) * 16 + Vector3(repeating: 7.5)) * spacing
+    }
+
+    private fn position(_ block: Int, _ sample: Int) -> Vector3 {
+        let at = place(block)
+        return Vector3(F32(at.x * 16 + I32(sample % 16)), F32(at.y * 16 + I32(sample / 16 % 16)), F32(at.z * 16 + I32(sample / 256))) * spacing
+    }
+
+    // -1 where a shape so far from a block's middle does nothing to it, -2 where it has all of
+    // it, and 0 between.
+    private fn start(_ far: F32, _ soft: F32) -> Int {
+        let reach = (Sculpture.band + 13) * spacing + soft
+        return far > reach ? -1 : far < -reach ? -2 : 0
+    }
+
+    // A distance as it is kept: no farther than the band, and outside at the room's first
+    // samples, so that all is closed.
+    private fn kept(_ far: F32, _ block: Int, _ sample: Int) -> F32 {
+        let most = Sculpture.band * spacing
+        let value = far.maximum(-most).minimum(most)
+        let at = corner(block)
+        let isFirst = at.x == 0 && sample % 16 == 0 || at.y == 0 && sample / 16 % 16 == 0 || at.z == 0 && sample / 256 == 0
+        return isFirst ? value.maximum(spacing * 1e-3) : value
+    }
+
+    private fn allow(_ more: Int) throws(VolumeError) {
+        let bytes = states.count * 4 + (blockCount + more) * Sculpture.bytesABlock
+        if !limit.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limit.memory)
+        }
+    }
+
+    private mutating fn room() -> Int {
+        if let slot = free.popLast() {
+            return slot
+        }
+
+        samples.append([])
+        return samples.count - 1
+    }
+
+    // Keeps a block's samples if the surface may be near it.
+    private mutating fn put(_ block: Int, _ values: F32[]) {
+        let most = Sculpture.band * spacing
+        let isInside = values[4095] < 0
+        var isEven = !(isInside && isAtBorder(block))
+        var at = 0
+        let edge = SIMD<F32, 16>(repeating: isInside ? -most : most)
+        while isEven && at < 4096 {
+            isEven = SIMD<F32, 16>.load(from: values[0...], at: at) == edge
+            at += 16
+        }
+
+        if isEven {
+            drop(block, isInside ? -2 : -1)
+            return
+        }
+
+        if states[block] < 0 {
+            states[block] = I32(room())
+        }
+
+        samples[Int(states[block])] = values
+    }
+
+    // A block's samples after brushes.
+    private fn worked(_ edit: SculptPlan.Edit, _ brushes: SculptBrush[]) -> F32[] {
+        alias Lanes = SIMD<F32, 16>
+        let most = Sculpture.band * spacing
+        var values = edit.start == 0 ? samples[edit.slot] : F32[](repeating: edit.start == -2 ? -most : most, count: 4096)
+        let low = position(edit.block, 0)
+        let at = corner(edit.block)
+        let isFirst = at.x == 0 || at.y == 0 || at.z == 0
+        // After each brush, so that brushes at once leave what they do one at a time.
+        fn close() {
+            if isFirst {
+                for sample in 0..<4096 {
+                    values[sample] = kept(values[sample], edit.block, sample)
+                }
+            }
+        }
+
+        close()
+        for number in edit.brushes {
+            let brush = brushes[number]
+            let back = brush.turn.conjugate
+            let from = back.transform(low - brush.place)
+            let (alongX, alongY, alongZ) = (back.transform(Vector3(spacing, 0, 0)), back.transform(Vector3(0, spacing, 0)), back.transform(Vector3(0, 0, spacing)))
+            let steps = Lanes((0..<16).map { F32($0) }.toArray())
+            let (zero, soft) = (Lanes(repeating: 0), Lanes(repeating: brush.soft))
+            for line in 0..<256 {
+                let start = from + alongY * F32(line % 16) + alongZ * F32(line / 16)
+                let x = (steps * alongX.x + start.x).abs() - brush.half.x
+                let y = (steps * alongX.y + start.y).abs() - brush.half.y
+                let z = (steps * alongX.z + start.z).abs() - brush.half.z
+                let (outX, outY, outZ) = (x.maximum(zero), y.maximum(zero), z.maximum(zero))
+                let far = (outX * outX + outY * outY + outZ * outZ).squareRoot() + x.maximum(y).maximum(z).minimum(zero) - brush.round
+                let old = Lanes.load(from: values[0...], at: line * 16)
+                // What is taken away is what is outside both.
+                let own = brush.isAdded ? old : -old
+                var least = own.minimum(far)
+                if brush.soft > 0 {
+                    let near = (Lanes(repeating: 1) - (own - far).abs() / soft).maximum(zero)
+                    least -= near * near * (brush.soft * 0.25)
+                }
+
+                values.store((brush.isAdded ? least : -least).maximum(Lanes(repeating: -most)).minimum(Lanes(repeating: most)), at: line * 16)
+            }
+
+            close()
+        }
+
+        return values
+    }
+}

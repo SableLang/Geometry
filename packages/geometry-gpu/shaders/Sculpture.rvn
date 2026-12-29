@@ -1,0 +1,669 @@
+package GeometryGpu
+
+/// The eight samples about a cell, by x + 2y + 4z.
+struct CellValues {
+    var low: float4
+    var high: float4
+}
+
+// A solid changed by hand, as `Sculpture` has it on the CPU: brushes on the samples of the
+// blocks they reach, and the pieces of the mesh of the blocks about those. How large a piece is
+// is found first, so that it is known where each goes.
+
+shader Sculpture {
+    /// 0: where blocks have their samples, and the results cleared. 1: brushes on the samples. 2:
+    /// how many corners and triangles each row of cells has. 3: where each row's go. 4: the
+    /// corners. 5: the triangles.
+    [PushConstant] var stage: int
+
+    /// Which of what the stage goes over is the first, and how many there are with those before.
+    [PushConstant] var begin: int
+    [PushConstant] var count: int
+
+    /// The room, in blocks, and its first one.
+    [PushConstant] var sizeX: int
+    [PushConstant] var sizeY: int
+    [PushConstant] var sizeZ: int
+    [PushConstant] var firstX: int
+    [PushConstant] var firstY: int
+    [PushConstant] var firstZ: int
+
+    /// The spacing, and how far a distance goes at the most.
+    [PushConstant] var h: float
+    [PushConstant] var band: float
+
+    /// Where what the stage reads begins in `work`.
+    [PushConstant] var at: int
+
+    /// How many results are cleared, or how many blocks have brushes.
+    [PushConstant] var other: int
+
+    /// Two words for each state that changes; five for each block with brushes: which, where its
+    /// samples are, what it was, where its brushes begin, and how many; the brushes of those; and
+    /// three for each piece: which block, and where its corners and its indices go.
+    [PerFrame] var work: Buffer<int>
+
+    /// Twelve for each brush: place, turned back, half, round, and 1 and its softness in spacings (less than 0 for one that
+    /// takes away).
+    [PerFrame] var brushes: Buffer<float>
+
+    /// For each block where its samples are, or -1 where it is outside and -2 inside.
+    [PerFrame] var states: RWBuffer<int>
+
+    /// The samples, 4,096 a block.
+    [PerFrame] var samples: RWBuffer<float>
+
+    /// Two for each row of cells of a piece, 17 by 17: corners and triangles, and then where they go.
+    [PerFrame] var rows: RWBuffer<uint>
+
+    /// For each cell of a piece the first of its corners in its row.
+    [PerFrame] var cells: RWBuffer<uint>
+
+    /// For each block with brushes 1 if not all is inside and 2 if not all is outside; and for
+    /// each piece how many corners and indices it has.
+    [PerFrame] var results: RWBuffer<uint>
+
+    /// Eight for each corner: its place, which cell and part it is of, and which way is out.
+    [PerFrame] var corners: RWBuffer<float>
+
+    /// Three for each triangle, each a corner of the piece.
+    [PerFrame] var indices: RWBuffer<uint>
+
+    func Block(block: int): int3 => int3(block % sizeX, block / sizeX % sizeY, block / (sizeX * sizeY))
+
+    // A sample by its place in the room.
+    func Sample(p: int3): float {
+        if (p.x < 0 || p.y < 0 || p.z < 0 || p.x >= sizeX * 16 || p.y >= sizeY * 16 || p.z >= sizeZ * 16) {
+            return band
+        }
+
+        val state = states[(p.z / 16 * sizeY + p.y / 16) * sizeX + p.x / 16]
+        if (state < 0) {
+            if (state == -2) {
+                return -band
+            }
+
+            return band
+        }
+
+        return samples[state * 4096 + (p.z % 16 * 16 + p.y % 16) * 16 + p.x % 16]
+    }
+
+    // Those of a cell's lower side along x.
+    func Side(p: int3): float4 => float4(Sample(p), Sample(p + int3(0, 1, 0)), Sample(p + int3(0, 0, 1)), Sample(p + int3(0, 1, 1)))
+
+    func Values(p: int3): CellValues {
+        var made: CellValues
+        made.low = float4(Sample(p), Sample(p + int3(1, 0, 0)), Sample(p + int3(0, 1, 0)), Sample(p + int3(1, 1, 0)))
+        made.high = float4(Sample(p + int3(0, 0, 1)), Sample(p + int3(1, 0, 1)), Sample(p + int3(0, 1, 1)), Sample(p + int3(1, 1, 1)))
+        return made
+    }
+
+    static func Value(v: CellValues, corner: int): float {
+        if (corner < 4) {
+            return v.low[corner]
+        }
+
+        return v.high[corner - 4]
+    }
+
+    // Which corners are inside, as bits.
+    static func Inside(v: CellValues): int {
+        var bits = 0
+        for (corner in 0 .. 7) {
+            if (Value(v, corner) < 0f) {
+                bits = bits | (1 << corner)
+            }
+        }
+
+        return bits
+    }
+
+    // The lower corner of an edge: 0 to 3 run along x, 4 to 7 along y, 8 to 11 along z.
+    static func From(edge: int): int {
+        val number = edge % 4
+        if (edge < 4) {
+            return number * 2
+        }
+
+        if (edge < 8) {
+            return number % 2 + number / 2 * 4
+        }
+
+        return number
+    }
+
+    static func To(edge: int): int => From(edge) + (1 << (edge / 4))
+
+    static func FaceEdge(face: int, number: int): int {
+        var all = 0x86A4
+        if (face == 1) {
+            all = 0x97B5
+        } else if (face == 2) {
+            all = 0x8290
+        } else if (face == 3) {
+            all = 0xA3B1
+        } else if (face == 4) {
+            all = 0x4150
+        } else if (face == 5) {
+            all = 0x6372
+        }
+
+        return (all >> (number * 4)) & 15
+    }
+
+    static func FaceCorner(face: int, number: int): int {
+        var all = 0x4620
+        if (face == 1) {
+            all = 0x5731
+        } else if (face == 2) {
+            all = 0x4510
+        } else if (face == 3) {
+            all = 0x6732
+        } else if (face == 4) {
+            all = 0x2310
+        } else if (face == 5) {
+            all = 0x6754
+        }
+
+        return (all >> (number * 4)) & 15
+    }
+
+    // The one or two lines the surface draws on a face, each as the bits of the edges it joins.
+    static func Lines(v: CellValues, inside: int, face: int): int2 {
+        var cut = 0
+        var count = 0
+        for (number in 0 .. 3) {
+            val one = (inside >> FaceCorner(face, number)) & 1
+            val two = (inside >> FaceCorner(face, (number + 1) % 4)) & 1
+            if (one != two) {
+                cut = cut | (1 << FaceEdge(face, number))
+                count += 1
+            }
+        }
+
+        if (count < 4) {
+            return int2(cut, 0)
+        }
+
+        val a = Value(v, FaceCorner(face, 0))
+        val b = Value(v, FaceCorner(face, 1))
+        val c = Value(v, FaceCorner(face, 2))
+        val d = Value(v, FaceCorner(face, 3))
+        val e0 = 1 << FaceEdge(face, 0)
+        val e1 = 1 << FaceEdge(face, 1)
+        val e2 = 1 << FaceEdge(face, 2)
+        val e3 = 1 << FaceEdge(face, 3)
+        if (a * c > b * d) {
+            return int2(e0 | e1, e2 | e3)
+        }
+
+        return int2(e3 | e0, e1 | e2)
+    }
+
+    // All edges of the sheet that some edges are of.
+    static func Sheet(v: CellValues, inside: int, start: int): int {
+        var one: int[6]
+        var two: int[6]
+        val lines0 = Lines(v, inside, 0)
+        one[0] = lines0.x
+        two[0] = lines0.y
+        val lines1 = Lines(v, inside, 1)
+        one[1] = lines1.x
+        two[1] = lines1.y
+        val lines2 = Lines(v, inside, 2)
+        one[2] = lines2.x
+        two[2] = lines2.y
+        val lines3 = Lines(v, inside, 3)
+        one[3] = lines3.x
+        two[3] = lines3.y
+        val lines4 = Lines(v, inside, 4)
+        one[4] = lines4.x
+        two[4] = lines4.y
+        val lines5 = Lines(v, inside, 5)
+        one[5] = lines5.x
+        two[5] = lines5.y
+
+        var sheet = start
+        for (turn in 0 .. 5) {
+            val before = sheet
+            for (face in 0 .. 5) {
+                if ((sheet & one[face]) != 0) {
+                    sheet = sheet | one[face]
+                }
+
+                if ((sheet & two[face]) != 0) {
+                    sheet = sheet | two[face]
+                }
+            }
+
+            if (sheet == before) {
+                return sheet
+            }
+        }
+
+        return sheet
+    }
+
+    // The bits of the edges that the surface cuts.
+    static func Cut(inside: int): int {
+        var bits = 0
+        for (edge in 0 .. 11) {
+            if (((inside >> From(edge)) & 1) != ((inside >> To(edge)) & 1)) {
+                bits = bits | (1 << edge)
+            }
+        }
+
+        return bits
+    }
+
+    static func Beyond(face: int): int3 {
+        val step = face % 2 * 2 - 1
+        if (face < 2) {
+            return int3(step, 0, 0)
+        }
+
+        if (face < 4) {
+            return int3(0, step, 0)
+        }
+
+        return int3(0, 0, step)
+    }
+
+    // Whether both lines on a face are of one sheet in the cells on both its sides, so that each
+    // has a corner of its own.
+    func IsDouble(p: int3, v: CellValues, inside: int, face: int): bool {
+        val lines = Lines(v, inside, face)
+        if (lines.y == 0 || (Sheet(v, inside, lines.x) & lines.y) == 0) {
+            return false
+        }
+
+        val next = Values(p + Beyond(face))
+        val there = Inside(next)
+        val others = Lines(next, there, face ^ 1)
+        return (Sheet(next, there, others.x) & others.y) != 0
+    }
+
+    // The edges of a cell that begin in the piece's block.
+    static func Owned(local: int3): int {
+        var bits = 0
+        for (edge in 0 .. 11) {
+            val from = From(edge)
+            val start = local + int3(from % 2, from / 2 % 2, from / 4)
+            if (start.x >= 0 && start.y >= 0 && start.z >= 0 && start.x < 16 && start.y < 16 && start.z < 16) {
+                bits = bits | (1 << edge)
+            }
+        }
+
+        return bits
+    }
+
+    // Where a cell's edge is cut, in cells from its corner.
+    static func Place(v: CellValues, edge: int): float3 {
+        val from = From(edge)
+        val a = Value(v, from)
+        val share = a / (a - Value(v, To(edge)))
+        var place = float3(float(from % 2), float(from / 2 % 2), float(from / 4))
+        if (edge < 4) {
+            place.x = share
+        } else if (edge < 8) {
+            place.y = share
+        } else {
+            place.z = share
+        }
+
+        return place
+    }
+
+    // The middle of where some edges are cut.
+    static func Middle(v: CellValues, edges: int): float3 {
+        var sum = float3(0f, 0f, 0f)
+        var count = 0f
+        for (edge in 0 .. 11) {
+            if ((edges & (1 << edge)) != 0) {
+                sum = sum + Place(v, edge)
+                count += 1f
+            }
+        }
+
+        return sum / count
+    }
+
+    func Write(to: int, p: int3, v: CellValues, place: float3, name: int) {
+        val low = float3(float(firstX * 16 + p.x), float(firstY * 16 + p.y), float(firstZ * 16 + p.z))
+        val x = lerp(lerp(v.low.y - v.low.x, v.low.w - v.low.z, place.y), lerp(v.high.y - v.high.x, v.high.w - v.high.z, place.y), place.z)
+        val y = lerp(lerp(v.low.z - v.low.x, v.low.w - v.low.y, place.x), lerp(v.high.z - v.high.x, v.high.w - v.high.y, place.x), place.z)
+        val z = lerp(lerp(v.high.x - v.low.x, v.high.y - v.low.y, place.x), lerp(v.high.z - v.low.z, v.high.w - v.low.w, place.x), place.y)
+        var out = float3(x, y, z)
+        val size = length(out)
+        if (size > 0f) {
+            out = out / size
+        } else {
+            out = float3(0f, 1f, 0f)
+        }
+
+        val there = (low + place) * h
+        corners[to] = there.x
+        corners[to + 1] = there.y
+        corners[to + 2] = there.z
+        corners[to + 3] = float(name)
+        corners[to + 4] = out.x
+        corners[to + 5] = out.y
+        corners[to + 6] = out.z
+        corners[to + 7] = 0f
+    }
+
+    // Goes over a cell's corners in their order: its sheets, and then the lines on its upper
+    // faces. Gives how many there are; or with `want`, the one that has these edges, a sheet's
+    // or, for an axis, a line's; or with `to` 0 or more writes them.
+    func Corners(p: int3, v: CellValues, local: int3, want: int, axis: int, to: int): int {
+        val inside = Inside(v)
+        if (inside == 0 || inside == 255) {
+            return 0
+        }
+
+        val owned = Owned(local)
+        var left = Cut(inside)
+        var number = 0
+        var part = 0
+        val cell = ((local.z + 1) * 17 + local.y + 1) * 17 + local.x + 1
+        while (left != 0) {
+            val sheet = Sheet(v, inside, left & (-left))
+            left = left & ~sheet
+            if ((sheet & owned) != 0) {
+                if (axis < 0 && (sheet & want) != 0) {
+                    return number
+                }
+
+                if (to >= 0) {
+                    Write((to + number) * 8, p, v, Middle(v, sheet), cell * 32 + part)
+                }
+
+                number += 1
+            }
+
+            part += 1
+        }
+
+        for (way in 0 .. 2) {
+            val face = way * 2 + 1
+            val lines = Lines(v, inside, face)
+            if (lines.y != 0 && IsDouble(p, v, inside, face)) {
+                val first = 1 << FaceEdge(face, 0)
+                var one = lines.x
+                var two = lines.y
+                if ((one & first) == 0) {
+                    one = lines.y
+                    two = lines.x
+                }
+
+                if ((one & owned) != 0) {
+                    if (axis == way && (one & want) != 0) {
+                        return number
+                    }
+
+                    if (to >= 0) {
+                        Write((to + number) * 8, p, v, Middle(v, one), cell * 32 + 8 + way * 4)
+                    }
+
+                    number += 1
+                }
+
+                if ((two & owned) != 0) {
+                    if (axis == way && (two & want) != 0) {
+                        return number
+                    }
+
+                    if (to >= 0) {
+                        Write((to + number) * 8, p, v, Middle(v, two), cell * 32 + 9 + way * 4)
+                    }
+
+                    number += 1
+                }
+            }
+        }
+
+        return number
+    }
+
+    // Round an edge of the grid along each axis: the four cells about it, each less by one along
+    // the axes of the lowest three bits, which edge of it this is, and the face to the next.
+    static func Round(number: int): int {
+        var all: int[12]
+        all[0] = 0x200
+        all[1] = 0x412
+        all[2] = 0x336
+        all[3] = 0x524
+        all[4] = 0x440
+        all[5] = 0x064
+        all[6] = 0x575
+        all[7] = 0x151
+        all[8] = 0x080
+        all[9] = 0x291
+        all[10] = 0x1B3
+        all[11] = 0x3A2
+        return all[number]
+    }
+
+    func First(piece: int, local: int3): int {
+        val row = (local.z + 1) * 17 + local.y + 1
+        return int(rows[(piece * 289 + row) * 2] + cells[(piece * 289 + row) * 17 + local.x + 1])
+    }
+
+    // The face through an edge of the grid: how many triangles it has, or writes them.
+    func Face(p: int3, local: int3, axis: int, isInside: bool, piece: int, to: int): int {
+        var loop: int[8]
+        loop[0] = 0
+        loop[1] = 0
+        loop[2] = 0
+        loop[3] = 0
+        loop[4] = 0
+        loop[5] = 0
+        loop[6] = 0
+        loop[7] = 0
+        var size = 0
+        var middle = -1
+        for (turn in 0 .. 3) {
+            val round = Round(axis * 4 + turn)
+            val off = int3(round & 1, (round >> 1) & 1, (round >> 2) & 1)
+            val edge = (round >> 4) & 15
+            val face = round >> 8
+            val here = p - off
+            val v = Values(here)
+            if (to >= 0) {
+                loop[size] = First(piece, local - off) + Corners(here, v, local - off, 1 << edge, -1, -1)
+            }
+
+            size += 1
+            val inside = Inside(v)
+            if (IsDouble(here, v, inside, face)) {
+                middle = size
+                if (to >= 0) {
+                    // Named by the lower of the two cells, where the edge has another number.
+                    var lower = off
+                    var own = edge
+                    if (face % 2 == 0) {
+                        val next = Round(axis * 4 + (turn + 1) % 4)
+                        lower = int3(next & 1, (next >> 1) & 1, (next >> 2) & 1)
+                        own = (next >> 4) & 15
+                    }
+
+                    loop[size] = First(piece, local - lower) + Corners(p - lower, Values(p - lower), local - lower, 1 << own, face / 2, -1)
+                }
+
+                size += 1
+            }
+        }
+
+        if (to >= 0) {
+            // Round a corner on a line where there is one: between two others there may be an
+            // edge of the next face.
+            val start = max(middle, 0)
+            for (number in 1 .. size - 2) {
+                var a = loop[(start + number) % size]
+                var b = loop[(start + number + 1) % size]
+                if (!isInside) {
+                    val kept = a
+                    a = b
+                    b = kept
+                }
+
+                val index = to + (number - 1) * 3
+                indices[index] = uint(loop[start])
+                indices[index + 1] = uint(a)
+                indices[index + 2] = uint(b)
+            }
+        }
+
+        return size - 2
+    }
+
+    func Row(number: int) {
+        val piece = number / 289
+        val y = number % 289 % 17 - 1
+        val z = number % 289 / 17 - 1
+        val low = Block(work[at + piece * 3]) * 16
+        val isOwn = y >= 0 && z >= 0
+        var points = 0
+        var triangles = 0
+        val firstCorner = work[at + piece * 3 + 1] + int(rows[number * 2])
+        val firstIndex = work[at + piece * 3 + 2] + int(rows[number * 2 + 1]) * 3
+        // The samples at a cell's upper side are those at the next one's lower.
+        var after = Side(low + int3(-1, y, z))
+        for (x in -1 .. 15) {
+            val local = int3(x, y, z)
+            val p = low + local
+            val before = after
+            after = Side(p + int3(1, 0, 0))
+            var v: CellValues
+            v.low = float4(before.x, after.x, before.y, after.y)
+            v.high = float4(before.z, after.z, before.w, after.w)
+            if (stage == 2) {
+                cells[number * 17 + x + 1] = uint(points)
+                points += Corners(p, v, local, 0, -1, -1)
+            } else if (stage == 4) {
+                points += Corners(p, v, local, 0, -1, firstCorner + points)
+            }
+
+            if (stage != 4 && isOwn && x >= 0) {
+                val isInside = before.x < 0f
+                for (axis in 0 .. 2) {
+                    if ((Value(v, 1 << axis) < 0f) != isInside) {
+                        if (stage == 2) {
+                            triangles += Face(p, local, axis, isInside, piece, -1)
+                        } else {
+                            triangles += Face(p, local, axis, isInside, piece, firstIndex + triangles * 3)
+                        }
+                    }
+                }
+            }
+        }
+
+        if (stage == 2) {
+            rows[number * 2] = uint(points)
+            rows[number * 2 + 1] = uint(triangles)
+        }
+    }
+
+    func Brush(edit: int, sample: int) {
+        val entry = at + edit * 5
+        val corner = Block(work[entry])
+        val to = work[entry + 1] * 4096 + sample
+        val local = int3(sample % 16, sample / 16 % 16, sample / 256)
+        val isFirst = (corner.x == 0 && local.x == 0) || (corner.y == 0 && local.y == 0) || (corner.z == 0 && local.z == 0)
+        var value = samples[to]
+        if (work[entry + 2] == -1) {
+            value = band
+        } else if (work[entry + 2] == -2) {
+            value = -band
+        }
+
+        if (isFirst) {
+            value = max(value, h * 0.001f)
+        }
+
+        val cell = (int3(firstX, firstY, firstZ) + corner) * 16 + local
+        val place = float3(float(cell.x), float(cell.y), float(cell.z)) * h
+        for (number in 0 .. work[entry + 4] - 1) {
+            val brush = work[work[entry + 3] + number] * 12
+            val far = place - float3(brushes[brush], brushes[brush + 1], brushes[brush + 2])
+            val axis = float3(brushes[brush + 3], brushes[brush + 4], brushes[brush + 5])
+            val t = cross(axis, far) * 2f
+            val own = far + t * brushes[brush + 6] + cross(axis, t)
+            val off = abs(own) - float3(brushes[brush + 7], brushes[brush + 8], brushes[brush + 9])
+            val distance = length(max(off, float3(0f, 0f, 0f))) + min(max(off.x, max(off.y, off.z)), 0f) - brushes[brush + 10]
+            val kind = brushes[brush + 11]
+            // What is taken away is what is outside both.
+            var sign = 1f
+            if (kind < 0f) {
+                sign = -1f
+            }
+
+            val soft = abs(kind) - 1f
+            val old = value * sign
+            var least = min(old, distance)
+            if (soft > 0f) {
+                val near = max(1f - abs(old - distance) / (soft * h), 0f)
+                least = least - near * near * soft * h * 0.25f
+            }
+
+            value = clamp(least * sign, -band, band)
+            if (isFirst) {
+                value = max(value, h * 0.001f)
+            }
+        }
+
+        samples[to] = value
+        var flags = 0u
+        if (value > -band) {
+            flags = 1u
+        }
+
+        if (value < band) {
+            flags = flags | 2u
+        }
+
+        atomicOr(results[edit], flags)
+    }
+
+    [ComputeShader(8, 8, 1)]
+    func Main([Semantic("SV_DispatchThreadID")] id: uint3) {
+        val number = begin + int(id.y) * 2048 + int(id.x)
+        if (stage == 0) {
+            if (number < count) {
+                states[work[at + number * 2]] = work[at + number * 2 + 1]
+            }
+
+            if (number < other) {
+                results[number] = 0u
+            }
+
+            return
+        }
+
+        if (number >= count) {
+            return
+        }
+
+        if (stage == 1) {
+            Brush(number / 4096, number % 4096)
+        } else if (stage == 3) {
+            var points = 0u
+            var triangles = 0u
+            for (row in 0 .. 288) {
+                val one = (number * 289 + row) * 2
+                val a = rows[one]
+                val b = rows[one + 1]
+                rows[one] = points
+                rows[one + 1] = triangles
+                points += a
+                triangles += b
+            }
+
+            results[other + number * 2] = points
+            results[other + number * 2 + 1] = triangles * 3u
+        } else {
+            Row(number)
+        }
+    }
+}

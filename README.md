@@ -89,6 +89,7 @@ try! quads.setTexCoords(uvs)
 | draw land: ridges, coasts, rivers from their mouths, stamps | `LandSketch`, `RiverGrowth`, `TerrainStamp` | `Geometry.Terrain` |
 | make convex hulls, and split a solid into convex parts for physics | `ConvexHull`, `ConvexParts` | `Geometry` |
 | build solids from shapes that melt together, and mesh them | `Solid`, `Volume` | `Geometry.Volumes` |
+| sculpt a solid with brushes, meshing only what each one reaches | `Sculpture`, `SculptBrush` | `Geometry.Volumes` |
 | let snow, mud and sand fall, pile up, be pressed and slide, and mesh what lies there | `GranularBody` | `Geometry.Granular` |
 | break a solid into pieces that fit, and find which touch | `Fracture` | `Geometry.Fracture` |
 | break rock, concrete, glass, wood or sheet metal the way each does, with rough faces that still fit | `BreakSettings`, `BreakMaterial` | `Geometry.Fracture` |
@@ -142,10 +143,11 @@ only `Geometry`, and `Geometry.Remeshing` needs the last two as well.
 ## On a graphics device
 
 `packages/geometry-gpu` runs kernels of `Geometry.Fields`, `Geometry.Terrain`,
-`Geometry.Points` and `Geometry.Granular` on Vulkan or Metal, on a device you give it. A `FieldRecipe` lists the operations: noise, masks and blending,
-slope, bends, how much sky is seen, warping, blur, resampling and distances. Those that
-follow each other are joined into one dispatch. The same recipe runs on the CPU, which is
-what happens where there is no device or too little memory; the result says which it was.
+`Geometry.Points`, `Geometry.Granular` and `Geometry.Volumes` on Vulkan or Metal, on a device
+you give it. A `FieldRecipe` lists the operations: noise, masks and blending, slope, bends, how
+much sky is seen, warping, blur, resampling and distances. Those that follow each other are
+joined into one dispatch. The same recipe runs on the CPU, which is what happens where there is
+no device or too little memory; the result says which it was.
 
 A device's result is within `recipe.tolerance(value)` of the CPU's, not the same bits.
 Distances come from jump flooding: over 100 million samples, 265 were farther off than
@@ -205,6 +207,18 @@ second has 1,800 at a spacing of 4 cm:
 |---|---|---|
 | 200,000 | 7 ms | 14 ms |
 | 2,000,000 | 131 ms | 137 ms |
+
+`GpuSculpture` is a `Sculpture` on the device, with the pieces of its mesh in buffers that can be
+drawn as they are. One stroke with a ball on a rock 6 m across, at 3 cm, with all it changes meshed
+again:
+
+| ball's radius | 15 cm | 50 cm | 1.5 m |
+|---|---|---|---|
+| CPU | 4 ms | 11 ms | 15 ms |
+| device | 9 ms | 16 ms | 47 ms |
+
+The CPU is the faster one beside so small a graphics chip; on the device the mesh is where it is
+drawn.
 
 Rivers (`Drainage`) and mountain ranges (`Uplift`) stay on the CPU. They follow water
 from each sample to the next in order; a device would go over the whole map once for each

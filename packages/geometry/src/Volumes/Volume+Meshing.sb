@@ -18,26 +18,7 @@ extension Volume {
     /// With `isFilled` hollows that are closed all round are left out: what of the surface
     /// faces inward and hangs together with nothing that faces outward.
     public fn mesh(isFilled: Bool = false, threads: Int = 0) -> EditMesh {
-        let parts = blocks(threads: threads)
-        let mesh = EditMesh()
-        // Corners of one place in the grid are one.
-        var known: [VolumeCorner: Int] = [:]
-        for part in parts {
-            let places = (0..<part.positions.count).map { at in
-                if let place = known[part.corners[at]] {
-                    return place
-                }
-
-                let made = mesh.addPosition(part.positions[at])
-                known[part.corners[at]] = made
-                return made
-            }.toArray()
-
-            for face in part.faces {
-                _ = try! mesh.addFace(face.map { places[$0] }.toArray())
-            }
-        }
-
+        let mesh = VolumePiece.joined(blocks(threads: threads))
         if isFilled {
             let (shells, count) = MeshCollision.shells(mesh)
             var volumes = F64[](repeating: 0, count: count)
@@ -125,6 +106,11 @@ public struct VolumeCorner: Sendable {
 
     /// Its sheet, or 8 and more for a line on one of its faces.
     public let part: Int
+
+    package init(cell: Int3, part: Int) {
+        self.cell = cell
+        self.part = part
+    }
 }
 
 /// The part of a volume's surface that one block has.
@@ -141,11 +127,27 @@ public struct VolumePiece: Sendable {
     /// Its faces, each by its corners' places in `positions`, outward.
     public let faces: Int[][]
 
+    package init(block: Int3, positions: Vector3[], corners: VolumeCorner[], faces: Int[][]) {
+        self.block = block
+        self.positions = positions
+        self.corners = corners
+        self.faces = faces
+    }
+
     init(_ volume: Volume, _ number: Int) {
-        block = volume.places[number]
+        self.init(volume.places[number], volume.samples[number], volume.values) { cell, values, sheet, x, y, z in
+            return VolumePiece.place(volume, cell, values, sheet, x, y, z)
+        } cut: { values, edge, x, y, z in
+            return VolumePiece.cut(volume, values, edge, x, y, z).at
+        }
+    }
+
+    // The piece of a block with these samples, 17 each way: with the eight values of a cell
+    // anywhere, where a cell's sheet has its corner, and where the surface cuts a cell's edge.
+    init(_ block: Int3, _ values: F32[], _ look: @escaping (Int, Int, Int) -> F32[]?, place: @escaping (VolumeCell, F32[], Int, Int, Int, Int) -> Vector3, cut: @escaping (F32[], Int, Int, Int, Int) -> Vector3) {
+        self.block = block
         let side = Volume.side
         let count = side + 1
-        let values = volume.samples[number]
         let (baseX, baseY, baseZ) = (Int(block.x) * side, Int(block.y) * side, Int(block.z) * side)
         var (positions, corners, faces): (Vector3[], VolumeCorner[], Int[][]) = ([], [], [])
         var known: [VolumeCorner: Int] = [:]
@@ -158,7 +160,7 @@ public struct VolumePiece: Sendable {
             }
 
             // A cell the surface cuts is in a block that has it.
-            let own = volume.values(x, y, z)!
+            let own = look(x, y, z)!
             let made = (cell: VolumeCell(own), values: own)
             cells[key] = made
             return made
@@ -186,30 +188,30 @@ public struct VolumePiece: Sendable {
                             continue
                         }
 
-                        let place = (baseX + x, baseY + y, baseZ + z)
+                        let start = (baseX + x, baseY + y, baseZ + z)
                         var loop: Int[] = []
                         for turn in 0..<4 {
                             let (dx, dy, dz, edge, face) = VolumePiece.round[axis * 4 + turn]
-                            let (atX, atY, atZ) = (place.0 + dx, place.1 + dy, place.2 + dz)
+                            let (atX, atY, atZ) = (start.0 + dx, start.1 + dy, start.2 + dz)
                             let (here, around) = cell(atX, atY, atZ)
                             let sheet = here.sheets[edge]
-                            loop.append(corner(VolumeCorner(cell: Int3(I32(atX), I32(atY), I32(atZ)), part: sheet)) { VolumePiece.place(volume, here, around, sheet, atX, atY, atZ) })
+                            loop.append(corner(VolumeCorner(cell: Int3(I32(atX), I32(atY), I32(atZ)), part: sheet)) { place(here, around, sheet, atX, atY, atZ) })
                             // Over the face to the next cell: where both have one sheet on
                             // both its lines, the two faces would share an edge with two
                             // more, so each line has a corner of its own.
                             let lines = VolumeCell.segments(face, around)
                             if lines.count == 2 && here.sheets[lines[0].0] == here.sheets[lines[1].0] {
                                 let (nextX, nextY, nextZ, _, _) = VolumePiece.round[axis * 4 + (turn + 1) % 4]
-                                let (there, beyond) = cell(place.0 + nextX, place.1 + nextY, place.2 + nextZ)
+                                let (there, beyond) = cell(start.0 + nextX, start.1 + nextY, start.2 + nextZ)
                                 let others = VolumeCell.segments(face ^ 1, beyond)
                                 if there.sheets[others[0].0] == there.sheets[others[1].0] {
                                     let line = lines[0].0 == edge || lines[0].1 == edge ? 0 : 1
                                     // Named by the lower of the two cells and the axis.
                                     let isLower = face % 2 == 1
-                                    let (lowX, lowY, lowZ) = isLower ? (atX, atY, atZ) : (place.0 + nextX, place.1 + nextY, place.2 + nextZ)
+                                    let (lowX, lowY, lowZ) = isLower ? (atX, atY, atZ) : (start.0 + nextX, start.1 + nextY, start.2 + nextZ)
                                     let name = VolumeCorner(cell: Int3(I32(lowX), I32(lowY), I32(lowZ)), part: 8 + (face / 2) * 4 + VolumePiece.name(isLower ? lines[line] : others[line], face / 2))
                                     let (one, two) = lines[line]
-                                    loop.append(corner(name) { (VolumePiece.cut(volume, around, one, atX, atY, atZ).at + VolumePiece.cut(volume, around, two, atX, atY, atZ).at) * 0.5 })
+                                    loop.append(corner(name) { (cut(around, one, atX, atY, atZ) + cut(around, two, atX, atY, atZ)) * 0.5 })
                                 }
                             }
                         }
@@ -227,6 +229,30 @@ public struct VolumePiece: Sendable {
         self.positions = positions
         self.corners = corners
         self.faces = faces
+    }
+
+    /// Pieces of one surface as one mesh: corners of one name are one.
+    public static fn joined(_ parts: VolumePiece[]) -> EditMesh {
+        let mesh = EditMesh()
+        // Corners of one place in the grid are one.
+        var known: [VolumeCorner: Int] = [:]
+        for part in parts {
+            let places = (0..<part.positions.count).map { at in
+                if let place = known[part.corners[at]] {
+                    return place
+                }
+
+                let made = mesh.addPosition(part.positions[at])
+                known[part.corners[at]] = made
+                return made
+            }.toArray()
+
+            for face in part.faces {
+                _ = try! mesh.addFace(face.map { places[$0] }.toArray())
+            }
+        }
+
+        return mesh
     }
 
     // Round an edge of the grid along each axis: the four cells about it, counterclockwise as

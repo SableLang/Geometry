@@ -1,0 +1,139 @@
+module GpuSculptureTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Gpu
+import Geometry.Volumes
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestDevices
+
+private let room = BoundingBox(Vector3(repeating: -2), Vector3(repeating: 2))
+
+private fn isWhole(_ mesh: EditMesh) -> Bool {
+    let report = mesh.validate()
+    return report.isManifold && report.boundary.isEmpty && !mesh.isEmpty
+}
+
+private fn rock() throws -> Sculpture {
+    return try Sculpture(Solid.sphere(radius: 1.3).displaced(by: Noise(NoiseSettings(feature: 0.7, octaves: 4), seed: Seed(3)), amount: 0.3), bounds: room, spacing: 0.07)
+}
+
+private fn strokes(_ seed: Seed, _ count: Int) -> SculptBrush[] {
+    return (0..<count).map { number in
+        fn unit(_ which: Int) -> F32 => seed.unit(number, which)
+        let place = Vector3(unit(0), unit(1), unit(2)) * 4 - Vector3(repeating: 2)
+        let turn = Quaternion(axis: ScaleSafe.unit(Vector3(unit(3), unit(4), unit(5))), angle: unit(6) * 6)
+        let soft = unit(7) < 0.4 ? 0 : unit(7) * 0.3
+        let isAdded = unit(8) < 0.5
+        return match number % 3 {
+            case 0 => SculptBrush.ball(place, radius: 0.1 + unit(9) * 0.6, soft: soft, isAdded: isAdded)
+            case 1 => .box(place, Vector3(0.3 + unit(9), 0.2 + unit(10), 0.4), turn: turn, round: 0.05, soft: soft, isAdded: isAdded)
+            case _ => .stroke(place, place * -0.5, radius: 0.05 + unit(9) * 0.3, soft: soft, isAdded: isAdded)
+        }
+    }.toArray()
+}
+
+@test(arguments: Backend.all)
+fn itIsTheProcessors(_ backend: Backend) throws {
+    try backend.run { kernels in
+        var cpu = try rock()
+        let there = try GpuSculpture(kernels, cpu)
+        let begun = (mesh: try there.mesh(), other: cpu.mesh())
+        expect(isWhole(begun.mesh) && begun.mesh.positions.count == begun.other.positions.count, "\(begun.mesh.validate().describe() ?? "")")
+        for turn in 0..<4 {
+            let part = strokes(Seed(U64(turn)), turn == 3 ? 40 : 3)
+            let changed = try cpu.apply(part)
+            expect(try there.apply(part) == changed)
+            let (mesh, other) = (try there.mesh(), cpu.mesh())
+            expect(isWhole(mesh), "\(turn): \(mesh.validate().describe() ?? "")")
+            // As many corners, but for samples that are 0 but for rounding.
+            expect((mesh.positions.count - other.positions.count).abs() <= other.positions.count / 200, "\(turn): \(mesh.positions.count) and \(other.positions.count)")
+            expect(there.blockCount == cpu.blockCount)
+            // The samples themselves.
+            let back = try there.sculpture()
+            var most: F32 = 0
+            for block in 0..<cpu.states.count {
+                let (a, b) = (Int(cpu.states[block]), Int(back.states[block]))
+                expect((a < 0 ? a : 0) == (b < 0 ? b : 0))
+                if a >= 0 && b >= 0 {
+                    for at in 0..<4096 {
+                        most = most.maximum((cpu.samples[a][at] - back.samples[b][at]).abs())
+                    }
+                }
+            }
+
+            expect(most < 0.07e-3, "\(turn): \(most)")
+        }
+
+        there.dispose()
+    }
+}
+
+@test(arguments: Backend.all)
+fn whatDidNotChangeIsLeftAndBordersMeet(_ backend: Backend) throws {
+    try backend.run { kernels in
+        let there = try GpuSculpture(kernels, try rock())
+        let before = there.pieces
+        let changed = try there.apply([.ball(Vector3(1.4, 0, 0), radius: 0.1, isAdded: false)])
+        let now = there.pieces
+        expect(before.filter { !changed.contains($0.block) }.toArray() == now.filter { !changed.contains($0.block) }.toArray() && changed.count < 65)
+        // Corners of one name have the same bits in every piece, and look out.
+        var known: [VolumeCorner: Vector3] = [:]
+        var shared = 0
+        for piece in now {
+            let made = try there.read(piece)
+            for at in 0..<made.positions.count {
+                if let other = known[made.corners[at]] {
+                    expect(other == made.positions[at])
+                    shared += 1
+                }
+
+                known[made.corners[at]] = made.positions[at]
+            }
+        }
+
+        expect(shared > 100)
+        there.dispose()
+    }
+}
+
+@test(arguments: Backend.all)
+fn aFilledRoomIsClosedAndGrowsAndGoes(_ backend: Backend) throws {
+    try backend.run { kernels in
+        // More corners than there is room for at first.
+        let there = try GpuSculpture(kernels, try Sculpture(bounds: room, spacing: 0.04))
+        expect(there.pieces.isEmpty && (try there.mesh()).isEmpty)
+        _ = try there.apply([.ball(.zero, radius: 50)])
+        expect(isWhole(try there.mesh()))
+        _ = try there.apply(strokes(Seed(5), 12))
+        expect(isWhole(try there.mesh()))
+        _ = try there.apply([.ball(.zero, radius: 50, isAdded: false)])
+        expect(there.pieces.isEmpty && there.blockCount == 0)
+        there.dispose()
+    }
+}
+
+@test
+fn badInputIsHandled() throws {
+    let kernels = try GpuKernels(TestDevices.null())
+    let there = try GpuSculpture(kernels, try Sculpture(bounds: room, spacing: 0.1))
+    var reason: GpuError? = none
+    do {
+        _ = try there.apply([.ball(.zero, radius: 1), .ball(.zero, radius: -1)])
+    } catch {
+        reason = error
+    }
+
+    guard case .Unsuitable(_)? = reason else {
+        expect(false, "\(reason:?)")
+        return
+    }
+
+    expect(there.blockCount == 0)
+    expect((try there.apply([])).isEmpty)
+    there.dispose()
+    there.dispose()
+    kernels.dispose()
+}
