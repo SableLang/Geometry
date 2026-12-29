@@ -49,9 +49,13 @@ sable run --release -- target/quick --quick --only=coast,trees
 sable run --release -- target/showcase
 ```
 
-The second makes all of them in 4K, which takes some minutes, and `index.html` beside them.
-`--only` draws a few again and leaves the others as they are. The folder can be put on any
-web server as it is. The nightly draws them small, so that none stops working.
+The second makes all of them in 4K, and `index.html` beside them: a reference with the
+types of each picture, what their comments say and their examples, and a list of all public
+types. It takes hours and up to 40 GB of memory, as the films are simulated in up to 512
+cells along a side; what they simulated is kept in `target/frames`, to be deleted when a
+simulation changes. `--only` draws a few again and leaves the others as they are. The folder
+can be put on any web server as it is. The nightly draws those of single parts small
+(`--quick --parts`), so that none stops working.
 
 ## The kernels
 

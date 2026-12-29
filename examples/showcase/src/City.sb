@@ -1,0 +1,161 @@
+module Showcase
+
+import Geometry
+import Geometry.Buildings
+import Geometry.Fields
+import Geometry.Layout
+import Geometry.Planar
+import Geometry.Plants
+import Geometry.Points
+import Geometry.Roads
+import Geometry.Terrain
+import Sable.Math
+import Sable.Math.Geometry
+
+// What a town is made of, and what is about it.
+struct City: Sendable {
+    // The styles and floors of the middle, and of the rest.
+    var dense: BuildingStyle[] = [.flats, .offices, .townHouse, .flats]
+    var loose: BuildingStyle[] = [.house, .house, .villa, .townHouse]
+    var denseFloors: ClosedRange<Int> = 4...8
+    var looseFloors: ClosedRange<Int> = 1...2
+    var denseMass: MassKind = .Wings
+    var looks: (wall: Paint, roof: Paint)[] = PlaceScenes.looks
+    var streets: StreetSettings = StreetSettings()
+    var frontage: (dense: F32, loose: F32) = (dense: 26, loose: 17)
+    var lotDepth: F32 = 29
+    var gap: F32 = 2
+    var trees: TreePreset[] = [.Oak, .Maple, .Birch, .Poplar]
+    var leaves: Paint? = none
+    var treeDistance: F32 = 8
+
+    // Meters of snow that fell on it, how many windows are lit, and what the ground is like.
+    var snow: F32 = 0
+    var lit: F32 = 0
+    var ground: (Paint, F32) = (paint(0x8C8A72), 0.55)
+    var dust: Paint? = none
+
+    // Its ground after it is built, without snow, and the tops of its houses.
+    struct Built {
+        let ground: Field
+        let tops: Vector3[]
+    }
+
+    // Builds it in an outline on land, into a scene.
+    fn build(_ outline: PlanarShape, on land: Field, into scene: inout Scene) throws -> Built {
+        let plan = try StreetPlan(outline, streets)
+        let surface = try RoadSurface(RoadNetwork(plan, on: land))
+        let fitted = try RoadGround(surface, on: land)
+        var (tops, chimneys) = (fitted.height, [] as Vector3[])
+        var places: Vector3[] = []
+        for (number, block) in plan.blocks.enumerated() {
+            let seed = Seed(U64(number) + 9)
+            if block.use == .Park {
+                let points = try Scatter.inside(try PlanarShape([block.outline]).offset(by: -14).rings, ScatterSettings(distance: treeDistance), ground: fitted.height, seed: seed)
+                places.append(contentsOf: points.positions)
+                continue
+            }
+
+            let isDense = block.density > 0.55
+            let (styles, floors) = isDense ? (dense, denseFloors) : (loose, looseFloors)
+            let settings = LotSettings(road: 9, frontage: isDense ? frontage.dense : frontage.loose, depth: lotDepth, seed: seed)
+            for (index, lot) in (try LotPlan(block.outline, settings)).lots.enumerated() where lot.kind == .Building {
+                let own = seed.branch(index)
+                let style = styles[own.index(below: styles.count, 1)]
+                // Higher where it is denser.
+                let most = floors.lowerBound + Int(F32(floors.upperBound - floors.lowerBound) * (isDense ? block.density * (0.35 + own.unit(9) * 0.65) : own.unit(9)) + 0.5)
+                let fewest = (most * 3 / 4).max(floors.lowerBound)
+                let mass = MassSettings(kind: isDense ? denseMass : .Bar, fewest: fewest, most: most, front: isDense ? 1 : gap * 2, side: isDense ? 0.5 : gap, rear: isDense ? 3 : 6, depth: denseMass == .Stepped && isDense ? 26 : 11)
+                let middle = lot.outline.reduce(Vector2.zero) { $0 + $1 } / F32(lot.outline.count)
+                let built = try Building(on: lot, mass, style, base: fitted.height.sample(middle), seed: own)
+                guard let first = built.mass.levels.first else {
+                    continue
+                }
+
+                let mesh = try built.shell(detail: 0)
+                let look = looks[own.index(below: looks.count, 2)]
+                let box = mesh.bounds
+                let (x, z) = (Int((box.minimum.x - land.grid.origin.x) / land.grid.spacing) - 1, Int((box.minimum.z - land.grid.origin.y) / land.grid.spacing) - 1)
+                let window = land.grid.window(x: x, z: z, width: Int(box.size.x / land.grid.spacing) + 4, depth: Int(box.size.z / land.grid.spacing) + 4)
+                if snow > 0 {
+                    tops = tops.patched(with: try Field(heightsOf: mesh, on: window, empty: -1e6).maximum(tops.cropped(to: window)), border: 0)
+                }
+
+                var model = Model()
+                let dark = lit
+                model.add(mesh, crease: 0) { face, _ in
+                    let group = mesh.faces[face].group
+                    if dark > 0 && (group == 1 || group == 3) && own.unit(face, 77) < dark * (group == 3 ? 1.6 : 1) {
+                        let warm = own.unit(face, 78)
+                        return mixed(paint(0xFFC873, 1.9), paint(0xFFE7C2, 2.3), warm)
+                    }
+
+                    return PlaceScenes.color(group, look)
+                }
+
+                for ring in first.shape.rings {
+                    for at in 0..<ring.count {
+                        let (a, b) = (ring[at], ring[(at + 1) % ring.count])
+                        model.quad(Vector3(a.x, first.bottom - 5, a.y), Vector3(b.x, first.bottom - 5, b.y), Vector3(b.x, first.bottom, b.y), Vector3(a.x, first.bottom, a.y), paint(0x8F897E))
+                    }
+                }
+
+                scene.add(snow > 0 ? model.snowed(0.97) : model)
+                if !isDense {
+                    chimneys.append(Vector3(middle.x, box.maximum.y, middle.y))
+                    if own.unit(5) < 0.75 {
+                        let back = middle - lot.front * 9
+                        places.append(Vector3(back.x, fitted.height.sample(back), back.y))
+                    }
+                }
+            }
+        }
+
+        var snowed = fitted.height
+        if snow > 0 {
+            // It lies against walls and in yards as the wind leaves it, and roads are cleared.
+            let cover = try Snow.fall(on: tops, SnowSettings(fall: snow, winds: [Wind(toward: 25)], blown: snow * 6), seed: Seed(3))
+            let road = fitted.road
+            snowed = Field(land.grid) { at in fitted.height.sample(at) + cover.snow.sample(at).minimum(snow * 2.5) * (1 - road.sample(at)) }
+        }
+
+        let look = Block.natural(land, steep: 2)
+        let (bare, share) = ground
+        let (white, isWhite) = (paint(0xEDF2F7), snow > 0)
+        var soil = Model()
+        soil.add(ground: snowed) { x, z in isWhite ? white : mixed(bare, look(x, z), share) }
+        scene.add(soil)
+        var roads = Model()
+        let patches = try Noise(NoiseSettings(feature: 9, octaves: 4), seed: Seed(5))
+        for one in surface.pieces {
+            roads.add(one.mesh, moved: Vector3(0, 0.05, 0), crease: 20) { face, at in
+                let group = one.mesh.faces[face].group
+                let plain = PlaceScenes.road(group)
+                if isWhite {
+                    let packed = group < 3 || group == 7 ? 0.42 + patches.value(Vector2(at.x, at.z)) * 0.5 : 0.93
+                    return mixed(plain, white, packed)
+                }
+
+                if let sand = dust {
+                    return mixed(plain, sand, 0.55 + patches.value(Vector2(at.x, at.z)) * 0.6)
+                }
+
+                return plain
+            }
+        }
+
+        if !isWhite {
+            PlaceScenes.mark(surface, 0.09, into: &roads)
+        }
+
+        scene.add(roads)
+        let kinds = try trees.enumerated().map { (at, kind) throws in scene.define(try PlantScenes.whole(kind, Seed(U64(at) + 2), snow: snow > 0 ? 0.75 : 0, leaves: leaves)) }.toArray()
+        for (at, place) in places.enumerated() where !kinds.isEmpty {
+            let own = Seed(77).branch(at)
+            let light = 0.85 + own.unit(1) * 0.3
+            scene.place(kinds[own.index(below: kinds.count, 2)], place, turned: Quaternion(axis: .unitY, angle: own.unit(3) * 6.28), scaled: 0.6 + own.unit(4) * 0.4, tint: Vector3(light, light, light * 0.95))
+        }
+
+        return Built(ground: fitted.height, tops: chimneys)
+    }
+}

@@ -1,0 +1,542 @@
+module Showcase
+
+import Geometry
+import Geometry.Buildings
+import Geometry.Fields
+import Geometry.Planar
+import Geometry.Plants
+import Geometry.Points
+import Geometry.Roads
+import Geometry.Smoke
+import Geometry.Terrain
+import Geometry.Volumes
+import Sable.Math
+import Sable.Math.Geometry
+
+// Whole places, made by many parts of the library together.
+enum WorldScenes {
+    static let all: Entry[] = [
+        Entry(id: "snow-town", group: "Worlds", title: "A town in snow", text: "Snow fell over the roofs, blew against the walls and was cleared off the roads. The range behind it was worn by rain first.", calls: ["Snow", "StreetPlan", "Building", "Erosion"]) { try snowTown() },
+        Entry(id: "desert-city", group: "Worlds", title: "A city in the desert", text: "Flat roofs, palms and a domed hall made of solids, with dunes the wind blew up around the walls.", calls: ["Dunes", "Building", "Solid", "Volume"]) { try desertCity() },
+        Entry(id: "skyline", group: "Worlds", title: "A city at dusk", text: "Stepped towers of up to 46 floors on a grid of streets, denser towards the middle. A third of the windows is lit.", calls: ["StreetPlan", "MassSettings", "Building"]) { try skyline() },
+        Entry(id: "harbor", group: "Worlds", title: "A town by the sea", text: "Streets that follow the shore and climb the slope behind it.", calls: ["StreetGuide", "StreetPlan", "Building"]) { try harbor() },
+        Entry(id: "autumn", group: "Worlds", title: "A village in autumn", text: "Houses among fields and woods in fall colors, with smoke over the chimneys.", calls: ["StreetPlan", "Scatter", "TreePreset", "SmokeScene.chimney"]) { try autumn() },
+        Entry(id: "snow-peaks", group: "Worlds", title: "Mountains in snow", text: "Raised by a fault, worn by rain, and snowed on where it is high and not too steep. Spruces grow up to the tree line.", calls: ["Uplift", "Erosion", "Snow", "Scatter"]) { try snowPeaks() },
+        Entry(id: "mountain-lake", group: "Worlds", title: "A lake under the peaks", text: "The same kind of range from the shore of a lake in its valley.", calls: ["Uplift", "Erosion", "Snow", "TreeMesh"]) { try mountainLake() },
+        Entry(id: "dune-sea", group: "Worlds", title: "A sea of dunes", text: "One field of dunes whose edges join, laid side by side as far as one sees.", calls: ["Dunes", "DuneSettings", "DriftEdges"]) { try duneSea() },
+        Entry(id: "canyon", group: "Worlds", title: "A canyon", text: "Hard and soft beds of rock, cut by a river and worn by rain: the hard ones stand out as steps.", calls: ["RockLayers", "RockBed", "Erosion"]) { try canyon() },
+        Entry(id: "islands", group: "Worlds", title: "Islands", text: "Waves cut the capes and leave sand in the bays, and palms stand behind the beaches.", calls: ["Coast", "Scatter", "TreePreset"]) { try islands() },
+    ]
+
+    // A range some kilometers wide about a level middle, raised, worn and at last as rough as rock is.
+    private static fn range(_ wide: F32, _ side: Int, level radius: F32, high: F32, seed number: U64) throws -> ErodedLand {
+        let grid = FieldGrid(width: side, depth: side, spacing: wide / F32(side - 1), origin: Vector2(repeating: wide * -0.5))
+        let ridges = try Noise(NoiseSettings(style: .Ridged, feature: wide * 0.24, octaves: 7, slopeDamping: 0.35), seed: Seed(number))
+        let broad = try Noise(NoiseSettings(feature: wide * 0.3, octaves: 3), seed: Seed(number + 1))
+        let raised = Field(grid) { at in
+            let far = smooth(at.length + broad.value(at) * radius * 0.7, radius * 0.9, radius * 3.4)
+            return broad.value(at) * high * 0.05 + far * (0.12 + (ridges.value(at) * 0.5 + 0.5).maximum(0) * (0.8 + broad.value(at) * 0.5)) * high
+        }
+
+        let land = try Erosion.wear(ErosionGround(raised), ErosionSettings(feature: wide / 26, steps: fine(256)))
+        return land
+    }
+
+    private static fn outdoors(sun: (turn: F32, height: F32), haze: F32, clouds: F32 = 0.35) -> Scene {
+        var scene = Scene()
+        scene.studio = none
+        (scene.sunTurn, scene.sunHeight, scene.haze, scene.clouds) = (sun.turn, sun.height, haze, clouds)
+        return scene
+    }
+
+    // The land around a town, which leaves out the town's own square, `half` meters each way.
+    private static fn surroundings(_ land: Field, half: F32, _ paint: (Int, Int) -> Paint) -> Model {
+        let grid = land.grid
+        var model = Model()
+        model.add(ground: land, without: { x, z in
+            let at = grid.position(x, z) + Vector2(repeating: grid.spacing * 0.5)
+            return at.x.abs() < half && at.y.abs() < half
+        }, paint)
+
+        return model
+    }
+
+    // Rock, grass and snow over it.
+    private static fn alpine(_ land: Field, _ snow: Field?, line: F32) -> (Int, Int) -> Paint {
+        let plain = Block.natural(land, steep: 0.8)
+        let slope = land.steepness()
+        let patches = (try! Noise(NoiseSettings(feature: 140, octaves: 5), seed: Seed(78))).field(land.grid)
+        return { x, z in
+            let high = land[x, z]
+            let rock = mixed(paint(0x5F5C59), paint(0x8A847C), patches[x, z] + 0.5)
+            let bare = mixed(plain(x, z), rock, smooth(high, line * 0.4, line * 0.8))
+            let depth = snow == none ? smooth(high, line * 0.8, line * 1.3) : smooth(snow![x, z], 0.15, 0.9)
+            return mixed(bare, paint(0xF3F6FA), depth * (1 - smooth(slope[x, z] + patches[x, z] * 0.5, 0.95, 1.5)))
+        }
+    }
+
+    // Trees where it is not too steep, too high or in the way, out to a distance.
+    private static fn forest(_ land: Field, _ kinds: Int[], distance: F32, reach: BoundingBox, highest: F32, steepest: F32 = 0.75, scale: F32 = 1, seed: Seed, where isFree: @Sendable (Vector2) -> Bool = { _ in true }, into scene: inout Scene) throws {
+        let clumps = try Noise(NoiseSettings(feature: distance * 34, octaves: 4), seed: seed.branch(1))
+        let slope = land.steepness()
+        let step = distance
+        let (low, high) = (reach.minimum, reach.maximum)
+        for row in 0..<Int((high.z - low.z) / step) {
+            for column in 0..<Int((high.x - low.x) / step) {
+                let own = seed.branch(row * 100_000 + column)
+                let at = Vector2(low.x + (F32(column) + own.unit(1)) * step, low.z + (F32(row) + own.unit(2)) * step)
+                let ground = land.sample(at)
+                let share = smooth(clumps.value(at), -0.35, 0.1) * (1 - smooth(ground, highest * 0.75, highest)) * (1 - smooth(slope.sample(at), steepest * 0.7, steepest))
+                if own.unit(3) >= share || !isFree(at) {
+                    continue
+                }
+
+                let light = 0.72 + own.unit(4) * 0.45
+                scene.place(kinds[own.index(below: kinds.count, 5)], Vector3(at.x, ground - 0.2, at.y), turned: Quaternion(axis: .unitY, angle: own.unit(6) * 6.28), scaled: (0.65 + own.unit(7) * 0.55) * scale, tint: Vector3(light, light, light))
+            }
+        }
+    }
+
+    // Some trees of one kind.
+    private static fn grown(_ preset: TreePreset, _ count: Int, snow: F32 = 0, leaves: Paint? = none, into scene: inout Scene) throws -> Int[] {
+        var made: Int[] = []
+        for at in 0..<count {
+            made.append(scene.define(try PlantScenes.whole(preset, Seed(U64(at) + 1), snow: snow, leaves: leaves)))
+        }
+
+        return made
+    }
+
+    private static fn around(_ half: F32) -> BoundingBox => BoundingBox(Vector3(-half, 0, -half), Vector3(half, 1, half))
+
+    private static fn snowTown() throws -> Scene {
+        var scene = outdoors(sun: (turn: -70, height: 21), haze: 9000)
+        let land = try range(9000, fine(1024) + 1, level: 900, high: 1500, seed: 8)
+        let (half, spacing) = (540 as F32, 1.5 as F32)
+        let grid = FieldGrid(width: Int(half * 2 / spacing) + 1, depth: Int(half * 2 / spacing) + 1, spacing: spacing, origin: Vector2(repeating: -half))
+        let town = land.height.resampled(to: grid).blurred(radius: 25)
+        var city = City()
+        city.snow = 0.45
+        city.trees = [.Spruce, .Spruce, .Pine, .Birch]
+        city.denseFloors = 3...5
+        city.dense = [.townHouse, .flats, .townHouse]
+        city.streets = StreetSettings(guides: [.Rings(center: Vector2(0, 0), reach: 300), .Slopes(town, slope: 0.06)], length: 120, depth: 74, center: .zero, spread: 260, parks: 0.12, seed: Seed(5))
+        let built = try city.build(PlanarShape(box: Vector2(repeating: -370), Vector2(repeating: 370)), on: town, into: &scene)
+        let cover = try Snow.fall(on: land.height, SnowSettings(fall: 2.4, line: 0, band: 200), seed: Seed(2))
+        let look = alpine(land.height, cover.snow, line: 500)
+        scene.add(surroundings(land.height, half: half - 9, look))
+        let kinds = try grown(.Spruce, 3, snow: 0.7, into: &scene)
+        try forest(land.height, kinds, distance: detail == 1 ? 9 : 14, reach: around(2600), highest: 620, seed: Seed(4), where: { at in at.x.abs() > 430 || at.y.abs() > 430 }, into: &scene)
+        // Smoke over some chimneys.
+        scene.turn = 20
+        let frame = try GasFrame.kept("chimney-calm", at: [9]) { () throws in try SmokeScene.chimney(height: 3, cells: fine(192), wind: 1.1).body(seed: Seed(2)) }[0]
+        for at in [3, 11, 17, 26, 33] where at < built.tops.count {
+            scene.gases.append(Gas(frame, at: built.tops[at] - Vector3(0, 2.6, 0), color: Vector3(0.75, 0.76, 0.8), thickness: 1.2, sun: scene.toSun))
+        }
+
+        let middle = town.sample(.zero)
+        scene.eye = Vector3(150, middle + 92, 520)
+        scene.target = Vector3(-60, middle + 62, -300)
+        scene.view = 40
+        return scene
+    }
+
+    // A hall with a dome and four towers, 60 meters wide.
+    private static fn domedHall() -> Solid {
+        fn dome(_ radius: F32) -> Solid => Solid.sphere(radius: radius).union(Solid.sphere(radius: radius * 0.16).moved(by: Vector3(0, radius * 1.08, 0)), soft: radius * 0.12)
+        var hall = Solid.box(Vector3(44, 16, 44), round: 0.4).moved(by: Vector3(0, 8, 0))
+        hall = hall.union(Solid.cylinder(radius: 13.5, height: 7).moved(by: Vector3(0, 19, 0))).union(dome(13.2).moved(by: Vector3(0, 23, 0)))
+        for (x, z) in [(-16, -16), (16, -16), (-16, 16), (16, 16)] as (F32, F32)[] {
+            hall = hall.union(dome(4.6).moved(by: Vector3(x, 17, z)))
+        }
+
+        // Arches all around, and a deep one at each side.
+        for side in 0..<4 {
+            let turn = Quaternion(axis: .unitY, angle: F32(side) * F32.pi / 2)
+            for number in -2...2 {
+                let (wide, high) = number == 0 ? (4 as F32, 7 as F32) : (2.1, 5)
+                let arch = Solid.box(Vector3(wide * 2, high, 5)).moved(by: Vector3(0, high / 2, 0)).union(Solid.cylinder(radius: wide, height: 5).moved(by: .zero, turned: Quaternion(axis: .unitX, angle: F32.pi / 2)).moved(by: Vector3(0, high, 0)))
+                hall = hall.difference(arch.moved(by: Vector3(F32(number) * 8.6, 0, 22)).moved(by: .zero, turned: turn))
+            }
+        }
+
+        for (x, z) in [(-28, -28), (28, -28), (-28, 28), (28, 28)] as (F32, F32)[] {
+            var tower = Solid.cylinder(radius: 2.4, height: 44).moved(by: Vector3(0, 22, 0))
+            for level in [18, 32, 43] as F32[] {
+                tower = tower.union(Solid.cylinder(radius: 3.5, height: 1.1).moved(by: Vector3(0, level, 0)), soft: 1.2)
+            }
+
+            hall = hall.union(tower.union(dome(2.5).moved(by: Vector3(0, 45, 0))).moved(by: Vector3(x, 0, z)))
+        }
+
+        return hall
+    }
+
+    private static fn dunesWide(_ side: Int, _ spacing: F32) throws -> Field {
+        let grid = FieldGrid(width: side, depth: side, spacing: spacing)
+        var settings = DuneSettings(winds: [Wind(toward: 20), Wind(toward: 65)], years: 90, edges: .Wrapping)
+        settings.flux = 26
+        let made = try Dunes.blow(over: Field(grid), sand: Field(grid, repeating: 5), settings, seed: Seed(4)).height
+        // Softer, with what goes on past the edges, and smooth between its samples, which are
+        // seen from close by.
+        let past = 8
+        let soft = Field(grid.window(x: -past, z: -past, width: side + 2 * past, depth: side + 2 * past)) { at in wrapped(made, at) }.blurred(radius: 4)
+        return Field(FieldGrid(width: side * 2, depth: side * 2, spacing: spacing / 2)) { at in soft.sampleSmooth(at) }
+    }
+
+    // A field whose edges join, at any place.
+    private static fn wrapped(_ field: Field, _ at: Vector2) -> F32 {
+        let (side, spacing) = (field.width, field.grid.spacing)
+        let (x, z) = (at.x / spacing, at.y / spacing)
+        let (i, k) = (x.floor(), z.floor())
+        let (a, b) = (x - i, z - k)
+        fn value(_ dx: Int, _ dz: Int) -> F32 {
+            let (p, q) = ((Int(i) + dx) % side, (Int(k) + dz) % side)
+            return field[p < 0 ? p + side : p, q < 0 ? q + side : q]
+        }
+
+        return (value(0, 0) * (1 - a) + value(1, 0) * a) * (1 - b) + (value(0, 1) * (1 - a) + value(1, 1) * a) * b
+    }
+
+    private static fn sandy(_ land: Field) -> (Int, Int) -> Paint {
+        let patches = (try! Noise(NoiseSettings(feature: 900, octaves: 5), seed: Seed(7))).field(land.grid)
+        return { x, z in mixed(paint(0xC4935A), paint(0xE3BE86), patches[x, z] * 0.8 + 0.5) }
+    }
+
+    private static fn desertCity() throws -> Scene {
+        var scene = outdoors(sun: (turn: -65, height: 24), haze: 5200, clouds: 0.05)
+        let dunes = try dunesWide(512, 3)
+        let side = fine(1536) + 1
+        let wide = FieldGrid(width: side, depth: side, spacing: 7680 / F32(side - 1), origin: Vector2(-3840, -3840))
+        let mesas = try Noise(NoiseSettings(style: .Ridged, feature: 1900, octaves: 6), seed: Seed(15))
+        let rough = try Noise(NoiseSettings(feature: 700, octaves: 4), seed: Seed(16))
+        let half: F32 = 480
+        // Dunes come up to the houses and stop there.
+        fn height(_ at: Vector2) -> F32 {
+            let far = at.x.abs().maximum(at.y.abs())
+            let table = smooth(mesas.value(at), 0.25, 0.42) * smooth(far, 1800, 2600) * 170
+            return rough.value(at) * 9 * smooth(far, 300, 900) + wrapped(dunes, at) * smooth(far, 395, 640) * 1.15 + table
+        }
+
+        let around = Field(wide) { at in height(at) }
+        let spacing: F32 = 1.5
+        let grid = FieldGrid(width: Int(half * 2 / spacing) + 1, depth: Int(half * 2 / spacing) + 1, spacing: spacing, origin: Vector2(repeating: -half))
+        let town = Field(grid) { at in height(at) }
+        var city = City()
+        var (low, high, villa) = (BuildingStyle.townHouse, BuildingStyle.flats, BuildingStyle.villa)
+        (low.roof, high.roof, villa.roof) = (RoofSettings(kind: .Flat, parapet: 1.1), RoofSettings(kind: .Flat, parapet: 1.3), RoofSettings(kind: .Flat, parapet: 0.8))
+        (city.dense, city.loose) = ([low, high, low], [low, villa, low])
+        (city.denseFloors, city.looseFloors, city.denseMass) = (2...5, 1...3, .Wings)
+        city.looks = [0xD9B98C, 0xE3CBA2, 0xC9A273, 0xEAD9BC, 0xD2AC7E, 0xDCC29A].map { (wall: paint($0), roof: mixed(paint($0), paint(0xF2E6CF), 0.4)) }.toArray()
+        city.frontage = (dense: 19, loose: 17)
+        city.lotDepth = 24
+        city.trees = [.Palm]
+        city.treeDistance = 9
+        city.ground = (paint(0xCFA872), 0.05)
+        city.dust = paint(0xCDA874)
+        city.streets = StreetSettings(guides: [.Rings(center: Vector2(20, 30), reach: 330)], length: 96, depth: 64, center: Vector2(0, 0), spread: 420, parks: 0.14, seed: Seed(11))
+        let built = try city.build(PlanarShape(box: Vector2(repeating: -375), Vector2(repeating: 375)), on: town, into: &scene)
+        scene.add(surroundings(around, half: half - 6, sandy(around)))
+        // The hall stands on a square of its own before the town.
+        let made = try Volume(domedHall(), VolumeSettings(spacing: detail == 1 ? 0.14 : 0.35)).mesh()
+        var hall = Model()
+        hall.add(made, crease: 32) { _, at in at.y > 20 && at.x.abs() < 14 && at.z.abs() < 14 ? paint(0x3E8E93, 0.3) : at.y > 16.2 && (at.x.abs() - 16).abs() < 5.2 && (at.z.abs() - 16).abs() < 5.2 ? paint(0x3E8E93, 0.3) : paint(0xEBDDC2) }
+        let stand = Vector3(0, built.ground.sample(Vector2(0, 428)) + 2.5, 428)
+        hall.box(Vector3(-42, -9, -34), Vector3(42, 0, 34), paint(0xD8C19B))
+        scene.place(scene.define(hall), stand)
+        let palms = try grown(.Palm, 2, into: &scene)
+        for number in 0..<26 {
+            let own = Seed(6).branch(number)
+            let at = Vector2(F32(number % 13) * 15 - 90 + own.unit(1) * 5, number < 13 ? 474 + own.unit(2) * 8 : 384 + own.unit(2) * 6)
+            scene.place(palms[number % 2], Vector3(at.x, height(at) - 0.3, at.y), turned: Quaternion(axis: .unitY, angle: own.unit(3) * 6), scaled: 0.8 + own.unit(4) * 0.4)
+        }
+
+        scene.eye = Vector3(210, 105, 780)
+        scene.target = Vector3(-10, 5, 220)
+        scene.view = 36
+        return scene
+    }
+
+    private static fn skyline() throws -> Scene {
+        var scene = outdoors(sun: (turn: 150, height: 1), haze: 5200, clouds: 0.3)
+        scene.isDusk = true
+        let half: F32 = 1080
+        let grid = FieldGrid(width: 721, depth: 721, spacing: 3, origin: Vector2(repeating: -half))
+        let land = Field(grid, repeating: 4)
+        var city = City()
+        (city.dense, city.loose) = ([.offices, .offices, .flats], [.offices, .flats, .flats])
+        (city.denseFloors, city.looseFloors, city.denseMass) = (8...46, 4...10, .Stepped)
+        city.looks = [0x8E9AA3, 0xB7B4AC, 0x6F7C86, 0xA88F78, 0xC4C6C6, 0x7D6E66, 0x98A3A0].map { (wall: paint($0), roof: paint(0x55585C)) }.toArray()
+        city.frontage = (dense: 46, loose: 40)
+        city.lotDepth = 44
+        city.lit = 0.34
+        city.trees = [.Maple, .Oak]
+        city.treeDistance = 11
+        city.streets = StreetSettings(guides: [.Grid(degrees: 8)], length: 150, depth: 96, main: 450, variation: 0.12, center: Vector2(0, -60), spread: 430, parks: 0.05, seed: Seed(3))
+        _ = try city.build(PlanarShape(box: Vector2(-840, -760), Vector2(840, 700)), on: land, into: &scene)
+        // A river before it.
+        var water = Model()
+        let ripples = try Noise(NoiseSettings(feature: 26, octaves: 4), seed: Seed(2))
+        let river = Field(FieldGrid(width: 1201, depth: 301, spacing: 4, origin: Vector2(-2400, 715))) { at in 4.3 + ripples.value(at) * 0.10 }
+        water.add(ground: river) { _, _ in paint(0x16242E, 1) }
+        scene.add(water)
+        scene.eye = Vector3(380, 88, 1180)
+        scene.target = Vector3(-30, 66, 60)
+        scene.view = 38
+        return scene
+    }
+
+    private static fn harbor() throws -> Scene {
+        var scene = outdoors(sun: (turn: -55, height: 36), haze: 9000)
+        let hills = try Noise(NoiseSettings(feature: 900, octaves: 6), seed: Seed(23))
+        let ridges = try Noise(NoiseSettings(style: .Ridged, feature: 2300, octaves: 7), seed: Seed(24))
+        fn shore(_ x: F32) -> F32 => 330 - 70 * F32.cos(x * 0.0052) + 22 * F32.sin(x * 0.013)
+        // Up from the water behind the shore, down into it before.
+        fn height(_ at: Vector2) -> F32 {
+            let inland = shore(at.x) - at.y
+            if inland < 0 {
+                return (inland * 0.35).maximum(-30) + 2.4 - smooth(-inland, 0, 5) * 3
+            }
+
+            let up = smooth(inland, 40, 900) * 95 + smooth(inland, 800, 2600) * 420 * (0.6 + ridges.value(at) * 0.6)
+            return 2.4 + up + hills.value(at) * 45 * smooth(inland, 60, 700)
+        }
+
+        let side = fine(1536) + 1
+        let wide = Field(FieldGrid(width: side, depth: side, spacing: 7200 / F32(side - 1), origin: Vector2(-3600, -4800))) { at in height(at) }
+        let half: F32 = 480
+        let town = Field(FieldGrid(width: 641, depth: 641, spacing: 1.5, origin: Vector2(repeating: -half))) { at in height(at) }
+        var line: Vector2[] = []
+        for at in 0...40 {
+            let x = F32(at) * 19.5 - 390
+            line.append(Vector2(x, shore(x) - 16))
+        }
+
+        var outline = line.reversed().toArray()
+        outline.append(contentsOf: [Vector2(-390, -370), Vector2(390, -370)])
+        var city = City()
+        city.looks = [0xF2ECDF, 0xEFD9B4, 0xF0E3CE, 0xE9B98F, 0xF5F1E8, 0xE7C7A6].map { (wall: paint($0), roof: paint(0xB4593A)) }.toArray()
+        (city.dense, city.loose) = ([.townHouse, .townHouse, .flats], [.house, .villa, .townHouse])
+        (city.denseFloors, city.looseFloors) = (3...5, 2...3)
+        city.trees = [.Pine, .Poplar, .Oak]
+        city.streets = StreetSettings(guides: [.Along(Polyline(line), reach: 260), .Slopes(town, slope: 0.08)], length: 105, depth: 66, center: Vector2(0, 260), spread: 330, parks: 0.09, seed: Seed(8))
+        _ = try city.build(PlanarShape([outline]), on: town, into: &scene)
+        let look = Block.natural(wide, steep: 0.6)
+        scene.add(surroundings(wide, half: half - 6) { x, z in mixed(paint(0xD9C79C), look(x, z), smooth(wide[x, z], 2.5, 7)) })
+        var model = Model()
+        for at in 0..<line.count - 1 {
+            let (a, b) = (line[at] + Vector2(0, 14), line[at + 1] + Vector2(0, 14))
+            model.quad(Vector3(a.x, -6, a.y), Vector3(b.x, -6, b.y), Vector3(b.x, 2.9, b.y), Vector3(a.x, 2.9, a.y), paint(0xBDB3A0))
+            model.quad(Vector3(a.x, 2.9, a.y), Vector3(b.x, 2.9, b.y), Vector3(b.x, 2.9, b.y - 8), Vector3(a.x, 2.9, a.y - 8), paint(0xCFC6B4))
+        }
+
+        scene.add(model)
+        let ripples = try Noise(NoiseSettings(feature: 34, octaves: 5), seed: Seed(2))
+        var water = Model()
+        water.add(ground: Field(FieldGrid(width: side, depth: side, spacing: 7200 / F32(side - 1), origin: Vector2(-3600, -400))) { at in ripples.value(at) * 0.22 }) { _, _ in paint(0x1B5A6E, 1) }
+        scene.add(water)
+        let kinds = try grown(.Pine, 2, into: &scene)
+        try forest(wide, kinds, distance: detail == 1 ? 10 : 20, reach: BoundingBox(Vector3(-1900, 0, -2400), Vector3(1900, 1, 500)), highest: 420, seed: Seed(4), where: { at in (at.x.abs() > 420 || at.y < -400) && shore(at.x) - at.y > 45 }, into: &scene)
+        scene.eye = Vector3(300, 74, 800)
+        scene.target = Vector3(-30, 40, 120)
+        scene.view = 40
+        return scene
+    }
+
+    private static fn autumn() throws -> Scene {
+        var scene = outdoors(sun: (turn: -80, height: 19), haze: 4600)
+        let land = try range(6000, fine(1024) + 1, level: 700, high: 420, seed: 31)
+        let half: F32 = 420
+        let town = land.height.resampled(to: FieldGrid(width: 561, depth: 561, spacing: 1.5, origin: Vector2(repeating: -half))).blurred(radius: 20)
+        var city = City()
+        (city.dense, city.denseFloors, city.denseMass) = ([.townHouse, .house], 2...3, .Bar)
+        city.trees = []
+        city.streets = StreetSettings(guides: [.Slopes(town, slope: 0.03), .Rings(center: .zero, reach: 200)], length: 120, depth: 80, center: .zero, spread: 170, parks: 0.1, seed: Seed(14))
+        let built = try city.build(PlanarShape(box: Vector2(repeating: -230), Vector2(repeating: 230)), on: town, into: &scene)
+        scene.add(surroundings(land.height, half: half - 6, Block.natural(land.height, steep: 0.8)))
+        let colors: (TreePreset, Int)[] = [(.Maple, 0xC4532B), (.Oak, 0xC98A2E), (.Birch, 0xE0B53A), (.Maple, 0xD9782D), (.Oak, 0x8F7A35), (.Spruce, 0x3E5F42)]
+        let kinds = try colors.enumerated().map { (at, one) throws in scene.define(try PlantScenes.whole(one.0, Seed(U64(at) + 3), leaves: paint(one.1, leaf))) }.toArray()
+        try forest(land.height, kinds, distance: detail == 1 ? 9 : 16, reach: around(1700), highest: 460, seed: Seed(5), where: { at in at.x.abs() > 245 || at.y.abs() > 245 }, into: &scene)
+        scene.turn = 28
+        let frame = try GasFrame.kept("chimney-calm", at: [9]) { () throws in try SmokeScene.chimney(height: 3, cells: fine(192), wind: 1.1).body(seed: Seed(2)) }[0]
+        for at in [2, 7, 13, 19] where at < built.tops.count {
+            scene.gases.append(Gas(frame, at: built.tops[at] - Vector3(0, 2.6, 0), color: Vector3(0.75, 0.76, 0.8), thickness: 1.1, sun: scene.toSun))
+        }
+
+        scene.height = 15
+        scene.view = 34
+        scene.focus = BoundingBox(Vector3(-170, town.sample(.zero) - 5, -150), Vector3(170, town.sample(.zero) + 35, 150))
+        return scene
+    }
+
+    // Snow and a forest on a range, and its height with the snow.
+    private static fn wintry(_ land: ErodedLand, snow line: F32, deep: F32, trees highest: F32, forest reach: BoundingBox, distance: F32, white: F32, water: F32 = -1e9, isFree: @Sendable (Vector2) -> Bool, into scene: inout Scene) throws -> Field {
+        let cover = try Snow.fall(on: land.height, SnowSettings(fall: deep, line: line, band: 380), seed: Seed(2))
+        let look = alpine(land.height, cover.snow, line: line.maximum(500) * 1.3)
+        var model = Model()
+        model.add(ground: cover.height) { x, z in mixed(look(x, z), paint(0x8D867C), land.debris[x, z] / 5 * (1 - smooth(cover.snow[x, z], 0.1, 0.6))) }
+        scene.add(model)
+        let kinds = try grown(.Spruce, 4, snow: white, into: &scene)
+        try forest(cover.height, kinds, distance: distance, reach: reach, highest: highest, steepest: 1.0, seed: Seed(4), where: { at in cover.height.sample(at) > water + 1.5 && isFree(at) }, into: &scene)
+        return cover.height
+    }
+
+    private static fn snowPeaks() throws -> Scene {
+        var scene = outdoors(sun: (turn: -78, height: 21), haze: 15000)
+        let land = try range(11000, fine(1792) + 1, level: 940, high: 1950, seed: 8)
+        let stand = Vector2(250, 1250)
+        let height = try wintry(land, snow: -200, deep: 3.5, trees: 760, forest: BoundingBox(Vector3(-2700, 0, -2900), Vector3(2900, 1, 1700)), distance: detail == 1 ? 10 : 22, white: 0.5, isFree: { at in (at - stand).length > 90 }, into: &scene)
+        scene.eye = Vector3(stand.x, height.sample(stand) + 75, stand.y)
+        scene.target = Vector3(-250, height.sample(.zero) + 430, -2600)
+        scene.view = 46
+        return scene
+    }
+
+    private static fn mountainLake() throws -> Scene {
+        var scene = outdoors(sun: (turn: -100, height: 27), haze: 18000)
+        let made = try range(12000, fine(1792) + 1, level: 1000, high: 2300, seed: 19)
+        // The lake lies in a hollow of the valley.
+        let shore = try Noise(NoiseSettings(feature: 700, octaves: 5), seed: Seed(6))
+        let hollow = Field(made.height.grid) { at in
+            let far = (at * Vector2(1, 0.62)).length / (620 + shore.value(at) * 330)
+            return smooth(far, 0.75, 1.25)
+        }
+
+        let floor = made.height.sample(.zero)
+        let ground = try made.height.combined(with: hollow) { (high, share) in high * share + (floor - 34) * (1 - share) }
+        let land = ErodedLand(height: ground, sediment: made.sediment, debris: made.debris, wear: made.wear, water: made.water, carried: made.carried, flow: made.flow)
+        let water = floor - 9
+        // From the shore: the first dry ground towards one who looks.
+        var stand = Vector2(60, 300)
+        while ground.sample(stand) < water + 1.5 && stand.y < 2500 {
+            stand = stand + Vector2(0, 4)
+        }
+
+        let place = stand
+        _ = try wintry(land, snow: 700, deep: 5, trees: 880, forest: BoundingBox(Vector3(-2600, 0, -3000), Vector3(2600, 1, 1700)), distance: detail == 1 ? 11 : 24, white: 0.1, water: water, isFree: { at in (at.x - place.x).abs() > 34 || at.y < place.y - 60 }, into: &scene)
+        let ripples = try Noise(NoiseSettings(feature: 12, octaves: 4), seed: Seed(2))
+        var lake = Model()
+        lake.add(ground: Field(FieldGrid(width: 1201, depth: 1201, spacing: 2.5, origin: Vector2(-1500, -1500))) { at in water + ripples.value(at) * 0.02 }) { _, _ in paint(0x17434C, 1) }
+        scene.add(lake)
+        scene.eye = Vector3(stand.x, water + 14, stand.y + 10)
+        scene.target = Vector3(-160, water + 230, -1900)
+        scene.view = 48
+        return scene
+    }
+
+    private static fn duneSea() throws -> Scene {
+        var scene = outdoors(sun: (turn: -82, height: 12), haze: 5200, clouds: 0.12)
+        let dunes = try dunesWide(512, 3)
+        let broad = try Noise(NoiseSettings(feature: 1500, octaves: 3), seed: Seed(3))
+        fn height(_ at: Vector2) -> F32 => wrapped(dunes, at) * (1.6 + broad.value(at)) + broad.value(at) * 25
+        // Fine where one stands, coarse far off.
+        let ripples = try Noise(NoiseSettings(feature: 3, octaves: 3), seed: Seed(4))
+        let side = fine(1536) + 1
+        for (wide, hole) in [(1200, 0), (9600, 596)] as (F32, F32)[] {
+            let grid = FieldGrid(width: side, depth: side, spacing: wide / F32(side - 1), origin: Vector2(repeating: wide * -0.5))
+            let land = Field(grid) { at in height(at) + (hole == 0 ? ripples.value(at * Vector2(1, 0.25)) * 0.035 : 0) }
+            scene.add(surroundings(land, half: hole, sandy(land)))
+        }
+
+        // On the highest crest nearby.
+        var stand = Vector2(0, 300)
+        for number in 0..<2500 {
+            let at = Vector2(F32(number % 50) * 6 - 150, F32(number / 50) * 6 + 180)
+            stand = height(at) > height(stand) ? at : stand
+        }
+
+        scene.eye = Vector3(stand.x, height(stand) + 9, stand.y)
+        scene.target = Vector3(stand.x - 90, height(stand) - 22, stand.y - 420)
+        scene.view = 42
+        return scene
+    }
+
+    private static fn canyon() throws -> Scene {
+        var scene = outdoors(sun: (turn: -58, height: 27), haze: 14000, clouds: 0.25)
+        let side = fine(1536) + 1
+        let grid = FieldGrid(width: side, depth: side, spacing: 6000 / F32(side - 1), origin: Vector2(-3000, -3000))
+        let beds = try RockLayers.sequence(height: 700, thickness: 22...75, hardness: 0.12...1, seed: Seed(6))
+        let rock = try RockLayers(beds, base: -120, tilt: Vector2(0.012, 0.006), unevenness: 5, seed: Seed(7))
+        let bends = try Noise(NoiseSettings(feature: 1300, octaves: 5), seed: Seed(8))
+        let gullies = try Noise(NoiseSettings(style: .Ridged, feature: 900, octaves: 6), seed: Seed(9))
+        let ground = Field(grid) { at in
+            // The river winds from the back to the front, and arms join it.
+            let river = 420 * F32.sin(at.y * 0.0021) + bends.value(at) * 420
+            let far = (at.x - river).abs()
+            let cut = 1 - smooth(far + bends.value(at * 2.1) * 200, 30, 900)
+            let arms = smooth(gullies.value(at), 0.05, 0.8) * (1 - smooth(far, 700, 2300))
+            return 430 + bends.value(at * 0.6) * 60 - 400 * cut.maximum(arms * 0.8) + (cut > 0.99 ? 0 : 8)
+        }
+
+        let stepped = rock.terraced(ground, strength: 0.85)
+        let land = try Erosion.wear(ErosionGround(stepped, rock: rock), ErosionSettings(feature: 170, steps: fine(224)))
+        let (height, slope) = (land.height, land.height.steepness())
+        let layers = (-2...2).map { rock.beds(on: height.scaled(by: 1, offset: F32($0) * 3)) }.toArray()
+        let colors = [0xB5573A, 0xD58A5C, 0x9C4731, 0xE2B083, 0xC46F47, 0xCBA27C, 0xA9502F, 0xDC9D6E].map { paint($0) }.toArray()
+        let patches = (try Noise(NoiseSettings(feature: 60, octaves: 4), seed: Seed(3))).field(grid)
+        var model = Model()
+        model.add(ground: height) { x, z in
+            // Beds have soft edges, or they would show the grid.
+            let bed = layers.reduce(Paint.zero) { $0 + colors[Int($1[x, z].maximum(0)) % 8] * 0.2 }
+            let sand = mixed(paint(0xC98F62), paint(0x8F8A5A), patches[x, z] * 0.9 + 0.25)
+            return mixed(mixed(bed, paint(0x7E3E2A), patches[x, z] * 0.5), sand, (1 - smooth(slope[x, z], 0.25, 0.6)) * 0.85)
+        }
+
+        scene.add(model)
+        var water = Model()
+        let low = height.range.minimum
+        water.quad(Vector3(-3000, low + 14, 3000), Vector3(3000, low + 14, 3000), Vector3(3000, low + 14, -3000), Vector3(-3000, low + 14, -3000), paint(0x3F6B5C, 1))
+        scene.add(water)
+        let stand = Vector2(420 * F32.sin(2500 * 0.0021) + 260, 2500)
+        scene.eye = Vector3(stand.x, 640, stand.y)
+        scene.target = Vector3(0, 190, 0)
+        scene.view = 44
+        return scene
+    }
+
+    private static fn islands() throws -> Scene {
+        var scene = outdoors(sun: (turn: -60, height: 44), haze: 12000)
+        let side = fine(1280) + 1
+        let grid = FieldGrid(width: side, depth: side, spacing: 5120 / F32(side - 1), origin: Vector2(-2560, -2560))
+        let form = try Noise(NoiseSettings(feature: 1500, octaves: 7), seed: Seed(17))
+        let ridges = try Noise(NoiseSettings(style: .Ridged, feature: 800, octaves: 6), seed: Seed(18))
+        let ground = Field(grid) { at in
+            let rise = form.value(at) + 0.42 - smooth(at.length, 1300, 2500) * 1.1
+            return rise * 150 + (rise - 0.3).maximum(0) * (ridges.value(at) * 0.5 + 0.8) * 420
+        }
+
+        let worn = try Erosion.wear(ErosionGround(ground), ErosionSettings(feature: 160, steps: fine(160))).height
+        let land = try Coast.shape(worn, CoastSettings(sea: 0, years: 1200), seed: Seed(1))
+        let (height, look) = (land.height, Block.natural(land.height, steep: 0.9))
+        var model = Model()
+        model.add(ground: height) { x, z in
+            let high = height[x, z]
+            let green = mixed(look(x, z), paint(0x3F6B2E), 0.45 * smooth(high, 6, 30))
+            let dry = mixed(green, paint(0xF0E0B4), (land.sand[x, z] + 1 - smooth(high, 2, 5)).minimum(1))
+            // Seen through the water, the deeper the bluer.
+            return high < 0 ? mixed(paint(0x7FD0C0), paint(0x0F4C6B), (-high / 22).squareRoot()) : dry
+        }
+
+        scene.add(model)
+        let ripples = try Noise(NoiseSettings(feature: 40, octaves: 5), seed: Seed(2))
+        // Shallow water shows what is under it: its color is that of the ground below.
+        var sea = Model()
+        let level = Field(FieldGrid(width: side, depth: side, spacing: 20480 / F32(side - 1), origin: Vector2(repeating: -10240))) { at in ripples.value(at) * 0.05 }
+        sea.add(ground: level, without: { x, z in
+            let at = level.grid.position(x, z)
+            return at.x.abs() < 2540 && at.y.abs() < 2540
+        }) { _, _ in paint(0x0F4C6B, 1) }
+
+        sea.add(ground: height.map { $0 < 0 ? 0 : -3 }) { x, z in mixed(paint(0x5FC7BC, 1), paint(0x0F4C6B, 1), (height[x, z].minimum(0).abs() / 22).squareRoot()) }
+        scene.add(sea)
+        let kinds = try grown(.Palm, 3, into: &scene)
+        let woods = try grown(.Oak, 2, leaves: paint(0x47752F, leaf), into: &scene)
+        let all = BoundingBox(Vector3(-2300, 0, -2300), Vector3(2300, 1, 2300))
+        try forest(height, kinds, distance: 13, reach: all, highest: 24, scale: 1.2, seed: Seed(4), where: { at in height.sample(at) > 2.4 && height.sample(at) < 16 }, into: &scene)
+        try forest(height, woods, distance: detail == 1 ? 10 : 22, reach: all, highest: 520, steepest: 1.3, seed: Seed(5), where: { at in height.sample(at) > 13 }, into: &scene)
+        scene.eye = Vector3(500, 520, 2950)
+        scene.target = Vector3(-60, 0, 250)
+        scene.view = 40
+        return scene
+    }
+}
