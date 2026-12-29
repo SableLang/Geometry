@@ -82,7 +82,7 @@ try! quads.setTexCoords(uvs)
 | blow sand into dunes, by its amount and the winds | `Dunes` | `Geometry.Terrain` |
 | let it snow: drifts, hollows filled, faces bare | `Snow` | `Geometry.Terrain` |
 | carve valleys with ice and leave moraines | `Glacier` | `Geometry.Terrain` |
-| build volcanoes, run lava, blast craters | `Volcano`, `LavaFlow`, `Crater` | `Geometry.Terrain` |
+| build volcanoes, run lava from one map into the next, blast craters | `Volcano`, `LavaFlow`, `Crater` | `Geometry.Terrain` |
 | let loose ground slide, rock break up and slopes fail | `LooseGround`, `Landslide` | `Geometry.Terrain` |
 | lay rock in beds with folds, faults and cracks | `RockLayers`, `RockCracks` | `Geometry.Terrain` |
 | draw land: ridges, coasts, rivers from their mouths, stamps | `LandSketch`, `RiverGrowth`, `TerrainStamp` | `Geometry.Terrain` |

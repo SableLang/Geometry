@@ -10,21 +10,40 @@ import Sable.Math.Geometry
 ///
 /// ```sable
 /// let slope = Field(FieldGrid(width: 64, depth: 33, spacing: 5)) { at in 60 - at.x * 0.2 }
-/// let lava = try! LavaFlow.run(over: slope, from: [Vector2(60, 80)], LavaSettings(volume: 10_000))
+/// let lava = try! LavaFlow.run(over: slope, from: [Vector2(60, 80)], LavaSettings(volume: 2000))
 /// // All of it lies there, and it ran downhill.
-/// assert((lava.total * 25 - 10_000).abs() < 10)
-/// assert(lava[20, 16] > 0 && lava[2, 16] == 0)
+/// assert((lava.depth.total * 25 - 2000).abs() < 2 && lava.left.isEmpty)
+/// assert(lava.depth[20, 16] > 0 && lava.depth[2, 16] == 0)
 /// ```
 public enum LavaFlow {
-    /// How many meters of rock the lava is at each sample once it is cold. It comes out at the
-    /// samples nearest to `vents`, as much at each; none comes from a vent off the ground or
-    /// where the ground is no number.
+    /// Runs lava until it is cold. It comes out at the samples nearest to `vents`, as much at
+    /// each, and to those nearest to what is `arriving`, which `settings.volume` does not
+    /// count; none comes from a place off the ground or where the ground is no number.
     ///
-    /// None is lost: it stops at the ground's border as at a wall, where the ground is no
-    /// number, and where `mask` is 0. Throws `InvalidSetting`, `GridsDiffer`, `TooLarge` if it
-    /// needs more memory than `limits` allows, and `Canceled`.
-    public static fn run(over ground: Field, from vents: Vector2[], mask: Field? = none, _ settings: LavaSettings, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> Field {
+    /// None is lost. At the ground's border it runs on as if the ground went on with the
+    /// slope it has there, and the result says what left. It stops as at a wall where the
+    /// ground is no number, and where `mask` is 0. Maps beside each other are run one after
+    /// the other, with the same settings: what left the first arrives at the second. What
+    /// would run back to the first is not known to it.
+    ///
+    /// Throws `InvalidSetting`, `GridsDiffer`, `TooLarge` if it needs more memory than
+    /// `limits` allows, and `Canceled`.
+    ///
+    /// ```sable
+    /// // The upper half of a slope and then the lower one.
+    /// fn slope(from: F32) -> Field => Field(FieldGrid(width: 40, depth: 33, spacing: 5, origin: Vector2(from, 0))) { at in 90 - at.x * 0.2 }
+    /// let settings = LavaSettings(volume: 5000)
+    /// let upper = try! LavaFlow.run(over: slope(from: 0), from: [Vector2(60, 80)], settings)
+    /// let lower = try! LavaFlow.run(over: slope(from: 200), from: [], arriving: upper.left, settings)
+    /// assert(!upper.left.isEmpty && lower.depth[0, 16] > 0)
+    /// assert(((upper.depth.total + lower.depth.total) * 25 - 5000).abs() < 10)
+    /// ```
+    public static fn run(over ground: Field, from vents: Vector2[], arriving: LavaSource[] = [], mask: Field? = none, _ settings: LavaSettings, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> CooledLava {
         try settings.validate()
+        for source in arriving {
+            try source.validate()
+        }
+
         let grid = ground.grid
         if let mask, mask.grid != grid {
             throw .GridsDiffer
@@ -44,18 +63,56 @@ public enum LavaFlow {
             }
         }
 
-        let sources = vents.filter { $0.isFinite }.map { grid.cell($0 + Vector2(grid.spacing, grid.spacing) * 0.5) }.filter { grid.contains($0.x, $0.z) && bed[$0.x, $0.z] < wall }.toArray()
-        if sources.isEmpty || settings.volume == 0 {
-            return Field(grid)
+        fn place(_ at: Vector2) -> (x: Int, z: Int)? {
+            if !at.isFinite {
+                return none
+            }
+
+            let cell = grid.cell(at + Vector2(grid.spacing, grid.spacing) * 0.5)
+            return grid.contains(cell.x, cell.z) && bed[cell.x, cell.z] < wall ? (x: cell.x, z: cell.z) : none
+        }
+
+        let sources = settings.volume == 0 ? [] : vents.compactMap { place($0) }.toArray()
+        // What is still to come, the first first.
+        var coming: LavaArrival[] = []
+        for source in arriving where source.volume > 0 {
+            if let at = place(source.at) {
+                coming.append(LavaArrival(source, x: at.x, z: at.z))
+            }
+        }
+
+        coming = coming.sorted { $0.source.from < $1.source.from }
+        if sources.isEmpty && coming.isEmpty {
+            return CooledLava(depth: Field(grid), left: [])
         }
 
         var sheet = LavaSheet(bed, settings, threads: threads)
+        var border = LavaBorder(grid)
         // The fastest lava passes a fifth of a sample's on in a step.
         let step = grid.spacing / settings.speed * 0.2
         let pours = Int((settings.hours / step).rounded(.Up).minimum(200_000)).max(1)
-        let each = settings.volume / (F32(pours) * F32(sources.count) * grid.spacing * grid.spacing)
+        let each = sources.isEmpty ? 0 : settings.volume / (F32(pours) * F32(sources.count) * grid.spacing * grid.spacing)
         let work = WorkProgress(progress, total: pours, cancel: cancel)
-        for _ in 0..<pours {
+        // What leaves is told for stretches of a sixty-fourth of the hours, or of 25 steps.
+        let stretch = F64(settings.hours) / 64
+        var (hours, begun) = (0.0, 0)
+        // Lets come what arrives until some hour, and says whether more is to come.
+        fn arrive(until end: F64) -> Bool {
+            while begun < coming.count && F64(coming[begun].source.from) < end {
+                begun += 1
+            }
+
+            var isMore = begun < coming.count
+            for at in 0..<begun where !coming[at].isDone {
+                let volume = coming[at].take(until: end)
+                sheet.pour(volume / (grid.spacing * grid.spacing), warmth: coming[at].source.warmth, coming[at].x, coming[at].z)
+                isMore = isMore || !coming[at].isDone
+            }
+
+            return isMore
+        }
+
+        for turn in 0..<pours {
             if work.isCanceled {
                 throw .Canceled
             }
@@ -64,30 +121,44 @@ public enum LavaFlow {
                 sheet.pour(each, source.x, source.z)
             }
 
+            hours = F64(step) * F64(turn + 1)
+            _ = arrive(until: hours)
             _ = sheet.run(cooling: step)
+            border.add(sheet.leaving)
+            border.close(at: hours, after: stretch.maximum(F64(step) * 25))
             work.finish()
         }
 
         // It runs on until it is stiff. The slower it creeps the less it matters how long a
         // step is, so each is a little longer than the one before.
         var cooling = step
-        for turn in 0..<10_000 {
+        var turn = 0
+        while true {
             if turn % 16 == 0 && work.isCanceled {
                 throw .Canceled
             }
 
-            if !sheet.run(cooling: cooling) {
+            hours += F64(cooling)
+            let isMore = arrive(until: hours)
+            let hasRun = sheet.run(cooling: cooling)
+            border.add(sheet.leaving)
+            border.close(at: hours, after: stretch.maximum(F64(cooling) * 25))
+            // The steps grow, so what is to come is there in a few thousand of them.
+            if !isMore && (!hasRun || turn >= 9_999) {
                 break
             }
 
             cooling *= 1.005
+            turn += 1
         }
 
+        border.close(at: hours, after: 0)
         work.done()
-        return Field(made: sheet.depths, grid)
+        return CooledLava(depth: Field(made: sheet.depths, grid), left: border.left)
     }
 
-    private static let wall: F32 = 1e8
+    // How high ground stands that lava cannot run over.
+    static let wall: F32 = 1e8
 
     // The bed, the lava and its heat, twice, with what passes both ways.
     private static let bytesASample = 48
