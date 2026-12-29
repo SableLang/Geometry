@@ -35,12 +35,19 @@ import Sable.Math.Geometry
 /// ordinally: `"{n} patches were skipped: {reason}."`.
 ///
 /// **Relaxation.** `relaxIterations` Gauss–Seidel rounds, ascending, each position
-/// moved in place `relaxRate` of the way to its neighbors' mean: a sample of an arc of
+/// moved in place `relaxRate` of the way to its neighbors' mean, and then `evenIterations`
+/// that move it `evenRate` of the way to the mean of its quads' centers, each
+/// weighing as much as the quad is large against the length wanted there. A large quad
+/// so shrinks and a small one grows until they are as large as each other, which a mean
+/// of the neighbors does not do: that keeps what the patches happened to give (#481).
+/// A sample of an arc of
 /// features, or along the open rim, slides along the arc's chain; anything else is
 /// projected onto the conditioned surface. The ends of every such arc, and corners on a
-/// feature vertex, are held. (#375) A move that adds a folded face round the position,
+/// feature vertex, are held (#375); while the sizes are evened, an end where two arcs of
+/// a rim go on in one line slides along both. A move that adds a folded face round the position,
 /// or keeps their number and deepens the worst corner of a neighborhood that already
-/// folds, is refused.
+/// folds, is refused; one that evens the sizes also where it deepens a worst corner whose
+/// sine is under `sharp`, so the quads stay as square as they were.
 ///
 /// **Folds that are left.** A layout can still give inverted or zero-area
 /// quads, which no move of a single position undoes; `Remesher` then tries other
@@ -104,16 +111,34 @@ package enum PatchExtractor {
     /// How far a position moves toward its neighbors' mean each round.
     package static let relaxRate: F32 = 0.5
 
+    /// How many rounds then even the quads' sizes.
+    package static let evenIterations: Int = 32
+
+    /// How far a position moves toward the mean of its quads' centers in each of those.
+    package static let evenRate: F32 = 0.8
+
+    /// The sine of a corner under which evening the sizes makes none worse, but for
+    /// `slack`: rounding decides nothing.
+    package static let sharp: F32 = 0.72
+
+    private static let slack: F32 = 1e-4
+
+    // The share of a quad's side that is too little a move to make: most positions are
+    // where they belong after a few rounds, and finding the surface is what takes time.
+    private static let still: F32 = 0.01
+
     /// The quads of a layout: `mesh` the conditioned surface, `features`
     /// its graph (what may slide and what is held), `quantization` each
-    /// arc's count, `projector` the surface the relaxation projects onto.
-    package static fn extract(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ layout: PatchLayout, _ quantization: Quantization, _ projector: SurfaceProjector) -> Extraction {
-        return PatchExtractor.extract(mesh, features, layout.arcs, layout.patches, quantization, projector)
+    /// arc's count, `projector` the surface the relaxation projects onto, and `lengths`
+    /// the edge length wanted at each of the surface's vertices (`DensityField`): empty
+    /// for the same everywhere.
+    package static fn extract(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ layout: PatchLayout, _ quantization: Quantization, _ projector: SurfaceProjector, lengths: F32[:] = []) -> Extraction {
+        return PatchExtractor.extract(mesh, features, layout.arcs, layout.patches, quantization, projector, lengths: lengths)
     }
 
     /// `extract` over a layout's parts, so a test can hand it a recorded
     /// one (`RecordedLayout`) or build one.
-    package static fn extract(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ arcs: LayoutArc[:], _ patches: LayoutPatch[:], _ quantization: Quantization, _ projector: SurfaceProjector) -> Extraction {
+    package static fn extract(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ arcs: LayoutArc[:], _ patches: LayoutPatch[:], _ quantization: Quantization, _ projector: SurfaceProjector, lengths: F32[:] = []) -> Extraction {
         let output = EditMesh()
         output.groupSource = mesh.groupSource
         if let problem = PatchExtractor.malformed(mesh, arcs, patches, quantization) {
@@ -154,7 +179,7 @@ package enum PatchExtractor {
         }
 
         let extraction = Extraction(mesh: output, arcOf: build.arcOf, sourceOf: build.sourceOf, pinned: build.pinned, samples: samples, grids: grids, warnings: warnings)
-        PatchExtractor.relax(scaled, features, arcs, patches, extraction, surface)
+        PatchExtractor.relax(scaled, features, arcs, patches, extraction, surface, scale == 1 ? lengths : lengths.map { $0 * scale }.toArray())
         if scale != 1 {
             for vertex in 0..<output.positionCount {
                 output.movePosition(vertex, to: output.positions[vertex] / scale)
@@ -212,7 +237,7 @@ package enum PatchExtractor {
 
     // The relaxation: in place, ascending, each accepted move written at once, so no
     // accepted move adds a folded face anywhere.
-    private static fn relax(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ arcs: LayoutArc[:], _ patches: LayoutPatch[:], _ extraction: Extraction, _ projector: SurfaceProjector) {
+    private static fn relax(_ mesh: ManifoldMesh, _ features: FeatureGraph, _ arcs: LayoutArc[:], _ patches: LayoutPatch[:], _ extraction: Extraction, _ projector: SurfaceProjector, _ lengths: F32[:]) {
         let output = extraction.mesh
         if output.faceCount == 0 {
             return
@@ -227,7 +252,8 @@ package enum PatchExtractor {
         var positions = output.positions.toArray()
         let (sourceOf, arcOf) = (extraction.sourceOf, extraction.arcOf)
         var held = Bool[](repeating: false, count: count)
-        let slides = arcs.map { $0.isFeature || PatchExtractor.isRim(mesh, $0) }.toArray()
+        let rims = arcs.map { PatchExtractor.isRim(mesh, $0) }.toArray()
+        let slides = (0..<arcs.count).map { arcs[$0].isFeature || rims[$0] }.toArray()
         for arc in 0..<arcs.count {
             if !slides[arc] {
                 continue
@@ -243,7 +269,7 @@ package enum PatchExtractor {
 
         for vertex in 0..<count {
             let isFeature = extraction.pinned[vertex] && sourceOf[vertex] >= 0 && features.isFeatureVertex(sourceOf[vertex])
-            held[vertex] = held[vertex] || isFeature || neighborStarts[vertex] == neighborEnds[vertex]
+            held[vertex] = held[vertex] || isFeature || faceStarts[vertex] == faceEnds[vertex]
         }
 
         for _ in 0..<PatchExtractor.relaxIterations {
@@ -263,7 +289,7 @@ package enum PatchExtractor {
                 let arc = arcOf[vertex]
                 let candidate = arc >= 0 && slides[arc] ? PatchExtractor.slide(mesh, arcs[arc], wanted) : projector.project(wanted, near: here)
                 let around = faces[faceStarts[vertex]..<faceEnds[vertex]]
-                if PatchExtractor.isClear(positions, corners, starts, around, vertex, candidate) {
+                if PatchExtractor.isClear(positions, corners, starts, around, vertex, candidate, above: 0.01) {
                     positions[vertex] = candidate
                     continue
                 }
@@ -281,8 +307,9 @@ package enum PatchExtractor {
             }
         }
 
+        let sides = QuadSides(mesh, patches, extraction, projector)
         var repair = QuadRepair(corners: corners, starts: starts, faces: faces, faceStarts: faceStarts, faceEnds: faceEnds)
-        _ = repair.repair(&positions, QuadSides(mesh, patches, extraction, projector), isFree: { !held[$0] && !(arcOf[$0] >= 0 && slides[arcOf[$0]]) }) { vertex, here, wanted in
+        _ = repair.repair(&positions, sides, isFree: { !held[$0] && !(arcOf[$0] >= 0 && slides[arcOf[$0]]) }) { vertex, here, wanted in
             if held[vertex] {
                 return none
             }
@@ -291,9 +318,165 @@ package enum PatchExtractor {
             return arc >= 0 && slides[arc] ? PatchExtractor.slide(mesh, arcs[arc], wanted) : projector.project(wanted, near: here)
         }
 
-        for vertex in 0..<count {
-            output.movePosition(vertex, to: positions[vertex])
+        // What a quad's area is multiplied by at each position: one over the square of
+        // the length wanted there, or one.
+        let unit = F32(output.faceCount).squareRoot() / mesh.diagonal
+        let isEven = lengths.count != mesh.vertexCount || lengths.isEmpty || !projector.isWhole(of: mesh.triangleCount)
+        var weights = F32[](repeating: 1, count: count)
+        if !isEven {
+            for vertex in 0..<count {
+                weights[vertex] = PatchExtractor.weight(mesh, lengths, unit, projector.triangle(at: positions[vertex]), positions[vertex])
+            }
         }
+
+        let repaired = positions
+        let lines = PatchExtractor.lines(arcs, slides, rims, extraction.samples, positions)
+        // A corner of one quad alone in the middle of a rim is straight whatever moves, and
+        // hinders none as long as it does not pass its neighbors.
+        let lone = (0..<count).map { faceEnds[$0] - faceStarts[$0] == 1 && (lines[$0].x >= 0 || !held[$0] && arcOf[$0] >= 0 && rims[arcOf[$0]]) }.toArray()
+        for _ in 0..<PatchExtractor.evenIterations {
+            for vertex in 0..<count {
+                if held[vertex] && lines[vertex].x < 0 {
+                    continue
+                }
+
+                let around = faces[faceStarts[vertex]..<faceEnds[vertex]]
+                let here = positions[vertex]
+                var sum = Vector3.zero
+                var total: F32 = 0
+                for face in around {
+                    let first = starts[face]
+                    let (i, j, k, l) = (corners[first], corners[first + 1], corners[first + 2], corners[first + 3])
+                    let (a, b, c, d) = (positions[i], positions[j], positions[k], positions[l])
+                    let weight = ((c - a) * unit).cross((d - b) * unit).length * (weights[i] + weights[j] + weights[k] + weights[l])
+                    sum += (a + b + c + d) * weight
+                    total += weight
+                }
+
+                if !(total > 1e-30 && total < 1e30) {
+                    continue
+                }
+
+                let wanted = here.lerp(to: sum * (0.25 / total), by: PatchExtractor.evenRate)
+                if ((wanted - here) * unit).lengthSquared < PatchExtractor.still * PatchExtractor.still {
+                    continue
+                }
+
+                let arc = arcOf[vertex]
+                let line = lines[vertex]
+                let isSliding = line.x >= 0 || arc >= 0 && slides[arc]
+                var candidate = here
+                var triangle = -1
+                if line.x >= 0 {
+                    let (one, two) = (PatchExtractor.slide(mesh, arcs[Int(line.x)], wanted), PatchExtractor.slide(mesh, arcs[Int(line.y)], wanted))
+                    candidate = one.distanceSquared(to: wanted) <= two.distanceSquared(to: wanted) ? one : two
+                } else if isSliding {
+                    candidate = PatchExtractor.slide(mesh, arcs[arc], wanted)
+                } else {
+                    (candidate, triangle) = projector.place(wanted, near: here)
+                }
+
+                if !PatchExtractor.isClear(positions, corners, starts, around, vertex, candidate, above: PatchExtractor.sharp, lone) {
+                    let now = PatchExtractor.around(positions, corners, starts, around, vertex, candidate, lone)
+                    let was = PatchExtractor.around(positions, corners, starts, around, vertex, here, lone)
+                    if now.folded > was.folded || (now.folded == was.folded && now.worst < was.worst - PatchExtractor.slack && now.worst < PatchExtractor.sharp) {
+                        continue
+                    }
+                }
+
+                if !isSliding && !PatchExtractor.isFacing(positions, corners, starts, around, vertex, candidate, mesh, triangle) {
+                    continue
+                }
+
+                positions[vertex] = candidate
+                if !isEven && !isSliding {
+                    weights[vertex] = PatchExtractor.weight(mesh, lengths, unit, triangle, candidate)
+                }
+            }
+        }
+
+        // No fold may come of it.
+        PatchExtractor.move(output, repaired)
+        let skipped = (0..<output.faceCount).map { output.corners(of: $0).contains(where: { lone[$0] }) }.toArray()
+        let folds = RemeshMetrics.folded(output, sides, skipping: skipped)
+        PatchExtractor.move(output, positions)
+        if RemeshMetrics.folded(output, sides, skipping: skipped) > folds {
+            PatchExtractor.move(output, repaired)
+        }
+    }
+
+    private static fn move(_ mesh: EditMesh, _ positions: Vector3[:]) {
+        for vertex in 0..<positions.count {
+            mesh.movePosition(vertex, to: positions[vertex])
+        }
+    }
+
+    // For each position where two arcs of an open rim, and no crease besides, meet in all but one
+    // line, those two: a patch has a corner there, and the surface has none. (-1, -1) for others.
+    private static fn lines(_ arcs: LayoutArc[:], _ slides: Bool[:], _ rims: Bool[:], _ samples: Int[][:], _ positions: Vector3[:]) -> Int2[] {
+        var lines = Int2[](repeating: Int2(-1, -1), count: positions.count)
+        var ways = Vector3[](repeating: .zero, count: positions.count)
+        var meeting = Int[](repeating: 0, count: positions.count)
+        for arc in 0..<arcs.count where slides[arc] {
+            let run = samples[arc]
+            let last = run.count - 1
+            for (end, next) in [(run[0], run[last.min(1)]), (run[last], run[(last - 1).max(0)])] {
+                let way = ScaleSafe.unit(positions[next] - positions[end])
+                meeting[end] += 1
+                if meeting[end] == 1 && last > 0 {
+                    (lines[end], ways[end]) = (Int2(I32(arc), -1), way)
+                } else if meeting[end] == 2 && last > 0 && lines[end].x >= 0 && rims[Int(lines[end].x)] && rims[arc] && ways[end].dot(way) < -0.9 {
+                    lines[end].y = I32(arc)
+                } else {
+                    lines[end] = Int2(-1, -1)
+                }
+            }
+        }
+
+        return lines.map { $0.y >= 0 ? $0 : Int2(-1, -1) }.toArray()
+    }
+
+    // Whether the quads round a position, with it moved to a candidate, face the way the
+    // triangle it lies on does.
+    private static fn isFacing(_ positions: Vector3[:], _ corners: Int[:], _ starts: Int[:], _ faces: Int[:], _ vertex: Int, _ candidate: Vector3, _ mesh: ManifoldMesh, _ triangle: Int) -> Bool {
+        if triangle < 0 || triangle >= mesh.triangleCount {
+            return true
+        }
+
+        let at = triangle * 3
+        let (one, two, three) = (mesh.positions[mesh.triangles[at]], mesh.positions[mesh.triangles[at + 1]], mesh.positions[mesh.triangles[at + 2]])
+        let facing = ScaleSafe.normal(one, two, three)
+        for face in faces {
+            let first = starts[face]
+            let (i, j, k, l) = (corners[first], corners[first + 1], corners[first + 2], corners[first + 3])
+            let a = i == vertex ? candidate : positions[i]
+            let b = j == vertex ? candidate : positions[j]
+            let c = k == vertex ? candidate : positions[k]
+            let d = l == vertex ? candidate : positions[l]
+            if !((c - a).cross(d - b).dot(facing) > 0) {
+                return false
+            }
+        }
+
+        return true
+    }
+
+    // One over the square of the length wanted at a point of a triangle, or one where
+    // that is no number.
+    private static fn weight(_ mesh: ManifoldMesh, _ lengths: F32[:], _ unit: F32, _ triangle: Int, _ point: Vector3) -> F32 {
+        if triangle < 0 {
+            return 1
+        }
+
+        let (i, j, k) = (mesh.triangles[triangle * 3], mesh.triangles[triangle * 3 + 1], mesh.triangles[triangle * 3 + 2])
+        let (a, b, c) = (mesh.positions[i], mesh.positions[j], mesh.positions[k])
+        let normal = (b - a).cross(c - a)
+        let size = normal.lengthSquared
+        let u = size > 0 ? PatchExtractor.clamp((c - b).cross(point - b).dot(normal) / size) : 0
+        let v = size > 0 ? PatchExtractor.clamp((a - c).cross(point - c).dot(normal) / size) : 0
+        let length = (lengths[i] * u + lengths[j] * v + lengths[k] * (1 - u - v)) * unit
+        let weight = 1 / (length * length)
+        return weight > 0 && weight.isFinite ? weight : 1
     }
 
     // Room for so many items a position, one position after the other: where
@@ -377,9 +560,9 @@ package enum PatchExtractor {
     }
 
     // Whether 'around' surely counts no fold, without a direction or a length: every
-    // corner is well clear of flat. One that is not, or whose size is past what an
+    // corner's sine is above 'sharp'. One that is not, or whose size is past what an
     // F32 can square, is for 'around' to say.
-    private static fn isClear(_ positions: Vector3[:], _ corners: Int[:], _ starts: Int[:], _ faces: Int[:], _ vertex: Int, _ candidate: Vector3) -> Bool {
+    private static fn isClear(_ positions: Vector3[:], _ corners: Int[:], _ starts: Int[:], _ faces: Int[:], _ vertex: Int, _ candidate: Vector3, above sine: F32, _ lone: Bool[:] = []) -> Bool {
         for face in faces {
             let first = starts[face]
             if starts[face + 1] - first != 4 {
@@ -396,7 +579,8 @@ package enum PatchExtractor {
             let size = normal.lengthSquared
             let (one, two, three, four) = (da.cross(ab).dot(normal), ab.cross(bc).dot(normal), bc.cross(cd).dot(normal), cd.cross(da).dot(normal))
             let (p, q, r, s) = (ab.lengthSquared, bc.lengthSquared, cd.lengthSquared, da.lengthSquared)
-            if !(PatchExtractor.isTurn(one, s * p * size) && PatchExtractor.isTurn(two, p * q * size) && PatchExtractor.isTurn(three, q * r * size) && PatchExtractor.isTurn(four, r * s * size)) {
+            let isPlain = lone.isEmpty
+            if !((!isPlain && lone[i] && da.dot(ab) > 0 || PatchExtractor.isTurn(one, s * p * size, sine)) && (!isPlain && lone[j] && ab.dot(bc) > 0 || PatchExtractor.isTurn(two, p * q * size, sine)) && (!isPlain && lone[k] && bc.dot(cd) > 0 || PatchExtractor.isTurn(three, q * r * size, sine)) && (!isPlain && lone[l] && cd.dot(da) > 0 || PatchExtractor.isTurn(four, r * s * size, sine))) {
                 return false
             }
         }
@@ -404,14 +588,14 @@ package enum PatchExtractor {
         return true
     }
 
-    // Whether a corner's sine is above a hundredth, by the squares of its sides and
+    // Whether a corner's sine is above 'sharp', by the squares of its sides and
     // normal multiplied together.
-    private static fn isTurn(_ turn: F32, _ size: F32) -> Bool => turn > 0 && size > 1e-30 && size < 1e30 && turn * turn > size * 1e-4
+    private static fn isTurn(_ turn: F32, _ size: F32, _ sine: F32) -> Bool => turn > 0 && size > 1e-30 && size < 1e30 && turn * turn > size * (sine * sine)
 
     // How many of a position's faces fold with it moved to a candidate — no normal, a
     // corner with a missing direction, or a corner wound against the face's normal —
     // and the worst corner seen.
-    private static fn around(_ positions: Vector3[:], _ corners: Int[:], _ starts: Int[:], _ faces: Int[:], _ vertex: Int, _ candidate: Vector3) -> (folded: Int, worst: F32) {
+    private static fn around(_ positions: Vector3[:], _ corners: Int[:], _ starts: Int[:], _ faces: Int[:], _ vertex: Int, _ candidate: Vector3, _ lone: Bool[:] = []) -> (folded: Int, worst: F32) {
         var folded = 0
         var worst: F32 = 1
         for face in faces {
@@ -443,6 +627,10 @@ package enum PatchExtractor {
                 // mesh shut.
                 if ahead.lengthSquared <= 0 || behind.lengthSquared <= 0 {
                     bad = true
+                    continue
+                }
+
+                if !lone.isEmpty && lone[corners[first + at]] && ahead.dot(behind) < 0 {
                     continue
                 }
 

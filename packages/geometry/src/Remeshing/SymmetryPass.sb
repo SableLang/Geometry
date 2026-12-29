@@ -8,13 +8,19 @@ import Sable.Time
 /// The remesh of a mesh about a plane: the half behind it, and that half again,
 /// reflected.
 ///
-/// The two halves are joined and not welded: a position within `seamTolerance` of
-/// the plane is put on it, and both halves use it. About a plane through the origin
+/// The two halves are joined and not welded: a position of the cut's rim within
+/// `seamTolerance` of the plane is put on it, and both halves use it. One near the plane
+/// that is not on the rim keeps its place and gets a twin, or an edge between it and the
+/// rim would have four faces. About a plane through the origin
 /// along an axis every other position has a twin of the same bits but for a sign.
 ///
 /// **The half kept is the one behind the plane**, the side its normal points away
 /// from. A plane turned round is another choice of half, and of a mesh that is not
 /// symmetric another model.
+///
+/// **One quad across the seam** where a quad has a corner on the rim that no other quad
+/// uses and that is all but straight: with its reflection it had two edges in one line,
+/// so the two are made one, without that corner (#481).
 ///
 /// What a mirrored remesh keeps (#43):
 /// - the half is given half the budget;
@@ -27,6 +33,9 @@ package enum SymmetryPass {
     /// How near the plane a position is put on it, as a share of the half's
     /// diagonal.
     package static let seamTolerance: F32 = 1e-3
+
+    // The sine of a corner on the rim under which it is straight.
+    private static let sine: F32 = 0.35
 
     /// The half behind the plane as the remesher is to be given it, and the
     /// settings for it; none where the plane leaves nothing.
@@ -83,13 +92,13 @@ package enum SymmetryPass {
         built.groupSource = half.groupSource
         let tolerance = half.bounds.size.length * SymmetryPass.seamTolerance
         let count = half.positionCount
-        let isIn = half.positions.map { plane.dotCoordinate($0).abs() <= tolerance }.toArray()
+        let isNear = half.positions.map { plane.dotCoordinate($0).abs() <= tolerance }.toArray()
 
         // A face in the plane is its own reflection turned over, and goes with the
         // positions that only such faces use.
         var isWall = Bool[](repeating: false, count: half.faceCount)
         var isLeft = Bool[](repeating: false, count: count)
-        for face in 0..<half.faceCount where half.corners(of: face).allSatisfy({ isIn[$0] }) {
+        for face in 0..<half.faceCount where half.corners(of: face).allSatisfy({ isNear[$0] }) {
             isWall[face] = true
             for corner in half.corners(of: face) {
                 isLeft[corner] = true
@@ -100,6 +109,22 @@ package enum SymmetryPass {
             for corner in half.corners(of: face) {
                 isLeft[corner] = false
             }
+        }
+
+        let isIn = SymmetryPass.rim(half, isWall, isNear)
+        let loops = (0..<half.faceCount).map { isWall[$0] ? [] : half.corners(of: $0).toArray() }.toArray()
+        var uses = SymmetryPass.uses(loops, count)
+        var joined = Int[](repeating: -1, count: half.faceCount)
+        for face in 0..<loops.count {
+            let at = SymmetryPass.straight(loops[face], half.positions, uses, isIn)
+            if at >= 0 && SymmetryPass.joins(loops[face], at, half.positions, plane) {
+                joined[face] = at
+                uses[loops[face][at]] = 0
+            }
+        }
+
+        for face in 0..<loops.count where joined[face] >= 0 {
+            isLeft[loops[face][joined[face]]] = true
         }
 
         var own = Int[](repeating: -1, count: count)
@@ -115,7 +140,7 @@ package enum SymmetryPass {
         }
 
         let kept = source.count
-        for index in 0..<count where !isIn[index] {
+        for index in 0..<count where !isIn[index] && !isLeft[index] {
             image[index] = built.addPosition(SymmetryPass.mirrored(half.positions[index], plane, axis: axis))
             source.append(index)
         }
@@ -127,8 +152,19 @@ package enum SymmetryPass {
         var cornerIsMirror: Bool[] = []
         for face in 0..<half.faceCount {
             let entry = half.faces[face]
-            let loop = half.corners(of: face).toArray()
-            if isWall[face] {
+            let loop = loops[face]
+            if loop.isEmpty {
+                continue
+            }
+
+            if joined[face] >= 0 {
+                // The corner across from the straight one, the two on the plane, and the
+                // first again on the other side.
+                let across = (joined[face] + 2) % 4
+                let (before, after) = ((across + 1) % 4, (across + 3) % 4)
+                _ = try! built.addFace([own[loop[across]], own[loop[before]], image[loop[across]], own[loop[after]]], group: entry.group, smoothing: entry.smoothing)
+                cornerSource.append(contentsOf: [entry.start + across, entry.start + before, entry.start + across, entry.start + after])
+                cornerIsMirror.append(contentsOf: [false, false, true, false])
                 continue
             }
 
@@ -147,6 +183,75 @@ package enum SymmetryPass {
         }
 
         return (whole: built, map: MirrorCorrespondence(positionSource: source, positionIsMirror: isMirror, positionIsSeam: isSeam, cornerSource: cornerSource, cornerIsMirror: cornerIsMirror))
+    }
+
+    // The positions near the plane that are on the half's open rim, walls left out.
+    private static fn rim(_ half: EditMesh, _ isWall: Bool[], _ isNear: Bool[]) -> Bool[] {
+        var uses: [Int2: Int] = [:]
+        for face in 0..<half.faceCount where !isWall[face] {
+            let loop = half.corners(of: face)
+            for at in 0..<loop.count {
+                let (from, to) = (loop[at], loop[(at + 1) % loop.count])
+                if isNear[from] && isNear[to] {
+                    uses[Int2(I32(from.min(to)), I32(from.max(to))), default: 0] += 1
+                }
+            }
+        }
+
+        var isRim = Bool[](repeating: false, count: half.positionCount)
+        for (edge, count) in uses where count == 1 {
+            isRim[Int(edge.x)] = true
+            isRim[Int(edge.y)] = true
+        }
+
+        return isRim
+    }
+
+    // A quad's corner on the rim that no other quad uses and that is all but straight, the
+    // corner across from it off the plane: which corner, or -1.
+    private static fn straight(_ loop: Int[:], _ positions: Vector3[:], _ uses: Int[:], _ isIn: Bool[:]) -> Int {
+        if loop.count != 4 {
+            return -1
+        }
+
+        for at in 0..<4 where uses[loop[at]] == 1 && isIn[loop[at]] && !isIn[loop[(at + 2) % 4]] {
+            let (before, after) = (loop[(at + 3) % 4], loop[(at + 1) % 4])
+            let here = positions[loop[at]]
+            if isIn[before] && isIn[after] && ScaleSafe.unit(positions[before] - here).cross(ScaleSafe.unit(positions[after] - here)).length < SymmetryPass.sine {
+                return at
+            }
+        }
+
+        return -1
+    }
+
+    // Whether a quad and its reflection make a good one without their straight corner:
+    // convex, and none of its corners as flat.
+    private static fn joins(_ loop: Int[:], _ at: Int, _ positions: Vector3[:], _ plane: Plane) -> Bool {
+        let (before, after, across) = (positions[loop[(at + 3) % 4]], positions[loop[(at + 1) % 4]], positions[loop[(at + 2) % 4]])
+        let twin = across - plane.normal * (2 * plane.dotCoordinate(across))
+        var least = ScaleSafe.unit(before - across).cross(ScaleSafe.unit(after - across)).length
+        for (corner, other) in [(before, after), (after, before)] as (Vector3, Vector3)[2] {
+            if (across - corner).dot(other - corner) <= 0 {
+                return false
+            }
+
+            least = least.minimum(ScaleSafe.unit(across - corner).cross(ScaleSafe.unit(twin - corner)).length)
+        }
+
+        return least >= SymmetryPass.sine
+    }
+
+    // How many faces use each position.
+    private static fn uses(_ loops: Int[][:], _ count: Int) -> Int[] {
+        var uses = Int[](repeating: 0, count: count)
+        for loop in loops {
+            for corner in loop {
+                uses[corner] += 1
+            }
+        }
+
+        return uses
     }
 
     /// Which axis a plane is across, where a reflection in it is one sign turned:
