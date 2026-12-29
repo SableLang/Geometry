@@ -1,0 +1,183 @@
+module NormalMapHeightsTests
+
+import Geometry.Baking
+import Geometry.Testing
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+// Heights at the middles of a map's texels, over a place from 0 to 1 each way, and the normals
+// of their slopes, y up.
+fn map(_ width: Int, _ height: Int, size: Vector2 = Vector2(1, 1), _ value: (Vector2) -> F32) -> (heights: F32[], normals: Vector3[]) {
+    var (heights, normals) = ([] as F32[], [] as Vector3[])
+    for y in 0..<height {
+        for x in 0..<width {
+            let at = Vector2((F32(x) + 0.5) / F32(width), (F32(y) + 0.5) / F32(height))
+            let step = 1e-2 as F32
+            let across = (value(at + Vector2(step, 0)) - value(at - Vector2(step, 0))) / (2 * step * size.x)
+            let along = (value(at + Vector2(0, step)) - value(at - Vector2(0, step))) / (2 * step * size.y)
+            heights.append(value(at))
+            normals.append(Vector3(-across, along, 1).normalized())
+        }
+    }
+
+    return (heights: heights, normals: normals)
+}
+
+fn lessMean(_ values: F32[]) -> F32[] {
+    let mean = F32(values.reduce(0.0) { $0 + F64($1) } / F64(values.count))
+    return values.map { $0 - mean }.toArray()
+}
+
+// The most two lists differ, as a share of how far the first goes from its lowest to highest.
+fn apart(_ one: F32[], _ two: F32[]) -> F32 {
+    let (low, high) = (one.reduce(F32.infinity) { $0.minimum($1) }, one.reduce(-F32.infinity) { $0.maximum($1) })
+    var most: F32 = 0
+    for at in 0..<one.count {
+        most = most.maximum((one[at] - two[at]).abs())
+    }
+
+    return most / (high - low)
+}
+
+fn waves(_ at: Vector2) -> F32 => 0.05 * F32.sin(at.x * F32.tau) * F32.cos(at.y * F32.tau * 2) + 0.01 * F32.cos((at.x * 5 + at.y * 3) * F32.tau)
+
+fn hill(_ at: Vector2) -> F32 => 0.2 * F32.exp(-8 * (at - Vector2(0.3, 0.6)).lengthSquared) + 0.1 * at.x - 0.05 * at.y * at.x
+
+@test
+fn heightsBecomeNormalsAndBack() throws {
+    // A map that tiles, one that ends, and shapes that halve badly.
+    for (width, height) in [(128, 128), (200, 77), (33, 129)] {
+        let tiled = map(width, height, waves)
+        let size = Vector2(1, 1)
+        let back = try NormalMapHeights.solve(tiled.normals, NormalMapHeightSettings(width: width, height: height, size: size, wrapsAcross: true, wrapsDown: true))
+        expect(apart(lessMean(tiled.heights), back) < 0.03, "\(width) by \(height), tiled: \(apart(lessMean(tiled.heights), back))")
+        let ended = map(width, height, hill)
+        let other = try NormalMapHeights.solve(ended.normals, NormalMapHeightSettings(width: width, height: height, size: size))
+        expect(apart(lessMean(ended.heights), other) < 0.01, "\(width) by \(height), ended: \(apart(lessMean(ended.heights), other))")
+    }
+}
+
+@test
+fn levelNormalsGiveNothingAndASlopeAPlane() throws {
+    let level = try NormalMapHeights.solve(Vector3[](repeating: .unitZ, count: 60 * 40), NormalMapHeightSettings(width: 60, height: 40))
+    expect(level.allSatisfy { $0 == 0 })
+    let settings = NormalMapHeightSettings(width: 500, height: 300, size: Vector2(5, 3))
+    let plane = try NormalMapHeights.solve(Vector3[](repeating: Vector3(-0.2, 0.3, 1).normalized(), count: 500 * 300), settings)
+    var most: F32 = 0
+    for y in 0..<300 {
+        for x in 0..<500 {
+            // It rises by a fifth to the right and by three tenths down the map.
+            most = most.maximum((plane[y * 500 + x] - (F32(x) - 249.5) * 0.002 - (F32(y) - 149.5) * 0.003).abs())
+        }
+    }
+
+    expect(most < 1e-5, "\(most)")
+    // On a map that tiles a slope all one way cannot be, so what fits it best is level.
+    let tiled = try NormalMapHeights.solve(Vector3[](repeating: Vector3(-0.2, 0, 1), count: 64 * 64), NormalMapHeightSettings(width: 64, height: 64, wrapsAcross: true, wrapsDown: true))
+    expect(tiled.allSatisfy { $0.abs() < 1e-6 })
+}
+
+@test
+fn twoResolutionsHaveTheSameHeights() throws {
+    let coarse = try NormalMapHeights.solve(map(128, 128, hill).normals, NormalMapHeightSettings(width: 128, height: 128))
+    let fine = try NormalMapHeights.solve(map(512, 512, hill).normals, NormalMapHeightSettings(width: 512, height: 512))
+    // Four texels by four of the fine one are one of the other.
+    var means: F32[] = []
+    for y in 0..<128 {
+        for x in 0..<128 {
+            means.append((0..<16).map { fine[(y * 4 + $0 / 4) * 512 + x * 4 + $0 % 4] }.reduce(0 as F32) { $0 + $1 } / 16)
+        }
+    }
+
+    expect(apart(coarse, means) < 0.002, "\(apart(coarse, means))")
+}
+
+@test
+fn strengthAndGreenAreUndone() throws {
+    let one = map(96, 64, size: Vector2(3, 2), hill)
+    var settings = NormalMapHeightSettings(width: 96, height: 64, size: Vector2(3, 2))
+    let plain = try NormalMapHeights.solve(one.normals, settings)
+    settings.strength = -2.5
+    settings.isGreenUp = false
+    let changed = try NormalMapHeights.solve(one.normals.map { Vector3($0.x * -2.5, $0.y * 2.5, $0.z) }.toArray(), settings)
+    expect(apart(plain, changed) < 1e-4, "\(apart(plain, changed))")
+}
+
+@test
+fn eachIslandIsSolvedAlone() throws {
+    // Two islands side by side, a third beyond a gap, and one label in two pieces.
+    let (width, height) = (90, 50)
+    let one = map(width, height, hill)
+    let islands = (0..<width * height).map { at in
+        let (x, y) = (at % width, at / width)
+        return x < 30 ? 0 : (x < 55 ? 1 : (x < 58 || y == 20 ? -1 : 2))
+    }.toArray()
+
+    // What lies in the gap must not be read.
+    let normals = (0..<width * height).map { islands[$0] < 0 ? Vector3(5, .nan, 0.1) : one.normals[$0] }.toArray()
+    let heights = try NormalMapHeights.solve(normals, NormalMapHeightSettings(width: width, height: height, size: Vector2(1, 1)), islands: islands)
+    fn check(_ left: Int, _ right: Int, _ top: Int, _ bottom: Int) {
+        var (own, other) = ([] as F32[], [] as F32[])
+        for y in top..<bottom {
+            for x in left..<right {
+                own.append(heights[y * width + x])
+                other.append(one.heights[y * width + x])
+            }
+        }
+
+        expect(own.reduce(0 as F32) { $0 + $1 }.abs() < 1e-3 && apart(lessMean(other), own) < 0.01, "\(left): \(apart(lessMean(other), own))")
+    }
+
+    check(0, 30, 0, 50)
+    check(30, 55, 0, 50)
+    check(58, 90, 0, 20)
+    check(58, 90, 21, 50)
+    expect((0..<height).allSatisfy { heights[$0 * width + 56] == 0 })
+    // All of one island is as without any.
+    let settings = NormalMapHeightSettings(width: width, height: height)
+    expect(try NormalMapHeights.solve(one.normals, settings, islands: Int[](repeating: 3, count: width * height)) == NormalMapHeights.solve(one.normals, settings))
+    expect(try NormalMapHeights.solve(one.normals, settings, islands: Int[](repeating: -1, count: width * height)).allSatisfy { $0 == 0 })
+}
+
+@test
+fn badNormalsAreLevel() throws {
+    let settings = NormalMapHeightSettings(width: 8, height: 8, wrapsAcross: true)
+    for bad in [Vector3(.nan, 0, 1), Vector3(0, 0, 0), Vector3(1, 0, 0), Vector3(0.5, 0.5, -1), Vector3(0, .infinity, .infinity), Vector3(0, 0, .nan)] {
+        expect(try NormalMapHeights.solve(Vector3[](repeating: bad, count: 64), settings).allSatisfy { $0 == 0 }, "\(bad)")
+    }
+
+    // Beside good ones they are steps of ground, not of numbers, and the steepest is held.
+    var normals = map(8, 8, hill).normals
+    normals[10] = Vector3(.nan, 0, 1)
+    normals[20] = Vector3(1, -1, 1e-30)
+    expect(try NormalMapHeights.solve(normals, settings).allSatisfy { $0.isFinite && $0.abs() < 1000 })
+    // One texel, one row, one column.
+    for (width, height) in [(1, 1), (9, 1), (1, 9), (2, 2)] {
+        let made = try NormalMapHeights.solve(Vector3[](repeating: Vector3(-0.5, 0.5, 1), count: width * height), NormalMapHeightSettings(width: width, height: height, wrapsDown: true))
+        expect(made.count == width * height && made.allSatisfy { $0.isFinite })
+    }
+}
+
+@test
+fn badSettingsAndListsAreRefused() {
+    let good = NormalMapHeightSettings(width: 4, height: 4)
+    for bad in [NormalMapHeightSettings(width: 0, height: 4), NormalMapHeightSettings(width: 4, height: 20_000), NormalMapHeightSettings(width: 4, height: 4, size: Vector2(0, 1)), NormalMapHeightSettings(width: 4, height: 4, size: Vector2(1, .nan)), NormalMapHeightSettings(width: 4, height: 4, size: Vector2(1, 2000)), NormalMapHeightSettings(width: 4, height: 4, strength: 0), NormalMapHeightSettings(width: 4, height: 4, strength: .nan), NormalMapHeightSettings(width: 4, height: 4, threads: -1)] {
+        expect((try? NormalMapHeights.solve(Vector3[](repeating: .unitZ, count: 16), bad)) == none)
+    }
+
+    expectThrows(BakeError.LengthMismatch(name: "normals", expected: 16, actual: 3)) { _ = try NormalMapHeights.solve([.unitZ, .unitZ, .unitZ], good) }
+    expectThrows(BakeError.LengthMismatch(name: "islands", expected: 16, actual: 1)) { _ = try NormalMapHeights.solve(Vector3[](repeating: .unitZ, count: 16), good, islands: [0]) }
+}
+
+@test
+fn heightsAreTheSameEverywhereAndCanBeStopped() throws {
+    let one = map(300, 200, waves).normals
+    fn settings(_ threads: Int) -> NormalMapHeightSettings => NormalMapHeightSettings(width: 300, height: 200, wrapsAcross: true, threads: threads)
+    GeneratorChecks.expectSameOnAnyThreads { try NormalMapHeights.solve(one, settings($0)) }
+    // Of normals without a sine in them.
+    let plain = (0..<60_000).map { at in Vector3(F32(at % 300 - 150) / 400, F32(at / 300 % 40 - 20) / 50, 1) }.toArray()
+    GeneratorChecks.expectSameOnEverySystem(try NormalMapHeights.solve(plain, settings(0)), named: "heights")
+    GeneratorChecks.expectReportsAndStops { progress, cancel in _ = try NormalMapHeights.solve(one, settings(0), progress: progress, cancel: cancel) }
+}

@@ -1,0 +1,164 @@
+module Geometry.Baking
+
+import Sable.Concurrency
+
+// The texels of a map as unknown heights, at its own size or a half, a quarter and so on of
+// it: how strongly each is tied to the one to its right and to the one below, and a guess at
+// them that is made better.
+final class HeightLevel {
+    let width: Int
+    let height: Int
+    private let threads: Int
+
+    // The ties; that of the last texel of a row or column is to the first, and 0 where the map
+    // ends there.
+    let right: F32[]
+    let down: F32[]
+
+    // One over the sum of a texel's ties, or 0 if it has none.
+    private let ease: F32[]
+    var values: F32[]
+    var wanted: F32[]
+    private var next: F32[]
+
+    init(_ width: Int, _ height: Int, right: F32[], down: F32[], threads: Int) {
+        self.width = width
+        self.height = height
+        self.right = right
+        self.down = down
+        // Threads take longer to begin than a small level does.
+        self.threads = width * height < 32768 ? 1 : threads
+        values = F32[](repeating: 0, count: width * height)
+        wanted = values
+        next = values
+        var ease = values
+        ease.parallelModifyChunks(of: width, degree: self.threads) { row in
+            let y = row.startIndex / width
+            let above = (y == 0 ? height - 1 : y - 1) * width
+            for x in 0..<width {
+                let sum = right[y * width + x] + right[y * width + (x == 0 ? width - 1 : x - 1)] + down[y * width + x] + down[above + x]
+                row[x] = sum > 0 ? 1 / sum : 0
+            }
+        }
+
+        self.ease = ease
+    }
+
+    // The same map with two texels as one across it, along it or both. Two are half as strongly
+    // tied as the texels along their side are together, as they are twice as far apart.
+    fn half(across: Bool, along: Bool) -> HeightLevel {
+        let (columns, rows) = (across ? 2 : 1, along ? 2 : 1)
+        let (wide, high) = ((width + columns - 1) / columns, (height + rows - 1) / rows)
+        var (right, down) = (F32[](repeating: 0, count: wide * high), F32[](repeating: 0, count: wide * high))
+        for y in 0..<height {
+            for x in 0..<width {
+                let (at, into) = (y * width + x, y / rows * wide + x / columns)
+                if x / columns != (x + 1 == width ? 0 : x + 1) / columns {
+                    right[into] += self.right[at] / F32(columns)
+                }
+
+                if y / rows != (y + 1 == height ? 0 : y + 1) / rows {
+                    down[into] += self.down[at] / F32(rows)
+                }
+            }
+        }
+
+        return HeightLevel(wide, high, right: right, down: down, threads: threads)
+    }
+
+    // The guess that has only the texels' own ties in it.
+    fn begin() {
+        let (wanted, ease) = (self.wanted[0...], self.ease[0...])
+        let width = self.width
+        values.parallelModifyChunks(of: width, degree: threads) { row in
+            let line = row.startIndex
+            for x in 0..<width {
+                row[x] = wanted[line + x] * ease[line + x] * HeightLevel.step
+            }
+        }
+    }
+
+    // Moves each height most of the way to where its neighbors want it.
+    fn sweep() {
+        look()
+        let (next, ease, width) = (self.next[0...], self.ease[0...], self.width)
+        values.parallelModifyChunks(of: width, degree: threads) { row in
+            let line = row.startIndex
+            for x in 0..<width {
+                row[x] += next[line + x] * ease[line + x] * HeightLevel.step
+            }
+        }
+    }
+
+    // What is still wanted of a level of half the size, by these heights.
+    fn remainder(into coarse: HeightLevel) {
+        look()
+        let (left, width, height, wide) = (next[0...], self.width, self.height, coarse.width)
+        let (columns, rows) = (wide < width ? 2 : 1, coarse.height < height ? 2 : 1)
+        coarse.wanted.parallelModifyChunks(of: wide, degree: threads) { row in
+            let y = row.startIndex / wide * rows
+            for x in 0..<wide {
+                var sum: F32 = 0
+                for line in y..<(y + rows).min(height) {
+                    for at in x * columns..<(x * columns + columns).min(width) {
+                        sum += left[line * width + at]
+                    }
+                }
+
+                row[x] = sum
+            }
+        }
+    }
+
+    // Raises each texel by the one it is part of at half the size.
+    fn add(_ coarse: HeightLevel) {
+        let (values, width, wide) = (coarse.values[0...], self.width, coarse.width)
+        let (columns, rows) = (wide < width ? 2 : 1, coarse.height < height ? 2 : 1)
+        self.values.parallelModifyChunks(of: width, degree: threads) { row in
+            let line = row.startIndex / width / rows * wide
+            for x in 0..<width {
+                row[x] += values[line + x / columns]
+            }
+        }
+    }
+
+    // Writes what is still wanted into `next`: what was, and how strongly each texel's
+    // neighbors pull it up.
+    private fn look() {
+        let (width, height, right, down) = (self.width, self.height, self.right[0...], self.down[0...])
+        let (values, wanted) = (self.values[0...], self.wanted[0...])
+        next.parallelModifyChunks(of: width, degree: threads) { row in
+            let line = row.startIndex
+            let y = line / width
+            let (above, below) = ((y == 0 ? height - 1 : y - 1) * width, y + 1 == height ? 0 : line + width)
+            @inline(always)
+            fn eight(_ of: F32[:], _ at: Int) -> SIMD<F32, 8> => .load(from: of, at: at)
+
+            var x = 0
+            while x < width {
+                let at = line + x
+                if x > 0 && x + 9 <= width {
+                    let own = eight(values, at)
+                    let sides = eight(right, at) * (eight(values, at + 1) - own) + eight(right, at - 1) * (eight(values, at - 1) - own)
+                    let ends = eight(down, at) * (eight(values, below + x) - own) + eight(down, above + x) * (eight(values, above + x) - own)
+                    let all = eight(wanted, at) + sides + ends
+                    for lane in 0..<8 {
+                        row[x + lane] = all[lane]
+                    }
+
+                    x += 8
+                } else {
+                    let own = values[at]
+                    let (before, after) = (x == 0 ? line + width - 1 : at - 1, x + 1 == width ? line : at + 1)
+                    let sides = right[at] * (values[after] - own) + right[before] * (values[before] - own)
+                    let ends = down[at] * (values[below + x] - own) + down[above + x] * (values[above + x] - own)
+                    row[x] = wanted[at] + sides + ends
+                    x += 1
+                }
+            }
+        }
+    }
+
+    // The part of the way: all of it swings to and fro.
+    private static let step: F32 = 0.8
+}

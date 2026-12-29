@@ -70,6 +70,7 @@ try! quads.setTexCoords(uvs)
 | do it a step at a time | `UvUnwrap.charts`, `flatten`, `pack` | `Geometry.Uv` |
 | turn a mesh into quads | `Remesher.remesh` | `Geometry.Remeshing` |
 | bake maps from one mesh onto another | `MapBaker.bake` | `Geometry.Baking` |
+| get heights from a normal map | `NormalMapHeights.solve` | `Geometry.Baking` |
 | carry UVs, colors and weights across | `AttributeTransfer.transfer` | `Geometry.Baking` |
 | build cluster levels of detail | `MeshletBuilder.build` | `Geometry.Clusters` |
 | bake a signed distance field | `MeshDistanceFieldBaker.bake` | `Geometry.DistanceFields` |

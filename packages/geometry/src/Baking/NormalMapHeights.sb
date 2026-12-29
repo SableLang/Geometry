@@ -1,0 +1,162 @@
+module Geometry.Baking
+
+import Geometry
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Math.Sparse
+
+/// Heights from a tangent-space normal map: for a surface that has only its normals, such as
+/// a scan or a bought texture, and needs displacement.
+///
+/// The slopes are `-n.x / n.z` and `-n.y / n.z`, and the heights those whose differences from
+/// each texel to the next fit them best, by least squares. A normal map says nothing of how
+/// high a surface is as a whole, so the mean is 0.
+///
+/// **Each island alone.** With `islands` a texel is tied only to those of its own, as a
+/// difference across a seam says nothing, and each piece that hangs together has a mean of 0.
+/// Heights of two pieces cannot be compared.
+///
+/// **What is no slope is level:** a normal that is no number, zero, or that points sideways or
+/// down. One that leans further than a slope of 1000 is held to that.
+///
+/// It needs about 90 bytes a texel beside the normals: 1.4 GB at 4096². The result
+/// is the same bits at every count of threads.
+///
+/// ```sable
+/// // Normals of ground that rises by a tenth over the map's width of 1.
+/// let settings = NormalMapHeightSettings(width: 4, height: 1)
+/// let heights = try! NormalMapHeights.solve(Vector3[](repeating: Vector3(-0.1, 0, 1), count: 4), settings)
+/// assert((heights[3] - heights[0] - 0.075).abs() < 1e-6 && (heights[0] + heights[3]).abs() < 1e-6)
+/// ```
+public enum NormalMapHeights {
+    /// The height of each texel of `normals`, row by row from the top, in the unit of the
+    /// settings' size. The normals need not be of length 1; their parts are from -1 to 1, as
+    /// they are once a picture's are taken times two and less one.
+    ///
+    /// `islands` says of each texel which island it is of, and less than 0 where there is none,
+    /// whose height is 0; empty where the whole map is one.
+    ///
+    /// Throws `InvalidSetting`, `LengthMismatch` for a list that is not as long as the map, and
+    /// `Canceled`.
+    public static fn solve(_ normals: Vector3[], _ settings: NormalMapHeightSettings, islands: Int[] = [], progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(BakeError) -> F32[] {
+        try settings.validate()
+        let (width, height) = (settings.width, settings.height)
+        let count = width * height
+        if normals.count != count {
+            throw .LengthMismatch(name: "normals", expected: count, actual: normals.count)
+        }
+
+        if !islands.isEmpty && islands.count != count {
+            throw .LengthMismatch(name: "islands", expected: count, actual: islands.count)
+        }
+
+        // Seldom more than a dozen steps, and what is not reported by then is at the end.
+        let work = WorkProgress(progress, total: 16, cancel: cancel)
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        // A tie is as strong as a texel is wide beside how long the way is, so that what is
+        // fitted is the slope, whatever a texel's shape.
+        let (across, along) = (settings.size.x / F32(width), settings.size.y / F32(height))
+        let right = ties(width, height, islands, settings.threads, along / across) { x, y in x + 1 < width ? y * width + x + 1 : (settings.wrapsAcross && width > 1 ? y * width : -1) }
+        let down = ties(width, height, islands, settings.threads, across / along) { x, y in y + 1 < height ? (y + 1) * width + x : (settings.wrapsDown && height > 1 ? x : -1) }
+        // What each texel's differences add up to. Each is worked out the same way for both of
+        // its texels, so that all of them together are nothing: what would be left over no
+        // heights have.
+        let (rise, fall) = (-across / settings.strength * 0.5, (settings.isGreenUp ? along : -along) / settings.strength * 0.5)
+        var wanted = F64[](repeating: 0, count: count)
+        wanted.parallelModifyChunks(of: width, degree: settings.threads) { row in
+            let line = row.startIndex
+            let y = line / width
+            let (above, below) = ((y == 0 ? height - 1 : y - 1) * width, y + 1 == height ? 0 : line + width)
+            for x in 0..<width {
+                let at = line + x
+                let (before, after) = (x == 0 ? line + width - 1 : at - 1, x + 1 == width ? line : at + 1)
+                let own = slope(normals[at])
+                let left = F64(right[before] * (slope(normals[before]).x + own.x) * rise)
+                let next = F64(right[at] * (own.x + slope(normals[after]).x) * rise)
+                let over = F64(down[above + x] * (slope(normals[above + x]).y + own.y) * fall)
+                let under = F64(down[at] * (own.y + slope(normals[below + x]).y) * fall)
+                row[x] = left - next + (over - under)
+            }
+        }
+
+        let level = HeightLevel(width, height, right: right, down: down, threads: settings.threads)
+        let solver = ConjugateGradient(HeightTies(level: level, work: work, threads: settings.threads), preconditioner: HeightCycle(level, ratio: along / across * (along / across)))
+        var solved = F64[](repeating: 0, count: count)
+        _ = solver.solve(wanted, &solved, iterations: 200, tolerance: SolveTolerance(relative: 1e-9))
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        let heights = leveled(solved, level, islands)
+        work.done()
+        return heights
+    }
+
+    // How strongly each texel is tied to the next one of its island, which `next` gives, or -1.
+    private static fn ties(_ width: Int, _ height: Int, _ islands: Int[], _ threads: Int, _ strength: F32, _ next: @Sendable (Int, Int) -> Int) -> F32[] {
+        var ties = F32[](repeating: 0, count: width * height)
+        ties.parallelModifyChunks(of: width, degree: threads) { row in
+            let line = row.startIndex
+            for x in 0..<width {
+                let other = next(x, line / width)
+                if other >= 0 && (islands.isEmpty || islands[line + x] >= 0 && islands[line + x] == islands[other]) {
+                    row[x] = strength
+                }
+            }
+        }
+
+        return ties
+    }
+
+    // How steep a normal says the ground is, x and y the other way.
+    @inline(always)
+    private static fn slope(_ normal: Vector3) -> Vector2 {
+        let slope = Vector2(normal.x / normal.z, normal.y / normal.z)
+        if !(normal.z > 0) || slope.x.isNaN || slope.y.isNaN {
+            return .zero
+        }
+
+        return Vector2(slope.x.maximum(-1000).minimum(1000), slope.y.maximum(-1000).minimum(1000))
+    }
+
+    // The heights less the mean of each piece that hangs together.
+    private static fn leveled(_ solved: F64[], _ level: HeightLevel, _ islands: Int[]) -> F32[] {
+        if islands.isEmpty {
+            let mean = solved.reduce(0.0) { $0 + $1 } / F64(solved.count)
+            return solved.map { F32($0 - mean) }.toArray()
+        }
+
+        let (width, height) = (level.width, level.height)
+        var heights = F32[](repeating: 0, count: solved.count)
+        var isDone = Bool[](repeating: false, count: solved.count)
+        var piece: Int[] = []
+        for start in 0..<solved.count where islands[start] >= 0 && !isDone[start] {
+            piece.removeAll(keepingCapacity: true)
+            piece.append(start)
+            isDone[start] = true
+            var (looked, sum) = (0, 0.0)
+            while looked < piece.count {
+                let at = piece[looked]
+                looked += 1
+                sum += solved[at]
+                let (x, y) = (at % width, at / width)
+                let (before, above) = (x == 0 ? at + width - 1 : at - 1, y == 0 ? at + (height - 1) * width : at - width)
+                for (tie, other) in [(level.right[at], x + 1 == width ? at - x : at + 1), (level.right[before], before), (level.down[at], y + 1 == height ? x : at + width), (level.down[above], above)] where tie > 0 && !isDone[other] {
+                    isDone[other] = true
+                    piece.append(other)
+                }
+            }
+
+            let mean = sum / F64(piece.count)
+            for at in piece {
+                heights[at] = F32(solved[at] - mean)
+            }
+        }
+
+        return heights
+    }
+}
