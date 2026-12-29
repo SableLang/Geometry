@@ -1,0 +1,63 @@
+module Geometry.Gpu
+
+import Geometry.Baking
+import Geometry.DistanceFields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+extension MeshDistanceFieldBaker {
+    /// `bake`, on the device where that can be and on the CPU where not; the result says which and
+    /// why. Distances are the CPU's within a hundred thousandth of the box's size, and the sides
+    /// are but where rays pass so close to an edge that rounding decides.
+    ///
+    /// Throws as `bake` does.
+    ///
+    /// ```sable
+    /// import Geometry.DistanceFields
+    /// import Sable.Math.Geometry
+    ///
+    /// fn field(_ vertices: Vector3[], _ indices: Int[], _ kernels: GpuKernels) throws(DistanceFieldError) -> MeshDistanceField {
+    ///     return (try MeshDistanceFieldBaker.bake(vertices: vertices, indices: indices, on: kernels)).value
+    /// }
+    /// ```
+    public static fn bake(vertices: Vector3[], indices: Int[], settings: DistanceFieldBuildSettings = DistanceFieldBuildSettings(), on kernels: GpuKernels?, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(DistanceFieldError) -> GpuResult<MeshDistanceField> {
+        var reason: GpuError = .Unsupported("There is no graphics device.")
+        if let kernels {
+            // What is wrong with the mesh or the settings is found first, and thrown.
+            let plan = try MeshDistanceFieldBaker.plan(vertices, indices, settings)
+            if cancel.isCancellationRequested {
+                throw .Canceled
+            }
+
+            do {
+                let made = try kernels.distances(vertices, indices, plan, settings)
+                progress(1)
+                return GpuResult(made)
+            } catch {
+                reason = error
+            }
+        }
+
+        return GpuResult(try MeshDistanceFieldBaker.bake(vertices: vertices, indices: indices, settings: settings, progress: progress, cancel: cancel), fellBack: reason)
+    }
+}
+
+extension GpuKernels {
+    fn distances(_ vertices: Vector3[], _ indices: Int[], _ plan: (bounds: BoundingBox, resolution: Int3), _ settings: DistanceFieldBuildSettings) throws(GpuError) -> MeshDistanceField {
+        if !vertices.allSatisfy({ $0.isFinite }) {
+            throw .Unsuitable("The mesh has a vertex that is no place.")
+        }
+
+        let tree = BakeTree(vertices: vertices, indices: indices, degree: settings.threads)
+        let ways = MeshDistanceFieldBaker.fibonacciSphere(settings.signRayCount).flatMap { [$0.x, $0.y, $0.z, 0] }.toArray()
+        let work = try BakeRayWork(self, [tree], ways: ways)
+        defer {
+            work.dispose()
+        }
+
+        var field = MeshDistanceField(bounds: plan.bounds, resolution: plan.resolution, distances: [])
+        field.distances = try work.distances(plan.resolution, plan.bounds.minimum, field.cellSize, across: plan.bounds.size.length * 2, needed: settings.backfaceThreshold * F32(settings.signRayCount))
+        return field
+    }
+}

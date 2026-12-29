@@ -1,0 +1,73 @@
+module Geometry.Gpu
+
+import Geometry
+import Geometry.Baking
+import Sable.Concurrency
+import Sable.Math
+
+extension MapBaker {
+    /// `bake`, its hemisphere rays cast on the device where that can be: those of the ambient
+    /// occlusion, the bent normals and the thickness, which are most of the work. The result says
+    /// whether they were, and if not why. The rest, one ray for each sample, stays on the CPU.
+    ///
+    /// The maps are the CPU's but where a ray passes an edge so close that rounding decides: on the
+    /// recorded meshes fewer than one texel in a hundred is off by as much as one ray counts, and
+    /// the mean by less than 0.001.
+    ///
+    /// The CPU does all of it where the maps ask for no such rays, and where the device fails, from
+    /// there on. Throws as `bake` does.
+    ///
+    /// ```sable
+    /// import Geometry
+    /// import Geometry.Baking
+    ///
+    /// fn shade(_ rock: EditMesh, _ low: EditMesh, _ kernels: GpuKernels) throws(BakeError) -> BakedMaps {
+    ///     var settings = BakeSettings(resolution: 512)
+    ///     settings.maps = .AmbientOcclusion
+    ///     return (try MapBaker.bake(rock, onto: low, settings, on: kernels)).value
+    /// }
+    /// ```
+    public static fn bake(_ source: EditMesh, onto target: EditMesh, _ settings: BakeSettings, on kernels: GpuKernels?, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(BakeError) -> GpuResult<BakedMaps> {
+        guard let kernels else {
+            return GpuResult(try MapBaker.bake(source, onto: target, settings, progress: progress, cancel: cancel), fellBack: .Unsupported("There is no graphics device."))
+        }
+
+        var reason: GpuError? = .Unsuitable("The maps ask for no rays about a sample.")
+        var work: BakeRayWork? = none
+        var occluder: TexelOcclusion? = none
+        defer {
+            work?.dispose()
+        }
+
+        let samples = settings.supersampling * settings.supersampling
+        let service = RayService { occlusion, rays in
+            occluder = occlusion
+            var ways: F32[] = []
+            for at in 0..<occlusion.count {
+                let local = HemisphereSampler.local(at, occlusion.count, 0, spread: occlusion.spread, uniform: occlusion.uniform)
+                ways.append(contentsOf: [local.x, local.y, local.z, 0])
+            }
+
+            do {
+                work = try BakeRayWork(kernels, occlusion.withinPart ? rays.trees : [rays.whole], ways: ways)
+                reason = none
+            } catch {
+                reason = error
+            }
+        } answer: { asked in
+            if reason != none || asked.isEmpty {
+                return asked.isEmpty ? [] : none
+            }
+
+            do {
+                return try work!.hemispheres(occluder!, samples, asked)
+            } catch {
+                reason = error
+                return none
+            }
+        }
+
+        let maps = try MapBaker.bake(source, onto: target, settings, rays: service, progress: progress, cancel: cancel)
+        return GpuResult(maps, fellBack: reason)
+    }
+}

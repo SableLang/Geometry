@@ -1,0 +1,429 @@
+package GeometryGpu
+
+// Rays and nearest points of a bake against the source's trees, as `BakeTree` has them on the
+// CPU: the hemisphere of each sample for occlusion, bent normals and thickness; and the distance
+// and side of each sample of a distance field.
+
+shader BakeRays {
+    /// 0: hemispheres. 1: a distance field.
+    [PushConstant] var stage: int
+
+    /// Which of what is asked is the first, and how many there are with those before.
+    [PushConstant] var begin: int
+    [PushConstant] var count: int
+
+    /// How many directions there are, and how many samples of a texel share them.
+    [PushConstant] var directions: int
+    [PushConstant] var samples: int
+
+    /// How what is struck counts: 0 all the same, 1 by its distance, 2 smoothly by that.
+    [PushConstant] var falloff: int
+
+    /// Which side a ray stops at: 0 both, 1 the front, 2 the back; and for the thickness.
+    [PushConstant] var facing: int
+    [PushConstant] var backs: int
+
+    /// 1 for the thickness, and 2 for a ground.
+    [PushConstant] var flags: int
+
+    /// Off the surface, where a ray begins, how far it goes, and longer than all.
+    [PushConstant] var bias: float
+    [PushConstant] var minimum: float
+    [PushConstant] var reach: float
+    [PushConstant] var across: float
+    [PushConstant] var ground: float
+
+    /// The field: samples along x and y, its corner, its cells, and the share of rays that must
+    /// strike from behind.
+    [PushConstant] var wide: int
+    [PushConstant] var high: int
+    [PushConstant] var lowX: float
+    [PushConstant] var lowY: float
+    [PushConstant] var lowZ: float
+    [PushConstant] var cellX: float
+    [PushConstant] var cellY: float
+    [PushConstant] var cellZ: float
+    [PushConstant] var needed: float
+
+    /// For each tree where its nodes and its blocks begin, or -1 for none; and then those: 28 words
+    /// a node, 40 a block.
+    [PerFrame] var trees: Buffer<int>
+
+    /// Four for each direction: out along two ways of the surface, and up.
+    [PerFrame] var ways: Buffer<float>
+
+    /// Ten for each sample, as `RayService` has them.
+    [PerFrame] var asked: Buffer<float>
+
+    /// Five for each sample, or one for each of a field.
+    [PerFrame] var answers: RWBuffer<float>
+
+    static func Inverse(d: float): float {
+        if (abs(d) <= 0.000000000000000000000000000001f) {
+            return 1000000000000000000000000000000f
+        }
+
+        return 1f / d
+    }
+
+    static func Upper(origin: float, d: float): float {
+        if (abs(d) <= 0.000000000000000000000000000001f) {
+            return origin - max(abs(origin) * 0.0000002f, 0.0000000000000000000000000001f)
+        }
+
+        return origin
+    }
+
+    func Four(at: int): float4 => float4(asfloat(trees[at]), asfloat(trees[at + 1]), asfloat(trees[at + 2]), asfloat(trees[at + 3]))
+
+    // How far along a ray a triangle of a block is struck, or a number less than 0.
+    func Strike(block: int, slot: int, origin: float3, way: float3, limit: float, side: int): float {
+        val at = block + slot
+        if (trees[at + 36] < 0) {
+            return -1f
+        }
+
+        val a = float3(asfloat(trees[at]), asfloat(trees[at + 4]), asfloat(trees[at + 8]))
+        val one = float3(asfloat(trees[at + 12]), asfloat(trees[at + 16]), asfloat(trees[at + 20]))
+        val two = float3(asfloat(trees[at + 24]), asfloat(trees[at + 28]), asfloat(trees[at + 32]))
+        val sideways = cross(way, two)
+        val determinant = dot(one, sideways)
+        if (abs(determinant) <= 0.000001f * length(one) * length(sideways)) {
+            return -1f
+        }
+
+        if ((side == 1 && determinant < 0f) || (side == 2 && determinant > 0f)) {
+            return -1f
+        }
+
+        val inverse = 1f / determinant
+        val off = origin - a
+        val u = dot(off, sideways) * inverse
+        if (u < -0.00001f || u > 1.00001f) {
+            return -1f
+        }
+
+        val along = cross(off, one)
+        val v = dot(way, along) * inverse
+        if (v < -0.00001f || u + v > 1.00001f) {
+            return -1f
+        }
+
+        val distance = dot(two, along) * inverse
+        if (!(distance > 0f && distance < limit) || distance * length(way) <= 0.000001f * length(one)) {
+            return -1f
+        }
+
+        return distance
+    }
+
+    // The nearest a ray strikes, as a share of its way, or 2 for nothing; or with `isAny` the
+    // first found. A hit from behind is less than 0.
+    func Cast(tree: int, origin: float3, way: float3, side: int, isAny: bool): float {
+        val nodes = trees[tree * 2]
+        val blocks = trees[tree * 2 + 1]
+        if (nodes < 0) {
+            return 2f
+        }
+
+        val inverse = float3(Inverse(way.x), Inverse(way.y), Inverse(way.z))
+        val upper = float3(Upper(origin.x, way.x), Upper(origin.y, way.y), Upper(origin.z, way.z))
+        var child: int[64]
+        var entry: float[64]
+        child[0] = 0
+        entry[0] = 0f
+        var depth = 1
+        var nearest = 1f
+        var found = 2f
+        while (depth > 0) {
+            depth -= 1
+            val now = child[depth]
+            if (entry[depth] > nearest) {
+                continue
+            }
+
+            if (now < 0) {
+                val block = blocks + (~now) * 40
+                for (slot in 0 .. 3) {
+                    val distance = Strike(block, slot, origin, way, nearest, side)
+                    if (distance > 0f) {
+                        if (isAny) {
+                            return distance
+                        }
+
+                        nearest = distance
+                        found = distance
+                        // Told by which way the triangle looks.
+                        val at = block + slot
+                        val one = float3(asfloat(trees[at + 12]), asfloat(trees[at + 16]), asfloat(trees[at + 20]))
+                        val two = float3(asfloat(trees[at + 24]), asfloat(trees[at + 28]), asfloat(trees[at + 32]))
+                        if (dot(one, cross(way, two)) < 0f) {
+                            found = -distance
+                        }
+                    }
+                }
+
+                continue
+            }
+
+            val node = nodes + now * 28
+            val lowX = (Four(node) - origin.x) * inverse.x
+            val highX = (Four(node + 12) - upper.x) * inverse.x
+            val lowY = (Four(node + 4) - origin.y) * inverse.y
+            val highY = (Four(node + 16) - upper.y) * inverse.y
+            val lowZ = (Four(node + 8) - origin.z) * inverse.z
+            val highZ = (Four(node + 20) - upper.z) * inverse.z
+            val near = max(max(max(min(lowX, highX), min(lowY, highY)), min(lowZ, highZ)), float4(0f, 0f, 0f, 0f))
+            val far = min(min(max(lowX, highX), max(lowY, highY)), max(lowZ, highZ))
+            val from = depth
+            for (slot in 0 .. 3) {
+                val next = trees[node + 24 + slot]
+                val enter = near[slot]
+                if (next != 2147483647 && enter <= far[slot] && enter <= nearest) {
+                    var at = depth
+                    depth += 1
+                    while (at > from && entry[at - 1] < enter) {
+                        entry[at] = entry[at - 1]
+                        child[at] = child[at - 1]
+                        at -= 1
+                    }
+
+                    entry[at] = enter
+                    child[at] = next
+                }
+            }
+        }
+
+        return found
+    }
+
+    static func OnTriangle(p: float3, a: float3, ab: float3, ac: float3): float3 {
+        // Which part of the triangle is nearest (Ericson, 2005).
+        val ap = p - a
+        val d1 = dot(ab, ap)
+        val d2 = dot(ac, ap)
+        if (d1 <= 0f && d2 <= 0f) {
+            return a
+        }
+
+        val bp = ap - ab
+        val d3 = dot(ab, bp)
+        val d4 = dot(ac, bp)
+        if (d3 >= 0f && d4 <= d3) {
+            return a + ab
+        }
+
+        val vc = d1 * d4 - d3 * d2
+        if (vc <= 0f && d1 >= 0f && d3 <= 0f) {
+            return a + ab * (d1 / (d1 - d3))
+        }
+
+        val cp = ap - ac
+        val d5 = dot(ab, cp)
+        val d6 = dot(ac, cp)
+        if (d6 >= 0f && d5 <= d6) {
+            return a + ac
+        }
+
+        val vb = d5 * d2 - d1 * d6
+        if (vb <= 0f && d2 >= 0f && d6 <= 0f) {
+            return a + ac * (d2 / (d2 - d6))
+        }
+
+        val va = d3 * d6 - d5 * d4
+        if (va <= 0f && d4 - d3 >= 0f && d5 - d6 >= 0f) {
+            return a + ab + (ac - ab) * ((d4 - d3) / (d4 - d3 + (d5 - d6)))
+        }
+
+        val whole = 1f / (va + vb + vc)
+        return a + ab * (vb * whole) + ac * (vc * whole)
+    }
+
+    // The square of how far the surface is.
+    func Nearest(p: float3): float {
+        val nodes = trees[0]
+        val blocks = trees[1]
+        var child: int[64]
+        var entry: float[64]
+        child[0] = 0
+        entry[0] = 0f
+        var depth = 1
+        var bound = 100000000000000000000000000000000000000f
+        while (depth > 0) {
+            depth -= 1
+            val now = child[depth]
+            if (entry[depth] >= bound) {
+                continue
+            }
+
+            if (now < 0) {
+                val block = blocks + (~now) * 40
+                for (slot in 0 .. 3) {
+                    val at = block + slot
+                    if (trees[at + 36] >= 0) {
+                        val a = float3(asfloat(trees[at]), asfloat(trees[at + 4]), asfloat(trees[at + 8]))
+                        val one = float3(asfloat(trees[at + 12]), asfloat(trees[at + 16]), asfloat(trees[at + 20]))
+                        val two = float3(asfloat(trees[at + 24]), asfloat(trees[at + 28]), asfloat(trees[at + 32]))
+                        val off = OnTriangle(p, a, one, two) - p
+                        val far = dot(off, off)
+                        if (far < bound) {
+                            bound = far
+                        }
+                    }
+                }
+
+                continue
+            }
+
+            val node = nodes + now * 28
+            val zero = float4(0f, 0f, 0f, 0f)
+            val dx = max(max(Four(node) - p.x, float4(p.x, p.x, p.x, p.x) - Four(node + 12)), zero)
+            val dy = max(max(Four(node + 4) - p.y, float4(p.y, p.y, p.y, p.y) - Four(node + 16)), zero)
+            val dz = max(max(Four(node + 8) - p.z, float4(p.z, p.z, p.z, p.z) - Four(node + 20)), zero)
+            val squared = dx * dx + dy * dy + dz * dz
+            val from = depth
+            for (slot in 0 .. 3) {
+                val next = trees[node + 24 + slot]
+                val enter = squared[slot]
+                if (next != 2147483647 && enter < bound) {
+                    var at = depth
+                    depth += 1
+                    while (at > from && entry[at - 1] < enter) {
+                        entry[at] = entry[at - 1]
+                        child[at] = child[at - 1]
+                        at -= 1
+                    }
+
+                    entry[at] = enter
+                    child[at] = next
+                }
+            }
+        }
+
+        return bound
+    }
+
+    // How much a direction is blocked.
+    func Blocked(tree: int, origin: float3, way: float3): float {
+        val span = reach - minimum
+        if (span <= 0f) {
+            return 0f
+        }
+
+        val hit = abs(Cast(tree, origin + way * minimum, way * span, facing, falloff == 0))
+        var distance = -1f
+        if (hit < 1f) {
+            if (falloff == 0) {
+                return 1f
+            }
+
+            distance = minimum + hit * span
+        }
+
+        if ((flags & 2) != 0 && way.y < 0f && origin.y > ground) {
+            val down = (origin.y - ground) / -way.y
+            if (down >= minimum && down < reach && (distance < 0f || down < distance)) {
+                distance = down
+            }
+        }
+
+        if (distance < 0f) {
+            return 0f
+        }
+
+        val near = 1f - clamp(distance / reach, 0f, 1f)
+        if (falloff == 1) {
+            return near
+        }
+
+        if (falloff == 2) {
+            return near * near * (3f - 2f * near)
+        }
+
+        return 1f
+    }
+
+    func Hemisphere(number: int) {
+        val at = number * 10
+        val point = float3(asked[at], asked[at + 1], asked[at + 2])
+        val normal = float3(asked[at + 3], asked[at + 4], asked[at + 5])
+        val tree = int(asked[at + 9])
+        // Two ways along the surface; -0 counts as less than 0, as it does on the CPU.
+        var sign = 1f
+        if (asint(asked[at + 5]) < 0) {
+            sign = -1f
+        }
+
+        val a = -1f / (sign + normal.z)
+        val b = normal.x * normal.y * a
+        val one = float3(1f + sign * normal.x * normal.x * a, sign * b, -sign * normal.x)
+        val two = float3(b, sign + normal.y * normal.y * a, -normal.y)
+        val x = one * asked[at + 6] + two * asked[at + 7]
+        val y = two * asked[at + 6] - one * asked[at + 7]
+        var open = float3(0f, 0f, 0f)
+        var clear = 0f
+        var enclosed = 0f
+        var way = int(asked[at + 8])
+        while (way < directions) {
+            val local = float3(ways[way * 4], ways[way * 4 + 1], ways[way * 4 + 2])
+            val direction = x * local.x + y * local.y + normal * local.z
+            val part = 1f - Blocked(tree, point + normal * bias, direction)
+            clear += part
+            open = open + direction * part
+            if ((flags & 1) != 0 && reach > 0f) {
+                val inward = direction - normal * (2f * local.z)
+                val origin = point - normal * bias
+                val hit = abs(Cast(tree, origin, inward * reach, backs, false))
+                if (hit < 1f) {
+                    enclosed += hit
+                } else if (across > reach && abs(Cast(tree, origin, inward * across, backs, true)) < 1f) {
+                    enclosed += 1f
+                }
+            }
+
+            way += samples
+        }
+
+        val to = number * 5
+        answers[to] = open.x
+        answers[to + 1] = open.y
+        answers[to + 2] = open.z
+        answers[to + 3] = clear
+        answers[to + 4] = enclosed
+    }
+
+    func Distance(number: int) {
+        val place = float3(lowX, lowY, lowZ) + float3(cellX, cellY, cellZ) * float3(float(number % wide), float(number / wide % high), float(number / (wide * high)))
+        var distance = sqrt(Nearest(place))
+        var behind = 0
+        var way = 0
+        while (way < directions && float(behind) < needed && float(behind + directions - way) >= needed) {
+            val hit = Cast(0, place, float3(ways[way * 4], ways[way * 4 + 1], ways[way * 4 + 2]) * across, 0, false)
+            if (hit < 0f) {
+                behind += 1
+            }
+
+            way += 1
+        }
+
+        if (float(behind) >= needed) {
+            distance = -distance
+        }
+
+        answers[number] = distance
+    }
+
+    [ComputeShader(8, 8, 1)]
+    func Main([Semantic("SV_DispatchThreadID")] id: uint3) {
+        val number = begin + int(id.y) * 2048 + int(id.x)
+        if (number >= count) {
+            return
+        }
+
+        if (stage == 0) {
+            Hemisphere(number)
+        } else {
+            Distance(number)
+        }
+    }
+}

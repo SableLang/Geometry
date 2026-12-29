@@ -143,11 +143,12 @@ only `Geometry`, and `Geometry.Remeshing` needs the last two as well.
 ## On a graphics device
 
 `packages/geometry-gpu` runs kernels of `Geometry.Fields`, `Geometry.Terrain`,
-`Geometry.Points`, `Geometry.Granular` and `Geometry.Volumes` on Vulkan or Metal, on a device
-you give it. A `FieldRecipe` lists the operations: noise, masks and blending, slope, bends, how
-much sky is seen, warping, blur, resampling and distances. Those that follow each other are
-joined into one dispatch. The same recipe runs on the CPU, which is what happens where there is
-no device or too little memory; the result says which it was.
+`Geometry.Points`, `Geometry.Granular`, `Geometry.Volumes`, `Geometry.Baking` and
+`Geometry.DistanceFields` on Vulkan or Metal, on a device you give it. A `FieldRecipe` lists the
+operations: noise, masks and blending, slope, bends, how much sky is seen, warping, blur,
+resampling and distances. Those that follow each other are joined into one dispatch. The same
+recipe runs on the CPU, which is what happens where there is no device or too little memory; the
+result says which it was.
 
 A device's result is within `recipe.tolerance(value)` of the CPU's, not the same bits.
 Distances come from jump flooding: over 100 million samples, 265 were farther off than
@@ -219,6 +220,21 @@ again:
 
 The CPU is the faster one beside so small a graphics chip; on the device the mesh is where it is
 drawn.
+
+`MapBaker.bake` and `MeshDistanceFieldBaker.bake` take a device too. It casts the rays about each
+texel, for occlusion, bent normals and thickness, and finds a distance field's samples. The maps are
+the CPU's but for a texel here and there that is off by one ray. A sphere of 20,480 faces with 64
+rays a texel, and fields of another of 16,000, with all transfers counted:
+
+| | occlusion, 512² | occlusion, 1,024² | field, 32³ | field, 64³ |
+|---|---|---|---|---|
+| CPU | 125 ms | 457 ms | 16 ms | 140 ms |
+| device | 318 ms | 1.07 s | 37 ms | 200 ms |
+
+One ray for each texel, to where it lands on the source, stays on the CPU, which takes 39 ms for
+all of them at 1,024². So do remeshing and unwrapping: of 0.3 s for 20,000 faces each, two thirds or
+more go to work that follows the mesh from one face to the next, and what a device could do side by
+side, the direction field and the flattening, is a sixth.
 
 Rivers (`Drainage`) and mountain ranges (`Uplift`) stay on the CPU. They follow water
 from each sample to the next in order; a device would go over the whole map once for each

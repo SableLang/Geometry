@@ -1,0 +1,128 @@
+module GpuBakeTests
+
+import Geometry
+import Geometry.Baking
+import Geometry.DistanceFields
+import Geometry.Gpu
+import Geometry.Testing
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestDevices
+
+// The bakes that the records under tests/data/bakes are of, or near them.
+private fn cases() -> (name: String, source: EditMesh, target: EditMesh, settings: BakeSettings)[] {
+    var plain = BakeSettings(resolution: 96)
+    plain.maps = [.AmbientOcclusion, .BentNormal, .Thickness]
+    plain.occlusionSamples = 32
+    let sphere = BakeFixtures.unwrapped(BakeFixtures.icosphere(subdivisions: 2, radius: 1), lift: 0)
+    var boxed = plain
+    boxed.space = .Object
+    boxed.searchRadius = 0.5
+    boxed.supersampling = 2
+    boxed.occlusionFalloff = .Linear
+    boxed.occlusionDistribution = .Uniform
+    boxed.occlusionRadius = 0.6
+    var roofed = plain
+    roofed.occlusionFalloff = .Smooth
+    roofed.groundPlane = true
+    roofed.occlusionIgnoresBackfaces = true
+    roofed.occlusionSpread = 70
+    let (ball, sheet) = (BakeFixtures.icosphere(subdivisions: 3, radius: 0.5), TestShapes.grid(width: 4, depth: 4))
+    let closed = BakeFixtures.added(BakeFixtures.icosphere(subdivisions: 4, radius: 1.2), ball, by: Vector3(1.1, 0, 0), faces: ball.faceCount)
+    return [
+        (name: "sphere", source: BakeFixtures.icosphere(subdivisions: 4, radius: 1), target: sphere, settings: plain),
+        (name: "closed", source: closed, target: BakeFixtures.hardBox(), settings: boxed),
+        (name: "roofed", source: BakeFixtures.roofed(low: 0, high: 20, height: 2), target: BakeFixtures.unwrapped(sheet, lift: 0.01), settings: roofed),
+        (name: "stairs", source: MeshShapes.create(.Stairs), target: BakeFixtures.hardBox(half: 0.5), settings: boxed),
+    ]
+}
+
+// How many texels are more than one ray off, and the mean of how far all are.
+private fn off(_ ours: F32[], _ theirs: F32[], _ covered: Bool[], by most: F32) -> (share: F32, mean: F32) {
+    var (count, sum, all) = (0, 0 as F32, 0)
+    for at in 0..<ours.count where covered[at] {
+        let far = (ours[at] - theirs[at]).abs()
+        count += far > most ? 1 : 0
+        sum += far
+        all += 1
+    }
+
+    return (share: F32(count) / F32(all.max(1)), mean: sum / F32(all.max(1)))
+}
+
+@test(arguments: Backend.all)
+fn mapsAreTheProcessors(_ backend: Backend) throws {
+    try backend.run { kernels in
+        for (name, source, target, settings) in cases() {
+            let made = try MapBaker.bake(source, onto: target, settings, on: kernels)
+            expect(made.isFromDevice, "\(name): \(made.fellBack?.description() ?? "")")
+            let (maps, other) = (made.value, try MapBaker.bake(source, onto: target, settings))
+            expect(maps.covered == other.covered && maps.missed == other.missed && maps.normals == other.normals)
+            let covered = other.coverage
+            let ray = 1.01 / F32(settings.occlusionSamples)
+            let occlusion = off(maps.ambientOcclusion!, other.ambientOcclusion!, covered, by: ray)
+            let thickness = off(maps.thickness!, other.thickness!, covered, by: ray)
+            let bent = off(maps.bentNormal!.flatMap { [$0.x, $0.y, $0.z] }.toArray(), other.bentNormal!.flatMap { [$0.x, $0.y, $0.z] }.toArray(), covered.flatMap { [$0, $0, $0] }.toArray(), by: ray * 2)
+            for (share, mean) in [occlusion, thickness, bent] {
+                expect(share < 0.01 && mean < 0.001, "\(name): \(share) of them, \(mean)")
+            }
+        }
+    }
+}
+
+@test(arguments: Backend.all)
+fn distancesAreTheProcessors(_ backend: Backend) throws {
+    try backend.run { kernels in
+        let shapes = [DistanceFieldShapes.sphere(radius: 1, rings: 12, segments: 24), DistanceFieldShapes.box(half: Vector3(2, 0.25, 0.25))]
+        for (vertices, indices) in shapes {
+            for settings in [DistanceFieldBuildSettings(resolution: 24), DistanceFieldBuildSettings(resolution: 17, boundsExpansion: 0, signRayCount: 7, backfaceThreshold: 0.3)] {
+                let made = try MeshDistanceFieldBaker.bake(vertices: vertices, indices: indices, settings: settings, on: kernels)
+                expect(made.isFromDevice, made.fellBack?.description() ?? "")
+                let (field, other) = (made.value, try MeshDistanceFieldBaker.bake(vertices: vertices, indices: indices, settings: settings))
+                expect(field.resolution == other.resolution && field.bounds == other.bounds)
+                var (worst, sides) = (0 as F32, 0)
+                for at in 0..<other.distances.count {
+                    worst = worst.maximum((field.distances[at].abs() - other.distances[at].abs()).abs())
+                    // On the surface itself either side is right.
+                    sides += (field.distances[at] < 0) != (other.distances[at] < 0) && other.distances[at].abs() > 1e-4 ? 1 : 0
+                }
+
+                expect(worst < other.bounds.size.length * 1e-5 && sides * 1000 <= other.distances.count, "\(worst), \(sides)")
+            }
+        }
+    }
+}
+
+@test
+fn whatADeviceCannotIsTheProcessors() throws {
+    let kernels = try GpuKernels(TestDevices.null())
+    let (_, source, target, given) = cases()[0]
+    var settings = given
+    expect(!(try MapBaker.bake(source, onto: target, settings, on: none)).isFromDevice)
+    // Nothing for it to do.
+    settings.maps = .Position
+    if case .Unsuitable(_)? = (try MapBaker.bake(source, onto: target, settings, on: kernels)).fellBack { } else {
+        expect(false)
+    }
+
+    // Too little memory for the trees: the maps are the CPU's then.
+    let small = try GpuKernels(TestDevices.null(), limits: GeneratorLimits(memory: 1000))
+    settings = given
+    settings.resolution = 16
+    let made = try MapBaker.bake(source, onto: target, settings, on: small)
+    if case .OutOfMemory(_)? = made.fellBack { } else {
+        expect(false)
+    }
+
+    expect(made.value.ambientOcclusion! == (try MapBaker.bake(source, onto: target, settings)).ambientOcclusion!)
+    // What is wrong with a mesh is thrown.
+    expect((try? MeshDistanceFieldBaker.bake(vertices: [.zero], indices: [0, 0, 1], on: kernels)) == none)
+    expect((try? MeshDistanceFieldBaker.bake(vertices: [], indices: [], on: kernels)) == none)
+    let cancel = CancellationTokenSource()
+    cancel.cancel()
+    expect((try? MapBaker.bake(source, onto: target, settings, on: kernels, cancel: cancel.token)) == none)
+    small.dispose()
+    kernels.dispose()
+}

@@ -287,22 +287,9 @@ package final class TexelBake: Sendable {
     }
 
     private fn sample(_ made: inout TexelRow, _ x: Int, _ at: Int, _ place: Vector2, _ triangle: ChartTriangle, _ cage: Vector3[3]?, _ tree: BakeTree, _ ids: inout Int[], _ wantsIds: Bool, _ sum: inout TexelSum) {
-        let scaled = triangle.scaled
-        let weights = TexelBake.inside(AtlasRaster.barycentric(place, scaled[0], scaled[1], scaled[2]))
-        let point = TexelBake.blend(triangle.points, weights)
-        var along = ScaleSafe.unit(TexelBake.blend(triangle.shading, weights))
-        if along.lengthSquared <= 0 {
-            along = triangle.normal
-        }
-
+        let (landed, weights, point, along) = land(place, triangle, cage, tree)
+        var found = landed
         let basis: TexelBasis = framed ? .at(triangle, weights, along) : .object
-
-        // A share of the set distances, two at the most: one half of the
-        // map is the distances as set.
-        let stretch: F32 = if let map = distanceMap { 2 * map.at(place / size) } else { 1 }
-        var found = cast(tree, cage, weights, point, smoothed(triangle, weights, along), along, leanAt(place), stretch)
-        // What the occlusion is measured about: the surface as it stands, which
-        // a rounding turns the normal of and does not move.
         let standing = found.normal
         if let rounding = rounding {
             if found.triangle >= 0 {
@@ -330,6 +317,51 @@ package final class TexelBake: Sendable {
         if maps != .None {
             measure(&made, x, at, triangle.part, found, standing, basis, &ids, wantsIds, &sum)
         }
+    }
+
+    // Where a sample's ray lands, and the point on the target it is of.
+    private fn land(_ place: Vector2, _ triangle: ChartTriangle, _ cage: Vector3[3]?, _ tree: BakeTree) -> (found: SourceSample, weights: Vector3, point: Vector3, along: Vector3) {
+        let scaled = triangle.scaled
+        let weights = TexelBake.inside(AtlasRaster.barycentric(place, scaled[0], scaled[1], scaled[2]))
+        let point = TexelBake.blend(triangle.points, weights)
+        var along = ScaleSafe.unit(TexelBake.blend(triangle.shading, weights))
+        if along.lengthSquared <= 0 {
+            along = triangle.normal
+        }
+
+        let stretch: F32 = if let map = distanceMap { 2 * map.at(place / size) } else { 1 }
+        return (found: cast(tree, cage, weights, point, smoothed(triangle, weights, along), along, leanAt(place), stretch), weights: weights, point: point, along: along)
+    }
+
+    /// Whether the maps ask for occlusion, bent normals or thickness.
+    package var asksRays: Bool => wantsRays
+
+    /// What the rays of these would be.
+    package var occluder: TexelOcclusion => occlusion
+
+    /// What a row's samples ask of the occlusion, in the order the row is baked in.
+    package fn requests(row: Int, _ charts: BakeCharts) -> F32[] {
+        var asked: F32[] = []
+        for x in 0..<resolution {
+            let index = row * resolution + x
+            guard let owner = charts.owner(index) else {
+                continue
+            }
+
+            let shared = charts.isShared(index)
+            for column in 0..<side {
+                for line in 0..<side {
+                    let place = Vector2(F32(x) + (F32(column) + 0.5) / F32(side), F32(row) + (F32(line) + 0.5) / F32(side))
+                    let holder = shared && !TexelBake.holds(owner, place) ? charts.holder(index, place) : owner
+                    let found = land(place, holder, charts.cage(of: holder), rays.tree(for: holder.part)).found
+                    let turn = F32.tau * HemisphereSampler.turn(index)
+                    let tree = occlusion.withinPart ? rays.number(for: holder.part) : 0
+                    asked.append(contentsOf: [found.point.x, found.point.y, found.point.z, found.normal.x, found.normal.y, found.normal.z, PortableMath.cos(turn), PortableMath.sin(turn), F32(line * side + column), F32(tree)])
+                }
+            }
+        }
+
+        return asked
     }
 
     /// Weights pulled a hair off the triangle's edges, a thousandth of the
@@ -496,7 +528,18 @@ package final class TexelBake: Sendable {
             return
         }
 
-        let open = occlusion.occlude(rays, texel: texel, at: at, samples: samples, part: part, found.point, standing, &sum.cast, &sum.clear, &sum.enclosed)
+        var open = Vector3.zero
+        if let answers = made.answers {
+            let from = made.answered * 5
+            made.answered += 1
+            open = Vector3(answers[from], answers[from + 1], answers[from + 2])
+            sum.clear += answers[from + 3]
+            sum.enclosed += answers[from + 4]
+            sum.cast += (occlusion.count - at + samples - 1) / samples
+        } else {
+            open = occlusion.occlude(rays, texel: texel, at: at, samples: samples, part: part, found.point, standing, &sum.cast, &sum.clear, &sum.enclosed)
+        }
+
         if made.bent.count > 0 {
             let unit = TexelBake.turned(ScaleSafe.unit(open), from: standing, to: found.normal)
             let facing = space == .Object ? found.normal : basis.measure(found.normal)

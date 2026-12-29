@@ -106,15 +106,20 @@ public enum MapBaker {
     /// texture coordinate per corner, a cage, colors or parts not laid
     /// out as their meshes, or a cancellation.
     public static fn bake(_ source: EditMesh, onto laid: EditMesh, _ settings: BakeSettings, progress: @escaping @Sendable (F32) -> Void = { (_: F32) -> Void in }, cancel: CancellationToken = .never) throws(BakeError) -> BakedMaps {
+        return try MapBaker.bake(source, onto: laid, settings, rays: none, progress: progress, cancel: cancel)
+    }
+
+    // The same, with its hemisphere rays answered by something else.
+    package static fn bake(_ source: EditMesh, onto laid: EditMesh, _ settings: BakeSettings, rays: RayService?, progress: @escaping @Sendable (F32) -> Void = { (_: F32) -> Void in }, cancel: CancellationToken = .never) throws(BakeError) -> BakedMaps {
         try MapBaker.validate(source, laid, settings)
         let middle = MapBaker.middle(source)
         if middle == .zero {
-            return try MapBaker.baked(source, laid, settings, .zero, progress, cancel)
+            return try MapBaker.baked(source, laid, settings, .zero, rays, progress, cancel)
         }
 
         var near = settings
         near.cage = if let cage = settings.cage { MapBaker.less(cage, middle) } else { none }
-        var maps = try MapBaker.baked(MapBaker.less(source, middle), MapBaker.less(laid, middle), near, middle, progress, cancel)
+        var maps = try MapBaker.baked(MapBaker.less(source, middle), MapBaker.less(laid, middle), near, middle, rays, progress, cancel)
         maps.positionBox = TexelBake.spanned(SourceSurface.bounds(of: source), settings.positionRange)
         return maps
     }
@@ -143,7 +148,7 @@ public enum MapBaker {
     }
 
     // The bake, of meshes `middle` was taken off.
-    private static fn baked(_ source: EditMesh, _ laid: EditMesh, _ settings: BakeSettings, _ middle: Vector3, _ progress: @escaping @Sendable (F32) -> Void, _ cancel: CancellationToken) throws(BakeError) -> BakedMaps {
+    private static fn baked(_ source: EditMesh, _ laid: EditMesh, _ settings: BakeSettings, _ middle: Vector3, _ service: RayService?, _ progress: @escaping @Sendable (F32) -> Void, _ cancel: CancellationToken) throws(BakeError) -> BakedMaps {
         let target = MapBaker.moved(laid, settings.tile)
         let buffers = BakeBuffers(settings)
         var warnings: String[] = []
@@ -198,7 +203,11 @@ public enum MapBaker {
 
         buffers.covered = charts.claimCoverage(&buffers.coverage)
         let casting = WorkProgress(progress, total: charts.rowsWithContent(), cancel: cancel)
-        try MapBaker.cast(bake, charts, buffers, settings, casting)
+        if bake.asksRays, let service {
+            service.begin(bake.occluder, rays)
+        }
+
+        try MapBaker.cast(bake, charts, buffers, settings, bake.asksRays ? service : none, casting)
         casting.done()
         if middle != .zero && settings.positionRange == .None {
             if var position = buffers.position {
@@ -371,23 +380,50 @@ public enum MapBaker {
     // The rows, on as many threads as asked for, each written in place in every
     // channel (`TexelChannels`). What a row adds to the totals is a sum and two
     // maximums, which come out the same whichever row is first.
-    private static fn cast(_ bake: TexelBake, _ charts: BakeCharts, _ buffers: BakeBuffers, _ settings: BakeSettings, _ casting: WorkProgress) throws(BakeError) {
+    private static fn cast(_ bake: TexelBake, _ charts: BakeCharts, _ buffers: BakeBuffers, _ settings: BakeSettings, _ service: RayService?, _ casting: WorkProgress) throws(BakeError) {
         let channels = TexelChannels(taking: buffers)
         let totals = Mutex((missed: 0, displacement: 0 as F32, curvature: 0 as F32))
-        parallelModifyChunks(of: settings.resolution, in: channels.all, degree: settings.threads) { run in
-            if casting.isCanceled || charts.rowIsEmpty(run.startIndex / run.count) {
-                return
+        // Asked elsewhere, so many rows at a time that what is asked and answered is not much.
+        let rows = settings.rows
+        let samples = settings.resolution * settings.supersampling * settings.supersampling
+        let together = service == none ? rows : (RayService.most / samples).max(1)
+        var first = 0
+        while first < rows && !casting.isCanceled {
+            let from = first
+            let end = (first + together).min(rows)
+            var answers: F32[][]? = none
+            if let service {
+                let asked = (from..<end).parallel.withDegree(settings.threads).map { charts.rowIsEmpty($0) ? [] : bake.requests(row: $0, charts) }.toArray()
+                if let all = service.answer(asked.flatMap { $0 }.toArray()) {
+                    var at = 0
+                    answers = asked.map { row in
+                        let count = row.count / 2
+                        at += count
+                        return all[at - count..<at].toArray()
+                    }.toArray()
+                }
             }
 
-            var row = channels.row(run)
-            bake.bake(&row, charts)
-            totals.withLock { (sum: inout (missed: Int, displacement: F32, curvature: F32)) in
-                sum.missed += row.missed
-                sum.displacement = sum.displacement.maximum(row.displacementRange)
-                sum.curvature = sum.curvature.maximum(row.sharpestCurvature)
+            let found = answers
+            parallelModifyChunks(of: settings.resolution, in: channels.all, degree: settings.threads) { run in
+                let number = run.startIndex / run.count
+                if number < from || number >= end || casting.isCanceled || charts.rowIsEmpty(number) {
+                    return
+                }
+
+                var row = channels.row(run)
+                row.answers = found?[number - from]
+                bake.bake(&row, charts)
+                totals.withLock { (sum: inout (missed: Int, displacement: F32, curvature: F32)) in
+                    sum.missed += row.missed
+                    sum.displacement = sum.displacement.maximum(row.displacementRange)
+                    sum.curvature = sum.curvature.maximum(row.sharpestCurvature)
+                }
+
+                casting.finish()
             }
 
-            casting.finish()
+            first = end
         }
 
         channels.giveBack(to: buffers)

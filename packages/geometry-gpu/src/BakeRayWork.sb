@@ -1,0 +1,141 @@
+module Geometry.Gpu
+
+import Geometry
+import Geometry.Baking
+import Platform.Graphics
+import Sable.Math
+import Sable.Math.Geometry
+
+// The trees of a bake on the device, and rays through them.
+final class BakeRayWork {
+    // What a ray costs beside a sample of a field, about.
+    private static let costOfRay = 200
+
+    private let kernels: GpuKernels
+    private let ways: Int
+    private var constants: I32[] = []
+    private var held: GpuNumbers[] = []
+    private var stage: GpuStage? = none
+    private var isDisposed: Bool = false
+
+    // Directions have four numbers each.
+    init(_ kernels: GpuKernels, _ trees: BakeTree[], ways: F32[]) throws(GpuError) {
+        self.kernels = kernels
+        self.ways = ways.count / 4
+        for tree in trees where tree.traversalDepth > 64 {
+            throw .Unsuitable("The source's tree needs \(tree.traversalDepth) places to remember while it is gone through, and a kernel has 64.")
+        }
+
+        var words = U32[](repeating: 0, count: trees.count * 2)
+        for number in 0..<trees.count {
+            let bits = trees[number].layoutBits()
+            let nodes = trees[number].nodeCount
+            words[number * 2] = nodes == 0 ? .truncating(-1) : .truncating(words.count)
+            words[number * 2 + 1] = .truncating(words.count + nodes * 28)
+            words.append(contentsOf: bits)
+        }
+
+        do {
+            for (count, name) in [(words.count, "trees of a bake"), (ways.count, "directions of a bake"), (1, "samples of a bake"), (1, "answers of a bake")] {
+                held.append(try GpuNumbers(kernels, count: count, name: name))
+            }
+
+            try held[0].upload(words)
+            try held[1].upload(ways)
+        } catch {
+            dispose()
+            throw error
+        }
+    }
+
+    fn dispose() {
+        if isDisposed {
+            return
+        }
+
+        isDisposed = true
+        stage?.dispose(kernels)
+        for numbers in held {
+            numbers.dispose()
+        }
+    }
+
+    // The hemispheres of samples, as `RayService` has them.
+    fn hemispheres(_ occlusion: TexelOcclusion, _ samples: Int, _ asked: F32[]) throws(GpuError) -> F32[] {
+        let count = asked.count / 10
+        try room(asked.count, count * 5)
+        try held[2].upload(asked)
+        let falloff: I32 = match occlusion.falloff {
+            case .None   => 0
+            case .Linear => 1
+            case .Smooth => 2
+        }
+
+        let flags = (occlusion.thicknessWanted ? 1 : 0) + (occlusion.groundPlane ? 2 : 0)
+        let numbers = [occlusion.bias, occlusion.minimum, occlusion.reach, occlusion.across, occlusion.ground].map { RecipeWork.bits($0) }.toArray()
+        constants = [I32(ways), I32(samples), falloff, BakeRayWork.side(occlusion.blocking), BakeRayWork.side(occlusion.backs), I32(flags)]
+        constants.append(contentsOf: numbers)
+        constants.append(contentsOf: I32[](repeating: 0, count: 9))
+        try go(0, count, cost: (ways + samples - 1) / samples * (occlusion.thicknessWanted ? 2 : 1))
+        return try held[3].read(0, count * 5)
+    }
+
+    // The distances of a field of so many samples each way.
+    fn distances(_ size: Int3, _ low: Vector3, _ cell: Vector3, across: F32, needed: F32) throws(GpuError) -> F32[] {
+        let count = Int(size.x) * Int(size.y) * Int(size.z)
+        try room(1, count)
+        constants = I32[](repeating: 0, count: 20)
+        constants[0] = I32(ways)
+        constants[9] = RecipeWork.bits(across)
+        constants[11] = size.x
+        constants[12] = size.y
+        let numbers = [low.x, low.y, low.z, cell.x, cell.y, cell.z, needed]
+        for at in 0..<7 {
+            constants[13 + at] = RecipeWork.bits(numbers[at])
+        }
+
+        try go(1, count, cost: ways + 4)
+        return try held[3].read(0, count)
+    }
+
+    private static fn side(_ facing: RayFacing) -> I32 {
+        return match facing {
+            case .Any   => 0
+            case .Front => 1
+            case .Back  => 2
+        }
+    }
+
+    // Has buffers for so many numbers asked and answered.
+    private fn room(_ asked: Int, _ answered: Int) throws(GpuError) {
+        for (at, count) in [(2, asked), (3, answered)] {
+            if held[at].count < count {
+                stage?.dispose(kernels)
+                stage = none
+                let more = try GpuNumbers(kernels, count: count, name: "samples of a bake")
+                held[at].dispose()
+                held[at] = more
+            }
+        }
+
+        if stage == none {
+            stage = try GpuStage(kernels, .bakeRays, held, width: 8, depth: 8)
+        }
+    }
+
+    // In frames of so much work.
+    private fn go(_ which: I32, _ count: Int, cost: Int) throws(GpuError) {
+        let rows = (GpuKernels.workASlice / (cost * BakeRayWork.costOfRay * 2048)).max(1)
+        var begin = 0
+        while begin < count {
+            let end = (begin + rows * 2048).min(count)
+            var all = [which, I32(begin), I32(end)]
+            all.append(contentsOf: constants)
+            try kernels.alone("rays of a bake") { list in
+                stage!.record(list, reads: [0, 1, 2], writes: [3], all, width: 2048, depth: (end - begin + 2047) / 2048)
+            }
+
+            begin = end
+        }
+    }
+}
