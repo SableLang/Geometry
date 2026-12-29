@@ -1,0 +1,315 @@
+module Geometry.Points
+
+import Geometry
+import Geometry.Fields
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// The small plants, stones and litter about a viewer: made where the viewer is, each time
+/// anew, and stored nowhere.
+///
+/// The ground is in square cells as wide as the largest two things are across. Each cell has
+/// one thing or none, that is worked out from the seed and the cells about it alone. So it is
+/// the same whenever the viewer comes back, and none overlaps another, across cells either:
+/// of two that would, the one that drew the higher number stays.
+///
+/// `Scatter` packs closer and lets a field say how close, for what is made once. Here a cell
+/// asks only its neighbors, so that a graphics device can do it in every frame
+/// (`Geometry.Gpu`'s `GpuNearCover`). About 0.44 things for each cell are left where nothing
+/// else forbids them, so what is much smaller than the rest is thinly spread among it: give it
+/// a cover of its own.
+///
+/// ```sable
+/// import Geometry.Fields
+/// import Sable.Math.Geometry
+///
+/// let meadow = Field(FieldGrid(width: 65, depth: 65))
+/// let cover = NearCover([CoverKind(radius: 0.3), CoverKind(radius: 0.5, weight: 0.1)], reach: 10)
+/// let here = try! cover.points(near: Vector2(30, 30), on: meadow, seed: Seed(1))
+/// let there = try! cover.points(near: Vector2(34, 30), on: meadow, seed: Seed(1))
+/// assert(here.count > 80 && here.ids.contains(where: { there.ids.contains($0) }))
+/// ```
+@derive(Equatable, Hashable, Debug, Serializable)
+public struct NearCover: Sendable {
+    /// What there is; 1 to 64 kinds.
+    public var kinds: CoverKind[]
+
+    /// How often a cell has something, 0 to 1, before what would overlap goes.
+    public var density: F32
+
+    /// How far from the viewer things are made, in meters: more than 0, and up to 1000 cells.
+    public var reach: F32
+
+    /// From this share of the reach on they thin out, so that no edge is seen: 0 to 1, and 1
+    /// for not at all. A thing that is left out does not make room for another.
+    public var thinning: F32
+
+    /// A cover of some kinds.
+    public init(_ kinds: CoverKind[], density: F32 = 1, reach: F32 = 50, thinning: F32 = 0.7) {
+        self.kinds = kinds
+        self.density = density
+        self.reach = reach
+        self.thinning = thinning
+    }
+
+    /// How many meters wide a cell is: twice the largest radius at its largest scale.
+    public var cell: F32 => kinds.reduce(0 as F32) { $0.maximum($1.radius * $1.largest) } * 2
+
+    /// Throws `PointError.InvalidSetting` for the first setting that is out of its range.
+    public fn validate() throws(PointError) {
+        if kinds.isEmpty || kinds.count > 64 {
+            throw .InvalidSetting(name: "kinds", reason: "must be from 1 to 64")
+        }
+
+        for kind in kinds {
+            try kind.validate()
+        }
+
+        let weight = kinds.reduce(0 as F32) { $0 + $1.weight }
+        if !(weight > 0) || !weight.isFinite || !cell.isFinite {
+            throw .InvalidSetting(name: "kinds", reason: "must have weights that add up to more than 0, and radii that are not endless")
+        }
+
+        if !(density >= 0 && density <= 1) {
+            throw .InvalidSetting(name: "density", reason: "must be from 0 to 1")
+        }
+
+        if !(reach > 0) || !(reach <= cell * 1000) {
+            throw .InvalidSetting(name: "reach", reason: "must be more than 0 and up to 1000 cells of \(cell) m")
+        }
+
+        if !(thinning >= 0 && thinning <= 1) {
+            throw .InvalidSetting(name: "thinning", reason: "must be from 0 to 1")
+        }
+    }
+
+    /// What stands about the viewer, x and z, row by row.
+    ///
+    /// Each has its position on the ground, its rotation, scale and id, and an attribute
+    /// `kind`: which of `kinds` it is. `densities` says from place to place how often there is
+    /// something, 0 to 1, times `density`; it has the ground's grid. Nothing stands outside
+    /// the grid, nor where the ground or the density is no number.
+    ///
+    /// Throws `InvalidSetting`, for a viewer that is nowhere or more than 2³⁰ cells away too.
+    public fn points(near viewer: Vector2, on ground: Field, densities: Field? = none, seed: Seed, threads: Int = 0) throws(PointError) -> PointSet {
+        try validate()
+        return try made(viewer - Vector2(reach, reach), viewer + Vector2(reach, reach), ground, densities, seed, threads, viewer: viewer)
+    }
+
+    /// The same things between two corners, x and z, as they are near a viewer. Throws as
+    /// `points(near:)`, and for more than 4096 cells along a side.
+    public fn points(from low: Vector2, to high: Vector2, on ground: Field, densities: Field? = none, seed: Seed, threads: Int = 0) throws(PointError) -> PointSet {
+        try validate()
+        return try made(low, high, ground, densities, seed, threads, viewer: none)
+    }
+
+    private fn made(_ low: Vector2, _ high: Vector2, _ ground: Field, _ densities: Field?, _ seed: Seed, _ threads: Int, viewer: Vector2?) throws(PointError) -> PointSet {
+        if let densities, densities.grid != ground.grid {
+            throw .InvalidSetting(name: "densities", reason: "must have the ground's grid")
+        }
+
+        let side = cell
+        if !low.isFinite || !high.isFinite || !((low / side).length < 1_073_741_824) || !((high / side).length < 1_073_741_824) {
+            throw .InvalidSetting(name: "place", reason: "must be less than 2³⁰ cells from the middle")
+        }
+
+        if !(high.x > low.x) || !(high.y > low.y) || ground.grid.isEmpty {
+            return try PointSet()
+        }
+
+        let (left, top) = (NearCover.index(low.x, side), NearCover.index(low.y, side))
+        let (columns, rows) = (NearCover.index(high.x, side) - left + 1, NearCover.index(high.y, side) - top + 1)
+        if columns > 4097 || rows > 4097 {
+            throw .InvalidSetting(name: "region", reason: "must be up to 4096 cells along a side")
+        }
+
+        // What the rounds ask about lies as many cells beyond as there are rounds.
+        let margin = NearCover.rounds
+        let (width, depth) = (columns + 2 * margin, rows + 2 * margin)
+        let (firstX, firstZ) = (left - margin, top - margin)
+        let choices = shares
+        let key = NearCover.key(seed)
+        let limits = kinds.map { NearCover.steepness($0.steepest) }.toArray()
+        var candidates = CoverCandidate[](repeating: CoverCandidate(), count: width * depth)
+        candidates.parallelModifyChunks(of: width, degree: threads) { row in
+            let z = row.startIndex / width
+            for x in 0..<width {
+                row[x] = candidate(firstX + x, firstZ + z, key, ground, densities, choices, limits)
+            }
+        }
+
+        var states = candidates.map { $0.isThere ? 1 as U8 : 0 }.toArray()
+        for _ in 0..<NearCover.rounds {
+            let (before, all) = (states[0...], candidates[0...])
+            var next = states
+            next.parallelModifyChunks(of: width, degree: threads) { row in
+                let z = row.startIndex / width
+                for x in 0..<width where row[x] == 1 {
+                    row[x] = NearCover.settled(before, all, x, z, width, depth, side)
+                }
+            }
+
+            states = next
+        }
+
+        var (positions, rotations, scales): (Vector3[], Quaternion[], Vector3[]) = ([], [], [])
+        var (ids, numbers): (U64[], F32[]) = ([], [])
+        let from = reach * thinning
+        for z in margin..<margin + rows {
+            for x in margin..<margin + columns where states[z * width + x] == 2 {
+                let one = candidates[z * width + x]
+                let at = Vector2(one.position.x, one.position.z)
+                if let viewer {
+                    let far = (at - viewer).length
+                    if !(far < reach) || far > from && !(one.chance * (reach - from) < reach - far) {
+                        continue
+                    }
+                } else if !(at.x >= low.x && at.x < high.x && at.y >= low.y && at.y < high.y) {
+                    continue
+                }
+
+                positions.append(one.position)
+                rotations.append(NearCover.rotation(one.up, one.turn))
+                scales.append(Vector3(repeating: one.scale))
+                ids.append(seed.bits(firstX + x, firstZ + z))
+                numbers.append(F32(one.kind))
+            }
+        }
+
+        return try PointSet(positions, rotations: rotations, scales: scales, ids: ids, attributes: [PointAttribute("kind", numbers)])
+    }
+
+    // How many times each cell looks about it. What is still open after that, less than one in
+    // a thousand, is left out.
+    package static let rounds: Int = 6
+
+    // Up to which share of the numbers from 0 to 1 each kind is chosen.
+    package var shares: F32[] {
+        get {
+            let all = kinds.reduce(0 as F32) { $0 + $1.weight }
+            var sum: F32 = 0
+            return kinds.map { kind in
+                sum += kind.weight
+                return sum / all
+            }.toArray()
+        }
+    }
+
+    package static fn key(_ seed: Seed) -> U32 => U32(seed.bits(0x436F, 0x7665) >> 32)
+
+    // Turned about its own axis, which then leans.
+    package static fn rotation(_ up: Vector3, _ turn: F32) -> Quaternion => PortableMath.turn(axis: .unitY, angle: turn) * Quaternion(from: .unitY, to: up)
+
+    // The square of how steep an angle is.
+    package static fn steepness(_ degrees: F32) -> F32 {
+        let slope = PortableMath.tan(degrees * F32.pi / 180)
+        return degrees >= 90 ? .infinity : slope * slope
+    }
+
+    package static fn index(_ place: F32, _ side: F32) -> Int => Int((place / side).rounded(.Down))
+
+    // The hash of a cell, and the numbers from 0 to just below 1 made of it. The device's
+    // kernel does the same.
+    private static fn mixed(_ value: U32) -> U32 {
+        var h = value
+        h = (h ^ (h >> 16)) &* 0x7FEB352D
+        h = (h ^ (h >> 15)) &* 0x846CA68B
+        return h ^ (h >> 16)
+    }
+
+    private static fn unit(_ hash: U32, _ use: U32) -> F32 => F32(mixed(hash &+ use &* 0x9E3779B9) >> 8) * 5.9604645e-8
+
+    // What a cell would have, whatever its neighbors have.
+    private fn candidate(_ x: Int, _ z: Int, _ key: U32, _ ground: Field, _ densities: Field?, _ choices: F32[], _ limits: F32[]) -> CoverCandidate {
+        let hash = NearCover.mixed(NearCover.mixed(U32.truncating(x) &* 0x9E3779B1 ^ key) &+ U32.truncating(z) &* 0x85EBCA77)
+        var one = CoverCandidate()
+        (one.x, one.z) = (NearCover.unit(hash, 1), NearCover.unit(hash, 2))
+        one.rank = NearCover.mixed(hash &+ 0x3C6EF372)
+        one.chance = NearCover.unit(hash, 3)
+        let choice = NearCover.unit(hash, 4)
+        while one.kind < kinds.count - 1 && !(choice < choices[one.kind]) {
+            one.kind += 1
+        }
+
+        let kind = kinds[one.kind]
+        one.scale = kind.smallest + (kind.largest - kind.smallest) * NearCover.unit(hash, 5)
+        one.radius = kind.radius * one.scale
+        one.turn = NearCover.unit(hash, 6) * 6.2831855
+        // In 32 bits throughout, as on the device.
+        let grid = ground.grid
+        let at = Vector2((F32(x) + one.x) * cell, (F32(z) + one.z) * cell)
+        let place = Vector2((at.x - grid.origin.x) / grid.spacing - F32(grid.x), (at.y - grid.origin.y) / grid.spacing - F32(grid.z))
+        if !(place.x >= 0 && place.y >= 0 && place.x < F32(grid.width - 1) && place.y < F32(grid.depth - 1)) {
+            return one
+        }
+
+        let (column, row) = (Int(place.x), Int(place.y))
+        let (across, along) = (place.x - F32(column), place.y - F32(row))
+        let corners = (ground[column, row], ground[column + 1, row], ground[column, row + 1], ground[column + 1, row + 1])
+        let (near, far) = (corners.0 + (corners.1 - corners.0) * across, corners.2 + (corners.3 - corners.2) * across)
+        let height = near + (far - near) * along
+        let slope = Vector2(((corners.1 - corners.0) * (1 - along) + (corners.3 - corners.2) * along) / grid.spacing, (far - near) / grid.spacing)
+        let steep = slope.x * slope.x + slope.y * slope.y
+        var share = density
+        if let densities {
+            let (here, there) = (densities[column, row] + (densities[column + 1, row] - densities[column, row]) * across, densities[column, row + 1] + (densities[column + 1, row + 1] - densities[column, row + 1]) * across)
+            share *= here + (there - here) * along
+        }
+
+        let level = 1 - kind.upright
+        one.position = Vector3(at.x, height, at.y)
+        one.up = Vector3(-slope.x * level, 1, -slope.y * level) * (1 / (1 + steep * level * level).squareRoot())
+        one.isThere = height.abs() < 1e30 && steep <= limits[one.kind] && NearCover.unit(hash, 7) < share
+        return one
+    }
+
+    // 2 for what stays, 0 for what goes, and 1 for what hangs on another.
+    @inline(always)
+    private static fn settled(_ states: U8[:], _ all: CoverCandidate[:], _ x: Int, _ z: Int, _ width: Int, _ depth: Int, _ side: F32) -> U8 {
+        let at = z * width + x
+        let one = all[at]
+        var state: U8 = 2
+        for dz in -1...1 {
+            for dx in -1...1 where (dx != 0 || dz != 0) && x + dx >= 0 && x + dx < width && z + dz >= 0 && z + dz < depth {
+                let there = at + dz * width + dx
+                if states[there] == 0 {
+                    continue
+                }
+
+                let other = all[there]
+                let (across, along) = ((F32(dx) + (other.x - one.x)) * side, (F32(dz) + (other.z - one.z)) * side)
+                let room = one.radius + other.radius
+                if across * across + along * along >= room * room {
+                    continue
+                }
+
+                if states[there] == 2 {
+                    return 0
+                }
+
+                // Of two alike the one further on.
+                if other.rank > one.rank || other.rank == one.rank && (dz > 0 || dz == 0 && dx > 0) {
+                    state = 1
+                }
+            }
+        }
+
+        return state
+    }
+}
+
+private struct CoverCandidate: Sendable {
+    // Where in its cell it is, 0 to 1.
+    var x: F32 = 0
+    var z: F32 = 0
+    var radius: F32 = 0
+    var rank: U32 = 0
+    var chance: F32 = 0
+    var kind: Int = 0
+    var scale: F32 = 0
+    var turn: F32 = 0
+    var position: Vector3 = .zero
+    var up: Vector3 = .unitY
+    var isThere: Bool = false
+}

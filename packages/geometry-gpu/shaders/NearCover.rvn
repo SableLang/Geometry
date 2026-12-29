@@ -1,0 +1,240 @@
+package GeometryGpu
+
+// The small things about a viewer, as `NearCover` has them on the CPU: what each cell would
+// have, then which of those that overlap stay, and those written out for each kind.
+
+shader NearCover {
+    /// How many cells there are across and along, those beyond the reach among them.
+    [PushConstant] var width: int
+    [PushConstant] var depth: int
+
+    /// 0: what each cell would have. 1: a round of which stay. 2: what is drawn.
+    [PushConstant] var stage: int
+
+    /// Which of the two states is read.
+    [PushConstant] var turn: int
+
+    /// The first cell.
+    [PushConstant] var firstX: int
+    [PushConstant] var firstZ: int
+    [PushConstant] var key: uint
+    [PushConstant] var kindCount: int
+
+    /// How many things of a kind there is room for.
+    [PushConstant] var room: int
+
+    /// 1 where there is a field of densities.
+    [PushConstant] var isVaried: int
+    [PushConstant] var side: float
+    [PushConstant] var density: float
+    [PushConstant] var reach: float
+    [PushConstant] var thinsFrom: float
+    [PushConstant] var viewerX: float
+    [PushConstant] var viewerZ: float
+
+    /// The ground's grid.
+    [PushConstant] var groundWidth: int
+    [PushConstant] var groundDepth: int
+    [PushConstant] var groundX: int
+    [PushConstant] var groundZ: int
+    [PushConstant] var originX: float
+    [PushConstant] var originZ: float
+    [PushConstant] var spacing: float
+
+    [PerFrame] var ground: Buffer<float>
+    [PerFrame] var densities: Buffer<float>
+
+    /// Nine for each kind: up to which number it is chosen, its radius, its smallest scale
+    /// and how much more the largest is, the square of how steep it stands, how much it
+    /// leans, and of its mesh how many indices, the first of them and the first vertex.
+    [PerFrame] var kinds: Buffer<uint>
+
+    /// Six for each cell: x and z in it, the radius, the rank, and twice the state.
+    [PerFrame] var cells: RWBuffer<uint>
+
+    /// Eight for each thing: its place and scale, which way is up, and its turn.
+    [PerFrame] var things: RWBuffer<float>
+
+    /// Five for each kind, as an indexed draw takes them.
+    [PerFrame] var draws: RWBuffer<uint>
+
+    static func Mixed(value: uint): uint {
+        var h = value
+        h = (h ^ (h >> 16)) * 0x7FEB352Du
+        h = (h ^ (h >> 15)) * 0x846CA68Bu
+        return h ^ (h >> 16)
+    }
+
+    [NoContraction]
+    static func Unit(hash: uint, use: uint): float => float(Mixed(hash + use * 0x9E3779B9u) >> 8) * 5.9604645e-8f
+
+    func Hash(x: int, z: int): uint => Mixed(Mixed((uint(x) * 0x9E3779B1u) ^ key) + (uint(z) * 0x85EBCA77u))
+
+    func Kind(hash: uint): int {
+        val choice = Unit(hash, 4u)
+        var kind = 0
+        while (kind < kindCount - 1 && !(choice < asfloat(kinds[kind * 9]))) {
+            kind += 1
+        }
+
+        return kind
+    }
+
+    [NoContraction]
+    func Scale(hash: uint, kind: int): float => asfloat(kinds[kind * 9 + 2]) + asfloat(kinds[kind * 9 + 3]) * Unit(hash, 5u)
+
+    // The place of a cell's thing among the ground's samples.
+    [NoContraction]
+    func Place(x: int, z: int, inX: float, inZ: float): float2 {
+        val atX = (float(x) + inX) * side
+        val atZ = (float(z) + inZ) * side
+        return float2(((atX - originX) / spacing) - float(groundX), ((atZ - originZ) / spacing) - float(groundZ))
+    }
+
+    // The height, how steep it is across and along, and how dense things are.
+    [NoContraction]
+    func Ground(place: float2): float4 {
+        val column = int(place.x)
+        val row = int(place.y)
+        val across = place.x - float(column)
+        val along = place.y - float(row)
+        val at = row * groundWidth + column
+        val a = ground[at]
+        val b = ground[at + 1]
+        val c = ground[at + groundWidth]
+        val d = ground[at + groundWidth + 1]
+        val near = a + ((b - a) * across)
+        val far = c + ((d - c) * across)
+        var share = density
+        if (isVaried != 0) {
+            val here = densities[at] + ((densities[at + 1] - densities[at]) * across)
+            val there = densities[at + groundWidth] + ((densities[at + groundWidth + 1] - densities[at + groundWidth]) * across)
+            share = share * (here + ((there - here) * along))
+        }
+
+        val slopeX = (((b - a) * (1f - along)) + ((d - c) * along)) / spacing
+        return float4(near + ((far - near) * along), slopeX, (far - near) / spacing, share)
+    }
+
+    [NoContraction]
+    func Propose(x: int, z: int) {
+        val at = (z * width + x) * 6
+        val hash = Hash(firstX + x, firstZ + z)
+        val kind = Kind(hash)
+        val inX = Unit(hash, 1u)
+        val inZ = Unit(hash, 2u)
+        cells[at] = asuint(inX)
+        cells[at + 1] = asuint(inZ)
+        cells[at + 2] = asuint(asfloat(kinds[kind * 9 + 1]) * Scale(hash, kind))
+        cells[at + 3] = Mixed(hash + 0x3C6EF372u)
+        cells[at + 4] = 0u
+        val place = Place(firstX + x, firstZ + z, inX, inZ)
+        if (place.x >= 0f && place.y >= 0f && place.x < float(groundWidth - 1) && place.y < float(groundDepth - 1)) {
+            val here = Ground(place)
+            val steep = (here.y * here.y) + (here.z * here.z)
+            if (abs(here.x) < 1e30f && steep <= asfloat(kinds[kind * 9 + 4]) && Unit(hash, 7u) < here.w) {
+                cells[at + 4] = 1u
+            }
+        }
+    }
+
+    [NoContraction]
+    func Settle(x: int, z: int) {
+        val at = (z * width + x) * 6
+        val now = 4 + turn
+        val next = 5 - turn
+        var state = cells[at + now]
+        if (state != 1u) {
+            cells[at + next] = state
+            return
+        }
+
+        state = 2u
+        val rank = cells[at + 3]
+        for (dz in -1 .. 1) {
+            for (dx in -1 .. 1) {
+                if ((dx != 0 || dz != 0) && x + dx >= 0 && x + dx < width && z + dz >= 0 && z + dz < depth && state != 0u) {
+                    val other = ((z + dz) * width + x + dx) * 6
+                    val there = cells[other + now]
+                    if (there != 0u) {
+                        val across = (float(dx) + (asfloat(cells[other]) - asfloat(cells[at]))) * side
+                        val along = (float(dz) + (asfloat(cells[other + 1]) - asfloat(cells[at + 1]))) * side
+                        val apart = asfloat(cells[at + 2]) + asfloat(cells[other + 2])
+                        if ((across * across) + (along * along) < apart * apart) {
+                            val second = cells[other + 3]
+                            if (there == 2u) {
+                                state = 0u
+                            } else if (second > rank || (second == rank && (dz > 0 || (dz == 0 && dx > 0)))) {
+                                state = 1u
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        cells[at + next] = state
+    }
+
+    [NoContraction]
+    func Draw(x: int, z: int) {
+        val at = (z * width + x) * 6
+        if (cells[at + 4 + turn] != 2u) {
+            return
+        }
+
+        val hash = Hash(firstX + x, firstZ + z)
+        val inX = asfloat(cells[at])
+        val inZ = asfloat(cells[at + 1])
+        val atX = (float(firstX + x) + inX) * side
+        val atZ = (float(firstZ + z) + inZ) * side
+        val farX = atX - viewerX
+        val farZ = atZ - viewerZ
+        val far = sqrt((farX * farX) + (farZ * farZ))
+        if (!(far < reach) || (far > thinsFrom && !(Unit(hash, 3u) * (reach - thinsFrom) < reach - far))) {
+            return
+        }
+
+        val kind = Kind(hash)
+        val here = Ground(Place(firstX + x, firstZ + z, inX, inZ))
+        val lean = asfloat(kinds[kind * 9 + 5])
+        val steep = (here.y * here.y) + (here.z * here.z)
+        val up = 1f / sqrt(1f + ((steep * lean) * lean))
+        val slot = (kind * room + int(atomicAdd(draws[kind * 5 + 1], 1u))) * 8
+        things[slot] = atX
+        things[slot + 1] = here.x
+        things[slot + 2] = atZ
+        things[slot + 3] = Scale(hash, kind)
+        things[slot + 4] = -here.y * lean * up
+        things[slot + 5] = up
+        things[slot + 6] = -here.z * lean * up
+        things[slot + 7] = Unit(hash, 6u) * 6.2831855f
+    }
+
+    [ComputeShader(8, 8, 1)]
+    func Main([Semantic("SV_DispatchThreadID")] id: uint3) {
+        val x = int(id.x)
+        val z = int(id.y)
+        if (x >= width || z >= depth) {
+            return
+        }
+
+        if (stage == 0) {
+            if (x == 0 && z == 0) {
+                for (kind in 0 .. kindCount - 1) {
+                    draws[kind * 5] = kinds[kind * 9 + 6]
+                    draws[kind * 5 + 1] = 0u
+                    draws[kind * 5 + 2] = kinds[kind * 9 + 7]
+                    draws[kind * 5 + 3] = kinds[kind * 9 + 8]
+                    draws[kind * 5 + 4] = 0u
+                }
+            }
+
+            Propose(x, z)
+        } else if (stage == 1) {
+            Settle(x, z)
+        } else {
+            Draw(x, z)
+        }
+    }
+}

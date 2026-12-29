@@ -1,0 +1,133 @@
+module GpuNearCoverTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Gpu
+import Geometry.Points
+import Platform.Graphics
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestDevices
+
+let kinds = [CoverKind(radius: 0.3, smallest: 0.5, largest: 1.2), CoverKind(radius: 0.5, weight: 0.3, upright: 0), CoverKind(radius: 0.15, weight: 0.5, steepest: 10, upright: 0.5)]
+
+fn hills() -> Field => Field(FieldGrid(width: 129, depth: 129, origin: Vector2(-20, -30))) { at in 3 * PortableMath.sin(at.x * 0.1) + 2 * PortableMath.cos(at.y * 0.13) }
+
+// Everything of a set, one line for each, in an order that hangs on the places alone.
+fn listed(_ points: PointSet) -> (at: Vector3, up: Vector3, side: Vector3, scale: F32, kind: F32)[] {
+    let kinds = points.attribute("kind")!.values
+    var all = (0..<points.count).map { at in (at: points.positions[at], up: points.rotations[at].transform(.unitY), side: points.rotations[at].transform(.unitX), scale: points.scales[at].x, kind: kinds[at]) }.toArray()
+    all.sort { $0.at.z < $1.at.z || $0.at.z == $1.at.z && $0.at.x < $1.at.x }
+    return all
+}
+
+fn made(_ kernels: GpuKernels, _ cover: GpuNearCover, _ viewer: Vector2) throws -> PointSet {
+    let device = kernels.device
+    device.beginFrame()
+    let list = device.beginCommandList(.Graphics, name: "cover")
+    try cover.record(into: list, near: viewer)
+    cover.useForDrawing(list)
+    list.finish()
+    device.graphicsQueue.submit([list])
+    device.endFrame()
+    device.waitIdle()
+    return try cover.read()
+}
+
+@test(arguments: Backend.all)
+fn itIsWhatTheProcessorHas(_ backend: Backend) throws {
+    try backend.run { kernels in
+        let ground = hills()
+        let densities = Field(ground.grid) { at in at.x < 30 ? 0.4 : 1 }
+        let (there, dense) = (try GpuField(kernels, ground), try GpuField(kernels, densities))
+        let cover = NearCover(kinds, reach: 25)
+        let meadow = try GpuNearCover(kernels, cover, on: there, densities: dense, meshes: [CoverMesh(indices: 3), CoverMesh(indices: 6, firstIndex: 3, firstVertex: 7), CoverMesh(indices: 9)], seed: Seed(3))
+        for viewer in [Vector2(30, 30), Vector2(-18, -20), Vector2(30, 30), Vector2(400, 0)] {
+            let device = listed(try made(kernels, meadow, viewer))
+            let cpu = listed(try cover.points(near: viewer, on: ground, densities: densities, seed: Seed(3)))
+            // Rounding decides about one in some thousands.
+            var (one, other, alone) = (0, 0, 0)
+            while one < device.count && other < cpu.count {
+                let (a, b) = (device[one], cpu[other])
+                if (a.at - b.at).length < 1e-3 {
+                    expect(a.kind == b.kind && (a.scale - b.scale).abs() < 1e-5 && (a.up - b.up).length < 1e-3 && (a.side - b.side).length < 2e-3)
+                    (one, other) = (one + 1, other + 1)
+                } else {
+                    alone += 1
+                    if a.at.z < b.at.z || a.at.z == b.at.z && a.at.x < b.at.x {
+                        one += 1
+                    } else {
+                        other += 1
+                    }
+                }
+            }
+
+            alone += device.count - one + cpu.count - other
+            expect(alone * 500 <= cpu.count, "\(alone) of \(cpu.count)")
+            expect(viewer.x > 100 ? cpu.isEmpty : cpu.count > 100)
+        }
+
+        meadow.dispose()
+        dense.dispose()
+        there.dispose()
+        expect(kernels.held == 0)
+    }
+}
+
+@test(arguments: Backend.all)
+fn aCellIsTheSameEachTimeAndNothingOverlaps(_ backend: Backend) throws {
+    try backend.run { kernels in
+        let there = try GpuField(kernels, hills())
+        let meadow = try GpuNearCover(kernels, NearCover(kinds, reach: 20, thinning: 1), on: there, seed: Seed(8))
+        let (first, second) = (try made(kernels, meadow, Vector2(20, 20)), try made(kernels, meadow, Vector2(27.3, 24.1)))
+        let (one, other) = (listed(first), listed(second))
+        // What both have seen is the same to the bit.
+        fn common(_ all: (at: Vector3, up: Vector3, side: Vector3, scale: F32, kind: F32)[]) -> F32[] {
+            return all.filter { (Vector2($0.at.x, $0.at.z) - Vector2(20, 20)).length < 19.9 && (Vector2($0.at.x, $0.at.z) - Vector2(27.3, 24.1)).length < 19.9 }.flatMap { [$0.at.x, $0.at.y, $0.at.z, $0.up.x, $0.side.x, $0.scale, $0.kind] }.toArray()
+        }
+
+        expect(common(one) == common(other) && common(one).count > 1000)
+        for a in 0..<one.count {
+            for b in 0..<a {
+                let apart = Vector2(one[a].at.x - one[b].at.x, one[a].at.z - one[b].at.z).length
+                expect(apart > kinds[Int(one[a].kind)].radius * one[a].scale + kinds[Int(one[b].kind)].radius * one[b].scale - 1e-4)
+            }
+        }
+
+        expect(meadow.offset(1) % 256 == 0 && meadow.room * 32 == meadow.offset(1))
+        meadow.dispose()
+        meadow.dispose()
+        there.dispose()
+    }
+}
+
+@test
+fn whatCannotBeIsRefused() throws {
+    let kernels = try GpuKernels(TestDevices.null())
+    let there = try GpuField(kernels, hills())
+    let small = try GpuField(kernels, FieldGrid(width: 3, depth: 3))
+    let cover = NearCover(kinds, reach: 5)
+    expect((try? GpuNearCover(kernels, NearCover([]), on: there, seed: Seed(1))) == none)
+    expect((try? GpuNearCover(kernels, cover, on: there, densities: small, seed: Seed(1))) == none)
+    expect((try? GpuNearCover(kernels, cover, on: there, meshes: [CoverMesh(indices: 3)], seed: Seed(1))) == none)
+    let meadow = try GpuNearCover(kernels, cover, on: there, seed: Seed(1))
+    kernels.device.beginFrame()
+    let list = kernels.device.beginCommandList(.Graphics, name: "cover")
+    if case .Unsuitable(_)? = refused({ () throws(GpuError) in try meadow.record(into: list, near: Vector2(.nan, 0)) }) { } else {
+        expect(false)
+    }
+
+    list.finish()
+    kernels.device.endFrame()
+    meadow.dispose()
+}
+
+fn refused(_ body: () throws(GpuError) -> Void) -> GpuError? {
+    do {
+        try body()
+        return none
+    } catch {
+        return error
+    }
+}

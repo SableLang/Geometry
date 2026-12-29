@@ -115,6 +115,7 @@ try! quads.setTexCoords(uvs)
 | join, cut and widen polygons, and lines into areas | `PlanarShape`, `PlanarArrangement` | `Geometry.Planar` |
 | work on lines in the plane, and find the cheapest way | `Polyline`, `ShortestPaths` | `Geometry.Planar` |
 | scatter points on ground, meshes, in space and along lines | `Scatter`, `PointSet` | `Geometry.Points` |
+| cover the ground about a viewer with small things, made anew each time | `NearCover`, `CoverKind` | `Geometry.Points` |
 | thin overlaps, find neighbors, stand points on the ground | `PointSet`, `PointNeighbors` | `Geometry.Points` |
 | find where water runs, rivers and lakes, whole or in tiles | `Drainage`, `DrainageMap`, `RiverNetwork` | `Geometry.Terrain` |
 | bake a navmesh, whole or in tiles | `NavMeshBaker.bake`, `bakeTiles` | `Geometry.Navigation` |
@@ -140,8 +141,8 @@ only `Geometry`, and `Geometry.Remeshing` needs the last two as well.
 
 ## On a graphics device
 
-`packages/geometry-gpu` runs kernels of `Geometry.Fields` and `Geometry.Terrain` on Vulkan
-or Metal, on a device you give it. A `FieldRecipe` lists the operations: noise, masks and blending,
+`packages/geometry-gpu` runs kernels of `Geometry.Fields`, `Geometry.Terrain` and
+`Geometry.Points` on Vulkan or Metal, on a device you give it. A `FieldRecipe` lists the operations: noise, masks and blending,
 slope, bends, how much sky is seen, warping, blur, resampling and distances. Those that
 follow each other are joined into one dispatch. The same recipe runs on the CPU, which is
 what happens where there is no device or too little memory; the result says which it was.
@@ -183,6 +184,17 @@ quarter of the detail within 1 s, which it meets. `sable bench GpuErosionBench` 
 yours. The landforms are the CPU's, but not every sample is: over two maps of 1,025²,
 worn 2 m deep on average, 99% of the samples were within 30 cm and the worst 2.7 m off,
 and the total worn off agreed to 0.2%.
+
+`GpuNearCover` makes the grass, stones and litter about a viewer in the frame they are drawn
+in: a buffer of instances for each kind and the numbers of an indirect draw, that never pass
+the CPU. A place has the same things whenever the viewer comes back, and none overlap. A cell
+is as wide as the largest thing and costs that chip 10 ns, so 200,000 of them, 112 m each way
+at half a meter, take 2 ms of a frame:
+
+| cells about the viewer | 100² | 200² | 400² | 800² |
+|---|---|---|---|---|
+| CPU | 0.5 ms | 1.6 ms | 4.9 ms | 20 ms |
+| device | 0.5 ms | 0.6 ms | 1.8 ms | 6.4 ms |
 
 Rivers (`Drainage`) and mountain ranges (`Uplift`) stay on the CPU. They follow water
 from each sample to the next in order; a device would go over the whole map once for each

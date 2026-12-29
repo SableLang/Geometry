@@ -1,0 +1,179 @@
+module Geometry.Gpu
+
+import Geometry
+import Geometry.Points
+import Platform.Graphics
+import Sable.Math
+import Sable.Math.Geometry
+
+/// `NearCover` on the device: the small things about a viewer, made in the frame they are
+/// drawn in and counted there too, so nothing of them passes the CPU.
+///
+/// Record it into the frame, and then for each kind bind `things` at `offset(kind)` and draw
+/// indexed and indirect from `draws` at `kind * 20`. A thing is eight 32-bit floats: where it
+/// stands and its scale, which way is up, and by how many radians it is turned about that.
+///
+/// They are the things the CPU has. One may be there on one of the two alone where rounding
+/// decides: whether the ground is too steep, or the density enough. On one device a cell is
+/// the same each time; the order of the things is not.
+///
+/// ```sable
+/// import Geometry
+/// import Geometry.Points
+/// import Platform.Graphics
+/// import Sable.Math.Geometry
+///
+/// fn draw(_ meadow: GpuNearCover, _ list: any CommandList, _ viewer: Vector2, _ meshes: Int) throws(GpuError) {
+///     // Before the render pass.
+///     try meadow.record(into: list, near: viewer)
+///     meadow.useForDrawing(list)
+///     // In it, with `things` bound at `offset(kind)`.
+///     for kind in 0..<meshes {
+///         list.drawIndexedIndirect(meadow.draws, offset: kind * 20)
+///     }
+/// }
+/// ```
+public final class GpuNearCover {
+    /// How many things of a kind there is room for: more than there can be.
+    public let room: Int
+
+    private let kernels: GpuKernels
+    private let cover: NearCover
+    private let seed: Seed
+    private let ground: GpuField
+    private let densities: GpuField?
+    private let width: Int
+    private var held: GpuNumbers[] = []
+    private var stage: GpuStage? = none
+    private var isDisposed: Bool = false
+
+    /// The kinds sent to the device, in a frame of its own, and room for their things. The
+    /// ground and the densities are the caller's, on one grid, and are kept until this is
+    /// disposed of; they may change from frame to frame. `meshes` has what is drawn for each
+    /// kind, or nothing where it is not to be drawn.
+    ///
+    /// Throws `Unsuitable` for settings that `NearCover.validate` refuses, grids that differ
+    /// and another number of meshes, and `OutOfMemory`: a cell within the reach takes 24
+    /// bytes and 32 for each kind.
+    public init(_ kernels: GpuKernels, _ cover: NearCover, on ground: GpuField, densities: GpuField? = none, meshes: CoverMesh[] = [], seed: Seed) throws(GpuError) {
+        do {
+            try cover.validate()
+        } catch {
+            throw .Unsuitable("The cover's \(error.description()).")
+        }
+
+        if let densities, densities.grid != ground.grid {
+            throw .Unsuitable("The densities must have the ground's grid.")
+        }
+
+        if !meshes.isEmpty && meshes.count != cover.kinds.count {
+            throw .Unsuitable("There are \(cover.kinds.count) kinds, and meshes for \(meshes.count).")
+        }
+
+        self.kernels = kernels
+        self.cover = cover
+        self.seed = seed
+        self.ground = ground
+        self.densities = densities
+        let within = Int((2 * cover.reach / cover.cell).rounded(.Up)) + 1
+        width = within + 2 * NearCover.rounds
+        // A buffer is bound at a multiple of 256 bytes on any device.
+        room = (within * within + 7) / 8 * 8
+        do {
+            try fill(meshes)
+        } catch {
+            dispose()
+            throw error
+        }
+    }
+
+    /// The things, for the caller's vertex shader.
+    public var things: BufferHandle => held[2].buffer
+
+    /// Five numbers for each kind, as `drawIndexedIndirect` takes them.
+    public var draws: BufferHandle => held[3].buffer
+
+    /// Where in `things` those of a kind begin, in bytes.
+    public fn offset(_ kind: Int) -> Int => kind * room * 32
+
+    /// Records what is about a viewer, x and z, outside a render pass, into a list that may
+    /// dispatch. Throws `Unsuitable` for a viewer that is nowhere, or more than 2³⁰ cells
+    /// from the middle.
+    public fn record(into list: any CommandList, near viewer: Vector2) throws(GpuError) {
+        let side = cover.cell
+        if !viewer.isFinite || !((viewer / side).length < 1_073_741_824) {
+            throw .Unsuitable("The viewer must be less than 2³⁰ cells from the middle.")
+        }
+
+        let margin = NearCover.rounds
+        let grid = ground.grid
+        let first = (x: NearCover.index(viewer.x - cover.reach, side) - margin, z: NearCover.index(viewer.y - cover.reach, side) - margin)
+        for step in 0...NearCover.rounds + 1 {
+            let (which, turn) = step == 0 ? (0, 0) : (step > NearCover.rounds ? (2, NearCover.rounds % 2) : (1, (step - 1) % 2))
+            var numbers = [width, width, which, turn, first.x, first.z].map { I32($0) }.toArray()
+            numbers.append(.truncating(NearCover.key(seed)))
+            numbers.append(contentsOf: [cover.kinds.count, room, densities == none ? 0 : 1].map { I32($0) })
+            numbers.append(contentsOf: [side, cover.density, cover.reach, cover.reach * cover.thinning, viewer.x, viewer.y].map { RecipeWork.bits($0) })
+            numbers.append(contentsOf: [grid.width, grid.depth, grid.x, grid.z].map { I32($0) })
+            numbers.append(contentsOf: [grid.origin.x, grid.origin.y, grid.spacing].map { RecipeWork.bits($0) })
+            stage!.record(list, reads: which == 1 ? [] : [0, 1, 2], writes: which == 0 ? [3, 5] : (which == 1 ? [3] : [3, 4, 5]), numbers)
+        }
+    }
+
+    /// Records that the things and the numbers of the draws are drawn from next.
+    public fn useForDrawing(_ list: any CommandList) {
+        held[2].use(list, for: .ShaderRead)
+        held[3].use(list, for: .IndirectArgument)
+    }
+
+    /// What the last frame made, kind by kind, once the device has done it; in frames of its
+    /// own. Without ids, which the CPU's have.
+    public fn read() throws(GpuError) -> PointSet {
+        let draws = try held[3].readWords()
+        let values = try held[2].read()
+        var (positions, rotations, scales, kinds): (Vector3[], Quaternion[], Vector3[], F32[]) = ([], [], [], [])
+        for kind in 0..<cover.kinds.count {
+            for at in 0..<Int(draws[kind * 5 + 1]) {
+                let one = (kind * room + at) * 8
+                positions.append(Vector3(values[one], values[one + 1], values[one + 2]))
+                scales.append(Vector3(repeating: values[one + 3]))
+                rotations.append(NearCover.rotation(Vector3(values[one + 4], values[one + 5], values[one + 6]), values[one + 7]))
+                kinds.append(F32(kind))
+            }
+        }
+
+        return try! PointSet(positions, rotations: rotations, scales: scales, attributes: [PointAttribute("kind", kinds)])
+    }
+
+    /// Gives back what is held on the device, once no frame uses it: not the ground.
+    public fn dispose() {
+        if isDisposed {
+            return
+        }
+
+        isDisposed = true
+        stage?.dispose(kernels)
+        for numbers in held {
+            numbers.dispose()
+        }
+    }
+
+    private fn fill(_ meshes: CoverMesh[]) throws(GpuError) {
+        let kinds = cover.kinds
+        for (count, name, isIndirect) in [(kinds.count * 9, "kinds of a cover", false), (width * width * 6, "cells of a cover", false), (kinds.count * room * 8, "things of a cover", false), (kinds.count * 5, "draws of a cover", true)] {
+            held.append(try GpuNumbers(kernels, count: count, name: name, isIndirect: isIndirect))
+        }
+
+        let shares = cover.shares
+        var words: U32[] = []
+        for at in 0..<kinds.count {
+            let kind = kinds[at]
+            words.append(contentsOf: [shares[at], kind.radius, kind.smallest, kind.largest - kind.smallest, NearCover.steepness(kind.steepest).minimum(1e38), 1 - kind.upright].map { $0.bits })
+            let mesh = meshes.isEmpty ? CoverMesh(indices: 0) : meshes[at]
+            words.append(contentsOf: [mesh.indices, mesh.firstIndex, mesh.firstVertex].map { U32.truncating($0) })
+        }
+
+        try held[0].upload(words)
+        stage = try GpuStage(kernels, .nearCover, [ground.numbers, (densities ?? ground).numbers, held[0], held[1], held[2], held[3]], width: width, depth: width)
+    }
+}
