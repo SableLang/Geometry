@@ -1,0 +1,634 @@
+module Geometry.Gpu
+
+import Geometry
+import Geometry.Smoke
+import Platform.Graphics
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A `SmokeBody` on the device: smoke, fire or dust that moves by the CPU's laws, out of the same
+/// sources and among the same obstacles.
+///
+/// It is not the CPU's to the bit, and two smokes that begin alike do not stay so. Over a few steps
+/// they agree within a thousandth, and later in what can be measured: none of it is lost, as much
+/// flows into each cell as out of it, and nothing is faster than it may be. On one device it is the
+/// same each time. What is to be the same everywhere is stored, as a `SmokeRecording`.
+///
+/// Which blocks there are, what obstacles close and the coarser cells of the pressure are found on
+/// the CPU. So an obstacle or a source that moves costs the CPU as much in each step as it does
+/// without a device.
+///
+/// ```sable
+/// import Geometry.Smoke
+///
+/// fn later(_ smoke: SmokeBody, _ kernels: GpuKernels) throws(GpuError) -> SmokeBody {
+///     let there = try GpuSmokeBody(kernels, smoke)
+///     defer { there.dispose() }
+///     _ = try there.run(2)
+///     return try there.body()
+/// }
+/// ```
+public final class GpuSmokeBody {
+    private let kernels: GpuKernels
+
+    // It without what is in its cells, which is on the device.
+    private var host: SmokeBody
+    private var held: GpuNumbers?[] = GpuNumbers?[](repeating: none, count: 8)
+    private var stage: GpuStage? = none
+    private var isDisposed: Bool = false
+
+    // How fast the fastest of it goes, what slows it to what it may, and near to which sides of its
+    // block something is, as the last step left it.
+    private var speed: F32
+    private var slower: F32 = 1
+    private var sides: Int[] = []
+
+    // How many steps the pressure is likely to take.
+    private var turns: Int = 4
+
+    private var levels: PressureLevel[] = []
+    private var places: Places = Places()
+
+    // What waits to be sent.
+    private var waiting: Dispatch[] = []
+
+    // Where things begin in the tables, the weights and the vectors.
+    private struct Places {
+        var corners: Int = 0
+        var from: Int = 0
+        var sources: Int[] = []
+
+        // Where each source's cover begins, in blocks.
+        var covers: Int[] = []
+        var near: Int[] = []
+        var rough: Int[] = []
+        var children: Int[] = []
+        var parents: Int[] = []
+        var weights: Int[] = []
+
+        // The vectors of each level, and those of the finest alone.
+        var vectors: Int[] = []
+        var way: Int = 0
+        var made: Int = 0
+        var pressure: Int = 0
+    }
+
+    private struct Dispatch {
+        let constants: I32[]
+        let writes: Int[]
+        let items: Int
+    }
+
+    // What there is in each buffer.
+    private static let names = ["blocks of smoke", "weights of smoke", "walls in smoke", "sources of smoke", "smoke carried", "smoke in cells", "pressure in smoke", "facts of smoke"]
+    private static let tables: Int = 0
+    private static let given: Int = 1
+    private static let walls: Int = 2
+    private static let covers: Int = 3
+    private static let carried: Int = 4
+    private static let cells: Int = 5
+    private static let pressed: Int = 6
+    private static let facts: Int = 7
+
+    /// The body sent to the device, in frames of its own. Throws `OutOfMemory` for too large a one.
+    public init(_ kernels: GpuKernels, _ body: SmokeBody) throws(GpuError) {
+        self.kernels = kernels
+        host = body
+        speed = body.fastest
+        sides = body.nearSides
+        do {
+            try begin(body)
+        } catch {
+            dispose()
+            throw error
+        }
+    }
+
+    /// How many seconds have passed.
+    public var time: F32 => host.time
+
+    /// In how many steps.
+    public var steps: Int => host.steps
+
+    /// In how many blocks of 16³ cells it is.
+    public var blockCount: Int => host.blocks.count
+
+    /// As `SmokeBody.divergence`.
+    public var divergence: F32 => host.divergence
+
+    /// As `SmokeBody.pressureSteps`.
+    public var pressureSteps: Int => host.pressureSteps
+
+    /// How fast the fastest of it goes along an axis, in m/s.
+    public var fastest: F32 => speed * slower
+
+    /// Goes on for so many seconds, 0 to 100,000, in frames of its own that are waited for. False
+    /// if it was canceled, and then it is where it was stopped. Throws `Unsuitable` for a time out
+    /// of its range.
+    public fn run(_ seconds: F32, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(GpuError) -> Bool {
+        if !(seconds >= 0 && seconds <= 1e5) {
+            throw .Unsuitable("The time must be 0 to 100000 seconds.")
+        }
+
+        var passed = 0 as F32
+        while passed < seconds {
+            if cancel.isCancellationRequested {
+                return false
+            }
+
+            passed += try step(seconds - passed)
+            if seconds - passed < seconds * 1e-5 {
+                passed = seconds
+            }
+
+            progress(passed / seconds)
+        }
+
+        return true
+    }
+
+    // The same as a part of longer work.
+    fn advance(_ seconds: F32, _ work: WorkProgress) throws(GpuError) -> Bool {
+        var (passed, said) = (0 as F32, 0)
+        while passed < seconds {
+            if work.isCanceled {
+                return false
+            }
+
+            passed += try step(seconds - passed)
+            if seconds - passed < seconds * 1e-5 {
+                passed = seconds
+            }
+
+            let share = Int(passed / seconds * 1000)
+            work.finish(share - said)
+            said = share
+        }
+
+        return true
+    }
+
+    /// The body as it is now, on the CPU, to go on with there or for its frame. Read in frames of its
+    /// own.
+    public fn body() throws(GpuError) -> SmokeBody {
+        let (count, kinds) = (host.blocks.count, host.kinds)
+        var made = host
+        if count == 0 {
+            return made
+        }
+
+        let all = try held[GpuSmokeBody.cells]!.read(0, count * (7 + kinds) * 4096)
+        let pressure = try held[GpuSmokeBody.pressed]!.read(places.pressure, count * 4096)
+        let factor = slower
+        fn rows(_ channels: Int, _ from: Int, _ scale: F32) -> Row[] {
+            var rows = Row[](repeating: .zero, count: count * channels * 256)
+            let much = Row(repeating: scale)
+            rows.parallelModifyChunks(of: channels * 256, degree: host.threads) { chunk in
+                let start = (chunk.startIndex / (channels * 256) * (7 + kinds) + from) * 4096
+                for at in 0..<channels * 256 {
+                    chunk[at] = Row.load(from: all[0...], at: start + at * 16) * much
+                }
+            }
+
+            return rows
+        }
+
+        var pressures = Row[](repeating: .zero, count: count * 256)
+        for at in 0..<pressures.count {
+            pressures[at] = .load(from: pressure[0...], at: at * 16)
+        }
+
+        made.take(host.blocks, rows(3, 0, factor), rows(kinds, 6, 1), pressures, time: host.time, steps: host.steps, divergence: host.divergence, pressureSteps: host.pressureSteps)
+        return made
+    }
+
+    /// Gives back what is held on the device, once no frame uses it.
+    public fn dispose() {
+        if isDisposed {
+            return
+        }
+
+        isDisposed = true
+        stage?.dispose(kernels)
+        for numbers in held {
+            numbers?.dispose()
+        }
+    }
+
+    // MARK: What is there
+
+    // Room for so many numbers in a buffer; what was in it is gone where it had too little.
+    private fn fit(_ which: Int, _ count: Int) throws(GpuError) {
+        if let old = held[which] {
+            if old.count >= count {
+                return
+            }
+
+            stage?.dispose(kernels)
+            stage = none
+            old.dispose()
+            held[which] = none
+        }
+
+        let more = which >= GpuSmokeBody.carried ? count + count / 4 : count + count / 2
+        do {
+            held[which] = try GpuNumbers(kernels, count: more.max(16), name: GpuSmokeBody.names[which])
+        } catch {
+            // Without room to spare, where that is too much.
+            held[which] = try GpuNumbers(kernels, count: count.max(16), name: GpuSmokeBody.names[which])
+        }
+    }
+
+    private fn begin(_ body: SmokeBody) throws(GpuError) {
+        try fit(GpuSmokeBody.cells, 16)
+        try fit(GpuSmokeBody.pressed, 16)
+        try fit(GpuSmokeBody.carried, 16)
+        if body.blocks.count == 0 {
+            try tell(from: [])
+            return
+        }
+
+        try tell(from: [])
+        let (count, kinds) = (body.blocks.count, body.kinds)
+        try room()
+        var all = F32[](repeating: 0, count: count * (7 + kinds) * 4096)
+        let (flow, stuff) = (body.flow, body.stuff)
+        all.parallelModifyChunks(of: (7 + kinds) * 4096, degree: body.threads) { chunk in
+            let block = chunk.startIndex / ((7 + kinds) * 4096)
+            for at in 0..<768 {
+                for x in 0..<16 {
+                    chunk[at * 16 + x] = flow[block * 768 + at][x]
+                }
+            }
+
+            for at in 0..<kinds * 256 {
+                for x in 0..<16 {
+                    chunk[6 * 4096 + at * 16 + x] = stuff[block * kinds * 256 + at][x]
+                }
+            }
+        }
+
+        try held[GpuSmokeBody.cells]!.upload(all)
+        var vectors = F32[](repeating: 0, count: places.pressure)
+        vectors.append(contentsOf: GpuSmokeBody.flat(body.pressure, body.threads))
+        try held[GpuSmokeBody.pressed]!.upload(vectors)
+    }
+
+    // Room for the blocks there are now, in what the cells are kept in.
+    private fn room() throws(GpuError) {
+        let count = host.blocks.count
+        try fit(GpuSmokeBody.cells, count * (7 + host.kinds) * 4096)
+        try fit(GpuSmokeBody.pressed, places.pressure + count * 4096)
+        try fit(GpuSmokeBody.carried, count * (7 + host.kinds) * 8192)
+        try fit(GpuSmokeBody.facts, 128 + count * 130)
+    }
+
+    private static fn flat(_ rows: Row[], _ threads: Int) -> F32[] {
+        var made = F32[](repeating: 0, count: rows.count * 16)
+        made.parallelModifyChunks(of: 4096, degree: threads) { chunk in
+            for at in 0..<chunk.count / 16 {
+                let row = rows[chunk.startIndex / 16 + at]
+                for x in 0..<16 {
+                    chunk[at * 16 + x] = row[x]
+                }
+            }
+        }
+
+        return made
+    }
+
+    // Tells the device which blocks there are, what is at their sides, what closes them and what
+    // comes out where. `from` has for each block its number before, or less than 0.
+    private fn tell(from: I32[], covers given: SmokeCover?[]? = none) throws(GpuError) {
+        let count = host.blocks.count
+        levels = count == 0 ? [] : host.pressing().levels
+        let blocks = host.blocks
+        var (words, next) = (blocks.near, Places())
+        words.append(contentsOf: host.walled)
+        next.corners = words.count
+        for number in 0..<count {
+            let corner = blocks.corner(number)
+            words.append(contentsOf: [I32(corner.x), I32(corner.y), I32(corner.z)])
+        }
+
+        next.from = words.count
+        words.append(contentsOf: from)
+        var (weights, vectors) = (GpuSmokeBody.parameters(host), 0)
+        weights.append(contentsOf: GpuSmokeBody.flat(host.stir, host.threads))
+        for number in 0..<levels.count {
+            let level = levels[number]
+            next.near.append(number == 0 ? 0 : words.count)
+            if number > 0 {
+                words.append(contentsOf: level.blocks.near)
+            }
+
+            next.rough.append(words.count)
+            words.append(contentsOf: level.rough)
+            next.children.append(words.count)
+            words.append(contentsOf: level.children)
+            next.weights.append(weights.count)
+            weights.append(contentsOf: GpuSmokeBody.flat(level.weights, host.threads))
+            next.vectors.append(vectors)
+            vectors += level.blocks.count * 4096 * 3
+            next.parents.append(words.count)
+            if number + 1 < levels.count {
+                let coarse = levels[number + 1].blocks
+                let (wide, tall) = (Int(level.blocks.size.x), Int(level.blocks.size.y))
+                for place in level.blocks.places {
+                    let (x, y, z) = (Int(place) % wide, Int(place) / wide % tall, Int(place) / (wide * tall))
+                    let parent = Int(coarse.table[(z / 2 * Int(coarse.size.y) + y / 2) * Int(coarse.size.x) + x / 2])
+                    words.append(I32(parent * 4096 + ((z % 2 * 8) * 16 + y % 2 * 8) * 16 + x % 2 * 8))
+                }
+            }
+        }
+
+        (next.way, next.made, next.pressure) = (vectors, vectors + count * 4096, vectors + count * 8192)
+        var covers: Row[] = []
+        for number in 0..<host.sources.count {
+            next.sources.append(words.count)
+            next.covers.append(covers.count / 256)
+            if let cover = given == none ? host.standing(number) : given![number] {
+                words.append(contentsOf: cover.places.map { blocks.table[Int($0)] })
+                covers.append(contentsOf: cover.rows)
+            }
+        }
+
+        places = next
+        let walls = host.shares.isEmpty ? [0 as F32] : GpuSmokeBody.walls(host)
+        try fit(GpuSmokeBody.tables, words.count)
+        try fit(GpuSmokeBody.given, weights.count)
+        try fit(GpuSmokeBody.walls, walls.count)
+        try fit(GpuSmokeBody.covers, covers.count * 16)
+        try fit(GpuSmokeBody.facts, 128 + count * 130)
+        if !words.isEmpty {
+            try held[GpuSmokeBody.tables]!.upload(words.map { U32.truncating($0) }.toArray())
+        }
+
+        try held[GpuSmokeBody.given]!.upload(weights)
+        try held[GpuSmokeBody.walls]!.upload(walls)
+        if !covers.isEmpty {
+            try held[GpuSmokeBody.covers]!.upload(GpuSmokeBody.flat(covers, host.threads))
+        }
+    }
+
+    // Three channels of how open the faces are, three of how fast the wall goes, and one of how much of
+    // each cell is open.
+    private static fn walls(_ host: SmokeBody) -> F32[] {
+        let (shares, speeds, insides) = (host.shares, host.wallFlow, host.openness)
+        var made = F32[](repeating: 0, count: insides.count * 112)
+        made.parallelModifyChunks(of: 7 * 4096, degree: host.threads) { chunk in
+            let from = chunk.startIndex / (7 * 4096) * 768
+            for at in 0..<768 {
+                for x in 0..<16 {
+                    chunk[at * 16 + x] = shares[from + at][x]
+                    chunk[12288 + at * 16 + x] = speeds[from + at][x]
+                }
+            }
+
+            for at in 0..<256 {
+                for x in 0..<16 {
+                    chunk[24576 + at * 16 + x] = insides[from / 3 + at][x]
+                }
+            }
+        }
+
+        return made
+    }
+
+    private static fn parameters(_ host: SmokeBody) -> F32[] {
+        let (behavior, settings) = (host.behavior, host.settings)
+        var made = [behavior.rise, behavior.weight, behavior.cooling, behavior.mixing, behavior.fading, behavior.swirl, behavior.turbulence, behavior.turbulenceSize, behavior.ignition, behavior.burning, behavior.burningHeat, behavior.soot, behavior.expansion, behavior.flameTime, behavior.hottest, settings.fastest, settings.gravity.x, settings.gravity.y, settings.gravity.z, settings.wind.x, settings.wind.y, settings.wind.z]
+        made.append(contentsOf: F32[](repeating: 0, count: 32 - made.count))
+        return made
+    }
+
+    // Goes over to other blocks: what is in those that stay is kept.
+    private fn change(to isIn: Bool[]) throws(GpuError) {
+        let next = SmokeBlocks(host.blocks.size, isIn)
+        let needs = SmokeBody.bytes(next.count, isIn.count, host.kinds)
+        if host.memory > 0 && needs > host.memory {
+            throw .OutOfMemory("The smoke needs \(needs) bytes and may have \(host.memory).")
+        }
+
+        let (old, table, before) = (host.blocks.count, host.blocks.table, places.pressure)
+        host.move(to: next)
+        try tell(from: next.places.map { old == 0 ? -1 : table[Int($0)] }.toArray())
+        if next.count == 0 {
+            return
+        }
+
+        // Out of the old room into what is carried, and from there into the new.
+        try fit(GpuSmokeBody.carried, next.count * (7 + host.kinds) * 8192)
+        go(0, next.count, cost: 40, b: before, d: places.from, writes: [GpuSmokeBody.carried])
+        try send()
+        try room()
+        go(1, next.count, cost: 40, b: places.pressure, writes: [GpuSmokeBody.cells, GpuSmokeBody.pressed])
+        try send()
+    }
+
+    // MARK: A step
+
+    private fn step(_ most: F32) throws(GpuError) -> F32 {
+        let length = host.stride(most, fastest)
+        let bits = sides
+        if let isIn = host.follow(length, { about in
+            bits.map { about == SmokeBody.near ? $0 & 127 : $0 >> 7 }.toArray()
+        }) {
+            try change(to: isIn)
+        }
+
+        let count = host.blocks.count
+        if count == 0 {
+            host.pass(length)
+            sides = []
+            return length
+        }
+
+        // What stands still covers what it did.
+        let covers = host.covering(length)
+        if host.hasMoving || host.sources.contains(where: { $0.motion != none }) {
+            if host.hasMoving {
+                host.moveWalls(length)
+            }
+
+            var each: SmokeCover?[] = []
+            for number in 0..<host.sources.count {
+                each.append(covers.first { $0.number == number }?.cover ?? host.standing(number))
+            }
+
+            try tell(from: [], covers: each)
+        }
+
+        let kinds = host.kinds
+        let half = count * (7 + kinds) * 4096
+        go(2, count, cost: 30, length, p: [slower], writes: [GpuSmokeBody.carried, GpuSmokeBody.cells])
+        for turn in 0..<3 {
+            let axis = host.steps % 2 == 0 ? turn : 2 - turn
+            go(3, count, cost: 400 + kinds * 30, length, a: turn == 1 ? half : 0, b: turn == 1 ? 0 : half, axis: axis, writes: [GpuSmokeBody.carried])
+        }
+
+        go(4, count, cost: 40, length, a: half, writes: [GpuSmokeBody.cells])
+        for one in covers {
+            let (source, number) = (one.source, one.number)
+            let numbers = [source.smoke * one.on, source.fuel * one.on, source.heat, source.push * one.on / length, source.flicker, source.color.x, source.color.y, source.color.z]
+            go(5, one.cover.places.count, cost: 40, length, a: places.sources[number], b: places.covers[number], c: places.corners, p: numbers, writes: [GpuSmokeBody.cells])
+        }
+
+        go(6, count, cost: 30, length, writes: [GpuSmokeBody.cells])
+        if host.behavior.swirl > 0 {
+            go(7, count, cost: 150, length, writes: [GpuSmokeBody.carried])
+        }
+
+        go(8, count, cost: 400, length, c: places.corners, writes: [GpuSmokeBody.cells])
+        for one in covers {
+            if let velocity = one.source.velocity {
+                let limit = host.settings.fastest
+                let blown = [velocity.x, velocity.y, velocity.z].map { $0.maximum(-limit).minimum(limit) }.toArray()
+                go(9, one.cover.places.count, cost: 20, length, a: places.sources[one.number], b: places.covers[one.number], p: blown, writes: [GpuSmokeBody.cells])
+            }
+        }
+
+        try press(length)
+        host.pass(length)
+        return length
+    }
+
+    private fn press(_ length: F32) throws(GpuError) {
+        let count = host.blocks.count
+        let (wanted, other) = (vector(0, 0), vector(0, 2))
+        go(10, count, cost: 60, length, c: other, writes: [GpuSmokeBody.pressed])
+        level(0, 13, a: places.pressure, b: other, c: wanted)
+        largest(wanted, note: 16)
+        let limit = host.settings.divergence * host.settings.spacing / length
+        var (done, more) = (0, turns)
+        while true {
+            for _ in 0..<more {
+                cycle(0)
+                product(wanted, other, done == 0 ? 0 : 2)
+                level(0, done == 0 ? 25 : 22, a: other, c: places.way)
+                level(0, 12, a: places.way, c: places.made)
+                product(places.way, places.made, 1)
+                level(0, 21, a: places.way, c: places.pressure, p: [1])
+                level(0, 21, a: places.made, c: wanted, p: [-1])
+                done += 1
+                largest(wanted, note: 16 + done)
+            }
+
+            go(23, count, cost: 60, length, a: places.pressure, writes: [GpuSmokeBody.cells])
+            go(24, count, cost: 20, length, writes: [GpuSmokeBody.facts])
+            fold(2)
+            try send()
+            let facts = try held[GpuSmokeBody.facts]!.read(0, 128 + count * 2)
+            let rest = facts[16 + done]
+            if rest <= limit || done >= SmokePressure.most || !rest.isFinite {
+                if !rest.isFinite {
+                    throw .Unsuitable("The device lost its way in the pressure.")
+                }
+
+                let enough = (0...done).first { facts[16 + $0] <= limit } ?? done
+                turns = enough.max(1)
+                speed = (0..<count).reduce(0 as F32) { $0.maximum(facts[128 + $1 * 2]) }
+                slower = speed > host.settings.fastest ? host.settings.fastest / speed : 1
+                sides = (0..<count).map { Int(facts[128 + $0 * 2 + 1]) }.toArray()
+                host.note(divergence: rest * length / host.settings.spacing * slower, pressureSteps: done)
+                return
+            }
+
+            more = 2.min(SmokePressure.most - done)
+        }
+    }
+
+    // One turn over all the levels from this one on: a guess at what gives what is wanted there.
+    private fn cycle(_ number: Int) {
+        let (wanted, guess, other) = (vector(number, 0), vector(number, 1), vector(number, 2))
+        level(number, 11, b: wanted, c: guess)
+        level(number, 14, a: guess, b: wanted, c: other)
+        if number == levels.count - 1 {
+            for _ in 0..<SmokePressure.last / 2 {
+                level(number, 14, a: other, b: wanted, c: guess)
+                level(number, 14, a: guess, b: wanted, c: other)
+            }
+
+            return
+        }
+
+        level(number, 13, a: other, b: wanted, c: guess)
+        level(number + 1, 15, a: guess, c: vector(number + 1, 0), d: places.children[number + 1])
+        cycle(number + 1)
+        level(number, 16, a: vector(number + 1, 2), c: other, d: places.parents[number])
+        level(number, 14, a: other, b: wanted, c: guess)
+        level(number, 14, a: guess, b: wanted, c: other)
+    }
+
+    // Where one of a level's three vectors begins: what is wanted, and two guesses.
+    private fn vector(_ level: Int, _ which: Int) -> Int => places.vectors[level] + levels[level].blocks.count * 4096 * which
+
+    private fn level(_ number: Int, _ stage: Int, a: Int = 0, b: Int = 0, c: Int = 0, d: Int = 0, p: F32[] = []) {
+        go(stage, levels[number].blocks.count, cost: 30, 1, a: a, b: b, c: c, d: d, level: number, p: p, writes: [GpuSmokeBody.pressed])
+    }
+
+    private fn product(_ a: Int, _ b: Int, _ what: Int) {
+        go(17, host.blocks.count, cost: 4, a: a, b: b, writes: [GpuSmokeBody.facts])
+        fold(0)
+        go(20, 1, cost: 1, a: what, writes: [GpuSmokeBody.facts])
+    }
+
+    private fn largest(_ a: Int, note: Int) {
+        go(18, host.blocks.count, cost: 4, a: a, writes: [GpuSmokeBody.facts])
+        fold(1)
+        go(20, 1, cost: 1, a: 3, b: note, writes: [GpuSmokeBody.facts])
+    }
+
+    private fn fold(_ how: Int) {
+        go(19, host.blocks.count, cost: 1, a: how, writes: [GpuSmokeBody.facts])
+    }
+
+    // Adds a stage over so many blocks to what waits, in parts where one would take too long.
+    // `cost` is about what it does for each cell.
+    private fn go(_ stage: Int, _ count: Int, cost: Int, _ length: F32 = 1, a: Int = 0, b: Int = 0, c: Int = 0, d: Int = 0, axis: Int = 0, level: Int = 0, p: F32[] = [], writes: Int[]) {
+        let most = (GpuKernels.workASlice / (cost * 4096)).max(1)
+        var first = 0
+        let isOfLevel = level < levels.count
+        while first < count {
+            let part = most.min(count - first)
+            var constants = [stage, first, part, host.blocks.count, isOfLevel ? places.near[level] : 0, isOfLevel ? places.rough[level] : 0, isOfLevel ? places.weights[level] : 0].map { I32($0) }.toArray()
+            constants.append(RecipeWork.bits(isOfLevel ? levels[level].open : 1))
+            constants.append(contentsOf: [a, b, c, d, axis, host.kinds].map { I32($0) })
+            constants.append(contentsOf: [length, host.time, host.settings.spacing].map { RecipeWork.bits($0) })
+            constants.append(contentsOf: (0..<8).map { RecipeWork.bits($0 < p.count ? p[$0] : 0) })
+            let items = stage == 20 ? 1 : stage == 19 ? part : stage == 17 || stage == 18 || stage == 24 ? part * 64 : part * 4096
+            waiting.append(Dispatch(constants: constants, writes: writes, items: items))
+            first += part
+        }
+    }
+
+    // Sends what waits, in as many frames as it takes for none to be too long.
+    private fn send() throws(GpuError) {
+        if stage == none {
+            stage = try GpuStage(kernels, .smoke, held.map { $0! }.toArray(), width: 8, depth: 8)
+        }
+
+        let (all, stage) = (waiting, self.stage!)
+        waiting = []
+        var from = 0
+        while from < all.count {
+            var (to, work) = (from, 0)
+            while to < all.count && (to == from || work < GpuKernels.workASlice) {
+                work += all[to].items * 60
+                to += 1
+            }
+
+            let part = from..<to
+            try kernels.alone("smoke in motion") { list in
+                for at in part {
+                    let one = all[at]
+                    let reads = (0..<8).filter { !one.writes.contains($0) }.toArray()
+                    stage.record(list, reads: reads, writes: one.writes, one.constants, width: 2048, depth: (one.items + 2047) / 2048)
+                }
+            }
+
+            from = to
+        }
+    }
+}

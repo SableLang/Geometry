@@ -1,0 +1,707 @@
+package GeometryGpu
+
+// Smoke, fire and dust in motion, as `SmokeBody` has it on the CPU: what is in the cells is carried
+// along the flow, burns, cools and is stirred, and then the pressure is found that leaves as much
+// flowing into each cell as out of it. Cells are in blocks of 16³, which the CPU chooses.
+
+shader Smoke {
+    /// 0: from other blocks. 1: to these. 2: before the flow carries. 3: carried along an axis.
+    /// 4: after it. 5: a source's smoke. 6: burning and cooling. 7: how the flow turns. 8: what
+    /// pushes it. 9: a source's flow. 10: what the pressure must give. 11: a first guess. 12: a
+    /// guess applied, 13: what is left of it, 14: a better one. 15: to coarser cells. 16: back from
+    /// them. 17: the products of two vectors, 18: the largest of one, 19: of each block, 20: of all.
+    /// 21: a vector added. 22: the next way. 23: the pressure taken from the flow. 24: what must be
+    /// known of a block for the next step. 25: a vector copied.
+    [PushConstant] var stage: int
+
+    /// The first block of those it goes over, how many it goes over, and how many there are.
+    [PushConstant] var first: int
+    [PushConstant] var count: int
+    [PushConstant] var slots: int
+
+    /// Where the blocks about each begin in `tables`, and the numbers of those with weights of their
+    /// own, and where their weights begin in `given`.
+    [PushConstant] var near: int
+    [PushConstant] var rough: int
+    [PushConstant] var weights: int
+
+    /// What an open face counts for in these cells.
+    [PushConstant] var open: float
+
+    /// Three vectors, by where they begin, or whatever else a stage goes by.
+    [PushConstant] var a: int
+    [PushConstant] var b: int
+    [PushConstant] var c: int
+    [PushConstant] var d: int
+    [PushConstant] var axis: int
+    [PushConstant] var kinds: int
+
+    /// Seconds: of the step, and since it began. How wide a cell is.
+    [PushConstant] var dt: float
+    [PushConstant] var time: float
+    [PushConstant] var h: float
+
+    /// What a source gives, or a factor.
+    [PushConstant] var p0: float
+    [PushConstant] var p1: float
+    [PushConstant] var p2: float
+    [PushConstant] var p3: float
+    [PushConstant] var p4: float
+    [PushConstant] var p5: float
+    [PushConstant] var p6: float
+    [PushConstant] var p7: float
+
+    /// For each block the 27 about it, and after those which of `walls` it has, or less than 0; and
+    /// other numbers of blocks.
+    [PerFrame] var tables: Buffer<int>
+
+    /// What is the same in every step, 32 numbers; then what stirs; then weights.
+    [PerFrame] var given: Buffer<float>
+
+    /// Seven for each cell at a wall: how open its lower faces are, how fast the wall goes there,
+    /// and how much of it is open.
+    [PerFrame] var walls: Buffer<float>
+
+    /// How much of each cell the sources cover.
+    [PerFrame] var covers: Buffer<float>
+
+    /// What is carried: the flow, how much air there is of it, what is in the cells, and how much
+    /// air that has; twice.
+    [PerFrame] var carried: RWBuffer<float>
+
+    /// The flow, what it is to be, what is in the cells, and how much more room it takes.
+    [PerFrame] var cells: RWBuffer<float>
+
+    /// The vectors that the pressure is worked out with.
+    [PerFrame] var pressed: RWBuffer<float>
+
+    /// 128 numbers of all of it, then two for each block, and then two for each 64 cells.
+    [PerFrame] var facts: RWBuffer<float>
+
+    static func Rise(): int => 0
+    static func Weight(): int => 1
+    static func Cooling(): int => 2
+    static func Mixing(): int => 3
+    static func Fading(): int => 4
+    static func Swirl(): int => 5
+    static func Turbulence(): int => 6
+    static func TurbulenceSize(): int => 7
+    static func Ignition(): int => 8
+    static func Burning(): int => 9
+    static func BurningHeat(): int => 10
+    static func Soot(): int => 11
+    static func Expansion(): int => 12
+    static func FlameTime(): int => 13
+    static func Hottest(): int => 14
+    static func Fastest(): int => 15
+    static func Gravity(): int => 16
+    static func Wind(): int => 19
+
+    // How much air a part has in `carried`, when so many blocks are there.
+    func Channels(): int => 7 + kinds
+
+    static func Way(which: int): int3 {
+        if (which == 0) {
+            return int3(1, 0, 0)
+        }
+
+        if (which == 1) {
+            return int3(0, 1, 0)
+        }
+
+        return int3(0, 0, 1)
+    }
+
+    // The cell of its block at a place near a block, by its number, or less than 0 where there is
+    // none. It may be 16 cells beside the block.
+    func Find(block: int, at: int3): int {
+        val x = (at.x + 16) / 16
+        val y = (at.y + 16) / 16
+        val z = (at.z + 16) / 16
+        var there = block
+        val side = z * 9 + y * 3 + x
+        if (side != 13) {
+            there = tables[near + block * 27 + side]
+            if (there < 0) {
+                return -1
+            }
+        }
+
+        return there * 4096 + (((at.z + 16) % 16) * 16 + (at.y + 16) % 16) * 16 + (at.x + 16) % 16
+    }
+
+    static func Cell(at: int): int3 => int3(at % 16, at / 16 % 16, at / 256)
+
+    // Where a channel of a cell is: the channels of a block follow each other.
+    static func Place(cell: int, channel: int, of: int): int => (cell / 4096 * of + channel) * 4096 + cell % 4096
+
+    func WindOf(which: int): float => given[Wind() + which]
+
+    // The flow through a lower face: which of the two there are.
+    func Flow(cell: int, which: int, part: int): float {
+        if (cell < 0) {
+            return WindOf(part)
+        }
+
+        return cells[Place(cell, which * 3 + part, 7 + kinds)]
+    }
+
+    func Share(cell: int, part: int): float {
+        if (cell < 0) {
+            return 1f
+        }
+
+        val own = tables[slots * 27 + cell / 4096]
+        if (own < 0) {
+            return 1f
+        }
+
+        return walls[(own * 7 + part) * 4096 + cell % 4096]
+    }
+
+    func WallFlow(cell: int, part: int): float {
+        val own = tables[slots * 27 + cell / 4096]
+        if (own < 0) {
+            return 0f
+        }
+
+        return walls[(own * 7 + 3 + part) * 4096 + cell % 4096]
+    }
+
+    // How much of a cell is open.
+    func Openness(cell: int): float {
+        val own = tables[slots * 27 + cell / 4096]
+        return own < 0 ? 1f : walls[(own * 7 + 6) * 4096 + cell % 4096]
+    }
+
+    // How much of a cell goes through a lower face along the axis, in a step. `cell` is the one at
+    // the place, or less than 0 where there is none.
+    func Push(block: int, cell: int, at: int3): float {
+        if (cell >= 0) {
+            return Flow(cell, 0, axis) * dt / h * Share(cell, axis)
+        }
+
+        // Past an open side it goes as it does at the side.
+        val way = Way(axis)
+        val far = axis == 0 ? at.x : (axis == 1 ? at.y : at.z)
+        val side = 13 + (axis == 0 ? 1 : (axis == 1 ? 3 : 9)) * (far < 0 ? -1 : (far > 15 ? 1 : 0))
+        if (side != 13 && tables[near + block * 27 + side] < 0) {
+            val last = Find(block, at + way * (far < 0 ? -far : 15 - far))
+            if (last >= 0) {
+                return Flow(last, 0, axis) * dt / h * Share(last, axis)
+            }
+        }
+
+        return WindOf(axis) * dt / h
+    }
+
+    func Carried(cell: int, channel: int, outside: float): float {
+        if (cell < 0) {
+            return outside
+        }
+
+        return carried[a + Place(cell, channel, Channels())]
+    }
+
+    static func Slope(before: float, after: float): float {
+        if (before * after <= 0f) {
+            return 0f
+        }
+
+        val size = min(abs(before + after) * 0.5f, min(abs(before), abs(after)) * 2f)
+        return before > 0f ? size : -size
+    }
+
+    static func Flush(value: float): float => abs(value) > 0.000000000000001f ? value : 0f
+
+    // Carries all of a cell along the axis.
+    func CarryAll(block: int, cell: int) {
+        val at = Cell(cell)
+        val way = Way(axis)
+        var there: int[5]
+        there[0] = Find(block, at - way * 2)
+        there[1] = Find(block, at - way)
+        there[2] = block * 4096 + cell
+        there[3] = Find(block, at + way)
+        there[4] = Find(block, at + way * 2)
+        var push: float[4]
+        push[0] = Push(block, there[1], at - way)
+        push[1] = Push(block, there[2], at)
+        push[2] = Push(block, there[3], at + way)
+        push[3] = Push(block, there[4], at + way * 2)
+        Carry(there, push, -1, 6, 6 + kinds, 6 + kinds)
+        for (part in 0..<3) {
+            var raw: float[4]
+            if (part == axis) {
+                raw[0] = (push[0] + Push(block, there[0], at - way * 2)) * 0.5f
+                raw[1] = (push[1] + push[0]) * 0.5f
+                raw[2] = (push[2] + push[1]) * 0.5f
+                raw[3] = (push[3] + push[2]) * 0.5f
+            } else {
+                val back = at - Way(part)
+                raw[0] = (push[0] + Push(block, Find(block, back - way), back - way)) * 0.5f
+                raw[1] = (push[1] + Push(block, Find(block, back), back)) * 0.5f
+                raw[2] = (push[2] + Push(block, Find(block, back + way), back + way)) * 0.5f
+                raw[3] = (push[3] + Push(block, Find(block, back + way * 2), back + way * 2)) * 0.5f
+            }
+
+            Carry(there, raw, part, part, part + 1, 3 + part)
+        }
+    }
+
+    // Carries the parts from one channel on that share an air.
+    func Carry(there: int[5], raw: float[4], part: int, from: int, to: int, airAt: int) {
+        var air: float[5]
+        air[0] = Carried(there[0], airAt, 1f)
+        air[1] = Carried(there[1], airAt, 1f)
+        air[2] = Carried(there[2], airAt, 1f)
+        air[3] = Carried(there[3], airAt, 1f)
+        air[4] = Carried(there[4], airAt, 1f)
+        val less = min(air[1] * 0.95f / max(max(raw[1], 0f) - min(raw[0], 0f), 0.00000000000000000001f), 1f)
+        val same = min(air[2] * 0.95f / max(max(raw[2], 0f) - min(raw[1], 0f), 0.00000000000000000001f), 1f)
+        val more = min(air[3] * 0.95f / max(max(raw[3], 0f) - min(raw[2], 0f), 0.00000000000000000001f), 1f)
+        val low = raw[1] * (raw[1] > 0f ? less : same)
+        val high = raw[2] * (raw[2] > 0f ? same : more)
+        val lowLead = low > 0f ? 0.5f * (1f - low / air[1]) : -0.5f * (1f + low / air[2])
+        val highLead = high > 0f ? 0.5f * (1f - high / air[2]) : -0.5f * (1f + high / air[3])
+        val own = there[2]
+        for (channel in from..<to) {
+            val outside = part >= 0 ? WindOf(part) : 0f
+            val amount = Carried(own, channel, 0f)
+            val v0 = Carried(there[0], channel, outside) / air[0]
+            val v1 = Carried(there[1], channel, outside) / air[1]
+            val v2 = amount / air[2]
+            val v3 = Carried(there[3], channel, outside) / air[3]
+            val v4 = Carried(there[4], channel, outside) / air[4]
+            val into = low * (low > 0f ? v1 + Slope(v1 - v0, v2 - v1) * lowLead : v2 + Slope(v2 - v1, v3 - v2) * lowLead)
+            val from2 = high * (high > 0f ? v2 + Slope(v2 - v1, v3 - v2) * highLead : v3 + Slope(v3 - v2, v4 - v3) * highLead)
+            carried[b + Place(own, channel, Channels())] = Flush(amount + (into - from2))
+        }
+
+        carried[b + Place(own, airAt, Channels())] = air[2] + (low - high)
+    }
+
+    func Stirred(place: float3, which: int): float {
+        val low = floor(place)
+        val far = place - low
+        val share = far * far * (float3(3f, 3f, 3f) - far * 2f)
+        val x = int(low.x) & 31
+        val y = int(low.y) & 31
+        val z = int(low.z) & 31
+        val i = (x + 1) & 31
+        val j = (y + 1) & 31
+        val k = (z + 1) & 31
+        val near2 = lerp(lerp(Lattice(which, x, y, z), Lattice(which, i, y, z), share.x), lerp(Lattice(which, x, j, z), Lattice(which, i, j, z), share.x), share.y)
+        val far2 = lerp(lerp(Lattice(which, x, y, k), Lattice(which, i, y, k), share.x), lerp(Lattice(which, x, j, k), Lattice(which, i, j, k), share.x), share.y)
+        return lerp(near2, far2, share.z)
+    }
+
+    func Lattice(which: int, x: int, y: int, z: int): float => given[32 + ((which * 32 + z) * 32 + y) * 32 + x]
+
+    // Where a cell is, counted in cells from the box's corner.
+    func Corner(block: int): float3 => float3(float(tables[c + block * 3]), float(tables[c + block * 3 + 1]), float(tables[c + block * 3 + 2]))
+
+    func Stuff(cell: int, kind: int): float {
+        if (cell < 0) {
+            return 0f
+        }
+
+        return cells[Place(cell, 6 + kind, 7 + kinds)]
+    }
+
+    // A source's cells: `a` is where its list of blocks begins, `b` its cover.
+    func Pour(entry: int, cell: int) {
+        val block = tables[a + entry]
+        if (block < 0) {
+            return
+        }
+
+        var share = covers[(b + entry) * 4096 + cell] * Openness(block * 4096 + cell)
+        if (share <= 0f) {
+            return
+        }
+
+        if (p4 > 0f) {
+            val at = Cell(cell)
+            val place = (Corner(block) + float3(0f, float(at.y), float(at.z))) * 0.21f + float3(float(at.x) * 0.21f, time * 5f, time * 7f)
+            val lump = Stirred(place, 0) * 2f + 0.5f
+            share = share * (1f - (1f - clamp(lump, 0f, 1f)) * p4)
+        }
+
+        val from = block * 4096 + cell
+        val of = 7 + kinds
+        val smoke = share * p0
+        cells[Place(from, 6, of)] = cells[Place(from, 6, of)] + smoke
+        cells[Place(from, 7, of)] = cells[Place(from, 7, of)] + share * p1
+        cells[Place(from, 8, of)] = max(cells[Place(from, 8, of)], min(share * p2, given[Hottest()]))
+        cells[Place(from, 6 + kinds, of)] = cells[Place(from, 6 + kinds, of)] + share * p3
+        if (kinds > 4) {
+            cells[Place(from, 10, of)] = cells[Place(from, 10, of)] + smoke * p5
+            cells[Place(from, 11, of)] = cells[Place(from, 11, of)] + smoke * p6
+            cells[Place(from, 12, of)] = cells[Place(from, 12, of)] + smoke * p7
+        }
+    }
+
+    func Burn(cell: int) {
+        val of = 7 + kinds
+        val most = given[Burning()] * dt
+        val heat = cells[Place(cell, 8, of)]
+        val fuel = cells[Place(cell, 7, of)]
+        val burned = heat >= given[Ignition()] ? min(fuel, most) : 0f
+        val thinner = 1f / (1f + given[Fading()] * dt)
+        cells[Place(cell, 7, of)] = fuel - burned
+        cells[Place(cell, 6, of)] = (cells[Place(cell, 6, of)] + burned * given[Soot()]) * thinner
+        for (part in 4..<kinds) {
+            cells[Place(cell, 6 + part, of)] = (cells[Place(cell, 6 + part, of)] + burned * given[Soot()] * 0.03f) * thinner
+        }
+
+        val hot = min(heat + burned * given[BurningHeat()], given[Hottest()])
+        val glow = hot * 0.001f
+        cells[Place(cell, 8, of)] = hot / (1f + given[Mixing()] * dt) / (1f + glow * glow * glow * (given[Cooling()] * dt * 0.001f))
+        val lit = min(burned * (4f / max(most, 0.000000001f)), 1f)
+        cells[Place(cell, 9, of)] = max(cells[Place(cell, 9, of)] - dt / given[FlameTime()], lit)
+        cells[Place(cell, 6 + kinds, of)] = cells[Place(cell, 6 + kinds, of)] + burned * Openness(cell) * (given[Expansion()] / dt)
+    }
+
+    // The flow in the middle of a cell.
+    func Middle(block: int, at: int3, part: int): float => (Flow(Find(block, at), 0, part) + Flow(Find(block, at + Way(part)), 0, part)) * 0.5f
+
+    func Turns(block: int, cell: int) {
+        val at = Cell(cell)
+        val x = int3(1, 0, 0)
+        val y = int3(0, 1, 0)
+        val z = int3(0, 0, 1)
+        val half = 0.5f / h
+        val turn = float3(
+            ((Middle(block, at + y, 2) - Middle(block, at - y, 2)) - (Middle(block, at + z, 1) - Middle(block, at - z, 1))) * half,
+            ((Middle(block, at + z, 0) - Middle(block, at - z, 0)) - (Middle(block, at + x, 2) - Middle(block, at - x, 2))) * half,
+            ((Middle(block, at + x, 1) - Middle(block, at - x, 1)) - (Middle(block, at + y, 0) - Middle(block, at - y, 0))) * half)
+        val to = a + (block * 4) * 4096 + cell
+        carried[to] = turn.x
+        carried[to + 4096] = turn.y
+        carried[to + 8192] = turn.z
+        carried[to + 12288] = length(turn)
+    }
+
+    func Turn(cell: int, channel: int): float {
+        if (cell < 0) {
+            return 0f
+        }
+
+        return carried[a + Place(cell, channel, 4)]
+    }
+
+    // What puts the curls back in a cell, along a way.
+    func Curl(block: int, at: int3, part: int): float {
+        val cell = Find(block, at)
+        if (cell < 0) {
+            return 0f
+        }
+
+        val way = float3(
+            Turn(Find(block, at + int3(1, 0, 0)), 3) - Turn(Find(block, at - int3(1, 0, 0)), 3),
+            Turn(Find(block, at + int3(0, 1, 0)), 3) - Turn(Find(block, at - int3(0, 1, 0)), 3),
+            Turn(Find(block, at + int3(0, 0, 1)), 3) - Turn(Find(block, at - int3(0, 0, 1)), 3))
+        val push = cross(way, float3(Turn(cell, 0), Turn(cell, 1), Turn(cell, 2))) / (length(way) + 0.000001f)
+        return part == 0 ? push.x : (part == 1 ? push.y : push.z)
+    }
+
+    func Force(block: int, cell: int) {
+        val at = Cell(cell)
+        val own = block * 4096 + cell
+        val scale = h / given[TurbulenceSize()]
+        val curling = given[Swirl()] * 10f * dt * h
+        for (part in 0..<3) {
+            val before = Find(block, at - Way(part))
+            val thick = (Stuff(own, 0) + Stuff(before, 0)) * 0.5f
+            val hot = (Stuff(own, 2) + Stuff(before, 2)) * 0.5f
+            var speed = Flow(own, 0, part) + (min(thick, 100f) * given[Weight()] - hot * (given[Rise()] / 293f)) * given[Gravity() + part] * dt
+            val there = min(thick * 4f + hot * 0.005f, 1f)
+            if (given[Turbulence()] > 0f && there > 0f) {
+                val line = Corner(block) + float3(0f, float(at.y), float(at.z))
+                val place = line * scale + float3(0.31f, 0.77f, 1.3f) * (time * 0.7f)
+                val along = float3(float(at.x) * scale, 0f, 0f)
+                speed = speed + there * (Stirred(place + along, part) + Stirred(place * 2.1f + along * 2.1f, part) * 0.5f) * given[Turbulence()] * dt
+            }
+
+            if (curling > 0f) {
+                speed = speed + (Curl(block, at, part) + Curl(block, at - Way(part), part)) * 0.5f * curling
+            }
+
+            cells[Place(own, 3 + part, 7 + kinds)] = clamp(speed, -given[Fastest()], given[Fastest()])
+        }
+    }
+
+    // What goes through a face, by the air and by the wall.
+    func Through(cell: int, part: int): float {
+        if (cell < 0) {
+            return 0f
+        }
+
+        val share = Share(cell, part)
+        val speed = Flow(cell, 1, part)
+        return share < 1f ? speed * share + WallFlow(cell, part) * (1f - share) : speed
+    }
+
+    func Vector(from: int, cell: int): float => cell < 0 ? 0f : pressed[from + cell]
+
+    // What a guess comes to in a cell, and one over what holds the cell, or 0 where the pressure is
+    // zero.
+    func Applied(block: int, cell: int, from: int): float2 {
+        val at = Cell(cell)
+        val x0 = Vector(from, Find(block, at - int3(1, 0, 0)))
+        val x1 = Vector(from, Find(block, at + int3(1, 0, 0)))
+        val y0 = Vector(from, Find(block, at - int3(0, 1, 0)))
+        val y1 = Vector(from, Find(block, at + int3(0, 1, 0)))
+        val z0 = Vector(from, Find(block, at - int3(0, 0, 1)))
+        val z1 = Vector(from, Find(block, at + int3(0, 0, 1)))
+        val middle = pressed[from + block * 4096 + cell]
+        val own = tables[rough + block]
+        if (own < 0) {
+            return float2((middle * 6f - ((x0 + x1) + (y0 + y1) + (z0 + z1))) * open, 1f / (open * 6f))
+        }
+
+        val w = weights + own * 32768 + cell
+        val about = given[w] * x0 + given[w + 4096] * x1 + given[w + 8192] * y0 + given[w + 12288] * y1 + given[w + 16384] * z0 + given[w + 20480] * z1
+        return float2(given[w + 24576] * middle - about, given[w + 28672])
+    }
+
+    func Over(block: int, cell: int): float {
+        val own = tables[rough + block]
+        return own < 0 ? 1f / (open * 6f) : given[weights + own * 32768 + 28672 + cell]
+    }
+
+    // The sum of the eight finer cells: `d` is where each block's eight begin in the tables.
+    func Gathered(block: int, cell: int): float {
+        val at = Cell(cell)
+        val fine = tables[d + block * 8 + at.z / 8 * 4 + at.y / 8 * 2 + at.x / 8]
+        if (fine < 0) {
+            return 0f
+        }
+
+        val from = a + fine * 4096 + ((at.z % 8 * 2) * 16 + at.y % 8 * 2) * 16 + at.x % 8 * 2
+        return (pressed[from] + pressed[from + 1]) + (pressed[from + 16] + pressed[from + 17]) + (pressed[from + 256] + pressed[from + 257]) + (pressed[from + 272] + pressed[from + 273])
+    }
+
+    // Where the 64 cells' numbers begin in `facts`.
+    func Parts(): int => 128 + slots * 2
+
+    func Row(block: int, part: int) {
+        val from = block * 4096 + part * 64
+        val to = Parts() + (block * 64 + part) * 2
+        if (stage == 17) {
+            var sum = 0f
+            for (at in 0..<64) {
+                sum = sum + pressed[a + from + at] * pressed[b + from + at]
+            }
+
+            facts[to] = sum
+            return
+        }
+
+        if (stage == 18) {
+            var most = 0f
+            for (at in 0..<64) {
+                most = max(most, abs(pressed[a + from + at]))
+            }
+
+            facts[to] = most
+            return
+        }
+
+        // How fast it goes, and which sides anything is near to, from 5 cells and from 9.
+        var fastest = 0f
+        var bits = 0
+        for (at in 0..<64) {
+            val cell = from + at
+            fastest = max(fastest, max(abs(Flow(cell, 0, 0)), max(abs(Flow(cell, 0, 1)), abs(Flow(cell, 0, 2)))))
+            if (Stuff(cell, 0) > 0.0001f || Stuff(cell, 1) > 0.0001f || Stuff(cell, 2) > 0.5f || Stuff(cell, 3) > 0.001f) {
+                val place = Cell(cell % 4096)
+                bits = bits | Sides(place, 5) | (Sides(place, 9) * 128)
+            }
+        }
+
+        facts[to] = fastest
+        facts[to + 1] = float(bits)
+    }
+
+    static func Sides(at: int3, about: int): int {
+        return 64 + (at.x < about ? 1 : 0) + (at.x >= 16 - about ? 2 : 0) + (at.y < about ? 4 : 0) + (at.y >= 16 - about ? 8 : 0) + (at.z < about ? 16 : 0) + (at.z >= 16 - about ? 32 : 0)
+    }
+
+    // Of the 64 parts of a block: 0 the sum, 1 the largest, 2 the largest and all bits.
+    func Fold(block: int) {
+        val from = Parts() + block * 128
+        var made = 0f
+        var bits = 0
+        for (at in 0..<64) {
+            val value = facts[from + at * 2]
+            made = a == 0 ? made + value : max(made, value)
+            if (a == 2) {
+                bits = bits | int(facts[from + at * 2 + 1])
+            }
+        }
+
+        facts[128 + block * 2] = made
+        if (a == 2) {
+            facts[128 + block * 2 + 1] = float(bits)
+        }
+    }
+
+    // Of all blocks, and what follows from it. 0: how alike what is left and the guess are, as the
+    // first of them. 1: how far to go. 2: how much of the way is kept. 3: the largest, noted at `b`.
+    func All() {
+        var made = 0f
+        for (at in 0..<slots) {
+            val value = facts[128 + at * 2]
+            made = a == 3 ? max(made, value) : made + value
+        }
+
+        if (a == 0) {
+            facts[0] = made
+        } else if (a == 1) {
+            facts[1] = made > 0f && facts[0] > 0f ? facts[0] / made : 0f
+        } else if (a == 2) {
+            facts[2] = facts[0] > 0f ? made / facts[0] : 0f
+            facts[0] = made
+        } else {
+            facts[b] = made
+        }
+    }
+
+    [ComputeShader(8, 8, 1)]
+    func Main([Semantic("SV_DispatchThreadID")] id: uint3) {
+        val number = int(id.y) * 2048 + int(id.x)
+        if (stage == 20) {
+            if (number == 0) {
+                All()
+            }
+
+            return
+        }
+
+        if (stage == 19) {
+            if (number < count) {
+                Fold(first + number)
+            }
+
+            return
+        }
+
+        if (stage == 17 || stage == 18 || stage == 24) {
+            if (number < count * 64) {
+                Row(first + number / 64, number % 64)
+            }
+
+            return
+        }
+
+        if (number >= count * 4096) {
+            return
+        }
+
+        val block = first + number / 4096
+        val cell = number % 4096
+        val own = block * 4096 + cell
+        val of = 7 + kinds
+        if (stage == 0) {
+            // `d` is where the old numbers of the blocks begin, `b` the old pressure.
+            val old = tables[d + block]
+            for (part in 0..<3 + kinds) {
+                val from = part < 3 ? part : part + 3
+                carried[Place(own, part, 4 + kinds)] = old < 0 ? (part < 3 ? WindOf(part) : 0f) : cells[Place(old * 4096 + cell, from, of)]
+            }
+
+            carried[Place(own, 3 + kinds, 4 + kinds)] = old < 0 ? 0f : pressed[b + old * 4096 + cell]
+        } else if (stage == 1) {
+            for (part in 0..<3 + kinds) {
+                cells[Place(own, part < 3 ? part : part + 3, of)] = carried[Place(own, part, 4 + kinds)]
+            }
+
+            pressed[b + own] = carried[Place(own, 3 + kinds, 4 + kinds)]
+        } else if (stage == 2) {
+            for (part in 0..<3) {
+                // A blast that would be faster than anything may be is slowed down.
+                cells[Place(own, part, of)] = cells[Place(own, part, of)] * p0
+                carried[a + Place(own, part, of)] = cells[Place(own, part, of)]
+                carried[a + Place(own, 3 + part, of)] = 1f
+            }
+
+            for (kind in 0..<kinds) {
+                carried[a + Place(own, 6 + kind, of)] = Stuff(own, kind)
+            }
+
+            carried[a + Place(own, 6 + kinds, of)] = 1f
+        } else if (stage == 3) {
+            CarryAll(block, cell)
+        } else if (stage == 4) {
+            for (part in 0..<3) {
+                cells[Place(own, part, of)] = carried[a + Place(own, part, of)] / carried[a + Place(own, 3 + part, of)]
+            }
+
+            val air = carried[a + Place(own, 6 + kinds, of)]
+            for (kind in 0..<kinds) {
+                val value = carried[a + Place(own, 6 + kind, of)]
+                cells[Place(own, 6 + kind, of)] = max(kind == 2 || kind == 3 ? value / air : value, 0f)
+            }
+
+            cells[Place(own, 6 + kinds, of)] = 0f
+        } else if (stage == 5) {
+            Pour(block, cell)
+        } else if (stage == 6) {
+            Burn(own)
+        } else if (stage == 7) {
+            Turns(block, cell)
+        } else if (stage == 8) {
+            Force(block, cell)
+        } else if (stage == 9) {
+            val there = tables[a + block]
+            val share = there < 0 ? 0f : covers[(b + block) * 4096 + cell]
+            if (share > 0f) {
+                val to = there * 4096 + cell
+                cells[Place(to, 3, of)] = lerp(cells[Place(to, 3, of)], p0, share)
+                cells[Place(to, 4, of)] = lerp(cells[Place(to, 4, of)], p1, share)
+                cells[Place(to, 5, of)] = lerp(cells[Place(to, 5, of)], p2, share)
+            }
+        } else if (stage == 10) {
+            val at = Cell(cell)
+            var made = cells[Place(own, 6 + kinds, of)] * h
+            made = made - (Through(Find(block, at + int3(1, 0, 0)), 0) - Through(own, 0))
+            made = made - (Through(Find(block, at + int3(0, 1, 0)), 1) - Through(own, 1))
+            made = made - (Through(Find(block, at + int3(0, 0, 1)), 2) - Through(own, 2))
+            pressed[c + own] = made
+        } else if (stage == 11) {
+            pressed[c + own] = pressed[b + own] * Over(block, cell) * 0.85f
+        } else if (stage == 12) {
+            val made = Applied(block, cell, a)
+            pressed[c + own] = made.y > 0f ? made.x : 0f
+        } else if (stage == 13) {
+            val made = Applied(block, cell, a)
+            pressed[c + own] = made.y > 0f ? pressed[b + own] - made.x : 0f
+        } else if (stage == 14) {
+            val made = Applied(block, cell, a)
+            pressed[c + own] = pressed[a + own] + (pressed[b + own] - made.x) * made.y * 0.85f
+        } else if (stage == 15) {
+            pressed[c + own] = Gathered(block, cell)
+        } else if (stage == 16) {
+            // `d` is where each block's coarse cells begin in the tables.
+            val at = Cell(cell)
+            if (Over(block, cell) > 0f) {
+                pressed[c + own] = pressed[c + own] + pressed[a + tables[d + block] + ((at.z / 2) * 16 + at.y / 2) * 16 + at.x / 2]
+            }
+        } else if (stage == 21) {
+            pressed[c + own] = pressed[c + own] + pressed[a + own] * facts[1] * p0
+        } else if (stage == 22) {
+            pressed[c + own] = pressed[a + own] + pressed[c + own] * facts[2]
+        } else if (stage == 23) {
+            val at = Cell(cell)
+            val here = pressed[a + own]
+            for (part in 0..<3) {
+                val speed = Flow(own, 1, part) - (here - Vector(a, Find(block, at - Way(part))))
+                cells[Place(own, part, of)] = Share(own, part) > 0f ? speed : WallFlow(own, part)
+            }
+        } else if (stage == 25) {
+            pressed[c + own] = pressed[a + own]
+        }
+    }
+}

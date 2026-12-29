@@ -1,0 +1,496 @@
+module Geometry.Smoke
+
+import Geometry
+import Geometry.Volumes
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+extension SmokeBody {
+    // How far a step goes at the most, in cells.
+    static var reach: F32 => 0.9
+
+    // Random ways on a lattice that repeats: three rows for each two of its lines.
+    static fn stirring(_ seed: Seed) -> Row[] {
+        let chance = seed.branch(7)
+        return (0..<3 * 32 * 32 * 2).map { line in
+            var row = Row.zero
+            for x in 0..<16 {
+                row[x] = chance.unit(line, x) * 2 - 1
+            }
+
+            return row
+        }.toArray()
+    }
+
+    // One step of no more than `most` seconds. Gives how long it was.
+    @discardable
+    package mutating fn step(_ most: F32) throws(SmokeError) -> F32 {
+        let length = stride(most, fastest)
+        if let isIn = follow(length, { self.sides($0) }) {
+            try change(to: isIn)
+        }
+
+        if blocks.count > 0 {
+            if hasMoving {
+                moveWalls(length)
+            }
+
+            let covers = covering(length)
+            carry(length / settings.spacing)
+            let swell = change(length, covers)
+            force(length, covers)
+            press(length, swell)
+        }
+
+        time += length
+        steps += 1
+        return length
+    }
+
+    package var hasMoving: Bool => obstacles.contains { $0.motion != none }
+
+    // How long the next step is, when the fastest of it goes so fast.
+    package fn stride(_ most: F32, _ fastest: F32) -> F32 {
+        // What pushes it in the step may make it half a cell faster, and what comes in as fast.
+        var (fresh, growth) = (0 as F32, behavior.burning * behavior.expansion)
+        for one in sources where one.from < time + most && one.until > time {
+            fresh = fresh.maximum((one.velocity ?? .zero).length.minimum(settings.fastest))
+            growth = growth.maximum(one.push)
+        }
+
+        let reach = SmokeBody.reach * settings.spacing
+        // Gas takes no more than a twentieth more room in a step, or it would be made before any goes.
+        let free = (settings.spacing / settings.gravity.length.maximum(1)).squareRoot().minimum(0.05 / growth.maximum(1e-3))
+        return most.minimum((reach / fastest.maximum(0.01).maximum(fresh)).minimum(free).maximum(reach / settings.fastest))
+    }
+
+    // MARK: Where it is
+
+    // Marks the blocks a box touches, with so many cells about it.
+    fn mark(_ box: BoundingBox, _ about: F32, _ isIn: inout Bool[]) {
+        let (low, over) = (settings.bounds.minimum, 1 / (settings.spacing * 16))
+        let from = (box.minimum - low) * over - Vector3(repeating: about / 16)
+        let to = (box.maximum - low) * over + Vector3(repeating: about / 16)
+        let size = blocks.size
+        let first = (x: SmokeBody.block(from.x, size.x), y: SmokeBody.block(from.y, size.y), z: SmokeBody.block(from.z, size.z))
+        let last = (x: SmokeBody.block(to.x, size.x), y: SmokeBody.block(to.y, size.y), z: SmokeBody.block(to.z, size.z))
+        if !(to.x >= 0 && to.y >= 0 && to.z >= 0 && from.x <= F32(size.x) && from.y <= F32(size.y) && from.z <= F32(size.z)) {
+            return
+        }
+
+        for z in first.z...last.z {
+            for y in first.y...last.y {
+                for x in first.x...last.x {
+                    isIn[(z * Int(size.y) + y) * Int(size.x) + x] = true
+                }
+            }
+        }
+    }
+
+    private static fn block(_ at: F32, _ count: I32) -> Int => Int(at.maximum(0).minimum(F32(count - 1)))
+
+    // How near to a side of its block something must be for the next block to be there: at least,
+    // and when blocks are made or let go.
+    package static var near: Int => 5
+    package static var wide: Int => 9
+
+    // The blocks it needs, those it is in and those it comes within a few cells of, or `none` where
+    // it has them. `sides` says for each block which sides it is near to.
+    package fn follow(_ length: F32, _ sides: (Int) -> Int[]) -> Bool[]? {
+        let has = blocks.table
+        // Now and then those it left are let go.
+        if steps % 16 != 0 {
+            let isIn = needed(SmokeBody.near, sides(SmokeBody.near), length)
+            if !(0..<isIn.count).contains(where: { isIn[$0] && has[$0] < 0 }) {
+                return none
+            }
+        }
+
+        let isIn = needed(SmokeBody.wide, sides(SmokeBody.wide), length)
+        return (0..<isIn.count).contains { isIn[$0] != (has[$0] >= 0) } ? isIn : none
+    }
+
+    // What is seen, or felt, of smoke, fuel, heat and flame.
+    package static var least: F32[] => [1e-4, 1e-4, 0.5, 1e-3]
+
+    // Near to which sides of its block there is something: for few cells, and 128 times for more.
+    package var nearSides: Int[] {
+        get {
+            let (few, many) = (sides(SmokeBody.near), sides(SmokeBody.wide))
+            return (0..<few.count).map { few[$0] | (many[$0] << 7) }.toArray()
+        }
+    }
+
+    // The sides of each block that something in it is near to: 1 for the one before along x, 2 for
+    // the one after, and so on; and 64 where there is anything.
+    private fn sides(_ about: Int) -> Int[] {
+        let (stuff, kinds) = (self.stuff, self.kinds)
+        let least = SmokeBody.least
+        return (0..<blocks.count).parallel.withDegree(threads).map { block in
+            let from = block * kinds * 256
+            var (all, low, high) = (Row.zero, (y: 16, z: 16), (y: -1, z: -1))
+            for line in 0..<256 {
+                var row = Row.zero
+                for kind in 0..<4 {
+                    row = row.max(stuff[from + kind * 256 + line] * (1 / least[kind]))
+                }
+
+                if row.reduceMax() > 1 {
+                    all = all.max(row)
+                    let (y, z) = (line % 16, line / 16)
+                    (low, high) = ((y: low.y.min(y), z: low.z.min(z)), (y: high.y.max(y), z: high.z.max(z)))
+                }
+            }
+
+            if high.y < 0 {
+                return 0
+            }
+
+            var bits = 64
+            for x in 0..<16 where all[x] > 1 {
+                bits = bits | (x < about ? 1 : 0) | (x >= 16 - about ? 2 : 0)
+            }
+
+            return bits | (low.y < about ? 4 : 0) | (high.y >= 16 - about ? 8 : 0) | (low.z < about ? 16 : 0) | (high.z >= 16 - about ? 32 : 0)
+        }.toArray()
+    }
+
+    private fn needed(_ about: Int, _ sides: Int[], _ length: F32) -> Bool[] {
+        var isIn = Bool[](repeating: false, count: blocks.table.count)
+        let (wide, tall, deep) = (Int(blocks.size.x), Int(blocks.size.y), Int(blocks.size.z))
+        for block in 0..<blocks.count where sides[block] != 0 {
+            let place = Int(blocks.places[block])
+            let (x, y, z) = (place % wide, place / wide % tall, place / (wide * tall))
+            let bits = sides[block]
+            for c in (z - ((bits & 16) == 0 ? 0 : 1)).max(0)...(z + ((bits & 32) == 0 ? 0 : 1)).min(deep - 1) {
+                for b in (y - ((bits & 4) == 0 ? 0 : 1)).max(0)...(y + ((bits & 8) == 0 ? 0 : 1)).min(tall - 1) {
+                    for a in (x - ((bits & 1) == 0 ? 0 : 1)).max(0)...(x + ((bits & 2) == 0 ? 0 : 1)).min(wide - 1) {
+                        isIn[(c * tall + b) * wide + a] = true
+                    }
+                }
+            }
+        }
+
+        for one in sources where one.from < time + length && one.until > time {
+            mark(SmokeBody.box(one.solid, one.motion, time), F32(about), &isIn)
+        }
+
+        return isIn
+    }
+
+    static fn box(_ solid: Solid, _ motion: SolidMotion?, _ time: F32) -> BoundingBox {
+        if let motion = motion {
+            let at = motion.at(time)
+            return solid.moved(by: at.offset, turned: at.turn).bounds
+        }
+
+        return solid.bounds
+    }
+
+    // Goes over to other blocks: what is in those that stay is kept, and new ones have only the wind.
+    mutating fn change(to isIn: Bool[]) throws(SmokeError) {
+        let next = SmokeBlocks(blocks.size, isIn)
+        let needs = SmokeBody.bytes(next.count, isIn.count, kinds)
+        if memory > 0 && needs > memory {
+            throw .TooLarge(bytes: needs, limit: memory)
+        }
+
+        let (old, wind, kinds) = (blocks.table, settings.wind, self.kinds)
+        flow = SmokeBody.kept(flow, 768, old, next, threads) { Row(repeating: wind[$0 / 256]) }
+        stuff = SmokeBody.kept(stuff, kinds * 256, old, next, threads) { _ in .zero }
+        pressure = SmokeBody.kept(pressure, 256, old, next, threads) { _ in .zero }
+        move(to: next)
+    }
+
+    // Goes over to other blocks without what is in them.
+    package mutating fn move(to next: SmokeBlocks) {
+        let before = blocks
+        blocks = next
+        solver = none
+        wall(0, before)
+    }
+
+    // The obstacles are where they will be in so many seconds.
+    package mutating fn moveWalls(_ length: F32) {
+        wall(length, none)
+        solver = none
+    }
+
+    // What the pressure is worked out by here, once it is asked for.
+    package mutating fn pressing() -> SmokePressure {
+        if let solver = solver {
+            return solver
+        }
+
+        let made = SmokePressure(blocks, shares: shares, walled: walled, degree: threads)
+        solver = made
+        return made
+    }
+
+    private static fn kept(_ values: Row[], _ stride: Int, _ old: I32[], _ next: SmokeBlocks, _ threads: Int, _ fresh: @Sendable (Int) -> Row) -> Row[] {
+        var made = Row[](repeating: .zero, count: next.count * stride)
+        made.parallelModifyChunks(of: stride, degree: threads) { chunk in
+            let from = Int(old[Int(next.places[chunk.startIndex / stride])])
+            for at in 0..<stride {
+                chunk[at] = from < 0 ? fresh(at) : values[from * stride + at]
+            }
+        }
+
+        return made
+    }
+
+    // MARK: Walls
+
+    // How open the faces are, and how fast what closes them goes, `length` seconds from one place of
+    // it to the next. `before` has the blocks there were: what stands still is as it was in those.
+    private mutating fn wall(_ length: F32, _ before: SmokeBlocks?) {
+        let (blocks, corner, spacing, now) = (self.blocks, settings.bounds.minimum, settings.spacing, time + length)
+        let solids = obstacles.map { one in
+            guard let motion = one.motion else {
+                return (solid: one.solid, box: one.solid.bounds, from: (offset: Vector3.zero, turn: Quaternion.identity), to: (offset: Vector3.zero, turn: Quaternion.identity))
+            }
+
+            // How fast it is, over a step of its own when nothing has gone on yet.
+            let (to, from) = (motion.at(now), motion.at(now - length.maximum(1e-3)))
+            let moved = one.solid.moved(by: to.offset, turned: to.turn)
+            return (solid: moved, box: moved.bounds, from: from, to: to)
+        }.toArray()
+
+        let isMoving = obstacles.map { $0.motion != none }.toArray()
+        let hasMoving = self.hasMoving
+        let over = 1 / length.maximum(1e-3)
+        var list: Int[] = []
+        var walled = I32[](repeating: -1, count: blocks.count)
+        for block in 0..<blocks.count {
+            let first = blocks.corner(block)
+            let low = corner + Vector3(F32(first.x - 1), F32(first.y - 1), F32(first.z - 1)) * spacing
+            let high = low + Vector3(repeating: 18 * spacing)
+            for one in solids where one.box.minimum.x <= high.x && one.box.minimum.y <= high.y && one.box.minimum.z <= high.z && one.box.maximum.x >= low.x && one.box.maximum.y >= low.y && one.box.maximum.z >= low.z {
+                if walled[block] < 0 {
+                    walled[block] = I32(list.count)
+                    list.append(block)
+                }
+            }
+        }
+
+        let which = list
+        var shares = Row[](repeating: .zero, count: which.count * 768)
+        var speeds = shares
+        var insides = Row[](repeating: .zero, count: which.count * 256)
+        let fastest = settings.fastest
+        // Where each of them was, less than 0 for one that is new.
+        let (old, olds) = (self.shares, self.walled)
+        let was = which.map { block in
+            guard let before = before, !hasMoving, before.count > 0 else {
+                return -1
+            }
+
+            let number = Int(before.table[Int(blocks.places[block])])
+            return number < 0 ? -1 : Int(olds[number])
+        }.toArray()
+
+        parallelModifyChunks(of: 768, in: &shares, &speeds, degree: threads) { open, going in
+            let (own, first) = (open.startIndex / 768, blocks.corner(which[open.startIndex / 768]))
+            if was[own] >= 0 {
+                // What stands still has no speed.
+                for line in 0..<768 {
+                    open[line] = old[was[own] * 768 + line]
+                }
+
+                return
+            }
+
+            fn place(_ at: Int) -> Vector3 {
+                let (line, axis) = (at / 16, at / 4096)
+                let half = Vector3(axis == 0 ? 0 : 0.5, axis == 1 ? 0 : 0.5, axis == 2 ? 0 : 0.5)
+                return corner + (Vector3(F32(first.x + at % 16), F32(first.y + line % 16), F32(first.z + line / 16 % 16)) + half) * spacing
+            }
+
+            // One solid after the other, as taking one out counts a reference that all threads share.
+            var (best, nearest) = (F32[](repeating: .infinity, count: 12288), I32[](repeating: -1, count: 12288))
+            for number in 0..<solids.count {
+                let solid = solids[number].solid
+                for at in 0..<12288 {
+                    let far = solid.distance(place(at))
+                    if far < best[at] {
+                        (best[at], nearest[at]) = (far, I32(number))
+                    }
+                }
+            }
+
+            for line in 0..<768 {
+                var (row, speed) = (Row(repeating: 1), Row.zero)
+                for x in 0..<16 {
+                    let at = line * 16 + x
+                    let share = (best[at] / spacing + 0.5).maximum(0).minimum(1)
+                    row[x] = share < 0.05 ? 0 : share
+                    if nearest[at] >= 0 && share < 1 && isMoving[Int(nearest[at])] {
+                        let (from, to) = (solids[Int(nearest[at])].from, solids[Int(nearest[at])].to)
+                        let back = Quaternion(-to.turn.x, -to.turn.y, -to.turn.z, to.turn.w)
+                        let there = place(at)
+                        let found = (there - (from.turn.transform(back.transform(there - to.offset)) + from.offset))[line / 256] * over
+                        speed[x] = found == found ? found.maximum(-fastest).minimum(fastest) : 0
+                    }
+                }
+
+                open[line] = row
+                going[line] = speed
+            }
+        }
+
+        let (lost, found) = (openness, was)
+        insides.parallelModifyChunks(of: 256, degree: threads) { chunk in
+            let (own, first) = (chunk.startIndex / 256, blocks.corner(which[chunk.startIndex / 256]))
+            if found[own] >= 0 {
+                for line in 0..<256 {
+                    chunk[line] = lost[found[own] * 256 + line]
+                }
+
+                return
+            }
+
+            for line in 0..<256 {
+                chunk[line] = Row(repeating: 1)
+            }
+
+            for one in solids {
+                let solid = one.solid
+                for line in 0..<256 {
+                    var row = chunk[line]
+                    for x in 0..<16 {
+                        let place = corner + (Vector3(F32(first.x + x), F32(first.y + line % 16), F32(first.z + line / 16)) + Vector3(repeating: 0.5)) * spacing
+                        row[x] = row[x].minimum((solid.distance(place) / spacing + 0.5).maximum(0))
+                    }
+
+                    chunk[line] = row
+                }
+            }
+        }
+
+        (self.walled, self.shares, wallFlow, openness) = (walled, shares, speeds, insides)
+    }
+
+    // MARK: Carrying
+
+    // Carries all of it along the flow, one axis after the other, and the other way about every
+    // other step. What goes through a face leaves one cell and comes to the next, so none is lost.
+    private mutating fn carry(_ scale: F32) {
+        let (blocks, walled, shares, flow, kinds, threads) = (self.blocks, self.walled, self.shares, self.flow, self.kinds, self.threads)
+        let count = blocks.count
+        // How much of a cell goes through each face.
+        var (now, spare, through) = (Row[](), Row[](), Row[]())
+        (now, spare, through) = (work, self.spare, self.through)
+        (work, self.spare, self.through) = ([], [], [])
+        SmokeBody.fit(&through, count * 768)
+        through.parallelModifyChunks(of: 768, degree: threads) { chunk in
+            let own = Int(walled[chunk.startIndex / 768])
+            for at in 0..<768 {
+                let speed = flow[chunk.startIndex + at] * scale
+                chunk[at] = own < 0 ? speed : speed * shares[own * 768 + at]
+            }
+        }
+
+        // The flow, how much air each part of it has, what is in the cells, and how much air those.
+        let (stuff, stride) = (self.stuff, (7 + kinds) * 256)
+        SmokeBody.fit(&now, count * stride)
+        SmokeBody.fit(&spare, count * stride)
+        now.parallelModifyChunks(of: stride, degree: threads) { chunk in
+            let block = chunk.startIndex / stride
+            for at in 0..<768 {
+                chunk[at] = flow[block * 768 + at]
+            }
+
+            for at in 0..<kinds * 256 {
+                chunk[1536 + at] = stuff[block * kinds * 256 + at]
+            }
+
+            for at in 0..<256 {
+                for part in [3, 4, 5, 6 + kinds] {
+                    chunk[part * 256 + at] = Row(repeating: 1)
+                }
+            }
+        }
+
+        for turn in 0..<3 {
+            sweep(steps % 2 == 0 ? turn : 2 - turn, through, scale, now, into: &spare)
+            (now, spare) = (spare, now)
+        }
+
+        settle(now)
+        (work, self.spare, self.through) = (now, spare, through)
+    }
+
+    private fn sweep(_ axis: Int, _ faces: Row[], _ scale: F32, _ before: Row[], into made: inout Row[]) {
+        let (blocks, kinds, calm, stride) = (self.blocks, self.kinds, settings.wind, (7 + self.kinds) * 256)
+        let wind = calm[axis] * scale
+        // Four blocks at a time, which use the same room.
+        made.parallelModifyChunks(of: stride * 4, degree: threads) { chunk in
+            var push = F32[](repeating: 0, count: 8000)
+            var sweep = SmokeSweep(axis)
+            for number in 0..<chunk.count / stride {
+                let (block, to) = (chunk.startIndex / stride + number, number * stride)
+                let near = blocks.near[block * 27..<block * 27 + 27]
+                SmokeBlocks.pad(near, faces[0...], stride: 768, from: axis * 256, 2, (x: 2, y: 2, z: 2), outside: wind, into: &push)
+                SmokeBody.extend(near, axis, &push)
+                for part in 0..<3 {
+                    SmokeBlocks.pad(near, before[0...], stride: stride, from: 768 + part * 256, 2, sweep.about, outside: 1, into: &sweep.air)
+                    sweep.prepare(push[0...], offset: part)
+                    sweep.carry(before[0...], stride, part * 256, near, outside: calm[part], chunk, to)
+                    sweep.finish(chunk, to + 768 + part * 256)
+                }
+
+                SmokeBlocks.pad(near, before[0...], stride: stride, from: (6 + kinds) * 256, 2, sweep.about, outside: 1, into: &sweep.air)
+                sweep.prepare(push[0...], offset: -1)
+                for kind in 0..<kinds {
+                    sweep.carry(before[0...], stride, (6 + kind) * 256, near, outside: 0, chunk, to)
+                }
+
+                sweep.finish(chunk, to + (6 + kinds) * 256)
+            }
+        }
+    }
+
+    // Takes over what was carried.
+    private mutating fn settle(_ after: Row[]) {
+        let (kinds, stride) = (self.kinds, (7 + self.kinds) * 256)
+        self.flow.parallelModifyChunks(of: 768, degree: threads) { chunk in
+            let block = chunk.startIndex / 768
+            for at in 0..<768 {
+                chunk[at] = after[block * stride + at] / after[block * stride + 768 + at]
+            }
+        }
+
+        self.stuff.parallelModifyChunks(of: kinds * 256, degree: threads) { chunk in
+            let block = chunk.startIndex / (kinds * 256)
+            for at in 0..<kinds * 256 {
+                // Heat and flame are of the air, however much of it there is; the rest is amounts.
+                let isShare = at / 256 == 2 || at / 256 == 3
+                let value = after[block * stride + 1536 + at]
+                chunk[at] = (isShare ? value / after[block * stride + (6 + kinds) * 256 + at % 256] : value).max(0)
+            }
+        }
+    }
+
+    // An array of so many, whatever is in it: one that has room is used again.
+    static fn fit(_ values: inout Row[], _ count: Int) {
+        if values.count != count {
+            values = Row[](repeating: .zero, count: count)
+        }
+    }
+
+    // What goes through the faces past an open side goes as it does at the side.
+    private static fn extend(_ near: I32[:], _ axis: Int, _ values: inout F32[]) {
+        let next = [1, 20, 400][axis]
+        for (side, from, way) in [([12, 10, 4][axis], 2, -1), ([14, 16, 22][axis], 17, 1)] where near[side] < 0 {
+            for a in 0..<20 {
+                for b in 0..<20 {
+                    let at = from * next + a * (axis == 0 ? 20 : 1) + b * (axis == 2 ? 20 : 400)
+                    for off in 1...2 {
+                        values[at + off * way * next] = values[at]
+                    }
+                }
+            }
+        }
+    }
+}

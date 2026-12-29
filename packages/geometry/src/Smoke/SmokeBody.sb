@@ -1,0 +1,251 @@
+module Geometry.Smoke
+
+import Geometry
+import Geometry.Volumes
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Smoke, fire or dust in motion, in blocks of 16³ cells that are only where there is some.
+///
+/// Each step carries what is in the cells along the flow, so that all of the smoke and the fuel is
+/// kept to rounding; lets the sources in; burns, cools and stirs; and then finds the pressure that
+/// leaves as much flowing into each cell as out of it. It is the same on any number of threads and
+/// on every system.
+///
+/// It is made to be run once, for frames that are stored: see `SmokeRecording`. A copy of it is
+/// its whole state, to go on from.
+///
+/// ```sable
+/// import Geometry
+/// import Geometry.Volumes
+/// import Sable.Math.Geometry
+///
+/// let settings = SmokeSettings(bounds: BoundingBox(Vector3(-1, 0, -1), Vector3(1, 3, 1)), spacing: 0.1)
+/// let fire = SmokeSource(Solid.sphere(radius: 0.3).moved(by: Vector3(0, 0.5, 0)), smoke: 2, heat: 500)
+/// var smoke = try! SmokeBody(settings, SmokeBehavior(), sources: [fire])
+/// try! smoke.run(0.5)
+/// assert(smoke.totalSmoke > 0 && smoke.divergence <= settings.divergence)
+/// ```
+public struct SmokeBody: Sendable {
+    /// Where it is, and how finely.
+    public let settings: SmokeSettings
+
+    /// What it does.
+    public let behavior: SmokeBehavior
+
+    /// What it comes out of.
+    public let sources: SmokeSource[]
+
+    /// What it goes around.
+    public let obstacles: SmokeObstacle[]
+
+    /// What it is stirred by.
+    public let seed: Seed
+
+    /// Whether smoke has a color.
+    public let hasColor: Bool
+
+    /// How many seconds have passed.
+    public internal(set) var time: F32 = 0
+
+    /// In how many steps.
+    public internal(set) var steps: Int = 0
+
+    /// How much more flowed into some cell than out of it at the end of the last step, or less, as
+    /// a share of the cell in that step: no more than `SmokeSettings.divergence`, but where a
+    /// pocket of air is closed all round and yet pressed together.
+    public internal(set) var divergence: F32 = 0
+
+    /// How many steps the pressure took in the last step, 80 at the most.
+    public internal(set) var pressureSteps: Int = 0
+
+    // How many numbers a cell has beside its flow: smoke, fuel, heat, flame, and three of color.
+    package var kinds: Int => hasColor ? 7 : 4
+
+    package let threads: Int
+    package let memory: Int
+    package let stir: Row[]
+
+    package internal(set) var blocks: SmokeBlocks
+
+    // Three rows of the flow through the lower faces for each, then what is in the cells.
+    package internal(set) var flow: Row[] = []
+    package internal(set) var stuff: Row[] = []
+    package internal(set) var pressure: Row[] = []
+
+    // For each block the number of its walls, or less than 0; and of those how open the lower
+    // faces are, and how fast what closes them goes.
+    package internal(set) var walled: I32[] = []
+    package internal(set) var shares: Row[] = []
+    package internal(set) var wallFlow: Row[] = []
+
+    // How much of each of their cells is open.
+    package internal(set) var openness: Row[] = []
+
+    // Where nothing moves, what the pressure is worked out by is kept.
+    var solver: SmokePressure? = none
+
+    // Room for what a step works out, which is used again by the next.
+    var work: Row[] = []
+    var spare: Row[] = []
+    var through: Row[] = []
+    var room: PressureRoom = PressureRoom()
+
+    // What each source that stands covers, or `none` for one that moves.
+    let stands: SmokeCover?[]
+
+    /// Nothing yet. Throws `InvalidSetting` and `TooLarge`.
+    public init(_ settings: SmokeSettings, _ behavior: SmokeBehavior = SmokeBehavior(), sources: SmokeSource[] = [], obstacles: SmokeObstacle[] = [], seed: Seed = Seed(), hasColor: Bool = false, limits: GeneratorLimits = GeneratorLimits()) throws(SmokeError) {
+        try settings.validate()
+        try behavior.validate()
+        for one in sources {
+            try one.validate()
+        }
+
+        self.settings = settings
+        self.behavior = behavior
+        self.sources = sources
+        self.obstacles = obstacles
+        self.seed = seed
+        self.hasColor = hasColor
+        (threads, memory) = (limits.threads, limits.memory)
+        stir = SmokeBody.stirring(seed)
+        let size = settings.blocks
+        let threads = self.threads
+        stands = sources.map { $0.motion == none ? SmokeCover($0.solid, settings, size, threads) : none }.toArray()
+        blocks = SmokeBlocks(size, Bool[](repeating: false, count: Int(size.volume)))
+    }
+
+    /// Puts what `at` says in the box from `low` to `high`, as well as what is there: smoke, fuel,
+    /// heat in kelvins and how fast it goes. It is called from many threads. What is not finite is
+    /// nothing. Throws `TooLarge`.
+    public mutating fn add(_ low: Vector3, _ high: Vector3, _ at: @Sendable (Vector3) -> (smoke: F32, fuel: F32, heat: F32, velocity: Vector3)) throws(SmokeError) {
+        var isIn = blocks.table.map { $0 >= 0 }.toArray()
+        mark(BoundingBox(low, high), 1, &isIn)
+        try change(to: isIn)
+        let (blocks, corner, spacing, kinds) = (self.blocks, settings.bounds.minimum, settings.spacing, self.kinds)
+        let (fastest, hottest) = (settings.fastest, behavior.hottest)
+        stuff.parallelModifyChunks(of: kinds * 256, degree: threads) { chunk in
+            let first = blocks.corner(chunk.startIndex / (kinds * 256))
+            for line in 0..<256 {
+                for x in 0..<16 {
+                    let place = corner + Vector3(F32(first.x + x) + 0.5, F32(first.y + line % 16) + 0.5, F32(first.z + line / 16) + 0.5) * spacing
+                    if place.x >= low.x && place.y >= low.y && place.z >= low.z && place.x <= high.x && place.y <= high.y && place.z <= high.z {
+                        let found = at(place)
+                        chunk[line][x] += SmokeBody.sane(found.smoke, 1e6)
+                        chunk[256 + line][x] += SmokeBody.sane(found.fuel, 1e6)
+                        chunk[512 + line][x] = (chunk[512 + line][x] + SmokeBody.sane(found.heat, hottest)).minimum(hottest)
+                        for part in 4..<kinds.max(4) {
+                            chunk[part * 256 + line][x] += SmokeBody.sane(found.smoke, 1e6)
+                        }
+                    }
+                }
+            }
+        }
+
+        flow.parallelModifyChunks(of: 768, degree: threads) { chunk in
+            let first = blocks.corner(chunk.startIndex / 768)
+            for line in 0..<768 {
+                let axis = line / 256
+                for x in 0..<16 {
+                    let half = Vector3(axis == 0 ? 0 : 0.5, axis == 1 ? 0 : 0.5, axis == 2 ? 0 : 0.5)
+                    let place = corner + (Vector3(F32(first.x + x), F32(first.y + line % 16), F32(first.z + line / 16 % 16)) + half) * spacing
+                    if place.x >= low.x && place.y >= low.y && place.z >= low.z && place.x <= high.x && place.y <= high.y && place.z <= high.z {
+                        let speed = at(place).velocity[axis]
+                        chunk[line][x] = (chunk[line][x] + (speed == speed ? speed : 0)).maximum(-fastest).minimum(fastest)
+                    }
+                }
+            }
+        }
+    }
+
+    // A number of 0 or more, and none for what is not one.
+    static fn sane(_ value: F32, _ most: F32) -> F32 => value > 0 ? value.minimum(most) : 0
+
+    /// How much smoke there is: the sum of the cells, times how large one is, in m³ of smoke
+    /// of 1. Without sources and fading it stays as it is, but for what leaves the box.
+    public var totalSmoke: F64 => total(0)
+
+    /// How much fuel there is, in m³ of fuel of 1.
+    public var totalFuel: F64 => total(1)
+
+    private fn total(_ kind: Int) -> F64 {
+        let (stuff, kinds) = (self.stuff, self.kinds)
+        let sums = (0..<blocks.count).parallel.withDegree(threads).map { block in
+            var sum = 0 as F64
+            for at in 0..<256 {
+                sum += F64(stuff[(block * kinds + kind) * 256 + at].reduceAdd())
+            }
+
+            return sum
+        }.toArray()
+
+        return sums.reduce(0 as F64) { $0 + $1 } * F64(settings.spacing) * F64(settings.spacing) * F64(settings.spacing)
+    }
+
+    /// How fast the fastest of it goes along an axis, in m/s.
+    public var fastest: F32 => flow.reduce(Row.zero) { $0.max($1.abs()) }.reduceMax()
+
+    /// In how many blocks of 16³ cells it is, of all the box has.
+    public var blockCount: Int => blocks.count
+
+    /// The memory it holds and a step needs, in bytes.
+    public var bytes: Int => SmokeBody.bytes(blocks.count, Int(settings.blocks.volume), kinds)
+
+    // For each block its flow and what is in it, each twice; the shares that carry it, what is
+    // pressed out, and what the pressure is worked out with.
+    package static fn bytes(_ count: Int, _ all: Int, _ kinds: Int) -> Int => count * 16384 * ((3 + kinds) * 2 + 4 + 5 + 14) + all * 8
+
+    // Goes on from what a device made of it.
+    package mutating fn take(_ blocks: SmokeBlocks, _ flow: Row[], _ stuff: Row[], _ pressure: Row[], time: F32, steps: Int, divergence: F32, pressureSteps: Int) {
+        move(to: blocks)
+        (self.flow, self.stuff, self.pressure) = (flow, stuff, pressure)
+        (self.time, self.steps, self.divergence, self.pressureSteps) = (time, steps, divergence, pressureSteps)
+    }
+
+    // What a source that stands covers.
+    package fn standing(_ number: Int) -> SmokeCover? => stands[number]
+
+    // How a step that was made elsewhere came out.
+    package mutating fn note(divergence: F32, pressureSteps: Int) {
+        (self.divergence, self.pressureSteps) = (divergence, pressureSteps)
+    }
+
+    // A step was made elsewhere.
+    package mutating fn pass(_ length: F32) {
+        time += length
+        steps += 1
+    }
+
+    /// Lets it go on for so many seconds. Throws `Canceled`, after which it is where it was at the
+    /// end of a step, and `TooLarge`.
+    public mutating fn run(_ seconds: F32, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(SmokeError) {
+        if !(seconds >= 0 && seconds <= 1e5) {
+            throw .InvalidSetting(name: "seconds", reason: "must be 0 to 100000")
+        }
+
+        let work = WorkProgress(progress, total: 1000, cancel: cancel)
+        try advance(seconds, work)
+        work.done()
+    }
+
+    mutating fn advance(_ seconds: F32, _ work: WorkProgress) throws(SmokeError) {
+        var (passed, said) = (0 as F32, 0)
+        while passed < seconds {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
+            passed += try step(seconds - passed)
+            // The last of it is not a step of its own.
+            if seconds - passed < seconds * 1e-5 {
+                passed = seconds
+            }
+
+            let share = Int(passed / seconds * 1000)
+            work.finish(share - said)
+            said = share
+        }
+    }
+}

@@ -1,0 +1,159 @@
+module Geometry.Smoke
+
+import Sable.Concurrency
+import Sable.Math
+
+// The pressure that leaves as much flowing into each cell as out of it: conjugate gradients, with
+// a turn over coarser and coarser cells before each step of them.
+package struct SmokePressure: Sendable {
+    package let levels: PressureLevel[]
+    let degree: Int
+
+    // The most steps it takes.
+    package static var most: Int => 80
+
+    // How often the coarsest one is gone over.
+    package static var last: Int => 24
+
+    package init(_ blocks: SmokeBlocks, shares: Row[], walled: I32[], degree: Int) {
+        self.degree = degree
+        var levels = [PressureLevel(blocks, shares: shares, walled: walled, degree: degree)]
+        var cells = Int(blocks.size.x.max(blocks.size.y).max(blocks.size.z)) * 16
+        while cells > 4 {
+            levels.append(PressureLevel(coarserThan: levels[levels.count - 1], degree: degree))
+            cells /= 2
+        }
+
+        self.levels = levels
+    }
+
+    // Works out `pressure`, from what it is, until no cell is off by more than `limit` from what
+    // it is `wanted` to give out. Gives how far the worst is then, and in how many steps.
+    package fn solve(_ wanted: Row[], _ pressure: inout Row[], limit: F32, _ room: inout PressureRoom) -> (rest: F32, steps: Int) {
+        room.fit(levels)
+        levels[0].turn(.Rest, pressure, wanted, into: &room.wanted[0], degree: degree)
+        var worst = largest(room.wanted[0])
+        if worst <= limit {
+            return (rest: worst, steps: 0)
+        }
+
+        // One that is worse than nothing at all is not begun from.
+        if largest(wanted) < worst {
+            fill(&pressure) { _ in .zero }
+            levels[0].turn(.Rest, pressure, wanted, into: &room.wanted[0], degree: degree)
+            worst = largest(room.wanted[0])
+        }
+
+        cycle(0, &room)
+        SmokePressure.copy(room.other[0], into: &room.way, degree)
+        var share = dot(room.wanted[0], room.other[0])
+        for step in 1...SmokePressure.most {
+            levels[0].turn(.Applied, room.way, room.way, into: &room.made, degree: degree)
+            let length = dot(room.way, room.made)
+            if !(length > 0) || !(share > 0) {
+                return (rest: worst, steps: step)
+            }
+
+            let far = F32(share / length)
+            add(room.way, far, to: &pressure)
+            add(room.made, -far, to: &room.wanted[0])
+            worst = largest(room.wanted[0])
+            if worst <= limit {
+                return (rest: worst, steps: step)
+            }
+
+            cycle(0, &room)
+            let next = dot(room.wanted[0], room.other[0])
+            SmokePressure.follow(room.other[0], F32(next / share), &room.way, degree)
+            share = next
+        }
+
+        return (rest: worst, steps: SmokePressure.most)
+    }
+
+    // One turn over all the levels from this one on: a guess at what gives `wanted`, in `other`.
+    private fn cycle(_ number: Int, _ room: inout PressureRoom) {
+        let level = levels[number]
+        // The coarse ones are too small to share out.
+        let degree = level.blocks.count < 8 ? 1 : self.degree
+        level.first(room.wanted[number], into: &room.guess[number], degree: degree)
+        level.turn(.Better, room.guess[number], room.wanted[number], into: &room.other[number], degree: degree)
+        if number == levels.count - 1 {
+            for _ in 0..<SmokePressure.last / 2 {
+                level.turn(.Better, room.other[number], room.wanted[number], into: &room.guess[number], degree: degree)
+                level.turn(.Better, room.guess[number], room.wanted[number], into: &room.other[number], degree: degree)
+            }
+
+            return
+        }
+
+        level.turn(.Rest, room.other[number], room.wanted[number], into: &room.guess[number], degree: degree)
+        let coarse = levels[number + 1]
+        coarse.gathered(room.guess[number], into: &room.wanted[number + 1], degree: degree)
+        cycle(number + 1, &room)
+        coarse.spread(room.other[number + 1], onto: level, &room.other[number], degree: degree)
+        level.turn(.Better, room.other[number], room.wanted[number], into: &room.guess[number], degree: degree)
+        level.turn(.Better, room.guess[number], room.wanted[number], into: &room.other[number], degree: degree)
+    }
+
+    private fn fill(_ values: inout Row[], _ value: @Sendable (Int) -> Row) {
+        values.parallelModifyChunks(of: 256, degree: degree) { chunk in
+            for at in 0..<256 {
+                chunk[at] = value(chunk.startIndex + at)
+            }
+        }
+    }
+
+    private static fn copy(_ from: Row[], into made: inout Row[], _ degree: Int) {
+        made.parallelModifyChunks(of: 256, degree: degree) { chunk in
+            for at in 0..<256 {
+                chunk[at] = from[chunk.startIndex + at]
+            }
+        }
+    }
+
+    private static fn follow(_ added: Row[], _ kept: F32, _ way: inout Row[], _ degree: Int) {
+        let share = Row(repeating: kept)
+        way.parallelModifyChunks(of: 256, degree: degree) { chunk in
+            for at in 0..<256 {
+                chunk[at] = added[chunk.startIndex + at] + chunk[at] * share
+            }
+        }
+    }
+
+    private fn add(_ way: Row[], _ far: F32, to sum: inout Row[]) {
+        let much = Row(repeating: far)
+        sum.parallelModifyChunks(of: 256, degree: degree) { chunk in
+            for at in 0..<256 {
+                chunk[at] = chunk[at] + way[chunk.startIndex + at] * much
+            }
+        }
+    }
+
+    // The sums of the blocks are added up in their order, whichever thread made them.
+    private fn dot(_ a: Row[], _ b: Row[]) -> F64 {
+        let sums = (0..<a.count / 256).parallel.withDegree(degree).map { block in
+            var sum = Row.zero
+            for at in block * 256..<block * 256 + 256 {
+                sum = sum + a[at] * b[at]
+            }
+
+            return F64(sum.reduceAdd())
+        }.toArray()
+
+        return sums.reduce(0 as F64) { $0 + $1 }
+    }
+
+    private fn largest(_ a: Row[]) -> F32 {
+        let most = (0..<a.count / 256).parallel.withDegree(degree).map { block in
+            var most = Row.zero
+            for at in block * 256..<block * 256 + 256 {
+                most = most.max(a[at].abs())
+            }
+
+            return most.reduceMax()
+        }.toArray()
+
+        return most.reduce(0 as F32) { $0.maximum($1) }
+    }
+}

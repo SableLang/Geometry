@@ -1,0 +1,183 @@
+module Showcase
+
+import Geometry.Smoke
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+// Smoke and fire in a picture: what a ray through it loses, and what light comes from it.
+struct Gas: Sendable {
+    let low: Vector3
+    let high: Vector3
+    private let spacing: F32
+    private let size: Int3
+
+    // How much of the light a meter takes, and how much of its own it gives, from red to blue.
+    private let thick: F32[]
+    private let glow: Vector3[]
+
+    // How much of the sun and of the sky comes to it, for cells twice as wide.
+    private var sunny: F32[] = []
+    private var open: F32[] = []
+    private let half: Int3
+    let color: Vector3
+
+    // What burns the most, as lights for what is about it.
+    let lights: (at: Vector3, color: Vector3)[]
+
+    // `thickness` is how much a meter of smoke of 1 takes, `brightness` how bright a flame is.
+    init(_ frame: SmokeFrame, at offset: Vector3 = .zero, color: Vector3, thickness: F32, brightness: F32 = 1, hottest: F32 = 1500, sun: Vector3) {
+        let (wide, tall, deep) = (Int(frame.size.x) * 16, Int(frame.size.y) * 16, Int(frame.size.z) * 16)
+        var (thick, glow) = (F32[](repeating: 0, count: wide * tall * deep), Vector3[](repeating: .zero, count: wide * tall * deep))
+        let grids = ["density", "temperature", "flame"].map { name in
+            frame.grids.first { $0.name == name }!
+        }.toArray()
+
+        for number in 0..<frame.blocks.count {
+            let place = Int(frame.blocks[number])
+            let (x, y, z) = (place % Int(frame.size.x) * 16, place / Int(frame.size.x) % Int(frame.size.y) * 16, place / Int(frame.size.x * frame.size.y) * 16)
+            for at in 0..<4096 {
+                let to = ((z + at / 256) * tall + y + at / 16 % 16) * wide + x + at % 16
+                let from = number * 4096 + at
+                thick[to] = F32(grids[0].values[from]) / 65535 * grids[0].most * thickness
+                let (heat, flame) = (F32(grids[1].values[from]) / 65535 * grids[1].most / hottest, F32(grids[2].values[from]) / 65535 * grids[2].most)
+                if flame > 0.01 && heat > 0.05 {
+                    // From dark red over orange to pale yellow, as what glows does.
+                    let hot = heat.minimum(1.4)
+                    let share = flame.minimum(1) * brightness * hot * hot * hot
+                    glow[to] = Vector3(1, 0.10 + 0.42 * hot * hot, 0.01 + 0.16 * hot * hot * hot * hot) * (share * 14)
+                    thick[to] += share * 0.8
+                }
+            }
+        }
+
+        (self.thick, self.glow, self.color, spacing, size) = (thick, glow, color, frame.spacing, Int3(I32(wide), I32(tall), I32(deep)))
+        low = frame.corner + offset
+        high = low + Vector3(F32(wide), F32(tall), F32(deep)) * frame.spacing
+        half = Int3(I32(wide / 2), I32(tall / 2), I32(deep / 2))
+        // Of cubes of 16³ cells the brightest.
+        var found: (at: Vector3, color: Vector3)[] = []
+        let cell = frame.spacing * frame.spacing * frame.spacing
+        for number in 0..<frame.blocks.count {
+            let place = Int(frame.blocks[number])
+            let (x, y, z) = (place % Int(frame.size.x) * 16, place / Int(frame.size.x) % Int(frame.size.y) * 16, place / Int(frame.size.x * frame.size.y) * 16)
+            var (sum, middle, all) = (Vector3.zero, Vector3.zero, 0 as F32)
+            for at in 0..<4096 {
+                let (a, b, c) = (x + at % 16, y + at / 16 % 16, z + at / 256)
+                let light = glow[(c * tall + b) * wide + a]
+                sum = sum + light
+                middle = middle + Vector3(F32(a), F32(b), F32(c)) * light.x
+                all += light.x
+            }
+
+            if all > 0 {
+                found.append((at: low + (middle / all + Vector3(repeating: 0.5)) * frame.spacing, color: sum * cell))
+            }
+        }
+
+        lights = found.sorted { $0.color.x > $1.color.x }.prefix(24).toArray()
+        let gas = self
+        let step = spacing * 2
+        let ways = [Vector3(0, 1, 0), Vector3(0.8, 0.6, 0), Vector3(-0.8, 0.6, 0), Vector3(0, 0.6, 0.8), Vector3(0, 0.6, -0.8), Vector3(0, -1, 0)]
+        let count = Int(half.volume)
+        let light = (0..<count).parallel.map { at in
+            let (x, y, z) = (at % Int(gas.half.x), at / Int(gas.half.x) % Int(gas.half.y), at / Int(gas.half.x * gas.half.y))
+            let from = gas.low + Vector3(F32(x) + 0.5, F32(y) + 0.5, F32(z) + 0.5) * step
+            // Light that is thrown on within it comes farther than what comes straight.
+            let straight = gas.depth(from, sun, step)
+            var around: F32 = 0
+            for way in ways {
+                around += F32.exp(-gas.depth(from, way, step * 2) * 0.35)
+            }
+
+            return (sun: 0.7 * F32.exp(-straight) + 0.3 * F32.exp(-straight * 0.25), sky: around / F32(ways.count))
+        }.toArray()
+
+        sunny = light.map { $0.sun }.toArray()
+        open = light.map { $0.sky }.toArray()
+    }
+
+    // Between the middles of eight cells.
+    @inline(always)
+    private fn mixed(_ values: F32[], _ size: Int3, _ place: Vector3) -> F32 {
+        let (x, y, z) = (place.x.rounded(.Down), place.y.rounded(.Down), place.z.rounded(.Down))
+        let (i, j, k) = (Int(x), Int(y), Int(z))
+        let (wide, tall, deep) = (Int(size.x), Int(size.y), Int(size.z))
+        if i < 0 || j < 0 || k < 0 || i + 1 >= wide || j + 1 >= tall || k + 1 >= deep {
+            return 0
+        }
+
+        let (a, b, c) = (place.x - x, place.y - y, place.z - z)
+        let at = (k * tall + j) * wide + i
+        let near = (values[at] * (1 - a) + values[at + 1] * a) * (1 - b) + (values[at + wide] * (1 - a) + values[at + wide + 1] * a) * b
+        let next = at + wide * tall
+        let far = (values[next] * (1 - a) + values[next + 1] * a) * (1 - b) + (values[next + wide] * (1 - a) + values[next + wide + 1] * a) * b
+        return near * (1 - c) + far * c
+    }
+
+    private fn shine(_ place: Vector3) -> Vector3 {
+        let (x, y, z) = (place.x.rounded(.Down), place.y.rounded(.Down), place.z.rounded(.Down))
+        let (i, j, k) = (Int(x), Int(y), Int(z))
+        let (wide, tall) = (Int(size.x), Int(size.y))
+        if i < 0 || j < 0 || k < 0 || i + 1 >= wide || j + 1 >= tall || k + 1 >= Int(size.z) {
+            return .zero
+        }
+
+        let share = place - Vector3(x, y, z)
+        var sum = Vector3.zero
+        for side in 0..<8 {
+            let (a, b, c) = (side % 2, side / 2 % 2, side / 4)
+            sum = sum + glow[((k + c) * tall + j + b) * wide + i + a] * ((a == 0 ? 1 - share.x : share.x) * (b == 0 ? 1 - share.y : share.y) * (c == 0 ? 1 - share.z : share.z))
+        }
+
+        return sum
+    }
+
+    // Where a ray goes into the box and leaves it.
+    private fn range(_ from: Vector3, _ way: Vector3) -> (near: F32, far: F32) {
+        var (near, far) = (0 as F32, F32.infinity)
+        for axis in 0..<3 {
+            let over = 1 / (way[axis].abs() < 1e-9 ? 1e-9 : way[axis])
+            let (a, b) = ((low[axis] - from[axis]) * over, (high[axis] - from[axis]) * over)
+            (near, far) = (near.maximum(a.minimum(b)), far.minimum(a.maximum(b)))
+        }
+
+        return (near: near, far: far)
+    }
+
+    // How much there is on a way out of it.
+    fn depth(_ from: Vector3, _ way: Vector3, _ step: F32) -> F32 {
+        let (near, far) = range(from, way)
+        var (at, sum) = (near + step * 0.5, 0 as F32)
+        while at < far && sum < 20 {
+            sum += mixed(thick, size, (from + way * at - low) / spacing - Vector3(repeating: 0.5)) * step
+            at += step
+        }
+
+        return sum
+    }
+
+    // What is left of what stands behind, and what is seen of it, on a ray up to so far.
+    fn through(_ from: Vector3, _ way: Vector3, within: F32, _ sunlight: Vector3, _ skylight: Vector3, _ chance: F32) -> (left: F32, light: Vector3) {
+        let (near, far) = range(from, way)
+        let step = spacing * 0.5
+        var (at, left, light) = (near + step * chance, 1 as F32, Vector3.zero)
+        while at < far.minimum(within) && left > 0.004 {
+            let place = (from + way * at - low) / spacing - Vector3(repeating: 0.5)
+            let much = mixed(thick, size, place)
+            if much > 1e-4 {
+                let own = place * 0.5 - Vector3(repeating: 0.25)
+                let share = 1 - F32.exp(-much * step)
+                let lit = color * (sunlight * (mixed(sunny, half, own) * 0.55) + skylight * mixed(open, half, own))
+                light = light + (lit * share + shine(place) * step) * left
+                left *= 1 - share
+            } else {
+                light = light + shine(place) * (step * left)
+            }
+
+            at += step
+        }
+
+        return (left: left, light: light)
+    }
+}

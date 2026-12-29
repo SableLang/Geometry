@@ -1,0 +1,93 @@
+module Geometry.Smoke
+
+import Geometry
+import Sable.Concurrency
+
+/// The frames of some smoke, to be played: it is worked out once, and never again on another
+/// machine, as two smokes that begin almost alike do not stay so.
+///
+/// ```sable
+/// let scene = SmokeScene.chimney(height: 2, cells: 32)
+/// var smoke = try! scene.body()
+/// let frames = try! SmokeRecording(&smoke, frames: 4, rate: 10, after: 0.5)
+/// assert(frames.frames.count == 4 && frames.divergence <= scene.settings.divergence)
+/// // `smoke` is where the last of them is, to go on from.
+/// assert((smoke.time - 0.8).abs() < 1e-3)
+/// ```
+@derive(Equatable, Debug, Serializable)
+public struct SmokeRecording: Sendable {
+    /// The frames, each `1 / rate` seconds after the one before.
+    public let frames: SmokeFrame[]
+
+    /// How many there are to a second.
+    public let rate: F32
+
+    /// Whether the first follows the last, so that it can go on forever.
+    public let isLoop: Bool
+
+    /// The most that `SmokeBody.divergence` was at the end of any frame.
+    public let divergence: F32
+
+    /// How many bytes the frames take.
+    public var bytes: Int => frames.reduce(0) { $0 + $1.bytes }
+
+    /// Lets `body` go on, and keeps a frame of it `rate` times a second, the first after `after`
+    /// seconds.
+    ///
+    /// With `overlap` it is a loop: it goes on for so many frames more, which are mixed little by
+    /// little into the first, so that the last goes over into the first without a seam. It is for
+    /// smoke that has been going on for a while and looks alike at any time: a fire or a chimney.
+    ///
+    /// `memory` is the most the frames may take, in bytes, 0 for no limit. Throws `InvalidSetting`,
+    /// `TooLarge` as soon as they take more or the body does, and `Canceled`; the body is then where
+    /// it was.
+    public init(_ body: inout SmokeBody, frames count: Int, rate: F32 = 30, after: F32 = 0, overlap: Int = 0, memory: Int = 0, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(SmokeError) {
+        try self.init(&body, count, rate, after, overlap, memory, progress, cancel, { body, seconds, work throws(SmokeError) in try body.advance(seconds, work) }, { $0.frame() }, { $0.divergence })
+    }
+
+    // The same of what is worked out elsewhere: how it goes on, what it looks like, and how far off
+    // it is.
+    package init<Body>(_ body: inout Body, _ count: Int, _ rate: F32, _ after: F32, _ overlap: Int, _ memory: Int, _ progress: @escaping @Sendable (F32) -> Void, _ cancel: CancellationToken, _ go: (inout Body, F32, WorkProgress) throws(SmokeError) -> Void, _ frame: (Body) throws(SmokeError) -> SmokeFrame, _ divergence: (Body) -> F32) throws(SmokeError) {
+        try SmokeError.check("rate", rate, 1, 1000)
+        try SmokeError.check("after", after, 0, 1e5)
+        if count < 1 || overlap < 0 || overlap > count {
+            throw .InvalidSetting(name: "frames", reason: "must be 1 or more, and no fewer than overlap")
+        }
+
+        let work = WorkProgress(progress, total: 1000, cancel: cancel)
+        let all = after * rate + F32(count + overlap)
+        work.span(from: 0, to: after * rate / all, total: 1000)
+        if after > 0 {
+            try go(&body, after, work)
+        }
+
+        var made: SmokeFrame[] = []
+        var (bytes, worst) = (0, divergence(body))
+        for number in 0..<count + overlap {
+            work.span(from: (after * rate + F32(number)) / all, to: (after * rate + F32(number + 1)) / all, total: 1000)
+            if number > 0 || after == 0 {
+                try go(&body, 1 / rate, work)
+            }
+
+            worst = worst.maximum(divergence(body))
+            let one = try frame(body)
+            if number >= count {
+                // From all of what follows the last, to all of what the first are.
+                let at = number - count
+                bytes -= made[at].bytes
+                made[at] = .between(one, made[at], F32(at) / F32(overlap), 0)
+                bytes += made[at].bytes
+            } else {
+                made.append(one)
+                bytes += one.bytes
+            }
+
+            if memory > 0 && bytes > memory {
+                throw .TooLarge(bytes: bytes, limit: memory)
+            }
+        }
+
+        work.done()
+        (frames, self.rate, isLoop, self.divergence) = (made, rate, overlap > 0, worst)
+    }
+}

@@ -91,6 +91,7 @@ try! quads.setTexCoords(uvs)
 | build solids from shapes that melt together, and mesh them | `Solid`, `Volume` | `Geometry.Volumes` |
 | sculpt a solid with brushes, meshing only what each one reaches | `Sculpture`, `SculptBrush` | `Geometry.Volumes` |
 | let snow, mud and sand fall, pile up, be pressed and slide, and mesh what lies there | `GranularBody` | `Geometry.Granular` |
+| simulate smoke, fire, explosions and dust, and store them frame by frame, as a loop where wanted | `SmokeScene`, `SmokeBody`, `SmokeRecording` | `Geometry.Smoke` |
 | break a solid into pieces that fit, and find which touch | `Fracture` | `Geometry.Fracture` |
 | break rock, concrete, glass, wood or sheet metal the way each does, with rough faces that still fit | `BreakSettings`, `BreakMaterial` | `Geometry.Fracture` |
 | make cliffs with ledges and cracks, boulders, and scree to lay them on | `Cliffs`, `Rock`, `Scree` | `Geometry.Terrain` |
@@ -143,8 +144,8 @@ only `Geometry`, and `Geometry.Remeshing` needs the last two as well.
 ## On a graphics device
 
 `packages/geometry-gpu` runs kernels of `Geometry.Fields`, `Geometry.Terrain`,
-`Geometry.Points`, `Geometry.Granular`, `Geometry.Volumes`, `Geometry.Baking` and
-`Geometry.DistanceFields` on Vulkan or Metal, on a device you give it. A `FieldRecipe` lists the
+`Geometry.Points`, `Geometry.Granular`, `Geometry.Smoke`, `Geometry.Volumes`,
+`Geometry.Baking` and `Geometry.DistanceFields` on Vulkan or Metal, on a device you give it. A `FieldRecipe` lists the
 operations: noise, masks and blending, slope, bends, how much sky is seen, warping, blur,
 resampling and distances. Those that follow each other are joined into one dispatch. The same
 recipe runs on the CPU, which is what happens where there is no device or too little memory; the
@@ -208,6 +209,19 @@ second has 1,800 at a spacing of 4 cm:
 |---|---|---|
 | 200,000 | 7 ms | 14 ms |
 | 2,000,000 | 131 ms | 137 ms |
+
+`GpuSmokeBody` is a `SmokeBody` on the device, and `run` and `SmokeRecording.record` take one too.
+Over a few steps it is within 0.2% of the CPU's; later two smokes that began alike drift apart, as
+any do, so what every machine is to show is a recording. None of the smoke is lost, and as much flows
+into each cell as out of it, to a limit you set. A thirtieth of a second of an explosion, half a
+second after it began, and all of a recording of 100 frames:
+
+| cells across | one frame, CPU | device | 100 frames, CPU | device | body at the end | recording |
+|---|---|---|---|---|---|---|
+| 128 | 0.60 s | 2.2 s | 1 min 34 s | 4 min 32 s | 0.3 GB | 0.6 GB |
+| 256 | 3.7 s | 12 s | 11 min 42 s | stopped after 31 min | 1.8 GB | 3.3 GB |
+
+`sable bench GpuSmokeBench` measures yours.
 
 `GpuSculpture` is a `Sculpture` on the device, with the pieces of its mesh in buffers that can be
 drawn as they are. One stroke with a ball on a rock 6 m across, at 3 cm, with all it changes meshed

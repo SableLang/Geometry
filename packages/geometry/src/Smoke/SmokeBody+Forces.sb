@@ -1,0 +1,298 @@
+module Geometry.Smoke
+
+import Geometry.Volumes
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+extension SmokeBody {
+    // What a source does in a step.
+    package struct Covering: Sendable {
+        // Which of the sources it is.
+        package let number: Int
+        package let source: SmokeSource
+        package let cover: SmokeCover
+
+        // How long it is on in the step, in seconds.
+        package let on: F32
+    }
+
+    // The air's own heat, in kelvins.
+    package static var air: F32 => 293
+
+    package fn covering(_ length: F32) -> Covering[] {
+        var made: Covering[] = []
+        for number in 0..<sources.count {
+            let source = sources[number]
+            let on = source.until.minimum(time + length) - source.from.maximum(time)
+            if on > 0 {
+                let cover: SmokeCover
+                if let found = stands[number] {
+                    cover = found
+                } else {
+                    let at = source.motion!.at(time + length * 0.5)
+                    cover = SmokeCover(source.solid.moved(by: at.offset, turned: at.turn), settings, blocks.size, threads)
+                }
+
+                made.append(Covering(number: number, source: source, cover: cover, on: on))
+            }
+        }
+
+        return made
+    }
+
+    // Lets the sources in, burns, cools and thins out. Gives how much more room the gas of each cell
+    // takes, as a share in a second.
+    mutating fn change(_ length: F32, _ covers: Covering[]) -> Row[] {
+        let (blocks, kinds, behavior, stir, time) = (self.blocks, self.kinds, self.behavior, self.stir, self.time)
+        let (walled, openness) = (self.walled, self.openness)
+        var swell = Row[](repeating: .zero, count: blocks.count * 256)
+        // One array of both, as a block's are changed together.
+        let before = stuff
+        let stride = (kinds + 1) * 256
+        var all = Row[](repeating: .zero, count: blocks.count * stride)
+        all.parallelModifyChunks(of: stride, degree: threads) { chunk in
+            let block = chunk.startIndex / stride
+            for at in 0..<kinds * 256 {
+                chunk[at] = before[block * kinds * 256 + at]
+            }
+
+            let first = blocks.corner(block)
+            // A cell gives out what its open part does, or a blast would leave through a sliver.
+            let own = Int(walled[block])
+            let inside = own < 0 ? [] : openness[own * 256..<own * 256 + 256]
+            for one in covers {
+                let from = one.cover.rows(of: blocks.places[block])
+                if from < 0 {
+                    continue
+                }
+
+                // Taken out here, or each row would count references that every thread shares.
+                let (flicker, smoking, fueled, heat, push, color) = (one.source.flicker, one.source.smoke * one.on, one.source.fuel * one.on, one.source.heat, one.source.push * one.on / length, one.source.color)
+                let rows = one.cover.rows[from..<from + 256]
+                for line in 0..<256 {
+                    var share = own < 0 ? rows[line] : rows[line] * inside[line]
+                    if share.reduceMax() <= 0 {
+                        continue
+                    }
+
+                    if flicker > 0 {
+                        // Lumps of a few cells, that change some ten times a second.
+                        let at = Vector3(F32(first.x), F32(first.y + line % 16), F32(first.z + line / 16)) * 0.21
+                        let lump = SmokeBody.stirred(stir[0...], at + Vector3(0, time * 5, time * 7), 0.21, 0) * 2 + Row(repeating: 0.5)
+                        share = share * (Row(repeating: 1) - (Row(repeating: 1) - lump.max(0).min(Row(repeating: 1))) * flicker)
+                    }
+
+                    let smoke = share * smoking
+                    chunk[line] = chunk[line] + smoke
+                    chunk[256 + line] = chunk[256 + line] + share * fueled
+                    chunk[512 + line] = chunk[512 + line].max((share * heat).min(Row(repeating: behavior.hottest)))
+                    chunk[kinds * 256 + line] = chunk[kinds * 256 + line] + share * push
+                    for part in 4..<kinds.max(4) {
+                        chunk[part * 256 + line] = chunk[part * 256 + line] + smoke * color[part - 4]
+                    }
+                }
+            }
+
+            let most = behavior.burning * length
+            let thinner = 1 / (1 + behavior.fading * length)
+            let cooler = 1 / (1 + behavior.mixing * length)
+            for line in 0..<256 {
+                let heat = chunk[512 + line]
+                let fuel = chunk[256 + line]
+                let burns = heat.lanesGreaterOrEqual(to: Row(repeating: behavior.ignition))
+                let burned = Row.select(burns, fuel.min(Row(repeating: most)), .zero)
+                chunk[256 + line] = fuel - burned
+                chunk[line] = (chunk[line] + burned * behavior.soot) * thinner
+                for part in 4..<kinds.max(4) {
+                    // Soot is nearly black.
+                    chunk[part * 256 + line] = (chunk[part * 256 + line] + burned * (behavior.soot * 0.03)) * thinner
+                }
+
+                let hot = (heat + burned * behavior.burningHeat).min(Row(repeating: behavior.hottest))
+                let glow = hot * 0.001
+                chunk[512 + line] = hot * cooler / (Row(repeating: 1) + glow * glow * glow * (behavior.cooling * length * 0.001))
+                let lit = (burned * (4 / most.maximum(1e-9))).min(Row(repeating: 1))
+                chunk[768 + line] = (chunk[768 + line] - Row(repeating: length / behavior.flameTime)).max(lit)
+                chunk[kinds * 256 + line] = chunk[kinds * 256 + line] + (own < 0 ? burned : burned * inside[line]) * (behavior.expansion / length)
+            }
+        }
+
+        let made = all
+        stuff.parallelModifyChunks(of: kinds * 256, degree: threads) { chunk in
+            for at in 0..<kinds * 256 {
+                chunk[at] = made[chunk.startIndex / (kinds * 256) * stride + at]
+            }
+        }
+
+        swell.parallelModifyChunks(of: 256, degree: threads) { chunk in
+            for at in 0..<256 {
+                chunk[at] = made[chunk.startIndex / 256 * stride + kinds * 256 + at]
+            }
+        }
+
+        return swell
+    }
+
+    // One of the three ways of what stirs, -1 to 1, along a row from a place on its lattice.
+    @inline(never)
+    private static fn stirred(_ stir: Row[:], _ at: Vector3, _ step: F32, _ axis: Int) -> Row {
+        let (y, z) = (at.y.rounded(.Down), at.z.rounded(.Down))
+        let (b, c) = (at.y - y, at.z - z)
+        let (up, deep) = (b * b * (3 - 2 * b), c * c * (3 - 2 * c))
+        let (j, k) = (Int(y), Int(z))
+        // The line of the lattice at that y and z, in two halves.
+        let (one, two) = ((axis * 32 + (k & 31)) * 64, (axis * 32 + ((k + 1) & 31)) * 64)
+        let (from, next) = ((j & 31) * 2, ((j + 1) & 31) * 2)
+        let shares = ((1 - up) * (1 - deep), up * (1 - deep), (1 - up) * deep, up * deep)
+        let low = (stir[one + from] * shares.0 + stir[one + next] * shares.1) + (stir[two + from] * shares.2 + stir[two + next] * shares.3)
+        let high = (stir[one + from + 1] * shares.0 + stir[one + next + 1] * shares.1) + (stir[two + from + 1] * shares.2 + stir[two + next + 1] * shares.3)
+        // From one of its cells to the next.
+        var made = Row.zero
+        var (last, left, right) = (Int.min, 0 as F32, 0 as F32)
+        for lane in 0..<16 {
+            let place = at.x + F32(lane) * step
+            let x = place.rounded(.Down)
+            let i = Int(x)
+            if i != last {
+                last = i
+                let (n, m) = (i & 31, (i + 1) & 31)
+                left = n < 16 ? low[n] : high[n - 16]
+                right = m < 16 ? low[m] : high[m - 16]
+            }
+
+            let share = place - x
+            made[lane] = left + (right - left) * (share * share * (3 - 2 * share))
+        }
+
+        return made
+    }
+
+    // Makes the flow faster by what rises, falls, is stirred and curls, and by what the sources
+    // blow.
+    mutating fn force(_ length: F32, _ covers: Covering[]) {
+        let (blocks, kinds, behavior, stir, stuff, flow) = (self.blocks, self.kinds, self.behavior, self.stir, self.stuff, self.flow)
+        let (wind, spacing, time, fastest) = (settings.wind, settings.spacing, self.time, Row(repeating: settings.fastest))
+        let gravity = settings.gravity
+        let scale = spacing / behavior.turbulenceSize
+        let curling = behavior.swirl * 10 * length
+        self.flow.parallelModifyChunks(of: 768, degree: threads) { chunk in
+            let block = chunk.startIndex / 768
+            let near = blocks.near[block * 27..<block * 27 + 27]
+            let first = blocks.corner(block)
+            var (smoke, heat) = (F32[](repeating: 0, count: 5832), F32[](repeating: 0, count: 5832))
+            SmokeBlocks.pad(near, stuff[0...], stride: kinds * 256, from: 0, 1, (x: 1, y: 1, z: 1), outside: 0, into: &smoke)
+            SmokeBlocks.pad(near, stuff[0...], stride: kinds * 256, from: 512, 1, (x: 1, y: 1, z: 1), outside: 0, into: &heat)
+            let curls = curling > 0 ? SmokeCurls(near, flow, wind, 0.5 / spacing) : none
+            let (half, one) = (Row(repeating: 0.5), Row(repeating: 1))
+            let (thickest, thicker, hotter) = (Row(repeating: 100), Row(repeating: 4), Row(repeating: 0.005))
+            let (stirs, curled) = (Row(repeating: behavior.turbulence * length), Row(repeating: curling * spacing))
+            for axis in 0..<3 {
+                let back = [1, 18, 324][axis]
+                let (sinks, rises) = (Row(repeating: behavior.weight * gravity[axis] * length), Row(repeating: behavior.rise / SmokeBody.air * gravity[axis] * length))
+                for line in 0..<256 {
+                    let row = PressureLevel.row(line)
+                    let (thick, hot) = ((Row.load(from: smoke, at: row) + Row.load(from: smoke, at: row - back)) * half, (Row.load(from: heat, at: row) + Row.load(from: heat, at: row - back)) * half)
+                    var speed = chunk[axis * 256 + line]
+                    speed = speed + (thick.min(thickest) * sinks - hot * rises)
+                    if behavior.turbulence > 0 {
+                        let there = (thick * thicker + hot * hotter).min(one)
+                        if there.reduceMax() > 0 {
+                            let at = Vector3(F32(first.x), F32(first.y + line % 16), F32(first.z + line / 16)) * scale + Vector3(0.31, 0.77, 1.3) * (time * 0.7)
+                            let ways = SmokeBody.stirred(stir[0...], at, scale, axis) + SmokeBody.stirred(stir[0...], at * 2.1, scale * 2.1, axis) * half
+                            speed = speed + there * ways * stirs
+                        }
+                    }
+
+                    if let curls = curls {
+                        speed = speed + curls.push(axis, line, half) * curled
+                    }
+
+                    chunk[axis * 256 + line] = speed
+                }
+            }
+
+            for one in covers {
+                let from = one.cover.rows(of: blocks.places[block])
+                if let blown = one.source.velocity, from >= 0 {
+                    let rows = one.cover.rows[from..<from + 256]
+                    for at in 0..<768 {
+                        let share = rows[at % 256]
+                        chunk[at] = chunk[at] + (Row(repeating: blown[at / 256]) - chunk[at]) * share
+                    }
+                }
+            }
+
+            for at in 0..<768 {
+                chunk[at] = chunk[at].max(.zero - fastest).min(fastest)
+            }
+        }
+    }
+
+    // Finds the pressure and takes from the flow what it stops, so that as much goes into each cell
+    // as out of it, but for what `swell` says.
+    mutating fn press(_ length: F32, _ swell: Row[]) {
+        let (blocks, walled, shares, wallFlow, spacing) = (self.blocks, self.walled, self.shares, self.wallFlow, settings.spacing)
+        let solver = pressing()
+        // What goes through each face, by the air and by the wall.
+        let flow = self.flow
+        var faces = Row[](repeating: .zero, count: flow.count)
+        faces.parallelModifyChunks(of: 768, degree: threads) { chunk in
+            let own = Int(walled[chunk.startIndex / 768])
+            for at in 0..<768 {
+                let speed = flow[chunk.startIndex + at]
+                chunk[at] = own < 0 ? speed : speed * shares[own * 768 + at] + wallFlow[own * 768 + at] * (Row(repeating: 1) - shares[own * 768 + at])
+            }
+        }
+
+        let through = faces
+        var wanted = Row[](repeating: .zero, count: blocks.count * 256)
+        wanted.parallelModifyChunks(of: 256, degree: threads) { chunk in
+            let block = chunk.startIndex / 256
+            let near = blocks.near[block * 27..<block * 27 + 27]
+            var pads = F32[](repeating: 0, count: 5832)
+            for line in 0..<256 {
+                chunk[line] = swell[chunk.startIndex + line] * spacing
+            }
+
+            for axis in 0..<3 {
+                SmokeBlocks.pad(near, through[0...], stride: 768, from: axis * 256, 1, (x: axis == 0 ? 1 : 0, y: axis == 1 ? 1 : 0, z: axis == 2 ? 1 : 0), outside: 0, into: &pads)
+                let next = [1, 18, 324][axis]
+                for line in 0..<256 {
+                    let row = PressureLevel.row(line)
+                    chunk[line] = chunk[line] - (Row.load(from: pads, at: row + next) - Row.load(from: pads, at: row))
+                }
+            }
+        }
+
+        let (rest, turns) = solver.solve(wanted, &pressure, limit: settings.divergence * spacing / length, &room)
+        pressureSteps = turns
+        let found = pressure
+        self.flow.parallelModifyChunks(of: 768, degree: threads) { chunk in
+            let block = chunk.startIndex / 768
+            let own = Int(walled[block])
+            var pads = F32[](repeating: 0, count: 5832)
+            SmokeBlocks.pad(blocks.near[block * 27..<block * 27 + 27], found[0...], stride: 256, from: 0, 1, (x: 1, y: 1, z: 1), outside: 0, into: &pads)
+            for at in 0..<768 {
+                let row = PressureLevel.row(at % 256)
+                let speed = chunk[at] - (Row.load(from: pads, at: row) - Row.load(from: pads, at: row - [1, 18, 324][at / 256]))
+                chunk[at] = own < 0 ? speed : .select(shares[own * 768 + at].lanesGreater(than: 0), speed, wallFlow[own * 768 + at])
+            }
+        }
+
+        // A blast that would be faster than anything may be gives out less for that.
+        let speed = fastest
+        var slower: F32 = 1
+        if speed > settings.fastest {
+            slower = settings.fastest / speed
+            let factor = slower
+            self.flow.parallelModifyChunks(of: 768, degree: threads) { chunk in
+                for at in 0..<768 {
+                    chunk[at] = chunk[at] * factor
+                }
+            }
+        }
+
+        divergence = rest * length / spacing * slower
+    }
+}

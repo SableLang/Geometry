@@ -1,0 +1,332 @@
+module SmokeBodyTests
+
+import Geometry
+import Geometry.Smoke
+import Geometry.Testing
+import Geometry.Volumes
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn box(_ half: F32, _ spacing: F32, wind: Vector3 = .zero, fastest: F32 = 20) -> SmokeSettings {
+    return SmokeSettings(bounds: BoundingBox(Vector3(repeating: -half), Vector3(repeating: half)), spacing: spacing, wind: wind, fastest: fastest)
+}
+
+// Where the middle of the smoke is.
+fn middle(_ frame: SmokeFrame) -> Vector3 {
+    var (sum, all) = (Vector3.zero, 0 as F32)
+    for z in 0..<Int(frame.size.z) * 16 {
+        for y in 0..<Int(frame.size.y) * 16 {
+            for x in 0..<Int(frame.size.x) * 16 {
+                let much = frame.value("density", x, y, z)
+                sum = sum + Vector3(F32(x) + 0.5, F32(y) + 0.5, F32(z) + 0.5) * much
+                all += much
+            }
+        }
+    }
+
+    return frame.corner + sum / all * frame.spacing
+}
+
+fn ball(_ at: Vector3, _ radius: F32) -> (smoke: F32, fuel: F32, heat: F32, velocity: Vector3) => (smoke: at.length < radius ? 1 : 0, fuel: 0, heat: 0, velocity: .zero)
+
+// All of what a body has that shows in a frame, as numbers.
+fn values(_ body: SmokeBody) -> F32[] {
+    let frame = body.frame()
+    return frame.grids.flatMap { grid in
+        grid.values.map { F32($0) * grid.most }.toArray()
+    }.toArray()
+}
+
+fn burning(_ seed: Seed = Seed(1), limits: GeneratorLimits = GeneratorLimits(), seconds: F32 = 0.25) throws -> SmokeBody {
+    let scene = SmokeScene.fire(cells: 32)
+    var body = try scene.body(seed: seed, limits: limits)
+    try body.run(seconds)
+    return body
+}
+
+@test
+fn windCarriesABallAsFarAsItBlows() throws {
+    var body = try SmokeBody(box(1.6, 0.1, wind: Vector3(1, 0.5, 0)), .still)
+    try body.add(Vector3(repeating: -0.6), Vector3(repeating: 0.6)) { ball($0, 0.5) }
+    let before = middle(body.frame())
+    let all = body.totalSmoke
+    try body.run(0.6)
+    let moved = middle(body.frame()) - before
+    expect((moved - Vector3(0.6, 0.3, 0)).length < 0.01, "\(moved)")
+    expect((body.totalSmoke / all - 1).abs() < 1e-5)
+    // And it is still a ball: thick in the middle, and nothing twice as far out.
+    let frame = body.frame()
+    expect(frame.sample("density", Vector3(0.6, 0.3, 0)) > 0.95)
+    expect(frame.sample("density", Vector3(0.6, 1.3, 0)) < 0.01)
+}
+
+fn part(_ value: F32) -> F32 => value.isFinite ? (value * 0.37).abs().truncatingRemainder(dividingBy: 1) : 0.5
+
+@test(tags: ["property"])
+fn noneOfItIsLostWhateverStirsIt() throws {
+    forAll(cases: 40) { (a: F32, b: F32, c: F32) in
+        // What stirs it hard, but keeps it in the box.
+        var behavior = SmokeBehavior(rise: part(a), weight: part(b), cooling: 0, mixing: 0, swirl: part(c) * 2, turbulence: part(a) * 20, turbulenceSize: 0.2 + part(b), burning: 0)
+        behavior.fading = 0
+        let settings = SmokeSettings(bounds: BoundingBox(Vector3(-1.6, -1.6, -1.6), Vector3(1.6, 1.6, 1.6)), spacing: 0.1)
+        let still = SmokeObstacle(Solid.sphere(radius: 0.2).moved(by: Vector3(0, 0.7, 0)))
+        var body = try! SmokeBody(settings, behavior, obstacles: [still], seed: Seed(U64(part(c) * 1000)))
+        try! body.add(Vector3(repeating: -0.4), Vector3(repeating: 0.4)) { at in (smoke: 1 + at.x, fuel: 0.5, heat: 100 * part(b), velocity: Vector3(at.y, part(a), -at.x)) }
+        let (smoke, fuel) = (body.totalSmoke, body.totalFuel)
+        try! body.run(0.4)
+        // One in 10,000.
+        expect((body.totalSmoke / smoke - 1).abs() < 1e-4 && (body.totalFuel / fuel - 1).abs() < 1e-4, "\(body.totalSmoke / smoke) of the smoke, \(body.totalFuel / fuel) of the fuel")
+        expect(body.divergence <= settings.divergence, "\(body.divergence)")
+    }
+}
+
+@test(tags: ["property"])
+fn noSettingGivesNonsenseOrEndlessSpeed() throws {
+    forAll(cases: 40) { (key: U64) in
+        // Each setting from all of its range, the ends as likely as the middle.
+        let seed = Seed(key)
+        fn from(_ use: Int, _ low: F32, _ high: F32) -> F32 {
+            let share = seed.unit(use)
+            return share < 0.2 ? low : share > 0.8 ? high : low + (high - low) * seed.unit(use, 1) * seed.unit(use, 2)
+        }
+
+        let behavior = SmokeBehavior(rise: from(0, 0, 10), weight: from(1, 0, 10), cooling: from(2, 0, 1e5), mixing: from(3, 0, 100), fading: from(4, 0, 100), swirl: from(5, 0, 5), turbulence: from(6, 0, 1000), turbulenceSize: from(7, 1e-4, 100), ignition: from(8, 0, 5000), burning: from(9, 0, 1000), burningHeat: from(10, 0, 1e5), soot: from(11, 0, 10), expansion: from(12, 0, 100), flameTime: from(13, 0.01, 100), hottest: from(14, 1, 1e4))
+        let fastest = from(15, 0.1, 1000)
+        var settings = box(0.8, 0.1, wind: Vector3(fastest * 0.5, 0, 0), fastest: fastest)
+        settings.gravity = Vector3(0, -from(16, 0, 990), from(17, 0, 100))
+        let source = SmokeSource(.sphere(radius: 0.3), smoke: from(18, 0, 1000), fuel: from(19, 0, 1000), heat: from(20, 0, 1e4), velocity: seed.unit(21) < 0.5 ? none : Vector3(0, from(22, 0, 1e6), 0), push: from(23, 0, 1000), flicker: from(24, 0, 1))
+        var body = try! SmokeBody(settings, behavior, sources: [source], obstacles: [SmokeObstacle(Solid.box(Vector3(2, 0.4, 2)).moved(by: Vector3(0, -0.7, 0)))], seed: seed)
+        // A few steps, however short they are.
+        for _ in 0..<12 {
+            try! body.step(0.02)
+            expect(body.fastest <= fastest * 1.001, "\(body.fastest) of \(fastest)")
+        }
+
+        let frame = body.frame()
+        for grid in frame.grids {
+            expect(grid.most >= 0 && grid.most.isFinite, "\(grid.name) to \(grid.most)")
+        }
+
+        expect(body.totalSmoke.isFinite && body.totalSmoke >= 0 && body.divergence.isFinite)
+    }
+}
+
+@test
+fn asMuchFlowsIntoEachCellAsOutOfItInEachFrame() throws {
+    for scene in [SmokeScene.fire(cells: 32), .explosion(cells: 48), .chimney(cells: 32), .dust(cells: 48)] {
+        var body = try scene.body()
+        let made = try SmokeRecording(&body, frames: 8, rate: 20)
+        expect(made.divergence > 0 && made.divergence <= scene.settings.divergence, "\(made.divergence)")
+        expect(made.frames.count == 8 && made.frames[7].grids[0].most > 0.1)
+        expect(body.pressureSteps < 40, "\(body.pressureSteps)")
+    }
+}
+
+@test
+fn hotSmokeRisesAndHeavySmokeSinks() throws {
+    for (behavior, heat, way) in [(SmokeBehavior(cooling: 0, mixing: 0, turbulence: 0, burning: 0), 300 as F32, 1 as F32), (SmokeBehavior(weight: 0.5, turbulence: 0, burning: 0), 0, -1)] {
+        var body = try SmokeBody(box(1.6, 0.1), behavior)
+        try body.add(Vector3(repeating: -0.5), Vector3(repeating: 0.5)) { at in (smoke: at.length < 0.4 ? 1 : 0, fuel: 0, heat: at.length < 0.4 ? heat : 0, velocity: .zero) }
+        try body.run(0.3)
+        let moved = middle(body.frame())
+        // Less than what falls freely, as it must push the air away.
+        expect(moved.y * way > 0.05 && moved.y * way < 0.5 * 9.81 * 0.09 * 1.05, "\(moved)")
+        expect(moved.x.abs() < 0.01 && moved.z.abs() < 0.01, "\(moved)")
+    }
+}
+
+@test
+fn fuelBurnsToHeatSootAndFlame() throws {
+    var body = try SmokeBody(box(0.8, 0.1), SmokeBehavior(rise: 0, cooling: 0, mixing: 0, swirl: 0, turbulence: 0, ignition: 100, burning: 2, burningHeat: 800, soot: 0.5, expansion: 0))
+    try body.add(Vector3(repeating: -0.4), Vector3(repeating: 0)) { _ in (smoke: 0, fuel: 0.4, heat: 200, velocity: .zero) }
+    // This is too cold to burn.
+    try body.add(Vector3(repeating: 0.1), Vector3(repeating: 0.5)) { _ in (smoke: 0, fuel: 0.4, heat: 50, velocity: .zero) }
+    let fuel = body.totalFuel
+    try body.run(0.1)
+    let burned = fuel - body.totalFuel
+    // Half of it is lit, and of that burns 0.2 of 0.4 in the time.
+    expect((burned / fuel - 0.25).abs() < 0.002, "\(burned / fuel)")
+    expect((body.totalSmoke / burned - 0.5).abs() < 0.001)
+    let frame = body.frame()
+    expect((frame.sample("temperature", Vector3(repeating: -0.2)) - 360).abs() < 1)
+    expect(frame.sample("flame", Vector3(repeating: -0.2)) > 0.9 && frame.sample("flame", Vector3(repeating: 0.3)) == 0)
+    try body.run(0.6)
+    expect((body.totalFuel / fuel - 0.5).abs() < 0.002)
+}
+
+@test
+fn burningPushesOutByWhatItTakesMoreRoom() throws {
+    var body = try SmokeBody(box(1.6, 0.1, fastest: 100), SmokeBehavior(rise: 0, cooling: 0, mixing: 0, swirl: 0, turbulence: 0, ignition: 0, burning: 1, burningHeat: 0, soot: 0, expansion: 2, flameTime: 1))
+    try body.add(Vector3(repeating: -0.4), Vector3(repeating: 0.4)) { _ in (smoke: 1, fuel: 1, heat: 1, velocity: .zero) }
+    // Twice its room in a second, so in a half of one it is e as large, and as thin, but for the
+    // first step, in which nothing goes yet.
+    try body.run(0.5)
+    let there = body.frame().sample("density", .zero)
+    expect((there - F32.exp(-1)).abs() < 0.025, "\(there)")
+}
+
+@test
+fn itGoesAroundWhatStandsInTheWay() throws {
+    let wall = SmokeObstacle(Solid.box(Vector3(0.3, 1, 1)).moved(by: Vector3(0.5, 0, 0)))
+    var body = try SmokeBody(box(1.6, 0.1, wind: Vector3(2, 0, 0)), .still, obstacles: [wall])
+    try body.add(Vector3(-0.9, -0.3, -0.3), Vector3(-0.3, 0.3, 0.3)) { _ in (smoke: 1, fuel: 0, heat: 0, velocity: .zero) }
+    try body.run(0.6)
+    let frame = body.frame()
+    // Nothing of it is in the wall, and some went by its side.
+    var inside: F32 = 0
+    for y in -4...4 {
+        for z in -4...4 {
+            inside = inside.maximum(frame.sample("density", Vector3(0.5, F32(y) * 0.1, F32(z) * 0.1)))
+        }
+    }
+
+    expect(inside < 1e-3, "\(inside)")
+    expect(frame.sample("density", Vector3(0.25, 0.3, 0)) > 0.05)
+}
+
+@test
+fn aBladeThatMovesPushesItAlong() throws {
+    let push = SolidMotion { time in (offset: Vector3(-1 + time, 0, 0), turn: .identity) }
+    let blade = SmokeObstacle(.box(Vector3(0.3, 1.6, 1.6)), motion: push)
+    var body = try SmokeBody(box(1.6, 0.1), .still, obstacles: [blade])
+    try body.add(Vector3(-0.7, -0.3, -0.3), Vector3(-0.3, 0.3, 0.3)) { _ in (smoke: 1, fuel: 0, heat: 0, velocity: .zero) }
+    let before = middle(body.frame()).x
+    try body.run(0.6)
+    let moved = middle(body.frame()).x - before
+    expect(moved > 0.3 && moved < 0.7, "\(moved)")
+}
+
+@test
+fn itTakesRoomOnlyWhereItIs() throws {
+    var large = try SmokeBody(SmokeSettings(bounds: BoundingBox(Vector3(repeating: -12.8), Vector3(repeating: 12.8)), spacing: 0.1), .still)
+    expect(large.blockCount == 0 && large.frame().blocks.isEmpty)
+    try large.run(0.1)
+    try large.add(Vector3(repeating: -0.4), Vector3(repeating: 0.4)) { ball($0, 0.3) }
+    try large.run(0.1)
+    expect(large.blockCount == 8, "\(large.blockCount) of 4096")
+    // And blows out of a small box, until none is left.
+    var small = try SmokeBody(box(0.8, 0.1, wind: Vector3(4, 0, 0)), .still)
+    try small.add(Vector3(repeating: -0.4), Vector3(repeating: 0.4)) { ball($0, 0.3) }
+    try small.run(1)
+    expect(small.totalSmoke < 1e-4, "\(small.totalSmoke)")
+}
+
+// The pressure against a plain solver over a whole box, which goes over its cells one after the
+// other until nothing changes.
+@test
+fn thePressureIsThatOfAPlainSolver() throws {
+    let blocks = SmokeBlocks(Int3(2, 1, 1), [true, true])
+    // A bar across the second block is closed.
+    fn share(_ axis: Int, _ x: Int, _ y: Int, _ _z: Int) -> F32 {
+        fn isIn(_ x: Int) -> Bool => x >= 20 && x < 24 && y >= 4 && y < 9
+        return (axis == 0 && (isIn(x) || isIn(x - 1))) || (axis != 0 && isIn(x)) ? 0 : 1
+    }
+
+    var shares = Row[](repeating: .zero, count: 768)
+    for at in 0..<768 {
+        for x in 0..<16 {
+            shares[at][x] = share(at / 256, 16 + x, at % 16, at / 16 % 16)
+        }
+    }
+
+    var wanted = Row[](repeating: .zero, count: 512)
+    wanted[8 * 16 + 8][8] = 1
+    wanted[256 + 5 * 16 + 12][3] = -0.5
+    let solver = SmokePressure(blocks, shares: shares, walled: [-1, 0], degree: 0)
+    var (found, room) = (Row[](repeating: .zero, count: 512), PressureRoom())
+    let (rest, steps) = solver.solve(wanted, &found, limit: 1e-6, &room)
+    expect(rest <= 1e-6 && steps < 30, "\(rest) in \(steps)")
+
+    var plain = F64[](repeating: 0, count: 8192)
+    fn at(_ x: Int, _ y: Int, _ z: Int) -> Int => (z * 16 + y) * 32 + x
+    for _ in 0..<1500 {
+        for z in 1..<15 {
+            for y in 1..<15 {
+                for x in 1..<31 {
+                    let sides = [(share(0, x, y, z), at(x - 1, y, z)), (share(0, x + 1, y, z), at(x + 1, y, z)), (share(1, x, y, z), at(x, y - 1, z)), (share(1, x, y + 1, z), at(x, y + 1, z)), (share(2, x, y, z), at(x, y, z - 1)), (share(2, x, y, z + 1), at(x, y, z + 1))]
+                    let all = sides.reduce(0 as F64) { $0 + F64($1.0) }
+                    if all > 0 {
+                        let sum = sides.reduce(F64(wanted[x / 16 * 256 + z * 16 + y][x % 16])) { $0 + F64($1.0) * plain[$1.1] }
+                        plain[at(x, y, z)] += 1.6 * (sum / all - plain[at(x, y, z)])
+                    }
+                }
+            }
+        }
+    }
+
+    var worst: F64 = 0
+    for z in 0..<16 {
+        for y in 0..<16 {
+            for x in 0..<32 {
+                worst = worst.maximum((F64(found[x / 16 * 256 + z * 16 + y][x % 16]) - plain[at(x, y, z)]).abs())
+            }
+        }
+    }
+
+    expect(worst < 2e-5, "\(worst)")
+}
+
+@test
+fn itIsAGenerator() throws {
+    GeneratorChecks.expectSameOnAnyThreads { threads in values(try burning(limits: GeneratorLimits(threads: threads))) }
+    GeneratorChecks.expectSeedMatters { seed in values(try burning(seed)) }
+    GeneratorChecks.expectSameOnEverySystem(values(try burning()), named: "fire")
+    GeneratorChecks.expectKeepsToMemory { limits in _ = try burning(limits: limits, seconds: 0.05) }
+    GeneratorChecks.expectReportsAndStops { progress, cancel in
+        var body = try SmokeScene.fire(cells: 16).body()
+        try body.run(0.3, progress: progress, cancel: cancel)
+    }
+}
+
+@test
+fn aCopyGoesOnAsItWouldHave() throws {
+    var body = try burning()
+    var copy = body
+    try body.run(0.1)
+    try copy.run(0.1)
+    expect(values(body) == values(copy) && body.steps == copy.steps)
+}
+
+@test
+fn colorsGoWithTheSmoke() throws {
+    let red = SmokeSource(Solid.sphere(radius: 0.2).moved(by: Vector3(-0.4, 0, 0)), smoke: 5, color: Vector3(1, 0, 0))
+    let blue = SmokeSource(Solid.sphere(radius: 0.2).moved(by: Vector3(0.4, 0, 0)), smoke: 5, color: Vector3(0, 0, 1))
+    var body = try SmokeBody(box(0.8, 0.1), .still, sources: [red, blue], hasColor: true)
+    try body.run(0.2)
+    let frame = body.frame()
+    expect(frame.grids.map { $0.name }.toArray() == ["density", "temperature", "flame", "red", "green", "blue"])
+    let (left, right) = (Vector3(-0.4, 0, 0), Vector3(0.4, 0, 0))
+    expect((frame.sample("red", left) - frame.sample("density", left)).abs() < 1e-3 && frame.sample("blue", left) < 1e-3)
+    expect((frame.sample("blue", right) - frame.sample("density", right)).abs() < 1e-3 && frame.sample("green", right) == 0)
+}
+
+@test
+fn whatIsOutOfRangeIsSaid() throws {
+    var settings = box(1, 0.1)
+    settings.spacing = .nan
+    expectThrows(SmokeError.InvalidSetting(name: "spacing", reason: "must be 0.001 to 100.0")) { _ = try SmokeBody(settings) }
+    expect((try? SmokeBody(box(0.1, 0.1))) == none)
+    expect((try? SmokeBody(box(1, 0.1, wind: Vector3(100, 0, 0)))) == none)
+    expect((try? SmokeBody(box(1, 0.1), SmokeBehavior(burning: -1))) == none)
+    expect((try? SmokeBody(box(1, 0.1), sources: [SmokeSource(.nothing, heat: .infinity)])) == none)
+    var body = try SmokeBody(box(1, 0.1))
+    expect((try? body.run(-1)) == none)
+    // What is not a number is nothing.
+    try body.add(Vector3(repeating: -0.5), Vector3(repeating: 0.5)) { _ in (smoke: .nan, fuel: -1, heat: .nan, velocity: Vector3(.nan, 0, 0)) }
+    expect(body.totalSmoke == 0 && body.totalFuel == 0 && body.fastest == 0)
+    expect(SmokeError.Canceled.description() == "was canceled" && SmokeError.TooLarge(bytes: 2, limit: 1).description() == "needs 2 bytes and may have 1")
+}
+
+// A source that is half in the ground gives out what comes from its open half, wherever the ground
+// lies between two cells.
+@test(arguments: [0.0 as F32, 0.02, 0.04, 0.06, 0.09])
+fn whatIsInAnObstacleGivesNothingOut(_ top: F32) throws {
+    let ground = SmokeObstacle(Solid.box(Vector3(9, 1, 9)).moved(by: Vector3(0, top - 0.5, 0)))
+    let source = SmokeSource(.box(Vector3(0.6, 0.6, 0.6)), smoke: 1, push: 5)
+    var body = try SmokeBody(box(1.6, 0.1), .still, sources: [source], obstacles: [ground])
+    try body.run(0.1)
+    let open = 0.36 * (0.3 - top) * 0.1
+    expect((F32(body.totalSmoke) / open - 1).abs() < 0.02, "\(body.totalSmoke) and \(open)")
+}

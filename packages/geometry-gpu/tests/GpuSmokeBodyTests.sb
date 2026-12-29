@@ -1,0 +1,116 @@
+module GpuSmokeBodyTests
+
+import Geometry
+import Geometry.Gpu
+import Geometry.Smoke
+import Geometry.Volumes
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+import TestDevices
+
+// The largest difference in a grid, as a share of the largest value there is.
+private fn apart(_ a: SmokeFrame, _ b: SmokeFrame, _ name: String) -> F32 {
+    var (most, far) = (1e-9 as F32, 0 as F32)
+    for z in 0..<Int(a.size.z) * 16 {
+        for y in 0..<Int(a.size.y) * 16 {
+            for x in 0..<Int(a.size.x) * 16 {
+                let (one, other) = (a.value(name, x, y, z), b.value(name, x, y, z))
+                most = most.maximum(one)
+                far = far.maximum((one - other).abs())
+            }
+        }
+    }
+
+    return far / most
+}
+
+@test(arguments: Backend.all)
+fn aFewStepsAreTheCpus(_ backend: Backend) throws {
+    try backend.run { kernels in
+        for (name, scene, seconds) in [("fire", SmokeScene.fire(cells: 32), 0.05 as F32), ("explosion", .explosion(cells: 32), 0.03), ("chimney", .chimney(cells: 32), 0.05), ("dust", .dust(cells: 32), 0.05)] {
+            var body = try scene.body(seed: Seed(1))
+            var cpu = body
+            let made = try body.run(seconds, on: kernels)
+            expect(made.isFromDevice, made.fellBack?.description() ?? "")
+            try cpu.run(seconds)
+            let (one, other) = (cpu.frame(), body.frame())
+            expect(body.steps == cpu.steps && body.blockCount == cpu.blockCount, "\(name): \(body.steps) and \(cpu.steps), \(body.blockCount) and \(cpu.blockCount)")
+            // Rounding, and a pressure that is found to a limit and not to the last bit.
+            let (thick, hot) = (apart(one, other, "density"), apart(one, other, "temperature"))
+            expect(thick < 2e-3 && hot < 2e-3, "\(name): \(thick) and \(hot)")
+            expect((body.totalSmoke / cpu.totalSmoke - 1).abs() < 1e-3, "\(name): \(body.totalSmoke) and \(cpu.totalSmoke)")
+            expect((body.totalFuel - cpu.totalFuel).abs() <= cpu.totalFuel * 1e-3, "\(name): \(body.totalFuel) and \(cpu.totalFuel)")
+            expect(body.divergence <= scene.settings.divergence, "\(name): \(body.divergence)")
+        }
+    }
+}
+
+// What stirs it hard while an obstacle goes through it, and no smoke may come or go.
+@test(arguments: Backend.all)
+fn noneOfItIsLostAboutWhatMoves(_ backend: Backend) throws {
+    try backend.run { kernels in
+        let settings = SmokeSettings(bounds: BoundingBox(Vector3(repeating: -1.6), Vector3(repeating: 1.6)), spacing: 0.1, wind: .zero, fastest: 20)
+        let blade = SmokeObstacle(.sphere(radius: 0.3), motion: SolidMotion { time in (offset: Vector3(-0.8 + time * 3, 0, 0), turn: .identity) })
+        let behavior = SmokeBehavior(rise: 0.5, weight: 0.2, cooling: 0, mixing: 0, fading: 0, swirl: 0.5, turbulence: 5, burning: 0)
+        var body = try SmokeBody(settings, behavior, obstacles: [blade], seed: Seed(3))
+        try body.add(Vector3(repeating: -0.5), Vector3(repeating: 0.5)) { at in (smoke: at.length < 0.4 ? 1 : 0, fuel: 0, heat: 100, velocity: .zero) }
+        let all = body.totalSmoke
+        var cpu = body
+        let made = try body.run(0.3, on: kernels)
+        expect(made.isFromDevice, made.fellBack?.description() ?? "")
+        try cpu.run(0.3)
+        expect((body.totalSmoke / all - 1).abs() < 1e-4, "\(body.totalSmoke) of \(all)")
+        expect(body.divergence <= settings.divergence && body.fastest <= settings.fastest, "\(body.divergence), \(body.fastest)")
+        expect(apart(cpu.frame(), body.frame(), "density") < 0.05)
+    }
+}
+
+@test(arguments: Backend.all)
+fn aRecordingIsTheSameEachTimeAndMuchLikeTheCpus(_ backend: Backend) throws {
+    try backend.run { kernels in
+        fn made(_ kernels: GpuKernels?) throws -> SmokeRecording {
+            var body = try SmokeScene.explosion(cells: 32).body(seed: Seed(5))
+            let made = try SmokeRecording.record(&body, frames: 8, on: kernels)
+            expect(made.isFromDevice == (kernels != none), made.fellBack?.description() ?? "")
+            return made.value
+        }
+
+        let (one, cpu) = (try made(kernels), try made(none))
+        expect(try made(kernels) == one)
+        expect(one.divergence <= SmokeScene.explosion(cells: 32).settings.divergence)
+        fn all(_ frame: SmokeFrame) -> F32 {
+            var sum = 0 as F32
+            for z in 0..<Int(frame.size.z) * 16 {
+                for y in 0..<Int(frame.size.y) * 16 {
+                    for x in 0..<Int(frame.size.x) * 16 {
+                        sum += frame.value("density", x, y, z)
+                    }
+                }
+            }
+
+            return sum
+        }
+
+        let (there, here) = (all(one.frames[7]), all(cpu.frames[7]))
+        expect((there / here - 1).abs() < 0.02, "\(there) and \(here)")
+    }
+}
+
+@test
+fn whatCannotBeOnADeviceIsOnTheCpu() throws {
+    let kernels = try GpuKernels(TestDevices.null(), limits: GeneratorLimits(memory: 100_000))
+    defer {
+        kernels.dispose()
+    }
+
+    var (body, cpu) = (try SmokeScene.dust(cells: 32).body(seed: Seed(1)), try SmokeScene.dust(cells: 32).body(seed: Seed(1)))
+    let made = try body.run(0.02, on: kernels)
+    try cpu.run(0.02)
+    expect(!made.isFromDevice && made.fellBack != none)
+    expect(body.frame() == cpu.frame())
+    let stop = CancellationTokenSource()
+    stop.cancel()
+    expectThrows(SmokeError.Canceled) { _ = try SmokeRecording.record(&body, frames: 2, on: none, cancel: stop.token) }
+}

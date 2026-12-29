@@ -1,0 +1,163 @@
+module Geometry.Smoke
+
+import Sable.Concurrency
+import Sable.Math
+
+// Carries a block's values along one axis: each face takes from the cell the flow comes from what
+// stands before it, by a line through that cell that is no steeper than to its neighbors, so that
+// nothing gets larger or smaller than what was about it.
+struct SmokeSweep {
+    let about: (x: Int, y: Int, z: Int)
+
+    // How far the next cell along the axis is in a cube with a rim of two.
+    private let next: Int
+
+    // The rows of the cells, with one more, and two, at each end; and those of the faces.
+    private let cells: Int[]
+    private let wider: Int[]
+    private let widest: Int[]
+    private let faces: Int[]
+
+    private var flux: F32[] = F32[](repeating: 0, count: 8000)
+    private var ahead: F32[] = F32[](repeating: 0, count: 8000)
+    var air: F32[] = F32[](repeating: 1, count: 8000)
+    private var raw: F32[] = F32[](repeating: 0, count: 8000)
+    private var given: F32[] = F32[](repeating: 1, count: 8000)
+    private var moved: F32[] = F32[](repeating: 0, count: 8000)
+    private var amounts: F32[] = F32[](repeating: 0, count: 8000)
+    private var values: F32[] = F32[](repeating: 0, count: 8000)
+
+    init(_ axis: Int) {
+        about = (x: axis == 0 ? 2 : 0, y: axis == 1 ? 2 : 0, z: axis == 2 ? 2 : 0)
+        let next = [1, 20, 400][axis]
+        self.next = next
+        cells = SmokeSweep.rows(axis, next, -1, 16)
+        wider = SmokeSweep.rows(axis, next, -1, 17)
+        widest = SmokeSweep.rows(axis, next, -2, 17)
+        faces = SmokeSweep.rows(axis, next, 0, 16)
+    }
+
+    // Where each row begins of the cells from `first` to `last` along the axis. Along x it is the
+    // same rows, begun once at each end, so that it goes over some twice.
+    private static fn rows(_ axis: Int, _ next: Int, _ first: Int, _ last: Int) -> Int[] {
+        var made: Int[] = []
+        for line in 0..<256 {
+            let row = ((line / 16 + 2) * 20 + line % 16 + 2) * 20 + 2
+            if axis == 0 {
+                made.append(row + first)
+                made.append(row + last - 15)
+                continue
+            }
+
+            let at = axis == 1 ? line % 16 : line / 16
+            made.append(row)
+            if at < last - 15 {
+                made.append(row + 16 * next)
+            }
+
+            if at >= 16 + first {
+                made.append(row - 16 * next)
+            }
+        }
+
+        return made
+    }
+
+    // How much air goes through each face, and what is left in the cell it comes from. `offset` is
+    // the part of the flow that is carried, whose cells lie half a cell before the others, or -1
+    // for what is in the cells.
+    mutating fn prepare(_ push: F32[:], offset: Int) {
+        SmokeSweep.average(wider[0...], push, offset < 0 ? 0 : [1, 20, 400][offset], &raw)
+        SmokeSweep.limit(cells[0...], raw[0...], air[0...], next, &given)
+        SmokeSweep.pass(faces[0...], raw[0...], given[0...], next, &flux)
+        SmokeSweep.lead(faces[0...], flux[0...], air[0...], next, &ahead)
+    }
+
+    // The flow from one cell to the next: half of the faces on both sides of where it is.
+    @inline(never)
+    private static fn average(_ rows: Int[:], _ push: F32[:], _ back: Int, _ raw: inout F32[]) {
+        let half = Row(repeating: 0.5)
+        for at in rows {
+            raw.store((Row.load(from: push, at: at) + Row.load(from: push, at: at - back)) * half, at: at)
+        }
+    }
+
+    // No cell gives more than it has.
+    @inline(never)
+    private static fn limit(_ rows: Int[:], _ raw: F32[:], _ air: F32[:], _ next: Int, _ given: inout F32[]) {
+        let (zero, least, most, one) = (Row.zero, Row(repeating: 1e-20), Row(repeating: 0.95), Row(repeating: 1))
+        for at in rows {
+            let leaves = Row.load(from: raw, at: at + next).max(zero) - Row.load(from: raw, at: at).min(zero)
+            given.store((Row.load(from: air, at: at) * most / leaves.max(least)).min(one), at: at)
+        }
+    }
+
+    @inline(never)
+    private static fn pass(_ rows: Int[:], _ raw: F32[:], _ given: F32[:], _ next: Int, _ flux: inout F32[]) {
+        let zero = Row.zero
+        for at in rows {
+            let flow = Row.load(from: raw, at: at)
+            flux.store(flow * Row.select(flow.lanesGreater(than: zero), .load(from: given, at: at - next), .load(from: given, at: at)), at: at)
+        }
+    }
+
+    // Half of what the face does not take of the cell it takes from, along the flow.
+    @inline(never)
+    private static fn lead(_ rows: Int[:], _ flux: F32[:], _ air: F32[:], _ next: Int, _ ahead: inout F32[]) {
+        let (zero, one, up, down) = (Row.zero, Row(repeating: 1), Row(repeating: 0.5), Row(repeating: -0.5))
+        for at in rows {
+            let moved = Row.load(from: flux, at: at)
+            let isUp = moved.lanesGreater(than: zero)
+            let from = Row.select(isUp, .load(from: air, at: at - next), .load(from: air, at: at))
+            ahead.store((one - moved.abs() / from) * Row.select(isUp, up, down), at: at)
+        }
+    }
+
+    // Carries the amounts of a block that begin at `from`, into its rows of a chunk, from `to` on.
+    mutating fn carry(_ all: Row[:], _ stride: Int, _ from: Int, _ near: I32[:], outside: F32, _ chunk: ArrayChunk<Row>, _ to: Int) {
+        SmokeBlocks.pad(near, all, stride: stride, from: from, 2, about, outside: outside, into: &amounts)
+        SmokeSweep.share(widest[0...], amounts[0...], air[0...], &values)
+        SmokeSweep.move(faces[0...], values[0...], flux[0...], ahead[0...], next, &moved)
+        SmokeSweep.settle(amounts[0...], moved[0...], next, chunk, to + from)
+    }
+
+    @inline(never)
+    private static fn share(_ rows: Int[:], _ amounts: F32[:], _ air: F32[:], _ values: inout F32[]) {
+        for at in rows {
+            values.store(Row.load(from: amounts, at: at) / Row.load(from: air, at: at), at: at)
+        }
+    }
+
+    @inline(never)
+    private static fn move(_ rows: Int[:], _ values: F32[:], _ flux: F32[:], _ ahead: F32[:], _ next: Int, _ moved: inout F32[]) {
+        let (zero, half, two) = (Row.zero, Row(repeating: 0.5), Row(repeating: 2))
+        for at in rows {
+            let flow = Row.load(from: flux, at: at)
+            let isUp = flow.lanesGreater(than: zero)
+            let (b, c) = (Row.load(from: values, at: at - next), Row.load(from: values, at: at))
+            let (first, middle, last) = (b - Row.load(from: values, at: at - 2 * next), c - b, Row.load(from: values, at: at + next) - c)
+            let side = Row.select(isUp, first, last)
+            // No steeper than twice the smaller, and none at a top or a bottom.
+            let size = ((side + middle).abs() * half).min(side.abs().min(middle.abs()) * two)
+            let slope = Row.select((side * middle).lanesGreater(than: zero), .select(middle.lanesGreater(than: zero), size, zero - size), zero)
+            moved.store(flow * (Row.select(isUp, b, c) + slope * Row.load(from: ahead, at: at)), at: at)
+        }
+    }
+
+    // What a row has, and what comes less what goes. The least of it at the edge is nothing, as the
+    // smallest numbers there are take a processor many times as long.
+    @inline(never)
+    private static fn settle(_ was: F32[:], _ moved: F32[:], _ next: Int, _ chunk: ArrayChunk<Row>, _ from: Int) {
+        let (zero, least) = (Row.zero, Row(repeating: 1e-15))
+        for line in 0..<256 {
+            let at = ((line / 16 + 2) * 20 + line % 16 + 2) * 20 + 2
+            let has = Row.load(from: was, at: at) + (Row.load(from: moved, at: at) - Row.load(from: moved, at: at + next))
+            chunk[from + line] = .select(has.abs().lanesGreater(than: least), has, zero)
+        }
+    }
+
+    // How much air is in each cell then.
+    fn finish(_ chunk: ArrayChunk<Row>, _ from: Int) {
+        SmokeSweep.settle(air[0...], flux[0...], next, chunk, from)
+    }
+}

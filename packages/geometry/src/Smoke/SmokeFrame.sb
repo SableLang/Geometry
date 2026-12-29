@@ -1,0 +1,141 @@
+module Geometry.Smoke
+
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// Smoke at one moment, as it is stored: grids by name, of the blocks of 16³ cells that have
+/// anything in them.
+///
+/// ```sable
+/// import Geometry.Volumes
+/// import Sable.Math.Geometry
+///
+/// let settings = SmokeSettings(bounds: BoundingBox(Vector3(-1, 0, -1), Vector3(1, 2, 1)), spacing: 0.1)
+/// var smoke = try! SmokeBody(settings, .still)
+/// try! smoke.add(Vector3(-0.5, 0.5, -0.5), Vector3(0.5, 1.5, 0.5)) { _ in (smoke: 0.5, fuel: 0, heat: 0, velocity: .zero) }
+/// let frame = smoke.frame()
+/// assert((frame.sample("density", Vector3(0, 1, 0)) - 0.5).abs() < 1e-4)
+/// assert(frame.sample("density", Vector3(0, 0.2, 0)) == 0)
+/// ```
+@derive(Equatable, Debug, Serializable)
+public struct SmokeFrame: Sendable {
+    /// When it is, in seconds.
+    public let time: F32
+
+    /// The corner of the box, from which cells are counted.
+    public let corner: Vector3
+
+    /// How wide a cell is, in meters.
+    public let spacing: F32
+
+    /// How many blocks the box has each way.
+    public let size: Int3
+
+    /// Where each block is that is kept: along x first, then y, then z, from the least on.
+    public let blocks: I32[]
+
+    /// What there is of each cell.
+    public let grids: SmokeGrid[]
+
+    /// What a grid has at a cell, counted from the corner, or 0 where there is none.
+    public fn value(_ name: String, _ x: Int, _ y: Int, _ z: Int) -> F32 {
+        for grid in grids where grid.name == name {
+            return value(grid, x, y, z)
+        }
+
+        return 0
+    }
+
+    private fn value(_ grid: SmokeGrid, _ x: Int, _ y: Int, _ z: Int) -> F32 {
+        if x < 0 || y < 0 || z < 0 || x >= Int(size.x) * 16 || y >= Int(size.y) * 16 || z >= Int(size.z) * 16 {
+            return 0
+        }
+
+        let place = I32((z / 16 * Int(size.y) + y / 16) * Int(size.x) + x / 16)
+        // The blocks are in order.
+        var (low, high) = (0, blocks.count)
+        while low < high {
+            let middle = (low + high) / 2
+            if blocks[middle] < place {
+                low = middle + 1
+            } else {
+                high = middle
+            }
+        }
+
+        if low >= blocks.count || blocks[low] != place {
+            return 0
+        }
+
+        return F32(grid.values[low * 4096 + ((z & 15) * 16 + (y & 15)) * 16 + (x & 15)]) * grid.most / 65535
+    }
+
+    /// What a grid has at a place, between the middles of the eight cells about it.
+    public fn sample(_ name: String, _ at: Vector3) -> F32 {
+        let place = (at - corner) / spacing - Vector3(repeating: 0.5)
+        if !place.isFinite || place.x.abs() > 1e6 || place.y.abs() > 1e6 || place.z.abs() > 1e6 {
+            return 0
+        }
+
+        for grid in grids where grid.name == name {
+            let first = Vector3(place.x.rounded(.Down), place.y.rounded(.Down), place.z.rounded(.Down))
+            let share = place - first
+            var sum: F32 = 0
+            for side in 0..<8 {
+                let (a, b, c) = (side % 2, side / 2 % 2, side / 4)
+                let much = (a == 0 ? 1 - share.x : share.x) * (b == 0 ? 1 - share.y : share.y) * (c == 0 ? 1 - share.z : share.z)
+                sum += value(grid, Int(first.x) + a, Int(first.y) + b, Int(first.z) + c) * much
+            }
+
+            return sum
+        }
+
+        return 0
+    }
+
+    /// How many bytes its numbers take.
+    public var bytes: Int => blocks.count * (4 + grids.count * 8192)
+
+    // One between two, whose blocks may be others: `share` of the later one.
+    static fn between(_ one: SmokeFrame, _ other: SmokeFrame, _ share: F32, _ threads: Int) -> SmokeFrame {
+        var isIn = Bool[](repeating: false, count: Int(one.size.volume))
+        for frame in [one, other] {
+            for place in frame.blocks {
+                isIn[Int(place)] = true
+            }
+        }
+
+        let places = (0..<isIn.count).filter { isIn[$0] }.map { I32($0) }.toArray()
+        let grids = (0..<one.grids.count).map { number in
+            let (a, b) = (one.grids[number], other.grids[number])
+            let most = a.most * (1 - share) + b.most * share
+            let (from, to) = (one.finding(places), other.finding(places))
+            var values = U16[](repeating: 0, count: places.count * 4096)
+            let (keep, take) = (a.most * (1 - share) / most.maximum(1e-20), b.most * share / most.maximum(1e-20))
+            values.parallelModifyChunks(of: 4096, degree: threads) { chunk in
+                let (left, right) = (from[chunk.startIndex / 4096], to[chunk.startIndex / 4096])
+                for at in 0..<4096 {
+                    let sum = (left < 0 ? 0 : F32(a.values[left * 4096 + at]) * keep) + (right < 0 ? 0 : F32(b.values[right * 4096 + at]) * take)
+                    chunk[at] = U16((sum + 0.5).minimum(65535))
+                }
+            }
+
+            return SmokeGrid(name: a.name, most: most, values: values)
+        }.toArray()
+
+        return SmokeFrame(time: one.time, corner: one.corner, spacing: one.spacing, size: one.size, blocks: places, grids: grids)
+    }
+
+    // Which of its blocks each of these is, or -1.
+    private fn finding(_ places: I32[]) -> Int[] {
+        var at = 0
+        return places.map { place in
+            while at < blocks.count && blocks[at] < place {
+                at += 1
+            }
+
+            return at < blocks.count && blocks[at] == place ? at : -1
+        }.toArray()
+    }
+}

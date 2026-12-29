@@ -1,0 +1,322 @@
+module Geometry.Smoke
+
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+// The cells of one fineness that the pressure is worked out on: those of the gas, or of the next
+// coarser ones, each of which is eight of these.
+package struct PressureLevel: Sendable {
+    // Eight for each cell of the blocks that have their own: what the faces before and after it
+    // count for along x, y and z, and all it is held by, and one over that, or 0 where the pressure
+    // is zero.
+    package static var stride: Int => 256 * 8
+
+    package let blocks: SmokeBlocks
+
+    // What an open face counts for here.
+    package let open: F32
+
+    // For each block the number of its own weights, or less than 0 for one that is open all over.
+    package let rough: I32[]
+    package let weights: Row[]
+
+    // For each block the eight of the finer level it is made of, less than 0 for none.
+    package let children: I32[]
+
+    // How much of a cell's error one turn takes away.
+    static var damping: F32 => 0.85
+
+    // `shares` has how open the lower faces of each cell are, along x, y and z, for the blocks that
+    // `walled` numbers. A cell of the outermost layer beside no block has a pressure of zero, as
+    // has one that is closed all round.
+    init(_ blocks: SmokeBlocks, shares: Row[], walled: I32[], degree: Int) {
+        let count = blocks.count
+        var rough = I32[](repeating: -1, count: count)
+        var list: Int[] = []
+        for number in 0..<count {
+            let about = blocks.near[number * 27..<number * 27 + 27]
+            let isPlain = about.allSatisfy { $0 >= 0 } && [13, 12, 14, 10, 16, 4, 22].allSatisfy { walled[Int(about[$0])] < 0 }
+            if !isPlain {
+                rough[number] = I32(list.count)
+                list.append(number)
+            }
+        }
+
+        let which = list
+        // How open the faces are, before and after along each axis, and whether the cell is alive.
+        var raw = Row[](repeating: .zero, count: which.count * 7 * 256)
+        raw.parallelModifyChunks(of: 7 * 256, degree: degree) { chunk in
+            let number = which[chunk.startIndex / (7 * 256)]
+            let near = blocks.near[number * 27..<number * 27 + 27]
+            var pads = F32[](repeating: 0, count: 5832)
+            for axis in 0..<3 {
+                SmokeBlocks.pad(near, shares[0...], stride: 768, from: axis * 256, map: walled[0...], 1, (x: axis == 0 ? 1 : 0, y: axis == 1 ? 1 : 0, z: axis == 2 ? 1 : 0), outside: 1, plain: 1, into: &pads)
+                let next = axis == 0 ? 1 : axis == 1 ? 18 : 324
+                for at in 0..<256 {
+                    let row = PressureLevel.row(at)
+                    chunk[axis * 512 + at] = .load(from: pads, at: row)
+                    chunk[axis * 512 + 256 + at] = .load(from: pads, at: row + next)
+                }
+            }
+
+            var isInside = Row(repeating: 1)
+            (isInside[0], isInside[15]) = (near[12] < 0 ? 0 : 1, near[14] < 0 ? 0 : 1)
+            for at in 0..<256 {
+                let (y, z) = (at % 16, at / 16)
+                let isOut = (y == 0 && near[10] < 0) || (y == 15 && near[16] < 0) || (z == 0 && near[4] < 0) || (z == 15 && near[22] < 0)
+                var sum = Row.zero
+                for side in 0..<6 {
+                    sum = sum + chunk[side * 256 + at]
+                }
+
+                chunk[6 * 256 + at] = isOut ? .zero : .select(sum.lanesGreater(than: Row(repeating: 1e-3)), isInside, .zero)
+            }
+        }
+
+        let made = raw
+        let numbers = rough
+        var weights = Row[](repeating: .zero, count: which.count * PressureLevel.stride)
+        weights.parallelModifyChunks(of: PressureLevel.stride, degree: degree) { chunk in
+            let at = chunk.startIndex / PressureLevel.stride
+            let near = blocks.near[which[at] * 27..<which[at] * 27 + 27]
+            var pads = F32[](repeating: 0, count: 5832)
+            SmokeBlocks.pad(near, made[0...], stride: 7 * 256, from: 6 * 256, map: numbers[0...], 1, (x: 1, y: 1, z: 1), outside: 0, plain: 1, into: &pads)
+            for line in 0..<256 {
+                let row = PressureLevel.row(line)
+                let alive = Row.load(from: pads, at: row)
+                var held = Row.zero
+                for side in 0..<6 {
+                    let share = made[at * 7 * 256 + side * 256 + line]
+                    held = held + share
+                    chunk[side * 256 + line] = share * alive * Row.load(from: pads, at: row + PressureLevel.step(side))
+                }
+
+                // A little of it always, or a pocket that is closed would have none that is right.
+                held = held + Row(repeating: 1e-5)
+                chunk[6 * 256 + line] = held
+                chunk[7 * 256 + line] = alive / held
+            }
+        }
+
+        (self.blocks, self.open, self.rough, self.weights, children) = (blocks, 1, numbers, weights, [])
+    }
+
+    // The next coarser one.
+    init(coarserThan fine: PressureLevel, degree: Int) {
+        let (wide, tall, deep) = (Int(fine.blocks.size.x), Int(fine.blocks.size.y), Int(fine.blocks.size.z))
+        let size = Int3(I32((wide + 1) / 2), I32((tall + 1) / 2), I32((deep + 1) / 2))
+        let (across, up) = (Int(size.x), Int(size.y))
+        var isIn = Bool[](repeating: false, count: Int(size.volume))
+        for place in fine.blocks.places {
+            let (x, y, z) = (Int(place) % wide, Int(place) / wide % tall, Int(place) / (wide * tall))
+            isIn[(z / 2 * up + y / 2) * across + x / 2] = true
+        }
+
+        let blocks = SmokeBlocks(size, isIn)
+        var children = I32[](repeating: -1, count: blocks.count * 8)
+        for number in 0..<fine.blocks.count {
+            let place = Int(fine.blocks.places[number])
+            let (x, y, z) = (place % wide, place / wide % tall, place / (wide * tall))
+            let parent = Int(blocks.table[(z / 2 * up + y / 2) * across + x / 2])
+            children[parent * 8 + z % 2 * 4 + y % 2 * 2 + x % 2] = I32(number)
+        }
+
+        var rough = I32[](repeating: -1, count: blocks.count)
+        var list: Int[] = []
+        for number in 0..<blocks.count where !(0..<8).allSatisfy({ children[number * 8 + $0] >= 0 && fine.rough[Int(children[number * 8 + $0])] < 0 }) {
+            rough[number] = I32(list.count)
+            list.append(number)
+        }
+
+        let (which, parts) = (list, children)
+        var weights = Row[](repeating: .zero, count: which.count * PressureLevel.stride)
+        weights.parallelModifyChunks(of: PressureLevel.stride, degree: degree) { chunk in
+            let number = which[chunk.startIndex / PressureLevel.stride]
+            for line in 0..<256 {
+                let (y, z) = (line % 16, line / 16)
+                let pair = number * 8 + z / 8 * 4 + y / 8 * 2
+                let from = (z % 8 * 2) * 16 + y % 8 * 2
+                var tie = Row.zero
+                var all = Row.zero
+                for side in 0..<6 {
+                    var sum = Row.zero
+                    for part in 0..<4 {
+                        let (one, two) = fine.pair(parts[pair], parts[pair + 1], side, from + part % 2 + part / 2 * 16)
+                        let (even, odd) = Row.unzip(one, two)
+                        let isAt = side < 2 || (side < 4 ? part % 2 : part / 2) == side % 2
+                        if isAt {
+                            sum = sum + (side == 0 ? even : side == 1 ? odd : even + odd)
+                        }
+
+                        tie = tie - even - odd
+                    }
+
+                    chunk[side * 256 + line] = sum * 0.5
+                    all = all + sum * 0.5
+                }
+
+                for part in 0..<4 {
+                    let (one, two) = fine.pair(parts[pair], parts[pair + 1], 6, from + part % 2 + part / 2 * 16)
+                    let (even, odd) = Row.unzip(one, two)
+                    tie = tie + even + odd
+                }
+
+                let held = all + tie.max(0)
+                chunk[6 * 256 + line] = held
+                chunk[7 * 256 + line] = .select(held.lanesGreater(than: Row(repeating: 1e-6)), Row(repeating: 1) / held.max(Row(repeating: 1e-6)), .zero)
+            }
+        }
+
+        (self.blocks, open, self.rough, self.weights, self.children) = (blocks, fine.open * 2, rough, weights, parts)
+    }
+
+    // A row of a channel of the weights of two blocks side by side; what is alive has all it is
+    // held by, and what is not nothing.
+    private fn pair(_ left: I32, _ right: I32, _ channel: Int, _ line: Int) -> (left: Row, right: Row) => (left: weight(left, channel, line), right: weight(right, channel, line))
+
+    private fn weight(_ block: I32, _ channel: Int, _ line: Int) -> Row {
+        if block < 0 {
+            return .zero
+        }
+
+        let own = Int(rough[Int(block)])
+        if own < 0 {
+            return Row(repeating: channel == 6 ? open * 6 : open)
+        }
+
+        let found = weights[own * PressureLevel.stride + channel * 256 + line]
+        return channel == 6 ? .select(weights[own * PressureLevel.stride + 7 * 256 + line].lanesGreater(than: 0), found, .zero) : found
+    }
+
+    // Where a row begins in a cube with a rim of one.
+    @inline(always)
+    static fn row(_ line: Int) -> Int => ((line / 16 + 1) * 18 + line % 16 + 1) * 18 + 1
+
+    // How far the cell on a side is in it.
+    @inline(always)
+    static fn step(_ side: Int) -> Int => [-1, 1, -18, 18, -324, 324][side]
+
+    // What each turn makes of a guess at the pressure and what is wanted.
+    enum Turn {
+        // What the guess comes to.
+        Applied
+
+        // What is wanted less that.
+        Rest
+
+        // A better guess.
+        Better
+    }
+
+    fn turn(_ kind: Turn, _ guess: Row[], _ wanted: Row[], into made: inout Row[], degree: Int) {
+        let blocks = self.blocks
+        let (rough, weights, open) = (self.rough, self.weights, self.open)
+        let isWanted = kind == .Applied ? 0 as F32 : 1
+        let (isKept, damping) = kind == .Better ? (1 as F32, PressureLevel.damping) : (0 as F32, kind == .Applied ? -1 as F32 : 1)
+        let isScaled = kind == .Better
+        made.parallelModifyChunks(of: 256, degree: degree) { chunk in
+            let number = chunk.startIndex / 256
+            var pads = F32[](repeating: 0, count: 5832)
+            SmokeBlocks.pad(blocks.near[number * 27..<number * 27 + 27], guess[0...], stride: 256, from: 0, 1, (x: 1, y: 1, z: 1), outside: 0, into: &pads)
+            let own = Int(rough[number])
+            let asked = wanted[number * 256..<number * 256 + 256]
+            if own < 0 {
+                PressureLevel.plain(pads[0...], asked, open, isWanted, isKept, isScaled ? damping / (open * 6) : damping, chunk)
+            } else {
+                PressureLevel.held(pads[0...], asked, weights[own * PressureLevel.stride..<(own + 1) * PressureLevel.stride], isWanted, isKept, damping, isScaled, chunk)
+            }
+        }
+    }
+
+    // A block that is open all over.
+    @inline(never)
+    private static fn plain(_ pads: F32[:], _ wanted: Row[:], _ open: F32, _ isWanted: F32, _ isKept: F32, _ over: F32, _ chunk: ArrayChunk<Row>) {
+        let (six, asked, kept, far, each) = (Row(repeating: 6), Row(repeating: isWanted), Row(repeating: isKept), Row(repeating: over), Row(repeating: open))
+        for line in 0..<256 {
+            let row = PressureLevel.row(line)
+            let about = (Row.load(from: pads, at: row - 1) + Row.load(from: pads, at: row + 1)) + (Row.load(from: pads, at: row - 18) + Row.load(from: pads, at: row + 18)) + (Row.load(from: pads, at: row - 324) + Row.load(from: pads, at: row + 324))
+            let middle = Row.load(from: pads, at: row)
+            chunk[line] = middle * kept + (wanted[line] * asked - (middle * six - about) * each) * far
+        }
+    }
+
+    // One with weights of its own. Nothing is wanted where the pressure is zero.
+    @inline(never)
+    private static fn held(_ pads: F32[:], _ wanted: Row[:], _ weights: Row[:], _ isWanted: F32, _ isKept: F32, _ damping: F32, _ isScaled: Bool, _ chunk: ArrayChunk<Row>) {
+        let (zero, asked, kept, far) = (Row.zero, Row(repeating: isWanted), Row(repeating: isKept), Row(repeating: damping))
+        for line in 0..<256 {
+            let row = PressureLevel.row(line)
+            let along = weights[line] * Row.load(from: pads, at: row - 1) + weights[line + 256] * Row.load(from: pads, at: row + 1)
+            let up = weights[line + 512] * Row.load(from: pads, at: row - 18) + weights[line + 768] * Row.load(from: pads, at: row + 18)
+            let deep = weights[line + 1024] * Row.load(from: pads, at: row - 324) + weights[line + 1280] * Row.load(from: pads, at: row + 324)
+            let middle = Row.load(from: pads, at: row)
+            let left = wanted[line] * asked - (weights[line + 1536] * middle - (along + up + deep))
+            let over = weights[line + 1792]
+            chunk[line] = middle * kept + (isScaled ? left * over * far : .select(over.lanesGreater(than: zero), left * far, zero))
+        }
+    }
+
+    // The first guess from none.
+    fn first(_ wanted: Row[], into made: inout Row[], degree: Int) {
+        let (rough, weights, plain) = (self.rough, self.weights, PressureLevel.damping / (open * 6))
+        made.parallelModifyChunks(of: 256, degree: degree) { chunk in
+            let own = Int(rough[chunk.startIndex / 256])
+            for line in 0..<256 {
+                let value = wanted[chunk.startIndex + line]
+                chunk[line] = own < 0 ? value * plain : value * weights[own * PressureLevel.stride + 1792 + line] * PressureLevel.damping
+            }
+        }
+    }
+
+    // What the cells of this one get of what is left on the finer: the sum of their eight.
+    fn gathered(_ fine: Row[], into made: inout Row[], degree: Int) {
+        let parts = children
+        made.parallelModifyChunks(of: 256, degree: degree) { chunk in
+            let number = chunk.startIndex / 256
+            for line in 0..<256 {
+                let (y, z) = (line % 16, line / 16)
+                let pair = number * 8 + z / 8 * 4 + y / 8 * 2
+                let from = (z % 8 * 2) * 16 + y % 8 * 2
+                var (one, two) = (Row.zero, Row.zero)
+                let (left, right) = (Int(parts[pair]) * 256 + from, Int(parts[pair + 1]) * 256 + from)
+                if left >= 0 {
+                    one = (fine[left] + fine[left + 1]) + (fine[left + 16] + fine[left + 17])
+                }
+
+                if right >= 0 {
+                    two = (fine[right] + fine[right + 1]) + (fine[right + 16] + fine[right + 17])
+                }
+
+                let (even, odd) = Row.unzip(one, two)
+                chunk[line] = even + odd
+            }
+        }
+    }
+
+    @inline(never)
+    private static fn add(_ coarse: Row[:], _ from: Int, _ isLow: Bool, _ over: Row[:], _ chunk: ArrayChunk<Row>) {
+        let zero = Row.zero
+        for line in 0..<256 {
+            let row = coarse[from + line / 32 * 16 + line % 16 / 2]
+            let (low, high) = Row.zip(row, row)
+            let add = isLow ? low : high
+            chunk[line] = chunk[line] + (over.isEmpty ? add : .select(over[line].lanesGreater(than: zero), add, zero))
+        }
+    }
+
+    // Adds this one's pressure to the finer guess, where that is not zero for good.
+    fn spread(_ coarse: Row[], onto fine: PressureLevel, _ guess: inout Row[], degree: Int) {
+        let blocks = self.blocks
+        guess.parallelModifyChunks(of: 256, degree: degree) { chunk in
+            let number = chunk.startIndex / 256
+            let place = Int(fine.blocks.places[number])
+            let (wide, tall) = (Int(fine.blocks.size.x), Int(fine.blocks.size.y))
+            let (x, y, z) = (place % wide, place / wide % tall, place / (wide * tall))
+            let parent = Int(blocks.table[(z / 2 * Int(blocks.size.y) + y / 2) * Int(blocks.size.x) + x / 2]) * 256
+            let own = Int(fine.rough[number])
+            let from = (z % 2 * 8) * 16 + y % 2 * 8
+            PressureLevel.add(coarse[parent..<parent + 256], from, x % 2 == 0, own < 0 ? [] : fine.weights[own * PressureLevel.stride + 1792..<own * PressureLevel.stride + 2048], chunk)
+        }
+    }
+}
