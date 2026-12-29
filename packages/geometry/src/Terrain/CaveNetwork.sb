@@ -1,0 +1,445 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Geometry.Points
+import Geometry.Volumes
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+/// A cave: passages through rock that connect every entrance and every chamber, by the ways
+/// that are cheapest to go (Paris and others, 2021): through soft beds, along the joints
+/// between them and along faults.
+///
+/// Passages keep the settings' cover of rock over them and beside them, but for the
+/// straight way in from each entrance. They are no steeper than the settings say, or than
+/// 0.45 at an entrance.
+///
+/// `space` is what is empty, for a `Volume` or a `GroundCut`, with the dripstones left
+/// standing in it. `Tunnel.isPassable` says which passages a person can walk, and `walks`
+/// where.
+///
+/// ```sable
+/// let hill = Field(FieldGrid(width: 41, depth: 41, spacing: 5)) { at in 60 - (at - Vector2(100, 100)).length * 0.6 }
+/// let cave = try! CaveNetwork(in: hill, entrances: [Vector2(30, 100), Vector2(150, 160)], CaveSettings(chambers: 1), seed: Seed(3))
+/// assert(cave.entrances.count == 2 && cave.chambers.count == 1 && cave.tunnels.count >= 3)
+/// assert(cave.space.distance(cave.entrances[0] + Vector3(0, 1, 0)) < 0)
+/// ```
+public struct CaveNetwork: Sendable {
+    /// The passages, from a fork, a chamber or an entrance to the next. The first ones are the
+    /// ways in, one for each entrance in order; those begin outside the ground.
+    public let tunnels: Tunnel[]
+
+    /// The entrances, on the ground.
+    public let entrances: Vector3[]
+
+    /// The chambers, those that were given first, each moved to where passages may go.
+    public let chambers: CaveChamber[]
+
+    /// The dripstones.
+    public let formations: CaveFormation[]
+
+    /// The rocks that have fallen, on the floors and off every walk: their scales are their
+    /// sizes in meters. `Rock` makes some to put there.
+    public let rubble: PointSet
+
+    /// The water that stands in it.
+    public let pools: CavePool[]
+
+    /// What is empty.
+    public let space: Solid
+
+    /// The way of a person's feet through each passage that is passable, in the order of
+    /// `tunnels`; empty for one that is not.
+    public let walks: Vector3[][]
+
+    /// A cave in the ground, with an entrance at each of some places on the map, and the
+    /// chambers that are given beside those the settings ask for. `layers` say how hard
+    /// the rock is; without them it is the same all over.
+    ///
+    /// Throws `InvalidSetting` where a setting is out of its range, where there is neither
+    /// an entrance nor a chamber, where a place is off the ground or has too little rock
+    /// about it, and where there is no way between two places; `TooLarge` if it needs
+    /// more memory than `limits` allows, which is eight bytes for each `step` through all
+    /// of the rock there may be a way through; and `Canceled` if `cancel` is.
+    public init(in ground: Field, entrances: Vector2[], chambers: CaveChamber[] = [], _ settings: CaveSettings = CaveSettings(), layers: RockLayers? = none, seed: Seed = Seed(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) {
+        try settings.validate()
+        if entrances.isEmpty && chambers.isEmpty {
+            throw .InvalidSetting(name: "entrances", reason: "must be one or more, or there must be a chamber")
+        }
+
+        var mouths: Vector3[] = []
+        for at in entrances {
+            let height = ground.grid.isEmpty || !at.isFinite ? .nan : ground.sample(at)
+            if !height.isFinite || !CaveNetwork.isOver(ground.grid, at) {
+                throw .InvalidSetting(name: "entrances", reason: "must be on the ground, and number \(mouths.count) is not")
+            }
+
+            mouths.append(Vector3(at.x, height, at.y))
+        }
+
+        for number in 0..<chambers.count where !chambers[number].isGood || ground.grid.isEmpty {
+            throw .InvalidSetting(name: "chambers", reason: "must have a radius more than 0 and a height of a half of it to three times it, and number \(number) has not")
+        }
+
+        var places = mouths
+        places.append(contentsOf: chambers.map { $0.at })
+        var routes = try CaveRoutes(ground, places, layers, settings, seed.branch(0), limits)
+        var ends: Int[] = []
+        for number in 0..<mouths.count {
+            guard let end = routes.throat(mouths[number]) else {
+                throw .InvalidSetting(name: "entrances", reason: "must have rock to go into, and number \(number) has too little")
+            }
+
+            ends.append(end)
+        }
+
+        var rooms: CaveChamber[] = []
+        for number in 0..<chambers.count {
+            guard let end = routes.nearest(chambers[number].at), CaveNetwork.isCovered(ground, chambers[number], at: routes.place(end), settings) else {
+                throw .InvalidSetting(name: "chambers", reason: "must have the cover of rock over them, and number \(number) has not")
+            }
+
+            rooms.append(CaveChamber(at: routes.place(end), radius: chambers[number].radius, height: chambers[number].height))
+            ends.append(end)
+        }
+
+        for number in 0..<settings.chambers {
+            if let end = CaveNetwork.room(routes, rooms, ends, settings, seed.branch(1).branch(number)) {
+                rooms.append(CaveChamber(at: routes.place(end), radius: settings.chamberRadius, height: settings.chamberRadius * 0.9))
+                ends.append(end)
+            }
+        }
+
+        // One place after the other is joined to what there is, the nearest first.
+        let turns = F32(ends.count + settings.loops + 1)
+        var links = CaveLinks()
+        links.add([ends[0]])
+        var open = Set(ends)
+        open.remove(ends[0])
+        while !open.isEmpty {
+            guard let way = try routes.way(from: links.nodes, cancel: cancel, { open.contains($0) }) else {
+                throw .InvalidSetting(name: "entrances", reason: "and chambers must have a way between them, and \(open.count) have none")
+            }
+
+            links.add(way)
+            for node in way {
+                open.remove(node)
+            }
+
+            progress(F32(ends.count - open.count) / turns)
+        }
+
+        for number in 0..<settings.loops where ends.count > 1 {
+            let own = seed.branch(2)
+            let first = own.index(below: ends.count, number, 0)
+            let other = (first + 1 + own.index(below: ends.count - 1, number, 1)) % ends.count
+            let (start, end) = (ends[first], ends[other])
+            if start != end, let way = try routes.way(from: [start], avoided: Set(links.nodes), cancel: cancel, { $0 == end }) {
+                links.add(way)
+            }
+
+            progress(F32(ends.count + number + 1) / turns)
+        }
+
+        // The passages, bent round where they turn, and their sizes.
+        let wider = try! Noise(NoiseSettings(feature: settings.step * 4, octaves: 2), seed: seed.branch(3))
+        fn sizes(_ line: Vector3[]) -> F32[] => line.map { 1 + wider.value($0) * settings.variation }.toArray()
+        var made: Tunnel[] = []
+        for number in 0..<mouths.count {
+            let (at, end) = (mouths[number], routes.place(ends[number]))
+            // Out of the ground as far as it is wide, so that it is open to its floor.
+            let way = (end - at) / (end - at).length
+            let line = [at - way * (settings.section.height + settings.section.width) * (1 + settings.variation), at, end]
+            made.append(Tunnel(line, settings.section, scales: sizes(line)))
+        }
+
+        for chain in links.chains(Set(ends)) {
+            let line = CaveNetwork.bent(chain.map { routes.place($0) }.toArray())
+            made.append(Tunnel(line, settings.section, scales: sizes(line)))
+        }
+
+        let bare = CaveSpace(made, rooms, roughness: settings.roughness, seed: seed.branch(4))
+        let walkLines = made.enumerated().map { (number, tunnel) in number < mouths.count ? tunnel.line[1...].toArray() : tunnel.line }.toArray()
+        let formations = CaveNetwork.formations(bare, walkLines, rooms, settings, seed.branch(5))
+        let whole = CaveSpace(made, rooms, formations: formations, roughness: settings.roughness, seed: seed.branch(4))
+        let walks = walkLines.parallel.withDegree(limits.threads).map { CaveNetwork.walk(whole, $0) }.toArray()
+        tunnels = (0..<made.count).map { Tunnel(made[$0].line, made[$0].section, scales: made[$0].scales, isPassable: !walks[$0].isEmpty) }.toArray()
+        self.entrances = mouths
+        self.chambers = rooms
+        self.formations = formations
+        self.walks = walks
+        space = whole.solid
+        pools = CaveNetwork.pools(links, routes, rooms, settings)
+        rubble = CaveNetwork.rubble(whole, walkLines, rooms, settings, seed.branch(6))
+        progress(1)
+    }
+
+    // MARK: Its parts
+
+    private static fn isOver(_ grid: FieldGrid, _ at: Vector2) -> Bool {
+        let (low, high) = (grid.position(0, 0), grid.position(grid.width - 1, grid.depth - 1))
+        return at.x >= low.x && at.y >= low.y && at.x <= high.x && at.y <= high.y
+    }
+
+    // Whether a chamber has rock over it there.
+    private static fn isCovered(_ ground: Field, _ chamber: CaveChamber, at: Vector3, _ settings: CaveSettings) -> Bool {
+        let far = chamber.radius + settings.roughness + settings.cover
+        let count = Int((far / ground.grid.spacing).rounded(.Up)).min(2000)
+        for z in -count...count {
+            for x in -count...count {
+                let off = Vector2(F32(x), F32(z)) * (far / F32(count.max(1)))
+                let place = Vector2(at.x, at.z) + off
+                if off.length <= far && (!isOver(ground.grid, place) || !(ground.sample(place) >= at.y + chamber.height + settings.roughness + settings.cover)) {
+                    return false
+                }
+            }
+        }
+
+        return true
+    }
+
+    // Where a chamber is most easily made of some places, away from the others.
+    private static fn room(_ routes: CaveRoutes, _ rooms: CaveChamber[], _ ends: Int[], _ settings: CaveSettings, _ seed: Seed) -> Int? {
+        var best: (Int, F32)? = none
+        for turn in 0..<400 {
+            let node = seed.index(below: routes.count, turn)
+            let at = routes.place(node)
+            let one = CaveChamber(at: at, radius: settings.chamberRadius, height: settings.chamberRadius * 0.9)
+            if !routes.isOpen(node) || !rooms.allSatisfy({ ($0.at - at).length > $0.radius + one.radius * 2 }) || !ends.allSatisfy({ (routes.place($0) - at).length > one.radius * 1.5 }) {
+                continue
+            }
+
+            let cost = routes.cost(node)
+            if cost < (best?.1 ?? .infinity) && isCovered(routes.ground, one, at: at, settings) {
+                best = (node, cost)
+            }
+        }
+
+        return best?.0
+    }
+
+    // Corners cut off twice (Chaikin, 1974), but for those where a passage turns back: cut
+    // off they would be too steep. The ends stay.
+    private static fn bent(_ way: Vector3[]) -> Vector3[] {
+        var line = way
+        for _ in 0..<2 {
+            var next = [line[0]]
+            for at in 1..<line.count - 1 {
+                let (back, on) = (line[at] - line[at - 1], line[at + 1] - line[at])
+                if back.x * on.x + back.z * on.z < -1e-3 {
+                    next.append(line[at])
+                } else {
+                    next.append(line[at] - back * 0.25)
+                    next.append(line[at] + on * 0.25)
+                }
+            }
+
+            next.append(line[line.count - 1])
+            line = next
+        }
+
+        return line
+    }
+
+    // Where a person's feet go, or nothing where they do not get through.
+    private static fn walk(_ space: CaveSpace, _ line: Vector3[]) -> Vector3[] {
+        var feet: Vector3[] = []
+        for at in 1..<line.count {
+            let way = line[at] - line[at - 1]
+            let parts = Int((way.length / 0.15).rounded(.Up)).max(1)
+            for part in (at == 1 ? 0 : 1)...parts {
+                let floor = line[at - 1] + way * (F32(part) / F32(parts))
+                // As low as they can stand, and get to from the last place.
+                guard let step = (0...13).first(where: { step in
+                    let here = floor + Vector3(0, F32(step) * 0.05, 0)
+                    guard CaveNetwork.stands(space, here, 0.32) else {
+                        return false
+                    }
+
+                    return feet.isEmpty || (1..<4).allSatisfy { CaveNetwork.stands(space, feet[feet.count - 1].lerp(to: here, by: F32($0) * 0.25), 0.305) }
+                }) else {
+                    return []
+                }
+
+                feet.append(floor + Vector3(0, F32(step) * 0.05, 0))
+            }
+        }
+
+        return feet
+    }
+
+    // Whether a capsule 1.8 m high, and as far through as is said, has room over a place.
+    private static fn stands(_ space: CaveSpace, _ feet: Vector3, _ radius: F32) -> Bool {
+        var level = 0
+        while level <= 12 {
+            let room = -space.distance(feet + Vector3(0, 0.3 + F32(level) * 0.1, 0)) - radius
+            if room < 0 {
+                return false
+            }
+
+            // Where there is more room than that there is some for the next levels, too.
+            level += 1 + Int(room / (0.1 * space.steepness))
+        }
+
+        return true
+    }
+
+    private static fn formations(_ space: CaveSpace, _ walks: Vector3[][], _ rooms: CaveChamber[], _ settings: CaveSettings, _ seed: Seed) -> CaveFormation[] {
+        var all: CaveFormation[] = []
+        if settings.dripstones == 0 || settings.section.shape == .Arch || settings.section.shape == .Timbered {
+            return all
+        }
+
+        // One place on the floor, and what grows there.
+        fn grow(_ at: Vector3, _ own: Seed, _ away: F32) {
+            // Up to the roof and down to the floor, by how far the wall is.
+            fn reach(_ way: F32) -> F32? {
+                var far: F32 = 0
+                for _ in 0..<64 {
+                    let left = -space.distance(at + Vector3(0, way * far, 0))
+                    if left < 0.02 {
+                        return far
+                    }
+
+                    far += (left * 0.6).maximum(0.02)
+                }
+
+                return none
+            }
+
+            guard space.distance(at) < -0.3, let top = reach(1), let low = reach(-1) else {
+                return
+            }
+
+            let (roof, floor) = (at + Vector3(0, top, 0), at - Vector3(0, low, 0))
+            let room = top + low
+            let long = room * (0.12 + 0.3 * own.unit(1) * own.unit(2))
+            // Over a head where one walks.
+            let hanging = away > 0.9 ? long : long.minimum(room - 2.4)
+            if hanging > 0.15 {
+                all.append(CaveFormation(at: roof + Vector3(0, 0.15, 0), tip: roof - Vector3(0, hanging, 0), radius: (0.06 + hanging * 0.12).minimum(0.6)))
+                // Another stands under it, thicker and lower, where nobody walks.
+                let radius = (0.1 + long * 0.16).minimum(0.7)
+                if own.unit(3) < 0.6 && away > radius + 0.7 {
+                    all.append(CaveFormation(at: floor - Vector3(0, 0.15, 0), tip: floor + Vector3(0, long * 0.7, 0), radius: radius))
+                }
+            }
+        }
+
+        for number in 0..<rooms.count {
+            let (room, own) = (rooms[number], seed.branch(0).branch(number))
+            let count = Int((settings.dripstones * F32.pi * room.radius * room.radius).minimum(20_000))
+            for each in 0..<count {
+                // As many for each square meter at the wall as in the middle.
+                let (sin, cos) = PortableMath.sinCos(own.unit(each, 0) * F32.tau)
+                let far = own.unit(each, 1).squareRoot() * room.radius * 0.9
+                let at = room.at + Vector3(cos * far, room.height * 0.2, sin * far)
+                grow(at, own.branch(each + 2), away(at, walks))
+            }
+        }
+
+        for number in 0..<walks.count {
+            let own = seed.branch(1).branch(number)
+            let line = Tunnel(walks[number], settings.section)
+            for (each, spot) in line.places(every: (1 / (settings.dripstones * settings.section.width)).maximum(0.2)).enumerated() {
+                let side = (own.unit(each, 0) - 0.5) * settings.section.width * 0.8
+                let at = spot.at + Vector3(-spot.way.z * side, settings.section.height * 0.5, spot.way.x * side)
+                grow(at, own.branch(each + 2), away(at, walks))
+            }
+        }
+
+        return all
+    }
+
+    // How far the nearest way of anyone's feet is, on the map.
+    private static fn away(_ at: Vector3, _ walks: Vector3[][]) -> F32 {
+        var least = F32.infinity
+        for line in walks {
+            for piece in 1..<line.count {
+                let (from, way) = (line[piece - 1], line[piece] - line[piece - 1])
+                let long = way.x * way.x + way.z * way.z
+                let share = long > 0 ? (((at.x - from.x) * way.x + (at.z - from.z) * way.z) / long).maximum(0).minimum(1) : 0
+                let off = at - from - way * share
+                if off.y.abs() < 12 {
+                    least = least.minimum((off.x * off.x + off.z * off.z).squareRoot())
+                }
+            }
+        }
+
+        return least
+    }
+
+    // Rocks that lie on the floor, more of them small than large.
+    private static fn rubble(_ space: CaveSpace, _ walks: Vector3[][], _ rooms: CaveChamber[], _ settings: CaveSettings, _ seed: Seed) -> PointSet {
+        var (places, turns, scales, ids) = (Vector3[](), Quaternion[](), Vector3[](), U64[]())
+        fn put(_ at: Vector3, _ own: Seed) {
+            let size = 0.15 + 0.75 * own.unit(3) * own.unit(4)
+            if space.distance(at) > -0.1 || away(at, walks) < size * 0.6 + 0.4 {
+                return
+            }
+
+            // Down to the floor, by how far the wall is.
+            var low: F32 = 0
+            for _ in 0..<64 {
+                let left = -space.distance(at - Vector3(0, low, 0))
+                if left < 0.02 {
+                    break
+                }
+
+                low += (left * 0.6).maximum(0.02)
+            }
+
+            let (sin, cos) = PortableMath.sinCos(own.unit(5) * F32.pi)
+            places.append(at - Vector3(0, low - size * 0.2, 0))
+            turns.append(Quaternion(0, sin, 0, cos))
+            scales.append(Vector3(repeating: size))
+            ids.append(own.value)
+        }
+
+        if settings.rubble > 0 {
+            for number in 0..<rooms.count {
+                let (room, own) = (rooms[number], seed.branch(0).branch(number))
+                for each in 0..<Int((settings.rubble * F32.pi * room.radius * room.radius).minimum(20_000)) {
+                    let (sin, cos) = PortableMath.sinCos(own.unit(each, 0) * F32.tau)
+                    let far = own.unit(each, 1).squareRoot() * room.radius * 0.95
+                    put(room.at + Vector3(cos * far, room.height * 0.15, sin * far), own.branch(each + 2))
+                }
+            }
+
+            for number in 0..<walks.count {
+                let own = seed.branch(1).branch(number)
+                for (each, spot) in Tunnel(walks[number], settings.section).places(every: (1 / (settings.rubble * settings.section.width)).maximum(0.2)).enumerated() {
+                    let side = (own.unit(each, 0) - 0.5) * settings.section.width * 0.9
+                    put(spot.at + Vector3(-spot.way.z * side, settings.section.height * 0.4, spot.way.x * side), own.branch(each + 2))
+                }
+            }
+        }
+
+        return try! PointSet(places, rotations: turns, scales: scales, ids: ids)
+    }
+
+    // Water where everything about it is higher, and in chambers that are such places.
+    private static fn pools(_ links: CaveLinks, _ routes: CaveRoutes, _ rooms: CaveChamber[], _ settings: CaveSettings) -> CavePool[] {
+        if settings.pools == 0 {
+            return []
+        }
+
+        var pools: CavePool[] = []
+        for node in links.nodes {
+            let at = routes.place(node)
+            let near = links.near(node).map { routes.place($0).y }.toArray()
+            if near.count < 2 || !near.allSatisfy({ $0 >= at.y }) || near.allSatisfy({ $0 == at.y }) || !pools.allSatisfy({ ($0.at - at).length > settings.step * 4 }) {
+                continue
+            }
+
+            // Up the slope to where it is as high as the water.
+            let room = rooms.first(where: { ($0.at - at).length < 0.01 })?.radius ?? 0
+            pools.append(CavePool(at: at + Vector3(0, settings.pools, 0), radius: room.maximum(settings.pools / settings.steepest + settings.step * 2), depth: settings.pools))
+        }
+
+        return pools
+    }
+}

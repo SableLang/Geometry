@@ -92,6 +92,9 @@ try! quads.setTexCoords(uvs)
 | break a solid into pieces that fit, and find which touch | `Fracture` | `Geometry.Fracture` |
 | break rock, concrete, glass, wood or sheet metal the way each does, with rough faces that still fit | `BreakSettings`, `BreakMaterial` | `Geometry.Fracture` |
 | make cliffs with ledges and cracks, boulders, and scree to lay them on | `Cliffs`, `Rock`, `Scree` | `Geometry.Terrain` |
+| join entrances and chambers by caves through soft rock, with dripstones, rubble and pools, and say where a person can walk | `CaveNetwork`, `CaveSettings` | `Geometry.Terrain` |
+| make arches, sea stacks, hoodoos and slot canyons | `RockForms` | `Geometry.Terrain` |
+| drive mines and road tunnels, and cut them, caves and rock forms into the ground without a gap | `Tunnel`, `GroundCut` | `Geometry.Terrain` |
 | grow trees that make room for walls, rocks and each other | `TreeSkeleton`, `TreePreset` | `Geometry.Plants` |
 | give a tree bark, twigs, wind data, hulls and levels of detail | `TreeMesh`, `TwigSettings` | `Geometry.Plants` |
 | make grass, ferns, reeds, flowers, ivy, roots, stumps and logs | `Clump`, `Creeper`, `DeadWood` | `Geometry.Plants` |

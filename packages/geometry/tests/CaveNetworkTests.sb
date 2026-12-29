@@ -1,0 +1,263 @@
+module CaveNetworkTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Terrain
+import Geometry.Testing
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn hill(_ seed: Int = 1) -> Field {
+    let noise = try! Noise(NoiseSettings(feature: 90, octaves: 4), seed: Seed(U64(seed)))
+    return Field(FieldGrid(width: 81, depth: 81, spacing: 4)) { at in (110 - (at - Vector2(160, 160)).length * 0.8).maximum(5) + noise.value(at) * 14 }
+}
+
+fn beds() -> RockLayers => try! RockLayers([RockBed(thickness: 9, hardness: 0.4), RockBed(thickness: 6, hardness: 3), RockBed(thickness: 3, hardness: 1)], tilt: Vector2(0.08, 0.03), faults: [RockFault(at: Vector2(150, 150), direction: 40, rise: 5)])
+
+let mouths = [Vector2(60, 160), Vector2(250, 130), Vector2(170, 262)]
+
+// Whether a capsule 1.8 m high and 0.6 m wide has room with its foot at a place.
+fn stands(_ cave: CaveNetwork, _ feet: Vector3) -> Bool {
+    for level in 0...12 where cave.space.distance(feet + Vector3(0, 0.3 + F32(level) * 0.1, 0)) > -0.3 {
+        return false
+    }
+
+    return true
+}
+
+fn check(_ cave: CaveNetwork, _ ground: Field, _ settings: CaveSettings) {
+    // Every end of every passage is one place of a graph, and there is one way to all.
+    var places: Vector3[] = []
+    fn place(_ at: Vector3) -> Int {
+        if let old = places.firstIndex(where: { ($0 - at).length < 1e-3 }) {
+            return old
+        }
+
+        places.append(at)
+        return places.count - 1
+    }
+
+    var links: (Int, Int)[] = []
+    for number in 0..<cave.tunnels.count {
+        let line = cave.tunnels[number].line
+        links.append((place(line[number < cave.entrances.count ? 1 : 0]), place(line[line.count - 1])))
+        for at in 1..<line.count {
+            let way = line[at] - line[at - 1]
+            expect(way.y.abs() <= Vector2(way.x, way.z).length * 0.4501, "passage \(number) is too steep")
+        }
+    }
+
+    for room in cave.chambers {
+        _ = place(room.at)
+    }
+
+    for entrance in cave.entrances {
+        expect((entrance.y - ground.sample(Vector2(entrance.x, entrance.z))).abs() < 1e-3)
+        _ = place(entrance)
+    }
+
+    GroundChecks.expectConnected(places.count, links)
+
+    // A person gets through what is marked, however finely it is looked at.
+    for number in 0..<cave.tunnels.count {
+        let feet = cave.walks[number]
+        expect(cave.tunnels[number].isPassable == !feet.isEmpty)
+        for at in 1..<feet.count.max(1) {
+            expect((feet[at].y - feet[at - 1].y).abs() < 0.6)
+            for part in 0..<4 {
+                let here = feet[at - 1] + (feet[at] - feet[at - 1]) * (F32(part) / 4)
+                require(stands(cave, here), "passage \(number) is closed at \(here): \(cave.space.distance(here + Vector3(0, 0.9, 0)))")
+            }
+        }
+    }
+
+    // And nothing breaks the surface but at an entrance.
+    let bounds = cave.space.bounds
+    for row in 0..<Int(bounds.maximum.z - bounds.minimum.z) {
+        for column in 0..<Int(bounds.maximum.x - bounds.minimum.x) {
+            let (x, z) = (bounds.minimum.x + F32(column), bounds.minimum.z + F32(row))
+            let at = Vector2(x, z)
+            let isMouth = zip(cave.entrances, cave.tunnels).contains { _, tunnel in
+                let (from, way) = (tunnel.line[0], tunnel.line[2] - tunnel.line[0])
+                let share = (((x - from.x) * way.x + (z - from.z) * way.z) / (way.x * way.x + way.z * way.z)).maximum(0).minimum(1)
+                return (at - Vector2(from.x + way.x * share, from.z + way.z * share)).length < settings.section.width + settings.cover + 2
+            }
+
+            let top = Vector3(x, ground.sample(at), z)
+            // The distance is less than the true one beside an oval, so where it is small it
+            // is looked for something empty as near as that.
+            if !isMouth && cave.space.distance(top) < settings.cover {
+                for each in 0..<200 {
+                    let (up, turn) = (1 - (F32(each) + 0.5) / 100, F32(each) * 2.3999632)
+                    let flat = (1 - up * up).squareRoot()
+                    let way = Vector3(F32.cos(turn) * flat, up, F32.sin(turn) * flat)
+                    for share in [0.3 as F32, 0.6, 0.9] {
+                        expect(cave.space.distance(top + way * (settings.cover * share)) > 0, "less than \(settings.cover) m of rock at \(top)")
+                    }
+                }
+            }
+        }
+    }
+}
+
+@test
+fn everythingIsConnectedAndNothingBreaksTheSurface() throws {
+    let settings = CaveSettings(chambers: 2, loops: 1)
+    let cave = try CaveNetwork(in: hill(), entrances: mouths, settings, layers: beds(), seed: Seed(4))
+    check(cave, hill(), settings)
+    expect(cave.chambers.count == 2 && cave.tunnels.allSatisfy { $0.isPassable })
+    expect(!cave.formations.isEmpty && !cave.rubble.isEmpty && !cave.pools.isEmpty)
+    for rock in cave.rubble.positions {
+        expect(cave.space.distance(rock).abs() < 0.4, "a rock is not on the floor: \(cave.space.distance(rock))")
+    }
+
+    for pool in cave.pools {
+        expect(cave.space.distance(pool.at) < 0 && pool.depth == settings.pools)
+    }
+}
+
+@test
+fn anEntranceIsOpenToTheAir() throws {
+    let ground = hill()
+    let cave = try CaveNetwork(in: ground, entrances: mouths, seed: Seed(9))
+    for number in 0..<mouths.count {
+        // From before the hill to well inside, at a person's middle.
+        let line = cave.tunnels[number].line
+        for part in 0...40 {
+            let at = line[0] + (line[2] - line[0]) * (F32(part) / 40) + Vector3(0, 1, 0)
+            expect(cave.space.distance(at) < 0)
+        }
+
+        expect(line[0].y > ground.sample(Vector2(line[0].x, line[0].z)) - 0.5)
+        expect(line[2].y < ground.sample(Vector2(line[2].x, line[2].z)) - 5)
+        expect(!cave.tunnels[number].portals(in: ground).isEmpty)
+    }
+}
+
+@test
+fn chambersAreWhereTheyAreAskedFor() throws {
+    let asked = [CaveChamber(at: Vector3(160, 40, 160), radius: 10, height: 8)]
+    let cave = try CaveNetwork(in: hill(), entrances: [], chambers: asked, CaveSettings(chambers: 1), seed: Seed(1))
+    expect((cave.chambers[0].at - asked[0].at).length < 5 && cave.chambers[0].radius == 10)
+    expect(cave.entrances.isEmpty && cave.chambers.count == 2 && !cave.tunnels.isEmpty)
+    expect(cave.space.distance(cave.chambers[0].at + Vector3(6, 2, 0)) < 0)
+}
+
+@test
+fn softRockIsGoneThrough() throws {
+    // Level beds, hard over soft over hard; the entrance's way comes down into the hard one.
+    let layers = try RockLayers([RockBed(thickness: 12, hardness: 8), RockBed(thickness: 12, hardness: 0.2)], base: 0)
+    fn soft(_ resistance: F32) throws -> F32 {
+        let cave = try CaveNetwork(in: hill(), entrances: [mouths[0], mouths[1]], CaveSettings(resistance: resistance, following: 0), layers: layers, seed: Seed(2))
+        var (inside, all) = (0 as F32, 0 as F32)
+        for tunnel in cave.tunnels[2...] {
+            for spot in tunnel.places(every: 1) {
+                all += 1
+                inside += layers.beds[layers.bed(at: spot.at)].hardness < 1 ? 1 : 0
+            }
+        }
+
+        return inside / all
+    }
+
+    let (without, with) = (try soft(0), try soft(2))
+    expect(with > 0.6 && with > without, "\(without) \(with)")
+}
+
+@test
+fn itIsTheSameEveryTime() throws {
+    fn numbers(_ seed: Seed, _ threads: Int) throws -> F32[] {
+        let cave = try CaveNetwork(in: hill(), entrances: [mouths[0]], CaveSettings(chambers: 1, loops: 1), layers: beds(), seed: seed, limits: GeneratorLimits(threads: threads))
+        var all = cave.tunnels.flatMap { $0.line.flatMap { [$0.x, $0.y, $0.z] } }.toArray()
+        all.append(contentsOf: cave.walks.flatMap { $0.map { $0.y } })
+        all.append(contentsOf: cave.formations.flatMap { [$0.tip.x, $0.tip.y, $0.radius] })
+        all.append(contentsOf: cave.rubble.positions.flatMap { [$0.x, $0.y, $0.z] })
+        all.append(contentsOf: (0..<400).map { cave.space.distance(Vector3(F32($0 % 20) * 14 + 20, 40, F32($0 / 20) * 14 + 20)) })
+        return all
+    }
+
+    GeneratorChecks.expectSameOnAnyThreads { try numbers(Seed(3), $0) }
+    GeneratorChecks.expectSeedMatters { try numbers($0, 0) }
+    GeneratorChecks.expectSameOnEverySystem(try numbers(Seed(3), 0), named: "cave")
+}
+
+@test
+fn itReportsStopsAndKeepsToMemory() {
+    let ground = hill()
+    GeneratorChecks.expectReportsAndStops { progress, cancel in
+        _ = try CaveNetwork(in: ground, entrances: [mouths[0]], CaveSettings(chambers: 1, loops: 1), progress: progress, cancel: cancel)
+    }
+
+    GeneratorChecks.expectKeepsToMemory { _ = try CaveNetwork(in: ground, entrances: mouths, limits: $0) }
+}
+
+@test
+fn whatCannotBeMadeIsRefused() throws {
+    let ground = hill()
+    fn problem(_ entrances: Vector2[], _ chambers: CaveChamber[] = [], _ settings: CaveSettings = CaveSettings(), _ land: Field? = none) -> String {
+        do {
+            _ = try CaveNetwork(in: land ?? ground, entrances: entrances, chambers: chambers, settings)
+            return "none"
+        } catch {
+            guard case .InvalidSetting(let name, _) = error else {
+                return "other"
+            }
+
+            return name
+        }
+    }
+
+    expect(problem([]) == "entrances")
+    expect(problem([Vector2(-5, 20)]) == "entrances")
+    expect(problem([Vector2(.nan, 20)]) == "entrances")
+    // Nothing to go into but level ground, and that is too thin.
+    expect(problem([Vector2(20, 20)], [], CaveSettings(), Field(FieldGrid(width: 5, depth: 5, spacing: 4), repeating: 3)) == "entrances")
+    expect(problem([mouths[0]], [CaveChamber(at: Vector3(160, 100, 160), radius: 40, height: 30)]) == "chambers")
+    expect(problem([mouths[0]], [CaveChamber(at: Vector3(160, 40, 160), radius: 0, height: 3)]) == "chambers")
+    for bad in [CaveSettings(variation: 2), CaveSettings(roughness: -1), CaveSettings(cover: 0), CaveSettings(step: 1), CaveSettings(step: .infinity), CaveSettings(steepest: .nan), CaveSettings(resistance: -1), CaveSettings(following: 2), CaveSettings(chambers: -1), CaveSettings(chamberRadius: 0), CaveSettings(loops: 1_000_000), CaveSettings(dripstones: -1), CaveSettings(rubble: 5), CaveSettings(pools: 2), CaveSettings(section: TunnelSection(.Round, width: 0, height: 1))] {
+        expect(problem([mouths[0]], [], bad) != "none", "\(bad)")
+    }
+
+    // Two hills with a gorge between that no passage may cross.
+    let parted = Field(FieldGrid(width: 81, depth: 41, spacing: 5)) { at in (at.x - 200).abs() < 40 ? -400 : 60 }
+    let ends = [CaveChamber(at: Vector3(80, 20, 100), radius: 5, height: 5), CaveChamber(at: Vector3(320, 20, 100), radius: 5, height: 5)]
+    expect(problem([], ends, CaveSettings(), parted) == "entrances")
+
+    // Holes in the ground are kept away from.
+    var torn = hill()
+    for at in 0..<9 {
+        torn[38 + at % 3, 38 + at / 3] = .nan
+    }
+
+    let cave = try CaveNetwork(in: torn, entrances: mouths, seed: Seed(2))
+    for tunnel in cave.tunnels {
+        expect(tunnel.line.allSatisfy { Vector2($0.x - 156, $0.z - 156).length > 6 })
+    }
+}
+
+fn checkAny(_ number: U32) {
+    let seed = Seed(U64(number))
+    let ground = hill(Int(number % 50))
+    let settings = CaveSettings(section: TunnelSection(seed.index(below: 2, 0) == 0 ? .Round : .Slot, width: 3 + seed.unit(1) * 3, height: 3.5 + seed.unit(2)), variation: seed.unit(3) * 0.4, roughness: seed.unit(4) * 0.5, cover: 2 + seed.unit(5) * 4, step: 6 + seed.unit(6) * 4, chambers: seed.index(below: 4, 7), loops: seed.index(below: 3, 8), dripstones: seed.unit(9) * 0.2)
+    let all = (0..<2 + seed.index(below: 3, 10)).map { at in
+        let (turn, far) = (seed.unit(at, 11) * F32.tau, 90 + seed.unit(at, 12) * 20)
+        return Vector2(160 + F32.cos(turn) * far, 160 + F32.sin(turn) * far)
+    }.toArray()
+
+    do {
+        check(try CaveNetwork(in: ground, entrances: all, settings, layers: seed.index(below: 2, 13) == 0 ? none : beds(), seed: seed), ground, settings)
+    } catch {
+        // An entrance may lie where the ground is too low about it.
+        guard case .InvalidSetting(let name, _) = error, name == "entrances" else {
+            expect(false, "\(error)")
+            return
+        }
+    }
+}
+
+@test(tags: ["property"])
+fn anyCaveIsConnectedAndCovered() {
+    forAll(cases: 5) { (number: U32) in checkAny(number) }
+}

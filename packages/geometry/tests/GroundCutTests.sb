@@ -1,0 +1,199 @@
+module GroundCutTests
+
+import Geometry
+import Geometry.Fields
+import Geometry.Terrain
+import Geometry.Testing
+import Geometry.Volumes
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+import Sable.Testing
+
+fn ridge(_ side: Int = 65, _ spacing: F32 = 3) -> Field {
+    let noise = try! Noise(NoiseSettings(feature: 40, octaves: 4), seed: Seed(8))
+    let middle = F32(side - 1) * spacing * 0.5
+    return Field(FieldGrid(width: side, depth: side, spacing: spacing)) { at in 50 - (at.x - middle).abs() * 0.7 + noise.value(at) * 6 }
+}
+
+// Sides of faces that have no other, of the ground that is left with what takes its
+// place; and how many there are on the ground's own border.
+fn open(_ ground: Field, _ cut: GroundCut) -> (inside: Vector3[], border: Int) {
+    var sides: [Vector3: [Vector3: Int]] = [:]
+    fn add(_ loop: Vector3[]) {
+        for at in 0..<loop.count {
+            let (a, b) = (loop[at], loop[(at + 1) % loop.count])
+            // One there and one back make nothing.
+            var (there, back): ([Vector3: Int], [Vector3: Int]) = (sides[a] ?? [:], sides[b] ?? [:])
+            if (back[a] ?? 0) > 0 {
+                back[a] = back[a]! - 1
+                sides[b] = back
+            } else {
+                there[b] = (there[b] ?? 0) + 1
+                sides[a] = there
+            }
+        }
+    }
+
+    let grid = ground.grid
+    var taken = Set<Int>()
+    for cell in cut.cells {
+        taken.insert(Int(cell.y) * grid.width + Int(cell.x))
+    }
+
+    fn corner(_ x: Int, _ z: Int) -> Vector3 {
+        let at = grid.position(x, z)
+        return Vector3(at.x, ground[x, z], at.y)
+    }
+
+    for z in 0..<grid.depth - 1 {
+        for x in 0..<grid.width - 1 where !taken.contains(z * grid.width + x) {
+            add([corner(x, z), corner(x, z + 1), corner(x + 1, z + 1)])
+            add([corner(x, z), corner(x + 1, z + 1), corner(x + 1, z)])
+        }
+    }
+
+    for face in 0..<cut.mesh.faceCount {
+        add(cut.mesh.corners(of: face).map { cut.mesh.positions[$0] }.toArray())
+    }
+
+    let (low, high) = (grid.position(0, 0), grid.position(grid.width - 1, grid.depth - 1))
+    var (inside, border) = (Vector3[](), 0)
+    for (a, others) in sides {
+        for (b, count) in others where count > 0 {
+            let isBorder = a.x == b.x && (a.x == low.x || a.x == high.x) || a.z == b.z && (a.z == low.y || a.z == high.y)
+            if isBorder {
+                border += count
+            } else {
+                inside.append(a)
+            }
+        }
+    }
+
+    return (inside: inside, border: border)
+}
+
+// Watertight with the ground that is left, and turned the right way: what is laid open is
+// seen from the side that is empty.
+fn checkCut(_ ground: Field, _ cut: GroundCut) {
+    let grid = ground.grid
+    let gaps = open(ground, cut)
+    expect(gaps.inside.isEmpty, "\(gaps.inside.count) sides are open, one at \(gaps.inside.first ?? .zero)")
+    expect(gaps.border == 2 * (grid.width - 1) + 2 * (grid.depth - 1))
+    expect(Set(cut.cells).count == cut.cells.count)
+}
+
+fn road() -> Tunnel => Tunnel([Vector3(-10, 12, 90), Vector3(100, 14, 100), Vector3(210, 12, 96)], TunnelSection(.Arch, width: 9, height: 6.5))
+
+@test
+fn aRoadGoesThroughARidge() throws {
+    let ground = ridge()
+    let cut = try GroundCut(ground, removing: road().solid, detail: 0.6)
+    checkCut(ground, cut)
+    // Open at both ends, and the ground on top left as it was.
+    expect(road().portals(in: ground).count == 2)
+    expect(!cut.cells.contains(Int2(32, 32)) && cut.cells.count < 400)
+    let groups = Set(cut.mesh.faces.map { $0.group })
+    expect(groups == Set([GroundCut.groundGroup, GroundCut.rockGroup]))
+    for face in 0..<cut.mesh.faceCount {
+        let middle = cut.mesh.corners(of: face).reduce(Vector3.zero) { $0 + cut.mesh.positions[$1] } / F32(cut.mesh.corners(of: face).count)
+        if cut.mesh.faces[face].group == GroundCut.groundGroup {
+            expect(cut.mesh.normal(face).y > 0 || cut.mesh.area(face) < 1e-3)
+        } else if cut.mesh.area(face) > 0.02 {
+            expect(road().solid.distance(middle + cut.mesh.normal(face) * 0.3) < road().solid.distance(middle - cut.mesh.normal(face) * 0.3))
+        }
+    }
+}
+
+@test
+fn aCaveIsOpenAtItsMouthsOnly() throws {
+    let ground = ridge()
+    let cave = try CaveNetwork(in: ground, entrances: [Vector2(60, 30), Vector2(140, 160)], CaveSettings(chambers: 1), seed: Seed(2))
+    let cut = try GroundCut(ground, removing: cave.space, detail: 0.6)
+    checkCut(ground, cut)
+    for cell in cut.cells {
+        let at = ground.grid.position(Int(cell.x), Int(cell.y))
+        expect(cave.entrances.contains { (Vector2($0.x, $0.z) - at).length < 40 })
+    }
+}
+
+@test
+fn whatStandsIsJoinedToTheGround() throws {
+    let ground = ridge()
+    let arch = RockForms.arch(at: Vector3(96, 48, 96), direction: 20, span: 12, height: 15, thickness: 5, seed: Seed(1))
+    let stack = RockForms.stack(at: Vector3(60, 25, 60), radius: 4, height: 18, notch: 1, seed: Seed(2))
+    let hoodoo = RockForms.hoodoo(at: Vector3(130, 25, 60), radius: 1.5, height: 9, seed: Seed(3))
+    let cut = try GroundCut(ground, adding: arch.union(stack).union(hoodoo), detail: 0.6)
+    checkCut(ground, cut)
+    // Nothing of them is left under the ground.
+    for at in cut.mesh.positions {
+        expect(at.y > ground.range.minimum - 1)
+    }
+
+    expect(cut.mesh.bounds.maximum.y > 60)
+}
+
+@test
+fn allOfItAtOnce() throws {
+    let ground = ridge()
+    let canyon = RockForms.slotCanyon([Vector3(100, 20, 30), Vector3(120, 18, 40), Vector3(150, 12, 36), Vector3(185, 4, 50)], width: 3, top: 80, seed: Seed(4))
+    let stack = RockForms.stack(at: Vector3(60, 25, 60), radius: 4, height: 18, seed: Seed(2))
+    checkCut(ground, try GroundCut(ground, removing: canyon.union(road().solid), adding: stack, detail: 0.8))
+}
+
+@test
+fn nothingChangesNothing() throws {
+    let cut = try GroundCut(ridge(), detail: 1)
+    expect(cut.cells.isEmpty && cut.mesh.isEmpty)
+    let deep = try GroundCut(ridge(), removing: Solid.box(Vector3(6, 6, 6)).moved(by: Vector3(96, 20, 96)), detail: 1)
+    expect(deep.cells.isEmpty && !deep.mesh.isEmpty)
+    expect((try GroundCut(Field(FieldGrid(width: 1, depth: 1)), removing: road().solid, detail: 1)).mesh.isEmpty)
+}
+
+@test
+fn holesInTheGroundDoNoHarm() throws {
+    var torn = ridge()
+    torn[13, 31] = .nan
+    torn[14, 33] = .infinity
+    let cut = try GroundCut(torn, removing: road().solid, detail: 0.8)
+    expect(!cut.cells.isEmpty && cut.mesh.positions.allSatisfy { $0.isFinite })
+}
+
+@test
+fn itIsTheSameEveryTime() throws {
+    fn numbers(_ threads: Int) throws -> F32[] => (try GroundCut(ridge(), removing: road().solid, detail: 1, limits: GeneratorLimits(threads: threads))).mesh.positions.flatMap { [$0.x, $0.y, $0.z] }.toArray()
+    GeneratorChecks.expectSameOnAnyThreads { try numbers($0) }
+    GeneratorChecks.expectSameOnEverySystem(try numbers(0), named: "ground cut")
+    GeneratorChecks.expectReportsAndStops { progress, cancel in
+        _ = try GroundCut(ridge(), removing: road().solid, detail: 1, progress: progress, cancel: cancel)
+    }
+
+    GeneratorChecks.expectKeepsToMemory { _ = try GroundCut(ridge(), removing: road().solid, detail: 1, limits: $0) }
+    for bad in [0 as F32, -1, .nan, .infinity] {
+        expect((try? GroundCut(ridge(), removing: road().solid, detail: bad)) == none)
+    }
+}
+
+// Tunnels, canyons and pillars as they fall.
+fn checkAny(_ number: U32) {
+    let seed = Seed(U64(number))
+    let ground = ridge(49, 3)
+    fn spot(_ use: Int) -> Vector2 => Vector2(20 + seed.unit(use, 0) * 104, 20 + seed.unit(use, 1) * 104)
+    let (a, b) = (spot(1), spot(2))
+    let shapes: TunnelShape[] = [.Round, .Slot, .Arch, .Timbered]
+    var hollow = Tunnel([Vector3(a.x, ground.sample(a) - 2, a.y), Vector3(b.x, ground.sample(b) - 6 * seed.unit(3), b.y)], TunnelSection(shapes[seed.index(below: 4, 4)], width: 3 + seed.unit(5) * 5, height: 4)).solid
+    if seed.index(below: 2, 6) == 0 {
+        let (c, d) = (spot(7), spot(8))
+        hollow = hollow.union(RockForms.slotCanyon([Vector3(c.x, ground.sample(c) - 9, c.y), Vector3(d.x, ground.sample(d) - 7, d.y)], width: 3, top: 90, seed: seed))
+    }
+
+    let e = spot(9)
+    let standing = RockForms.stack(at: Vector3(e.x, ground.sample(e), e.y), radius: 2 + seed.unit(10) * 4, height: 12, notch: seed.unit(11), seed: seed)
+    checkCut(ground, try! GroundCut(ground, removing: hollow, adding: standing, detail: 0.7 + seed.unit(12) * 0.6))
+}
+
+@test(tags: ["property"])
+fn anyCutIsWatertight() {
+    forAll(cases: 5) { (number: U32) in checkAny(number) }
+}

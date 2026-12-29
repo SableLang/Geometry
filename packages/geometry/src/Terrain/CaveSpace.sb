@@ -1,0 +1,192 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Geometry.Volumes
+import Sable.Math
+import Sable.Math.Geometry
+
+// The empty space of tunnels and chambers together. What is near a place is found by a grid
+// over the plan, so a large cave takes no longer to ask than a small one.
+struct CaveSpace: Sendable {
+    // A piece of a tunnel, or a chamber if it has no section.
+    private struct Piece: Sendable {
+        let from: Vector3
+        let to: Vector3
+        let sizes: Vector2
+        let section: TunnelSection?
+        let chamber: CaveChamber?
+
+        // How far off to the side it reaches, and by how much its distance falls short.
+        var reach: F32 => chamber?.radius ?? section!.width * 0.5 * sizes.x.maximum(sizes.y)
+
+        var slack: F32 {
+            get {
+                let (wide, high) = chamber.map { ($0.radius, $0.height * 0.7) } ?? (section!.width * 0.5, section!.height * 0.25)
+                return (high / wide).minimum(1)
+            }
+        }
+
+        // The share along it nearest to a place on the plan.
+        @inline(always)
+        fn share(_ at: Vector3) -> F32 {
+            let (x, z) = (to.x - from.x, to.z - from.z)
+            let long = x * x + z * z
+            return long > 0 ? (((at.x - from.x) * x + (at.z - from.z) * z) / long).maximum(0).minimum(1) : 0
+        }
+
+        @inline(always)
+        fn side(_ at: Vector3) -> F32 {
+            let near = from + (to - from) * share(at)
+            return ((at.x - near.x) * (at.x - near.x) + (at.z - near.z) * (at.z - near.z)).squareRoot()
+        }
+
+        // How far a place is from its wall, and how high over its floor.
+        @inline(always)
+        fn distance(_ at: Vector3) -> (F32, F32) {
+            if let chamber {
+                let up = at.y - chamber.at.y
+                let (wide, high) = (side(at) / chamber.radius, (up - chamber.height * 0.3) / (chamber.height * 0.7))
+                // A dome, cut off level at its floor.
+                return ((((wide * wide + high * high).squareRoot() - 1) * chamber.radius.minimum(chamber.height * 0.7)).maximum(-up), up)
+            }
+
+            let share = share(at)
+            let size = sizes.x + (sizes.y - sizes.x) * share
+            let up = at.y - (from.y + (to.y - from.y) * share)
+            return (section!.distance(side: side(at) / size, up: up / size) * size, up)
+        }
+    }
+
+    // How far from a cell what is near it is.
+    private static let near: F32 = 6
+    private static let cell: F32 = 8
+
+    private let pieces: Piece[]
+    private let formations: CaveFormation[]
+    private let grid: FieldGrid
+    private let lists: Int[][]
+    private let drips: Int[][]
+    private let noise: Noise?
+    private let roughness: F32
+    private let bounds: BoundingBox
+
+    // By how much the distance changes for each meter at the most.
+    let steepness: F32
+
+    init(_ tunnels: Tunnel[], _ chambers: CaveChamber[], formations: CaveFormation[] = [], roughness: F32 = 0, seed: Seed = Seed()) {
+        var pieces: Piece[] = []
+        var steepness: F32 = 1
+        for tunnel in tunnels where tunnel.line.allSatisfy({ $0.isFinite }) && (try? tunnel.section.validate()) != none {
+            for at in 1..<tunnel.line.count.max(1) {
+                let (from, to) = (tunnel.line[at - 1], tunnel.line[at])
+                let sizes = Vector2(tunnel.scale(at - 1), tunnel.scale(at))
+                if !(sizes.x > 0) || !(sizes.y > 0) || !sizes.isFinite {
+                    continue
+                }
+
+                pieces.append(Piece(from: from, to: to, sizes: sizes, section: tunnel.section, chamber: none))
+                let flat = Vector2(to.x - from.x, to.z - from.z).length
+                steepness = steepness.maximum(1 + ((to.y - from.y).abs() + (sizes.y - sizes.x).abs() * tunnel.section.height.maximum(tunnel.section.width)) / flat.maximum(1e-3))
+            }
+        }
+
+        for chamber in chambers where chamber.isGood {
+            pieces.append(Piece(from: chamber.at, to: chamber.at, sizes: .one, section: none, chamber: chamber))
+        }
+
+        var (low, high) = (Vector3(repeating: .infinity), Vector3(repeating: -F32.infinity))
+        for piece in pieces {
+            let up = piece.chamber?.height ?? piece.section!.height * piece.sizes.x.maximum(piece.sizes.y)
+            let side = piece.reach + roughness
+            low = low.min(piece.from.min(piece.to) - Vector3(side, roughness, side))
+            high = high.max(piece.from.max(piece.to) + Vector3(side, up + roughness, side))
+        }
+
+        bounds = pieces.isEmpty ? BoundingBox(.zero, .zero) : BoundingBox(low, high)
+        let size = pieces.isEmpty ? .zero : high - low
+        // No more than a million cells, however long a line is.
+        let cell = CaveSpace.cell.maximum(size.x / 1000).maximum(size.z / 1000)
+        let grid = FieldGrid(width: Int(size.x / cell) + 1, depth: Int(size.z / cell) + 1, spacing: cell, origin: pieces.isEmpty ? .zero : Vector2(low.x + cell * 0.5, low.z + cell * 0.5))
+        var lists = Int[][](repeating: [], count: grid.count)
+        var drips = Int[][](repeating: [], count: grid.count)
+        fn add(_ from: Vector3, _ to: Vector3, _ reach: F32, _ body: (Int) -> Void) {
+            fn place(_ at: F32, _ start: F32, _ most: Int) -> Int => Int(((at - start) / cell).rounded(.Down).maximum(0)).min(most - 1)
+            for z in place(from.z.minimum(to.z) - reach, low.z, grid.depth)...place(from.z.maximum(to.z) + reach, low.z, grid.depth) {
+                for x in place(from.x.minimum(to.x) - reach, low.x, grid.width)...place(from.x.maximum(to.x) + reach, low.x, grid.width) {
+                    body(grid.index(x, z))
+                }
+            }
+        }
+
+        for number in 0..<pieces.count {
+            let piece = pieces[number]
+            let reach = piece.reach + (CaveSpace.near + roughness) / piece.slack
+            add(piece.from, piece.to, reach) { at in
+                // A long slanted piece is not near all of its box.
+                let middle = grid.position(at % grid.width, at / grid.width)
+                if piece.side(Vector3(middle.x, 0, middle.y)) <= reach + cell * 0.7072 {
+                    lists[at].append(number)
+                }
+            }
+        }
+
+        for number in 0..<formations.count where !pieces.isEmpty {
+            add(formations[number].at, formations[number].tip, formations[number].radius + CaveSpace.near) { drips[$0].append(number) }
+        }
+
+        self.pieces = pieces
+        self.formations = formations
+        self.grid = grid
+        self.lists = lists
+        self.drips = drips
+        self.roughness = roughness
+        noise = roughness > 0 ? try! Noise(NoiseSettings(feature: 3, octaves: 2), seed: seed) : none
+        // Noise goes from its middle to its most over a quarter of its feature.
+        self.steepness = steepness + roughness * 3
+    }
+
+    var solid: Solid {
+        get {
+            let own = self
+            return pieces.isEmpty ? .nothing : Solid(bounds: bounds, steepness: steepness) { own.distance($0) }
+        }
+    }
+
+    fn distance(_ at: Vector3) -> F32 {
+        if pieces.isEmpty || !at.isFinite {
+            return .infinity
+        }
+
+        let (x, z) = ((at.x - bounds.minimum.x) / grid.spacing, (at.z - bounds.minimum.z) / grid.spacing)
+        let outside = (-x).maximum(x - F32(grid.width)).maximum(-z).maximum(z - F32(grid.depth)).maximum(0) * grid.spacing
+        if outside > CaveSpace.near {
+            return outside
+        }
+
+        let cell = grid.index(Int(x.maximum(0)).min(grid.width - 1), Int(z.maximum(0)).min(grid.depth - 1))
+        var (best, floor) = (F32.infinity, F32.infinity)
+        for number in lists[cell] {
+            let (far, up) = pieces[number].distance(at)
+            best = best.minimum(far)
+            if far < 1 {
+                floor = floor.minimum(up.abs())
+            }
+        }
+
+        if let noise, best.abs() < CaveSpace.near && roughness > 0 {
+            // Floors stay as they are, to be walked on.
+            best -= noise.value(at) * roughness * (floor / 0.8).minimum(1)
+        }
+
+        best = best.minimum(CaveSpace.near)
+        for number in drips[cell] {
+            let one = formations[number]
+            let way = one.tip - one.at
+            let share = ((at - one.at).dot(way) / way.lengthSquared.maximum(1e-12)).maximum(0).minimum(1)
+            best = best.maximum(one.radius * (1 - share * 0.9) - (at - one.at - way * share).length)
+        }
+
+        return best
+    }
+}

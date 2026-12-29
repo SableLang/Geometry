@@ -1,0 +1,244 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+// The places passages go by, in a grid through the rock, and the cheapest ways between
+// them. A place has eight about it on its own level, one step up and one step down; there
+// is no way straight up, so that no passage is steeper than the settings allow.
+struct CaveRoutes {
+    let ground: Field
+    let settings: CaveSettings
+    let origin: Vector3
+    let across: Int
+    let up: Int
+    let along: Int
+    let rise: F32
+
+    // How high the floor of a passage may be in each column, and where the beds lie.
+    private let roofs: F32[]
+    private let layers: RockLayers?
+    private let lifts: F32[]
+    private let noise: Noise
+    private var spent: F32[] = []
+    private var from: I32[] = []
+
+    static let ways: (x: Int, z: Int, far: F32)[] = [(x: 1, z: 0, far: 1), (x: 0, z: 1, far: 1), (x: -1, z: 0, far: 1), (x: 0, z: -1, far: 1), (x: 1, z: 1, far: 1.4142135), (x: -1, z: 1, far: 1.4142135), (x: -1, z: -1, far: 1.4142135), (x: 1, z: -1, far: 1.4142135)]
+
+    // How far a passage may be from its line, and how high over it.
+    static fn reach(_ settings: CaveSettings) -> F32 => settings.section.width * 0.5 * (1 + settings.variation) + settings.roughness
+    static fn height(_ settings: CaveSettings) -> F32 => settings.section.height * (1 + settings.variation) + settings.roughness
+
+    // Through the rock about some places.
+    init(_ ground: Field, _ places: Vector3[], _ layers: RockLayers?, _ settings: CaveSettings, _ seed: Seed, _ limits: GeneratorLimits) throws(FieldError) {
+        self.ground = ground
+        self.settings = settings
+        self.layers = layers
+        noise = try! Noise(NoiseSettings(feature: settings.step * 6, octaves: 2), seed: seed)
+        let step = settings.step
+        // A corner that is cut off is steeper than what leads to it, by up to the root of 2.
+        rise = step * settings.steepest * 0.7071
+        var (low, high) = (places[0], places[0])
+        for place in places {
+            (low, high) = (low.min(place), high.max(place))
+        }
+
+        // Room to go round what is in the way, but never past the ground's border. Caves are
+        // mostly level, so there is less of it downward.
+        let room = (high - low).length * 0.25 + step * 4
+        let border = ground.grid.position((ground.width - 1).max(0), (ground.depth - 1).max(0))
+        let start = ground.grid.position(0, 0)
+        low = Vector3((low.x - room).maximum(start.x), low.y - (room * 0.25).minimum(40) - CaveRoutes.height(settings) - settings.cover, (low.z - room).maximum(start.y))
+        high = Vector3((high.x + room).minimum(border.x), high.y + rise, (high.z + room).minimum(border.y))
+        // On one lattice whatever the places are.
+        fn first(_ at: F32, _ size: F32) -> F32 => (at / size).rounded(.Up) * size
+        origin = Vector3(first(low.x, step), first(low.y, rise), first(low.z, step))
+        let counts = [(high.x - origin.x) / step, (high.y - origin.y) / rise, (high.z - origin.z) / step].map { F64($0).maximum(0).minimum(1e6) + 1 }.toArray()
+        (across, up, along) = (Int(counts[0]), Int(counts[1]), Int(counts[2]))
+        let bytes = F64(across) * F64(up) * F64(along) * 8
+        if bytes > 1.6e10 || !limits.allows(bytes: Int(bytes)) {
+            throw .TooLarge(bytes: Int(bytes.minimum(1e18)), limit: limits.memory)
+        }
+
+        // The least of the ground within reach of a column. Between two places a passage is
+        // up to 0.71 of a step from both and half a step's rise over one of them.
+        let wide = CaveRoutes.reach(settings) + settings.cover + step * 0.71
+        let head = CaveRoutes.height(settings) + settings.cover + rise * 0.5
+        let (grid, columns, place) = (ground.grid, across, origin)
+        roofs = (0..<across * along).parallel.withDegree(limits.threads).map { column in
+            let at = Vector2(place.x + F32(column % columns) * step, place.z + F32(column / columns) * step)
+            let (a, b) = ((at - Vector2(wide, wide) - start) / grid.spacing, (at + Vector2(wide, wide) - start) / grid.spacing)
+            var least = F32.infinity
+            for z in Int(a.y.rounded(.Down))...Int(b.y.rounded(.Up)) {
+                for x in Int(a.x.rounded(.Down))...Int(b.x.rounded(.Up)) {
+                    // Past the border nothing is known, so nothing goes near it.
+                    let height = grid.contains(x, z) ? ground[x, z] : -F32.infinity
+                    least = least.minimum(height.isFinite ? height : -F32.infinity)
+                }
+            }
+
+            return least - head
+        }.toArray()
+
+        lifts = layers.map { rock in
+            (0..<columns * along).map { rock.lift(Vector2(place.x + F32($0 % columns) * step, place.z + F32($0 / columns) * step)) }.toArray()
+        } ?? []
+    }
+
+    var count: Int => across * up * along
+
+    fn place(_ node: Int) -> Vector3 => origin + Vector3(F32(node % across) * settings.step, F32(node / across % up) * rise, F32(node / across / up) * settings.step)
+
+    fn node(_ x: Int, _ y: Int, _ z: Int) -> Int => (z * up + y) * across + x
+
+    fn isOpen(_ node: Int) -> Bool => place(node).y <= roofs[node / across / up * across + node % across]
+
+    // The open place nearest to one, no farther than a step; none if there is none.
+    fn nearest(_ at: Vector3) -> Int? {
+        let off = at - origin
+        let (x, y, z) = (Int((off.x / settings.step).rounded()), Int((off.y / rise).rounded()), Int((off.z / settings.step).rounded()))
+        var best: (Int, F32)? = none
+        for dz in -1...1 {
+            for dy in -2...2 {
+                for dx in -1...1 where x + dx >= 0 && x + dx < across && y + dy >= 0 && y + dy < up && z + dz >= 0 && z + dz < along {
+                    let one = node(x + dx, y + dy, z + dz)
+                    let far = (place(one) - at).length
+                    if isOpen(one) && far < (best?.1 ?? .infinity) {
+                        best = (one, far)
+                    }
+                }
+            }
+        }
+
+        return best?.0
+    }
+
+    // How hard it is to go through a place, for each meter.
+    fn cost(_ node: Int) -> F32 {
+        let at = place(node)
+        var cost: F32 = 1 + (noise.value(at) + 1) * 0.6
+        if let layers {
+            let above = at.y - lifts[node / across / up * across + node % across]
+            cost *= PortableMath.pow(layers.hardness(of: layers.bed(above: above), Vector2(at.x, at.z), none), settings.resistance).maximum(1e-3).minimum(1e3)
+            // Water found its first way between two beds, and along breaks.
+            var near = layers.bed(above: above - rise * 0.5) != layers.bed(above: above + rise * 0.5) && layers.beds.count > 1 ? 0.6 as F32 : 0
+            for fault in layers.faults {
+                let (sin, cos) = PortableMath.sinCos(fault.direction * (F32.pi / 180))
+                let off = (cos * (at.z - fault.at.y) - sin * (at.x - fault.at.x)).abs()
+                near = near.maximum((1 - off / (settings.step * 1.5)) * 0.9)
+            }
+
+            cost *= 1 - near.maximum(0) * settings.following
+        }
+
+        return cost
+    }
+
+    // The cheapest way from any of some places to the first that is asked for, in order;
+    // none if there is none. Places in `avoided` cost six times as much.
+    mutating fn way(from starts: Int[], avoided: Set<Int> = Set(), cancel: CancellationToken, _ isEnd: (Int) -> Bool) throws(FieldError) -> Int[]? {
+        spent = F32[](repeating: .infinity, count: count)
+        from = I32[](repeating: -1, count: count)
+        // Of two as cheap the first in the grid, so that it is the same every time.
+        var open = PriorityQueue<(F32, Int)> { $0.0 < $1.0 || $0.0 == $1.0 && $0.1 < $1.1 }
+        for start in starts {
+            spent[start] = 0
+            open.push((0, start))
+        }
+
+        var turns = 0
+        while let (far, here) = open.pop() {
+            if far > spent[here] {
+                continue
+            }
+
+            turns += 1
+            if turns % 4096 == 1 && cancel.isCancellationRequested {
+                throw .Canceled
+            }
+
+            if isEnd(here) {
+                var way = [here]
+                while from[way[way.count - 1]] >= 0 {
+                    way.append(Int(from[way[way.count - 1]]))
+                }
+
+                return way.reversed().toArray()
+            }
+
+            let (x, y, z) = (here % across, here / across % up, here / across / up)
+            for (dx, dz, long) in CaveRoutes.ways where x + dx >= 0 && x + dx < across && z + dz >= 0 && z + dz < along {
+                for dy in (y - 1).max(0)...(y + 1).min(up - 1) {
+                    let next = node(x + dx, dy, z + dz)
+                    if far >= spent[next] || !isOpen(next) {
+                        continue
+                    }
+
+                    let flat = long * settings.step
+                    let length = dy == y ? flat : (flat * flat + rise * rise).squareRoot()
+                    let sum = far + length * cost(next) * (avoided.contains(next) ? 6 : 1)
+                    if sum < spent[next] {
+                        spent[next] = sum
+                        from[next] = I32(here)
+                        open.push((sum, next))
+                    }
+                }
+            }
+        }
+
+        return none
+    }
+
+    // From an entrance into the hill: a straight way down to the nearest open place that the
+    // ground closes over and never opens over again.
+    fn throat(_ at: Vector3) -> Int? {
+        let slope = Vector2(ground.sample(Vector2(at.x + settings.step, at.z)) - ground.sample(Vector2(at.x - settings.step, at.z)), ground.sample(Vector2(at.x, at.z + settings.step)) - ground.sample(Vector2(at.x, at.z - settings.step))) / (settings.step * 2)
+        let head = CaveRoutes.height(settings)
+        let steepest = settings.steepest.maximum(0.45)
+        // Far enough to get down even where the ground is level.
+        let far = (head + settings.cover + settings.step) / steepest + settings.step * 6
+        let near = (at - origin) / settings.step
+        let cells = Int((far / settings.step).rounded(.Up))
+        var found: (F32, Int)[] = []
+        for z in (Int(near.z) - cells).max(0)..<(Int(near.z) + cells + 2).min(along) {
+            for x in (Int(near.x) - cells).max(0)..<(Int(near.x) + cells + 2).min(across) {
+                for y in 0..<up {
+                    let node = node(x, y, z)
+                    let way = place(node) - at
+                    let flat = Vector2(way.x, way.z).length
+                    if flat < settings.step || flat > far || way.y > 0 || -way.y > flat * steepest || !isOpen(node) {
+                        continue
+                    }
+
+                    // Into a slope rather than along it.
+                    let into = slope.length > 0.1 ? Vector2(way.x, way.z).dot(slope) / (flat * slope.length) : 1
+                    if into > 0.3 {
+                        found.append((way.length * (1.5 - into * 0.5) - way.y * 0.5, node))
+                    }
+                }
+            }
+        }
+
+        found.sort { $0.0 < $1.0 || $0.0 == $1.0 && $0.1 < $1.1 }
+        return found.first(where: { one in
+            let way = place(one.1) - at
+            let parts = Int((way.length / (ground.grid.spacing * 0.5).minimum(1)).rounded(.Up)).min(10_000)
+            var isUnder = false
+            for part in 0...parts {
+                let here = at + way * (F32(part) / F32(parts))
+                let over = ground.sample(Vector2(here.x, here.z)) - here.y - head
+                if isUnder && over < 0 {
+                    return false
+                }
+
+                isUnder = isUnder || over > settings.cover * 0.25
+            }
+
+            return isUnder
+        })?.1
+    }
+}

@@ -1,0 +1,545 @@
+module Geometry.Terrain
+
+import Geometry
+import Geometry.Fields
+import Sable.Collections
+import Sable.Concurrency
+import Sable.Math
+import Sable.Math.Geometry
+
+// Where closed surfaces go through a height field, and what of both is kept.
+//
+// Every triangle of a surface is cut along the lines of the ground's grid, so that each
+// piece is over one triangle of the ground, and then where it goes through that. A corner
+// that a cut makes is made once, whichever of the faces about it asks first, so that what
+// is put together of the pieces has no gap whatever the numbers round to. What of a
+// triangle of the ground is kept is bounded by the same corners.
+//
+// Places are in cells of the grid here, along x and z, and in meters up. The corners of the
+// surfaces are moved by a hair, in a double's many digits, so that none lies on a line of the
+// grid or on the ground; what comes of it has the places they had.
+final class GroundCutter {
+    let mesh: EditMesh = EditMesh()
+    private(set) var cells: Int2[] = []
+
+    private let grid: FieldGrid
+    private let ground: F64[]
+    private let isDrawn: Bool[]
+    private let width: Int
+    private let depth: Int
+
+    // The corners: where they are, how high over the ground, and their numbers in the mesh.
+    private var at: (u: F64, v: F64, y: F64)[] = []
+    private var over: F64[] = []
+    private var places: Vector3?[] = []
+    private var numbers: Int[] = []
+    private var made: [Int: Int] = [:]
+
+    // For each triangle of the ground that is cut, which corner follows which along the cuts,
+    // and which of them are on its sides.
+    private var cuts: [Int: GroundTriangleCut] = [:]
+
+    // How often each side of a triangle of the ground is crossed.
+    private var crossings: [Int: Int] = [:]
+    private var crossed: Set<Int> = Set()
+
+    // How often one goes through the surfaces from the grid's first corner upward.
+    private var isFirstIn: Bool = false
+
+    // What a side of a piece lies on: a side of its triangle, 0 to 2, or a line of the grid.
+    private static let alongV: Int = 3
+    private static let alongU: Int = 4
+    private static let across: Int = 5
+
+    init(_ ground: Field) {
+        grid = ground.grid
+        (width, depth) = (grid.width - 1, grid.depth - 1)
+        let least = F64(ground.range.minimum)
+        let heights = ground.values.toArray()
+        self.ground = heights.map { $0.isFinite ? F64($0) : least }.toArray()
+        let across = grid.width
+        isDrawn = (0..<grid.count).map { place in
+            let isLast = place % across == across - 1 || place + across >= heights.count
+            return !isLast && heights[place].isFinite && heights[place + 1].isFinite && heights[place + across].isFinite && heights[place + across + 1].isFinite
+        }.toArray()
+    }
+
+    // MARK: Corners
+
+    // The ground at a place that is in the grid, by its triangles.
+    private fn height(_ u: F64, _ v: F64) -> F64 {
+        let (x, z) = (Int(u).min(width - 1), Int(v).min(depth - 1))
+        let (a, b) = (u - F64(x), v - F64(z))
+        let first = z * (width + 1) + x
+        let (h00, h10, h01, h11) = (ground[first], ground[first + 1], ground[first + width + 1], ground[first + width + 2])
+        return a > b ? h00 + (h10 - h00) * a + (h11 - h10) * b : h00 + (h11 - h01) * a + (h01 - h00) * b
+    }
+
+    private fn corner(_ u: F64, _ v: F64, _ y: F64, _ place: Vector3? = none, isOn: Bool = false) -> Int {
+        at.append((u: u, v: v, y: y))
+        over.append(isOn || u < 0 || v < 0 || u > F64(width) || v > F64(depth) ? 0 : y - height(u, v))
+        places.append(place)
+        numbers.append(-1)
+        return at.count - 1
+    }
+
+    // Between two corners, by how far each is from what cuts there.
+    private fn between(_ a: Int, _ b: Int, _ isOn: Bool, _ far: (Int) -> F64, _ set: (F64, F64) -> (F64, F64)) -> Int {
+        let (first, second) = (a.min(b), a.max(b))
+        let key = first << 32 | second
+        if let old = made[key] {
+            return old
+        }
+
+        let (one, two) = (far(first), far(second))
+        let share = one / (one - two)
+        let (p, q) = (at[first], at[second])
+        let (u, v) = set(p.u + (q.u - p.u) * share, p.v + (q.v - p.v) * share)
+        let new = corner(u, v, p.y + (q.y - p.y) * share, isOn: isOn)
+        made[key] = new
+        return new
+    }
+
+    private fn number(_ corner: Int) -> Int {
+        if numbers[corner] < 0 {
+            let start = grid.position(0, 0)
+            let own = at[corner]
+            let place = places[corner] ?? Vector3(F32(F64(start.x) + own.u * F64(grid.spacing)), F32(own.y), F32(F64(start.y) + own.v * F64(grid.spacing)))
+            numbers[corner] = mesh.addPosition(place)
+        }
+
+        return numbers[corner]
+    }
+
+    private fn put(_ loop: Int[], _ group: Int) {
+        if loop.count > 2 {
+            _ = try! mesh.addFace(loop.map { number($0) }.toArray(), group: group)
+        }
+    }
+
+    // MARK: Surfaces
+
+    // A closed surface, of which what is over the ground is kept or what is under it, that
+    // turned the other way.
+    fn add(_ surface: (places: Vector3[], corners: Int[]), keepsUpper: Bool, _ detail: F32, _ cancel: CancellationToken) throws(FieldError) {
+        let start = grid.position(0, 0)
+        let (spacing, hair) = (F64(grid.spacing), F64(detail) * 1e-4)
+        let shake = Seed(0x9E37)
+        let base = at.count
+        for number in 0..<surface.places.count {
+            let place = surface.places[number]
+            let (u, v) = ((F64(place.x) - F64(start.x) + F64(shake.unit(number, 0)) * hair) / spacing, (F64(place.z) - F64(start.y) + F64(shake.unit(number, 1)) * hair) / spacing)
+            _ = corner(u, v, F64(place.y) + F64(shake.unit(number, 2)) * hair, place)
+        }
+
+        fn key(_ a: Int, _ b: Int) -> Int => a.min(b) << 32 | a.max(b)
+        // Triangles that go through the ground or over its border are in pieces. One that does
+        // neither stays whole, but for the corners in the sides it shares with one in pieces.
+        var parted = Set<Int>()
+        var whole: Int[] = []
+        for face in 0..<surface.corners.count / 3 {
+            if face % 4096 == 0 && cancel.isCancellationRequested {
+                throw .Canceled
+            }
+
+            let three = (0..<3).map { base + surface.corners[face * 3 + $0] }.toArray()
+            count(three)
+            let place = self.place(three)
+            if place == .Outside {
+                continue
+            }
+
+            if place == .Through {
+                let pieces = self.pieces(three)
+                if !pieces.isWhole {
+                    for side in 0..<3 {
+                        parted.insert(key(three[side], three[(side + 1) % 3]))
+                    }
+
+                    for piece in pieces.all {
+                        cut(piece.0, piece.cell, keepsUpper)
+                    }
+
+                    continue
+                }
+            }
+
+            if (over[three[0]] > 0) == keepsUpper {
+                whole.append(face)
+            }
+        }
+
+        for face in whole {
+            let three = (0..<3).map { base + surface.corners[face * 3 + $0] }.toArray()
+            var loop: Int[] = []
+            let isBeside = (0..<3).map { parted.contains(key(three[$0], three[($0 + 1) % 3])) }.toArray()
+            let pieces = isBeside.contains(true) ? self.pieces(three).all.map { $0.0 }.toArray() : []
+            for side in 0..<3 {
+                loop.append(three[side])
+                if isBeside[side] {
+                    let from = at[three[side]]
+                    fn far(_ corner: Int) -> F64 => (at[corner].u - from.u).abs() + (at[corner].v - from.v).abs() + (at[corner].y - from.y).abs()
+                    var inside = Set<Int>()
+                    for piece in pieces {
+                        for number in 0..<piece.corners.count where piece.sides[number] == side {
+                            inside.insert(piece.corners[number])
+                            inside.insert(piece.corners[(number + 1) % piece.corners.count])
+                        }
+                    }
+
+                    inside.remove(three[side])
+                    inside.remove(three[(side + 1) % 3])
+                    loop.append(contentsOf: inside.toArray().sorted { far($0) < far($1) || far($0) == far($1) && $0 < $1 })
+                }
+            }
+
+            put(keepsUpper ? loop : loop.reversed().toArray(), GroundCut.rockGroup)
+        }
+    }
+
+    // Whether the grid's first corner is in the surface: how often it is under it.
+    private fn count(_ three: Int[]) {
+        var isIn = true
+        var (sum, share) = (0.0, 0.0)
+        let sides = (0..<3).map { side in
+            let (a, b) = (at[three[(side + 1) % 3]], at[three[(side + 2) % 3]])
+            return a.u * b.v - a.v * b.u
+        }.toArray()
+
+        isIn = sides[0] > 0 && sides[1] > 0 && sides[2] > 0 || sides[0] < 0 && sides[1] < 0 && sides[2] < 0
+        if isIn {
+            for side in 0..<3 {
+                sum += sides[side]
+                share += sides[side] * at[three[side]].y
+            }
+
+            if share / sum > ground[0] {
+                isFirstIn = !isFirstIn
+            }
+        }
+    }
+
+    // How a triangle lies to the ground, as far as is seen without cutting it.
+    private fn place(_ three: Int[]) -> GroundPlace {
+        let (a, b, c) = (at[three[0]], at[three[1]], at[three[2]])
+        let (u0, u1) = (a.u.minimum(b.u).minimum(c.u), a.u.maximum(b.u).maximum(c.u))
+        let (v0, v1) = (a.v.minimum(b.v).minimum(c.v), a.v.maximum(b.v).maximum(c.v))
+        if u1 < 0 || v1 < 0 || u0 > F64(width) || v0 > F64(depth) {
+            return .Outside
+        }
+
+        if u0 < 0 || v0 < 0 || u1 > F64(width) || v1 > F64(depth) {
+            return .Through
+        }
+
+        let (y0, y1) = (a.y.minimum(b.y).minimum(c.y), a.y.maximum(b.y).maximum(c.y))
+        var (isUnder, isOver) = (true, true)
+        for z in Int(v0)...(Int(v1) + 1).min(depth) {
+            for x in Int(u0)...(Int(u1) + 1).min(width) {
+                let height = ground[z * (width + 1) + x]
+                isUnder = isUnder && y1 < height
+                isOver = isOver && y0 > height
+            }
+        }
+
+        return isUnder || isOver ? .Beside : .Through
+    }
+
+    // A triangle's pieces over each triangle of the ground.
+    private fn pieces(_ three: Int[]) -> (all: (GroundPiece, cell: Int)[], isWhole: Bool) {
+        var all: (GroundPiece, cell: Int)[] = []
+        var isWhole = true
+        let isUpper = over[three[0]] > 0
+        for (column, x) in strips(GroundPiece(three, [0, 1, 2]), width, GroundCutter.alongV, { at[$0].u }, { (F64($2), $1) }, &isWhole) {
+            for (cell, z) in strips(column, depth, GroundCutter.alongU, { at[$0].v }, { ($0, F64($2)) }, &isWhole) {
+                let line = F64(x) - F64(z)
+                let (first, second) = parted(cell, GroundCutter.across, { at[$0].u - at[$0].v - line }) { ($0, $0 - line) }
+                for (piece, half) in [(first, 0), (second, 1)] where piece.corners.count > 2 {
+                    all.append((piece, cell: (z * width + x) * 2 + half))
+                    isWhole = isWhole && piece.corners.allSatisfy { (over[$0] > 0) == isUpper }
+                }
+            }
+        }
+
+        return (all: all, isWhole: isWhole)
+    }
+
+    // A piece in strips a cell wide, those off the grid left out.
+    private fn strips(_ piece: GroundPiece, _ count: Int, _ line: Int, _ value: (Int) -> F64, _ set: (F64, F64, Int) -> (F64, F64), _ isWhole: inout Bool) -> (GroundPiece, Int)[] {
+        var (low, high) = (F64.infinity, -F64.infinity)
+        for corner in piece.corners {
+            (low, high) = (low.minimum(value(corner)), high.maximum(value(corner)))
+        }
+
+        isWhole = isWhole && low >= 0 && high <= F64(count)
+        if high <= 0 || low >= F64(count) {
+            return []
+        }
+
+        var strips: (GroundPiece, Int)[] = []
+        var rest = piece
+        let first = low < 0 ? 0 : Int(low) + 1
+        for at in first..<count + 1 where rest.corners.count > 2 && F64(at) < high {
+            let (under, over) = parted(rest, line, { value($0) - F64(at) }) { set($0, $1, at) }
+            if at > 0 && under.corners.count > 2 {
+                strips.append((under, at - 1))
+            }
+
+            rest = over
+        }
+
+        if high <= F64(count) && rest.corners.count > 2 {
+            strips.append((rest, (Int(high.rounded(.Up)) - 1).max(0).min(count - 1)))
+        }
+
+        return strips
+    }
+
+    // The two parts of a piece on either side of a line. A corner may be on it.
+    private fn parted(_ piece: GroundPiece, _ line: Int, _ far: (Int) -> F64, _ set: (F64, F64) -> (F64, F64)) -> (low: GroundPiece, high: GroundPiece) {
+        var (low, high) = (GroundPiece([], []), GroundPiece([], []))
+        for number in 0..<piece.corners.count {
+            let (a, b, side) = (piece.corners[number], piece.corners[(number + 1) % piece.corners.count], piece.sides[number])
+            let (from, to) = (far(a), far(b))
+            if from <= 0 {
+                low.add(a, from == 0 && to > 0 ? line : side)
+            }
+
+            if from >= 0 {
+                high.add(a, from == 0 && to < 0 ? line : side)
+            }
+
+            if from < 0 && to > 0 {
+                let new = between(a, b, false, far, set)
+                low.add(new, line)
+                high.add(new, side)
+            } else if from > 0 && to < 0 {
+                let new = between(a, b, false, far, set)
+                high.add(new, line)
+                low.add(new, side)
+            }
+        }
+
+        return (low: low, high: high)
+    }
+
+    // Keeps the part of a piece that is over the ground or under it, and notes the cut.
+    private fn cut(_ piece: GroundPiece, _ cell: Int, _ keepsUpper: Bool) {
+        var kept: Int[] = []
+        var (rising, falling) = (-1, -1)
+        var own = cuts[cell] ?? GroundTriangleCut()
+        for number in 0..<piece.corners.count {
+            let (a, b) = (piece.corners[number], piece.corners[(number + 1) % piece.corners.count])
+            let (from, to) = (over[a] > 0, over[b] > 0)
+            if from == keepsUpper {
+                kept.append(a)
+            }
+
+            if from != to {
+                let new = between(a, b, true, { over[$0] }) { ($0, $1) }
+                kept.append(new)
+                if to {
+                    rising = new
+                } else {
+                    falling = new
+                }
+
+                if piece.sides[number] > 2 {
+                    let side = GroundCutter.side(cell, piece.sides[number], at[new], width)
+                    if crossed.insert(new) {
+                        crossings[side, default: 0] += 1
+                    }
+
+                    own.sides[new] = side
+                }
+            }
+        }
+
+        if rising >= 0 {
+            own.next[rising] = falling
+            cuts[cell] = own
+        }
+
+        put(keepsUpper ? kept : kept.reversed().toArray(), GroundCut.rockGroup)
+    }
+
+    // The number of a side of the ground's triangles: that along x from a corner, that along
+    // z, or the one across the cell.
+    private static fn side(_ cell: Int, _ line: Int, _ place: (u: F64, v: F64, y: F64), _ width: Int) -> Int {
+        let (x, z) = (cell / 2 % width, cell / 2 / width)
+        switch line {
+            case GroundCutter.alongU: return (Int(place.v.rounded()) * (width + 1) + x) * 3
+            case GroundCutter.alongV: return (z * (width + 1) + Int(place.u.rounded())) * 3 + 1
+            default: return (z * (width + 1) + x) * 3 + 2
+        }
+    }
+
+    // MARK: Ground
+
+    // What is left of the ground, once all surfaces are in.
+    fn finish() {
+        // A corner is in a surface if the last one was, and as often as one goes through it on
+        // the way there.
+        let across = width + 1
+        var isIn = Bool[](repeating: false, count: ground.count)
+        fn isOdd(_ side: Int) -> Bool => (crossings[side] ?? 0) % 2 == 1
+        isIn[0] = isFirstIn
+        for z in 0...depth {
+            if z > 0 {
+                isIn[z * across] = isIn[(z - 1) * across] != isOdd((z - 1) * across * 3 + 1)
+            }
+
+            for x in 1..<across {
+                isIn[z * across + x] = isIn[z * across + x - 1] != isOdd((z * across + x - 1) * 3)
+            }
+        }
+
+        var corners = Int[](repeating: -1, count: ground.count)
+        fn own(_ place: Int) -> Int {
+            if corners[place] < 0 {
+                let (x, z) = (place % across, place / across)
+                let on = grid.position(x, z)
+                corners[place] = corner(F64(x), F64(z), ground[place], Vector3(on.x, F32(ground[place]), on.y), isOn: true)
+            }
+
+            return corners[place]
+        }
+
+        for z in 0..<depth {
+            for x in 0..<width where isDrawn[z * across + x] {
+                let (first, cell) = (z * across + x, (z * width + x) * 2)
+                let four = [first, first + 1, first + across, first + across + 1]
+                if cuts[cell] == none && cuts[cell + 1] == none && !four.contains(where: { isIn[$0] }) {
+                    continue
+                }
+
+                cells.append(Int2(I32(x), I32(z)))
+                // Counterclockwise from above, each with the side that follows it.
+                let halves = [[(first, first * 3 + 1), (first + across, (first + across) * 3), (first + across + 1, first * 3 + 2)], [(first, first * 3 + 2), (first + across + 1, (first + 1) * 3 + 1), (first + 1, first * 3)]]
+                for half in 0..<2 {
+                    keep(halves[half].map { (corner: own($0.0), side: $0.1, isIn: isIn[$0.0]) }.toArray(), cuts[cell + half] ?? GroundTriangleCut())
+                }
+            }
+        }
+    }
+
+    // What is kept of one triangle: loops that go along its sides and along the cuts.
+    private fn keep(_ corners: (corner: Int, side: Int, isIn: Bool)[], _ cut: GroundTriangleCut) {
+        var follows = cut.next
+        var round: (Int, Bool)[] = []
+        for (corner, side, isIn) in corners {
+            let from = at[corner]
+            fn far(_ one: Int) -> F64 => (at[one].u - from.u).abs() + (at[one].v - from.v).abs()
+            round.append((corner, !isIn))
+            // Where a cut comes to the side one goes on along it.
+            var on: Int[] = []
+            for (one, its) in cut.sides where its == side {
+                on.append(one)
+            }
+
+            on.sort { far($0) < far($1) || far($0) == far($1) && $0 < $1 }
+            round.append(contentsOf: on.map { ($0, cut.next[$0] == none) })
+        }
+
+        for number in 0..<round.count where round[number].1 {
+            follows[round[number].0] = round[(number + 1) % round.count].0
+        }
+
+        var starts = follows.keys.toArray()
+        starts.sort()
+        var loops: Int[][] = []
+        for start in starts {
+            var loop: Int[] = []
+            var here = start
+            while let next = follows.remove(here) {
+                loop.append(here)
+                here = next
+            }
+
+            if loop.count > 2 {
+                loops.append(loop)
+            }
+        }
+
+        if loops.isEmpty {
+            return
+        }
+
+        // Along z and then x it is counterclockwise as it is seen from above.
+        var known: Int[] = []
+        var flat: (F64, F64)[] = []
+        let local = loops.map { loop in
+            let first = known.count
+            known.append(contentsOf: loop)
+            flat.append(contentsOf: loop.map { (at[$0].v - at[loops[0][0]].v, at[$0].u - at[loops[0][0]].u) })
+            return (first..<known.count).toArray()
+        }.toArray()
+
+        let areas = local.map { HoledPolygon.area(flat, $0) }.toArray()
+        var holes = Int[][][](repeating: [], count: loops.count)
+        for hole in 0..<loops.count where areas[hole] <= 0 {
+            var best = -1
+            for other in 0..<loops.count where areas[other] > 0 && (best < 0 || areas[other] < areas[best]) && HoledPolygon.contains(flat, local[other], flat[local[hole][0]]) {
+                best = other
+            }
+
+            // One that rounding has turned over, too small to be seen, is closed as it is.
+            if best < 0 {
+                put(loops[hole], GroundCut.groundGroup)
+            } else {
+                holes[best].append(local[hole])
+            }
+        }
+
+        for loop in 0..<loops.count where areas[loop] > 0 {
+            if holes[loop].isEmpty && loops[loop].count == 3 {
+                put(loops[loop], GroundCut.groundGroup)
+            } else if let pieces = HoledPolygon.pieces(flat, outer: local[loop], holes: holes[loop]) {
+                for piece in pieces {
+                    put(piece.map { known[$0] }.toArray(), GroundCut.groundGroup)
+                }
+            } else {
+                // Its sides cross, which only rounding does: it is closed all the same.
+                put(loops[loop], GroundCut.groundGroup)
+                for hole in holes[loop] {
+                    put(hole.map { known[$0] }.toArray(), GroundCut.groundGroup)
+                }
+            }
+        }
+    }
+}
+
+// How a triangle lies to the ground.
+enum GroundPlace {
+    // Nowhere over the grid.
+    Outside
+
+    // All over the ground, or all under it.
+    Beside
+
+    // Perhaps both, or over the grid's border.
+    Through
+}
+
+// A part of a triangle: its corners, and what the side after each lies on.
+struct GroundPiece {
+    var corners: Int[]
+    var sides: Int[]
+
+    init(_ corners: Int[], _ sides: Int[]) {
+        self.corners = corners
+        self.sides = sides
+    }
+
+    mutating fn add(_ corner: Int, _ side: Int) {
+        corners.append(corner)
+        sides.append(side)
+    }
+}
+
+// The cuts through a triangle of the ground: which corner follows which, with what is kept to
+// the left as it is seen from above, and the sides that corners are on.
+struct GroundTriangleCut {
+    var next: [Int: Int] = [:]
+    var sides: [Int: Int] = [:]
+}
