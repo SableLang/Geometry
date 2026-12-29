@@ -49,6 +49,9 @@ public struct LooseGround: Sendable {
     private let stride: Int
     private var isAwake: Bool[]
 
+    // Whether the material goes on at the opposite edge, rather than up to a wall.
+    private let wraps: Bool
+
     // Where each sample gives, and how far that is.
     private static let ways: (x: Int, z: Int, far: F32)[] = [(x: 1, z: 0, far: 1), (x: 0, z: 1, far: 1), (x: -1, z: 0, far: 1), (x: 0, z: -1, far: 1), (x: 1, z: 1, far: 1.4142135), (x: -1, z: 1, far: 1.4142135), (x: -1, z: -1, far: 1.4142135), (x: 1, z: -1, far: 1.4142135), (x: 2, z: 1, far: 2.236068), (x: 1, z: 2, far: 2.236068), (x: -1, z: 2, far: 2.236068), (x: -2, z: 1, far: 2.236068), (x: -2, z: -1, far: 2.236068), (x: -1, z: -2, far: 2.236068), (x: 1, z: -2, far: 2.236068), (x: 2, z: -1, far: 2.236068)]
 
@@ -62,6 +65,11 @@ public struct LooseGround: Sendable {
     ///
     /// `rest` is how steep it rests, 0 if it is less or no number; `piece` as the property.
     public init(_ firm: Field, loose: Field? = none, rest: F32 = 0.7, piece: F32 = 0) {
+        self.init(firm, loose: loose, rest: rest, piece: piece, wraps: false)
+    }
+
+    init(_ firm: Field, loose: Field? = none, rest: F32, piece: F32 = 0, wraps: Bool) {
+        self.wraps = wraps
         self.firm = firm
         self.rest = rest >= 0 ? rest : 0
         self.piece = piece > 0 && piece.isFinite ? piece : 0
@@ -285,6 +293,16 @@ public struct LooseGround: Sendable {
         return volume
     }
 
+    // The line of planes that a row of the ground is, or of the one that is there where the
+    // edges wrap. None past a wall.
+    private static fn line(_ z: Int, _ rows: Int, _ wraps: Bool) -> Int? {
+        if z >= 0 && z < rows {
+            return z + 2
+        }
+
+        return wraps ? (z % rows + rows) % rows + 2 : none
+    }
+
     private fn place(_ x: Int, _ z: Int) -> Int => (z + 2) * stride + x + 8
 
     private mutating fn wake() {
@@ -293,8 +311,10 @@ public struct LooseGround: Sendable {
 
     // Rows of the ground whose material may move, with those that reach them.
     private mutating fn wake(_ from: Int, _ to: Int) {
-        for z in (from - 2).max(0)...(to + 2).min(grid.depth - 1) {
-            isAwake[z + 2] = true
+        for z in from - 2...to + 2 {
+            if let line = LooseGround.line(z, grid.depth, wraps) {
+                isAwake[line] = true
+            }
         }
     }
 
@@ -305,12 +325,14 @@ public struct LooseGround: Sendable {
             return false
         }
 
-        let isRowAwake = isAwake
+        let (isRowAwake, wraps) = (isAwake, self.wraps)
         // What a row that is awake reads: two rows on either side for its share, and those
         // two on again.
         fn isNear(_ row: Int, _ reach: Int) -> Bool {
-            for other in (row - reach).max(0)...(row + reach).min(isRowAwake.count - 1) where isRowAwake[other] {
-                return true
+            for z in row - 2 - reach...row - 2 + reach {
+                if let other = LooseGround.line(z, rows, wraps), isRowAwake[other] {
+                    return true
+                }
             }
 
             return false
@@ -328,10 +350,14 @@ public struct LooseGround: Sendable {
                 row[x] = .infinity
             }
 
-            if z >= 0 && z < rows {
+            if let there = LooseGround.line(z, rows, wraps) {
                 for x in 0..<width {
-                    let height = firm[z * width + x]
-                    row[x + 8] = height.isFinite ? height + old[line * stride + x + 8] : .infinity
+                    let height = firm[(there - 2) * width + x]
+                    row[x + 8] = height.isFinite ? height + old[there * stride + x + 8] : .infinity
+                }
+
+                if wraps {
+                    LooseGround.wrap(&row, width)
                 }
             }
 
@@ -348,7 +374,10 @@ public struct LooseGround: Sendable {
                 return false
             }
 
-            let isInside = line >= 2 && line < rows + 2
+            // Past an edge that wraps, the row that is there.
+            let place = LooseGround.line(line - 2, rows, wraps)
+            let isInside = place != none
+            let line = place ?? line
             for x in 0..<stride where !isInside || x < 8 || x >= width + 8 {
                 row[x] = 0
             }
@@ -368,6 +397,10 @@ public struct LooseGround: Sendable {
 
             for x in width + 8..<stride {
                 row[x] = 0
+            }
+
+            if isInside && wraps {
+                LooseGround.wrap(&row, width)
             }
 
             return true
@@ -423,9 +456,11 @@ public struct LooseGround: Sendable {
         let before = depths
         depths = next
         next = before
-        isAwake = (0..<rows + 4).map { line in
-            for other in (line - 2).max(0)...(line + 2).min(rows + 3) where isMoving[other] {
-                return true
+        isAwake = (0..<rows + 4).map { row in
+            for z in row - 4...row {
+                if let other = LooseGround.line(z, rows, wraps), isMoving[other] {
+                    return true
+                }
             }
 
             return false
@@ -444,6 +479,15 @@ public struct LooseGround: Sendable {
         let amount = Lanes.select(excess.lanesLess(than: Lanes(repeating: 1e30)), excess, Lanes(repeating: 0)) * share
         let whole = piece > 0 ? (amount * (1 / piece)).floor() * piece : amount
         return .select(isSliding, whole, Lanes(repeating: 0))
+    }
+
+    // Puts what is at the ends of a row before and after it.
+    @inline(always)
+    private static fn wrap(_ row: inout F32[], _ width: Int) {
+        for past in 0..<2 {
+            row[8 + width + past] = row[8 + past % width]
+            row[7 - past] = row[7 + width - past % width]
+        }
     }
 
     // Rows made in parallel, each kept as it is where the body says it has not made it.

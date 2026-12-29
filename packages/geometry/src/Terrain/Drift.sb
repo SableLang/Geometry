@@ -79,7 +79,7 @@ struct Drift {
         self.threads = threads
         self.firm = firm
         // Ground that is no number is a wall to what slides.
-        ground = LooseGround(mask.map { try! firm.combined(with: $0) { $1 > 0 ? $0 : .nan } } ?? firm, loose: loose, rest: rest)
+        ground = LooseGround(mask.map { try! firm.combined(with: $0) { $1 > 0 ? $0 : .nan } } ?? firm, loose: loose, rest: rest, wraps: edges == .Wrapping)
     }
 
     // How many square meters of material one step brings over a line, for each meter of it, on
@@ -95,15 +95,19 @@ struct Drift {
         let (width, depth) = (grid.width, grid.depth)
         let loose = ground.loose
         let height = try! firm.combined(with: loose, threads: threads) { $0 + $1 }
-        let shade = Drift.shades(height, over: firm, way, shelter, edges)
+        let shade = Drift.shades(height, way, shelter, edges)
         // How far it stands out: the wind is faster there and takes more, so a dune's top wears
         // before its foot, and its side toward the wind is gentle.
-        let wide = height.blurred(radius: hop * 5, threads: threads)
+        let wide = around(height, Field.blurReach(radius: hop * 5, spacing: grid.spacing)) { $0.blurred(radius: hop * 5, threads: threads) }
         let stronger = 0.8 / hop
         // And how steep it climbs with the wind: the less comes to lie there.
-        let climbs = height.blurred(radius: grid.spacing * 1.5, threads: threads).gradients(threads: threads)
+        let climbs = around(height, Field.blurReach(radius: grid.spacing * 1.5, spacing: grid.spacing) + 1) { all in
+            let slopes = all.blurred(radius: grid.spacing * 1.5, threads: threads).gradients(threads: threads)
+            return try! slopes.x.combined(with: slopes.z, threads: threads) { $0 * way.x + $1 * way.y }
+        }
+
         @inline(always)
-        fn climb(_ at: Int) -> F32 => (climbs.x.values[at] * way.x + climbs.z.values[at] * way.y).maximum(0)
+        fn climb(_ at: Int) -> F32 => climbs.values[at].maximum(0)
 
         let own = seed.branch(count)
         count += 1
@@ -221,6 +225,25 @@ struct Drift {
         _ = ground.settle(steps: 3, threads: threads)
     }
 
+    // What is made of a field that goes on for `reach` samples past its edges: with what is at
+    // the others, if they wrap.
+    private fn around(_ field: Field, _ reach: Int, _ make: (Field) -> Field) -> Field {
+        if edges == .Open {
+            return make(field)
+        }
+
+        let (grid, width, depth) = (field.grid, field.width, field.depth)
+        let (left, top) = (reach % width, reach % depth)
+        let wide = Field.byRows(grid.window(x: -reach, z: -reach, width: width + 2 * reach, depth: depth + 2 * reach), threads: threads) { z, row in
+            let start = (z + depth - top) % depth * width
+            for x in 0..<row.count {
+                row[x] = field.values[start + (x + width - left) % width]
+            }
+        }
+
+        return make(wide).cropped(to: grid, threads: threads)
+    }
+
     mutating fn add(_ change: F32[]) {
         ground.add(change)
     }
@@ -236,7 +259,7 @@ struct Drift {
     mutating fn smooth(steps: Int, byDepth: Bool = false) {
         let (grid, mask, threads) = (firm.grid, self.mask, self.threads)
         let most = byDepth ? .infinity : (slab * 1.5).minimum(ground.rest * grid.spacing * 0.7)
-        let (width, depth) = (grid.width, grid.depth)
+        let (width, depth, wraps) = (grid.width, grid.depth, edges == .Wrapping)
         for _ in 0..<steps {
             let loose = ground.loose
             let height = byDepth ? loose : try! firm.combined(with: loose, threads: threads) { $0 + $1 }
@@ -255,20 +278,20 @@ struct Drift {
                 for x in 0..<width {
                     let at = z * width + x
                     var all: F32 = 0
-                    if x > 0 {
-                        all -= given(at, at - 1)
+                    if x > 0 || wraps {
+                        all -= given(at, x > 0 ? at - 1 : at + width - 1)
                     }
 
-                    if x < width - 1 {
-                        all -= given(at, at + 1)
+                    if x < width - 1 || wraps {
+                        all -= given(at, x < width - 1 ? at + 1 : at + 1 - width)
                     }
 
-                    if z > 0 {
-                        all -= given(at, at - width)
+                    if z > 0 || wraps {
+                        all -= given(at, z > 0 ? at - width : at + (depth - 1) * width)
                     }
 
-                    if z < depth - 1 {
-                        all -= given(at, at + width)
+                    if z < depth - 1 || wraps {
+                        all -= given(at, z < depth - 1 ? at + width : x)
                     }
 
                     row[x] = all
@@ -279,11 +302,10 @@ struct Drift {
         }
     }
 
-    // The height below which a place is sheltered from the wind by what stands before it. The
-    // material at the border the wind comes in by is sheltered by what lies at the other, as
-    // that is where it comes from; the firm ground there is not. An open border has nothing
-    // before it.
-    static fn shades(_ height: Field, over firm: Field, _ way: Vector2, _ shelter: F32, _ edges: DriftEdges) -> F32[] {
+    // The height below which a place is sheltered from the wind by what stands before it. At
+    // the border the wind comes in by that is what is at the other, if they wrap, and nothing
+    // at an open one.
+    static fn shades(_ height: Field, _ way: Vector2, _ shelter: F32, _ edges: DriftEdges) -> F32[] {
         let (width, depth) = (height.width, height.depth)
         var shade = F32[](repeating: -F32.infinity, count: width * depth)
         // Line after line across the way the wind goes most.
@@ -300,14 +322,11 @@ struct Drift {
             let here = major > 0 ? line : lines - 1 - line
             let before = major > 0 ? (here + lines - 1) % lines : (here + 1) % lines
             for at in 0..<long {
-                let other = (at + aside).max(0).min(long - 1)
+                let beside = at + aside
+                let other = edges == .Open ? beside.max(0).min(long - 1) : (beside + long) % long
                 let (one, two) = isAlongX ? (at * width + before, other * width + before) : (before * width + at, before * width + other)
-                var top = values[one].maximum(shade[one]) * (1 - share) + values[two].maximum(shade[two]) * share - fall
+                let top = values[one].maximum(shade[one]) * (1 - share) + values[two].maximum(shade[two]) * share - fall
                 let own = isAlongX ? at * width + here : here * width + at
-                if line == 0 {
-                    top += firm.values[own] - firm.values[one]
-                }
-
                 shade[own] = top.isFinite ? top : -F32.infinity
             }
         }
