@@ -23,6 +23,10 @@ public struct Solid: Sendable {
     /// and more for one that is not, as after `displaced`.
     public let steepness: F32
 
+    // By how much more it may change from one place to the next, however near: a damped noise is
+    // not smooth.
+    package let jump: F32
+
     private let measure: @Sendable (Vector3) -> F32
 
     /// A shape by a function: the distance to its surface, or a number that is less than 0
@@ -31,6 +35,14 @@ public struct Solid: Sendable {
     public init(bounds: BoundingBox, steepness: F32 = 1, _ distance: @escaping @Sendable (Vector3) -> F32) {
         self.bounds = bounds
         self.steepness = steepness.maximum(1)
+        jump = 0
+        measure = distance
+    }
+
+    private init(bounds: BoundingBox, steepness: F32, jump: F32, _ distance: @escaping @Sendable (Vector3) -> F32) {
+        self.bounds = bounds
+        self.steepness = steepness.maximum(1)
+        self.jump = jump
         measure = distance
     }
 
@@ -168,13 +180,13 @@ public struct Solid: Sendable {
         }
 
         let own = self
-        return Solid(bounds: BoundingBox(low, high), steepness: steepness) { own.distance(back.transform($0 - offset)) }
+        return Solid(bounds: BoundingBox(low, high), steepness: steepness, jump: jump) { own.distance(back.transform($0 - offset)) }
     }
 
     /// It made larger by a factor, more than 0.
     public fn scaled(by factor: F32) -> Solid {
         let own = self
-        return Solid(bounds: BoundingBox(bounds.minimum * factor, bounds.maximum * factor), steepness: steepness) { own.distance($0 / factor) * factor }
+        return Solid(bounds: BoundingBox(bounds.minimum * factor, bounds.maximum * factor), steepness: steepness, jump: jump * factor) { own.distance($0 / factor) * factor }
     }
 
     // MARK: Joining
@@ -184,20 +196,20 @@ public struct Solid: Sendable {
     public fn union(_ other: Solid, soft: F32 = 0) -> Solid {
         let own = self
         let room = Vector3(repeating: soft.maximum(0) * 0.25)
-        return Solid(bounds: BoundingBox(bounds.minimum.min(other.bounds.minimum) - room, bounds.maximum.max(other.bounds.maximum) + room), steepness: steepness.maximum(other.steepness)) { Solid.least(own.distance($0), other.distance($0), soft) }
+        return Solid(bounds: BoundingBox(bounds.minimum.min(other.bounds.minimum) - room, bounds.maximum.max(other.bounds.maximum) + room), steepness: steepness.maximum(other.steepness), jump: jump.maximum(other.jump)) { Solid.least(own.distance($0), other.distance($0), soft) }
     }
 
     /// What is in both, with its new edges rounded by `soft`.
     public fn intersection(_ other: Solid, soft: F32 = 0) -> Solid {
         let own = self
         let (low, high) = (bounds.minimum.max(other.bounds.minimum), bounds.maximum.min(other.bounds.maximum))
-        return Solid(bounds: BoundingBox(low, high.max(low)), steepness: steepness.maximum(other.steepness)) { -Solid.least(-own.distance($0), -other.distance($0), soft) }
+        return Solid(bounds: BoundingBox(low, high.max(low)), steepness: steepness.maximum(other.steepness), jump: jump.maximum(other.jump)) { -Solid.least(-own.distance($0), -other.distance($0), soft) }
     }
 
     /// What is in this and not in the other, with its new edges rounded by `soft`.
     public fn difference(_ other: Solid, soft: F32 = 0) -> Solid {
         let own = self
-        return Solid(bounds: bounds, steepness: steepness.maximum(other.steepness)) { -Solid.least(-own.distance($0), other.distance($0), soft) }
+        return Solid(bounds: bounds, steepness: steepness.maximum(other.steepness), jump: jump.maximum(other.jump)) { -Solid.least(-own.distance($0), other.distance($0), soft) }
     }
 
     // The lesser of two, and less than both where they are within `soft` of each other: no
@@ -218,13 +230,13 @@ public struct Solid: Sendable {
     public fn offset(by distance: F32) -> Solid {
         let own = self
         let room = Vector3(repeating: distance.maximum(0))
-        return Solid(bounds: BoundingBox(bounds.minimum - room, bounds.maximum + room), steepness: steepness) { own.distance($0) - distance }
+        return Solid(bounds: BoundingBox(bounds.minimum - room, bounds.maximum + room), steepness: steepness, jump: jump) { own.distance($0) - distance }
     }
 
     /// Only a shell of it, `thickness` meters inward from its surface.
     public fn hollowed(_ thickness: F32) -> Solid {
         let own = self
-        return Solid(bounds: bounds, steepness: steepness) { at in
+        return Solid(bounds: bounds, steepness: steepness, jump: jump) { at in
             let far = own.distance(at)
             return far.maximum(-far - thickness)
         }
@@ -243,7 +255,7 @@ public struct Solid: Sendable {
         // The six sides of a cube and its eight corners, weighed so that a slope of any kind
         // up to the third power is averaged as over a ball's surface.
         let corner = radius * 0.57735027
-        return Solid(bounds: BoundingBox(bounds.minimum - room, bounds.maximum + room), steepness: steepness) { at in
+        return Solid(bounds: BoundingBox(bounds.minimum - room, bounds.maximum + room), steepness: steepness, jump: jump) { at in
             var sum: F32 = 0
             for way in [Vector3(radius, 0, 0), Vector3(-radius, 0, 0), Vector3(0, radius, 0), Vector3(0, -radius, 0), Vector3(0, 0, radius), Vector3(0, 0, -radius)] {
                 sum += own.distance(at + way) * 0.066666667
@@ -262,18 +274,8 @@ public struct Solid: Sendable {
     public fn displaced(by noise: Noise, amount: F32) -> Solid {
         let own = self
         let room = Vector3(repeating: amount.abs())
-        // An octave goes from its middle to its most over a quarter of its feature or more, and
-        // the octaves add up to no more than its range.
-        let settings = noise.settings
-        var (slope, whole, share, fine) = (0 as F32, 0 as F32, 1 as F32, 1 as F32)
-        for _ in 0..<settings.octaves {
-            slope += share * fine * 4 / settings.feature
-            whole += share
-            share *= settings.roughness
-            fine *= settings.fineness
-        }
-
-        let most = slope / whole.maximum(1e-6) * (1 + settings.warp.abs() * 4) * settings.stretch.maximum(1) * amount.abs()
-        return Solid(bounds: BoundingBox(bounds.minimum - room, bounds.maximum + room), steepness: steepness + most) { own.distance($0) - noise.value($0) * amount }
+        let (slope, leap) = noise.steepest
+        let most = amount.abs()
+        return Solid(bounds: BoundingBox(bounds.minimum - room, bounds.maximum + room), steepness: steepness + slope * most, jump: jump + leap * most) { own.distance($0) - noise.value($0) * amount }
     }
 }
