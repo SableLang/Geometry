@@ -170,8 +170,8 @@ line for each, and a generator's tests call them all.
   throws the module's error and is the one place its ranges are written; only
   the shapes', the remesher's and the transfer's are clamped where they are
   read instead, and their comments say to what.
-- Settings and the results an engine loads derive `Serializable`, so that a
-  stored build can be repeated; a type that holds a mesh or a closure does not
+- Settings, the results an engine loads and the reports of how they were made
+  derive `Serializable`, so that a stored build can be repeated; a type that holds a mesh or a closure does not
   (`BakeSettings`, `UvSettings`, `EditMesh`), and storing those is the
   engine's.
 
