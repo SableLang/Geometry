@@ -3,6 +3,8 @@ module Geometry.Terrain
 import Geometry
 import Geometry.Fields
 import Geometry.Points
+import Sable.Collections
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -29,9 +31,13 @@ public enum Scree {
     ///
     /// Large rocks roll farthest, so they are kept rather where the ground is flatter.
     ///
+    /// The smallest size says what it takes: half of it is four times the places to look at,
+    /// though nearly all of them lie under a larger rock.
+    ///
     /// Throws `InvalidSetting` for sizes that are not more than 0, a `least` below 0 or fewer
-    /// kinds than 1.
-    public static fn rocks(on ground: LooseGround, size: ClosedRange<F32>, least: F32 = 0.1, kinds: Int = 8, seed: Seed) throws(FieldError) -> PointSet {
+    /// kinds than 1; `TooLarge` if the places for the smallest take more memory than `limits`
+    /// allows, or are more than a hundred million; and `Canceled`.
+    public static fn rocks(on ground: LooseGround, size: ClosedRange<F32>, least: F32 = 0.1, kinds: Int = 8, seed: Seed, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> PointSet {
         let (small, large) = (size.lowerBound, size.upperBound)
         if !(small > 0) || !large.isFinite || !(least >= 0) || !least.isFinite || kinds < 1 {
             throw .InvalidSetting(name: "size", reason: "must be more than 0, least 0 or more and kinds 1 or more")
@@ -41,18 +47,67 @@ public enum Scree {
         let (loose, surface) = (ground.loose, ground.surface)
         let deep = loose.map { $0 >= least && $0 > 0 ? 1 : 0 }
         let often = loose.map { least > 0 ? ($0 / (least * 4)).maximum(0).minimum(1) : 1 }
+        // The rounds, each with four times the places of the one before: of the last there are as
+        // many as squares of 1.3 of its distance on the ground that is loose.
+        var tops = [large]
+        while tops[tops.count - 1] * 0.5 > small && tops.count < 24 {
+            tops.append(tops[tops.count - 1] * 0.5)
+        }
+
+        let area = F64(deep.total) * F64(grid.spacing) * F64(grid.spacing)
+        let far = F64(tops[tops.count - 1]) * 2
+        let asked = area / (far * far * 1.3)
+        let bytes = asked * bytesAPlace + F64(grid.count) * 16
+        if asked > 1e8 || !limits.allows(bytes: Int(bytes.minimum(1e18))) {
+            throw .TooLarge(bytes: Int(bytes.minimum(1e18)), limit: limits.memory)
+        }
+
+        // What each round costs, for the progress.
+        let total = tops.reduce(0 as F32) { $0 + 1 / ($1 * $1) }
+        var spent: F32 = 0
+
         let (low, high) = (grid.position(0, 0), grid.position((grid.width - 1).max(0), (grid.depth - 1).max(0)))
         // In rounds from the largest down, each half the size of the one before; what overlaps
         // a larger one goes.
         var all = try! PointSet()
-        var top = large
-        var round = 0
-        while top >= small && round < 24 {
-            let bottom = (top * 0.5).maximum(small)
+        for round in 0..<tops.count {
+            let (top, bottom) = (tops[round], (tops[round] * 0.5).maximum(small))
             let own = seed.branch(round)
+            if cancel.isCancellationRequested {
+                throw .Canceled
+            }
+
             // At this distance balls of the round's size cover about a tenth of the ground.
-            guard let points = try? Scatter.over(low, high, ScatterSettings(distance: top * 2), within: deep, density: often, ground: surface, seed: own) else {
+            guard let points = try? Scatter.over(low, high, ScatterSettings(distance: top * 2), within: deep, density: often, ground: surface, seed: own, limits: GeneratorLimits(threads: limits.threads), cancel: cancel) else {
+                if cancel.isCancellationRequested {
+                    throw .Canceled
+                }
+
                 throw .InvalidSetting(name: "size", reason: "must not be so small that the ground has more than can be placed")
+            }
+
+            // The rocks there are, by squares as wide as the largest.
+            var larger: [Int2: Int[]] = [:]
+            fn square(_ at: Vector3) -> Int2 => Int2(I32((at.x / large).rounded(.Down).maximum(-2e9).minimum(2e9)), I32((at.z / large).rounded(.Down).maximum(-2e9).minimum(2e9)))
+            for at in 0..<all.count {
+                larger[square(all.positions[at]), default: []].append(at)
+            }
+
+            // Whether a place is in a rock that stays: a rock there would go, whatever its size.
+            fn isCovered(_ at: Vector3) -> Bool {
+                let middle = square(at)
+                for dz in -1...1 {
+                    for dx in -1...1 {
+                        for other in larger[Int2(middle.x + I32(dx), middle.y + I32(dz))] ?? [] {
+                            let (off, half) = ((all.positions[other] - at).abs(), all.scales[other].x * 0.5)
+                            if off.x < half && off.y < half && off.z < half {
+                                return true
+                            }
+                        }
+                    }
+                }
+
+                return false
             }
 
             // Each rock's chances are told by its id, which goes by its place alone, so that what
@@ -61,6 +116,10 @@ public enum Scree {
             var (places, sizes, numbers): (Int[], F32[], F32[]) = ([], [], [])
             for at in 0..<points.count {
                 let place = points.positions[at]
+                if isCovered(place) {
+                    continue
+                }
+
                 let steep = Scree.steepness(surface, Vector2(place.x, place.z))
                 let roll = Seed(Seed.mixed(rolls.value ^ points.ids[at]))
                 let chance = roll.unit(1)
@@ -80,21 +139,20 @@ public enum Scree {
             }
 
             let scaled = try! points.selected(places).with(scales: sizes.map { Vector3(repeating: $0) }.toArray(), bounds: sizes.map { _ in BoundingBox(Vector3(repeating: -0.5), Vector3(repeating: 0.5)) }.toArray(), attributes: [PointAttribute("kind", numbers)])
-            all = round == 0 ? scaled : try! all.appended(scaled)
-            if bottom <= small {
-                break
+            // Those of this round are all smaller than what is there, so what stays now stays.
+            all = try! (all.isEmpty ? scaled : all.appended(scaled)).withoutOverlaps(priorities: [all.scales, scaled.scales].flatMap { $0 }.map { $0.x }.toArray())
+            spent += 1 / (top * top)
+            if round + 1 < tops.count {
+                progress(spent / total)
             }
-
-            top = bottom
-            round += 1
         }
 
+        progress(1)
         if all.isEmpty {
             return all
         }
 
-        let apart = try! all.withoutOverlaps(priorities: all.scales.map { $0.x }.toArray())
-        let standing = (try! apart.varied(seed: seed.branch(100))).standing(on: surface, leaning: 1, isSunk: false)
+        let standing = (try! all.varied(seed: seed.branch(100))).standing(on: surface, leaning: 1, isSunk: false)
         return try! standing.with(positions: (0..<standing.count).map { standing.positions[$0] + Vector3(0, standing.scales[$0].x * 0.1, 0) }.toArray(), ids: (0..<standing.count).map { U64($0) }.toArray())
     }
 
@@ -112,6 +170,10 @@ public enum Scree {
 
         return true
     }
+
+    // Of a place that is looked at: its position, id and density, the numbers a rock gets, and as
+    // much again for the scatter's own.
+    private static let bytesAPlace = 200.0
 
     // How far apart in height the ground's corners about a rock are.
     private static fn fall(_ ground: Field, _ at: Vector2, _ size: F32) -> F32 {
