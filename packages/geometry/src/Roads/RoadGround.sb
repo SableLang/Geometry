@@ -2,6 +2,7 @@ module Geometry.Roads
 
 import Geometry
 import Geometry.Fields
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -61,14 +62,20 @@ public struct RoadGround: Sendable {
         var high: F32
     }
 
-    /// The ground that a surface's roads need. Throws `InvalidSetting`.
+    /// The ground that a surface's roads need. Throws `InvalidSetting`, `TooLarge` and `Canceled`.
     ///
-    /// It holds 5 fields of the land's size, and 20 bytes for each sample while it works.
-    public init(_ surface: RoadSurface, on land: Field, _ settings: RoadWorkSettings = RoadWorkSettings()) throws(RoadError) {
+    /// It holds 5 fields of the land's size, and 25 bytes for each sample while it works.
+    public init(_ surface: RoadSurface, on land: Field, _ settings: RoadWorkSettings = RoadWorkSettings(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(RoadError) {
         try settings.validate()
+        let bytes = land.grid.count * 45
+        if !limits.allows(bytes: bytes.max(100)) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
         height = land
         (road, shaped, holes, plants) = (Field(land.grid), Field(land.grid), Field(land.grid), Field(land.grid, repeating: 1))
         if land.grid.isEmpty {
+            progress(1)
             return
         }
 
@@ -77,7 +84,14 @@ public struct RoadGround: Sendable {
         let reach = shelf + settings.highest / settings.slope
         var holds = Hold[](repeating: Hold(far: .infinity, level: 0, isWalled: false, low: -F32.infinity, high: .infinity), count: land.grid.count)
         var free = plants
-        for bed in RoadGround.beds(surface, land, settings) {
+        let beds = RoadGround.beds(surface, land, settings)
+        let work = WorkProgress(progress, total: beds.count + surface.rows.count, cancel: cancel)
+        for bed in beds {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
+            work.finish()
             RoadGround.each(bed, land.grid, bed.isWalled ? settings.clearing.maximum(shelf) : reach.maximum(settings.clearing)) { at, far, level in
                 if far <= settings.clearing {
                     free[at % wide, at / wide] = 0
@@ -119,13 +133,19 @@ public struct RoadGround: Sendable {
             }
         }
 
-        cross(surface, settings, holds.map { $0.far <= shelf }.toArray())
+        cross(surface, settings, holds.map { $0.far <= shelf }.toArray(), work)
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
     }
 
     // Under and over bridges, and round tunnels. What holds up the road at a bridge's end stays.
-    private mutating fn cross(_ surface: RoadSurface, _ settings: RoadWorkSettings, _ isHeld: Bool[]) {
+    private mutating fn cross(_ surface: RoadSurface, _ settings: RoadWorkSettings, _ isHeld: Bool[], _ work: WorkProgress) {
         let (grid, wide) = (height.grid, height.width)
-        for road in 0..<surface.rows.count {
+        for road in 0..<surface.rows.count where !work.isCanceled {
+            work.finish()
             for piece in 0..<surface.stretches[road].count {
                 let stretch = surface.stretches[road][piece]
                 if stretch != .Bridge && stretch != .Tunnel {

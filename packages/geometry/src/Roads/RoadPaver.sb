@@ -24,6 +24,14 @@ struct RoadPaver {
         fn height(_ place: Vector2) -> F32 => level + (place - at).dot(slope)
     }
 
+    private struct Layout {
+        var from: F32
+        var to: F32
+        var first: F32
+        var second: F32
+        var marks: (at: F32, many: Int)[] = []
+    }
+
     private let network: RoadNetwork
     private let settings: RoadSettings
     let sections: RoadSection[]
@@ -72,19 +80,46 @@ struct RoadPaver {
         leaving = arriving
     }
 
-    mutating fn pave() {
-        for node in 0..<arms.count where !arms[node].isEmpty {
-            reach(node)
-            tilt(node)
+    mutating fn pave(_ limits: GeneratorLimits, _ work: WorkProgress) throws(RoadError) {
+        for node in 0..<arms.count {
+            try RoadPaver.go(work)
+            if !arms[node].isEmpty {
+                reach(node)
+                tilt(node)
+            }
+        }
+
+        // Counted before any is laid.
+        let layouts = (0..<sections.count).map { layout($0) }.toArray()
+        var bytes = 0
+        for road in 0..<sections.count {
+            let rows = layouts[road].marks.reduce(1) { $0 + $1.many }
+            bytes += rows * (network.roads[road].profile.left.count + network.roads[road].profile.right.count + 1) * 140 + 6000
+        }
+
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
         }
 
         for road in 0..<sections.count {
-            lay(road)
+            try RoadPaver.go(work)
+            lay(road, layouts[road])
         }
 
-        for node in 0..<arms.count where !arms[node].isEmpty {
-            meet(node)
+        for node in 0..<arms.count {
+            try RoadPaver.go(work)
+            if !arms[node].isEmpty {
+                meet(node)
+            }
         }
+    }
+
+    private static fn go(_ work: WorkProgress) throws(RoadError) {
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.finish()
     }
 
     private fn frame(_ arm: Arm) -> (at: Vector2, way: Vector2, level: F32) {
@@ -208,32 +243,44 @@ struct RoadPaver {
         return arms[node].first(where: { $0.road == road && $0.isStart == isStart })!
     }
 
-    // Lays a road from the one junction to the other.
-    private mutating fn lay(_ road: Int) {
+    // Where a road goes from the one junction to the other, how far both reach into it, and to
+    // where along it there are how many cross sections.
+    private fn layout(_ road: Int) -> Layout {
         let section = sections[road]
         let (from, to) = (arm(road, true).reach, section.length - arm(road, false).reach)
         let (start, end) = (planes[network.roads[road].from], planes[network.roads[road].to])
         // Longer where the road is far above or below a junction's plane, so that it falls by no
         // more than 6 % more than it does by itself. Both ends share a road too short for that.
-        // A local: with a function in here that reads `self`, Sable copies each of its arrays that
-        // is added to below.
-        let least = settings.blend
         fn blend(_ plane: Plane, _ along: F32) -> F32 {
             let frame = section.frame(along)
-            return least.maximum((plane.height(frame.at) - frame.level).abs() * 1.5 / 0.06)
+            return settings.blend.maximum((plane.height(frame.at) - frame.level).abs() * 1.5 / 0.06)
         }
 
         let wanted = (blend(start, from), blend(end, to))
         let share = ((to - from) / (wanted.0 + wanted.1)).minimum(1)
         let (first, second) = (wanted.0 * share, wanted.1 * share)
         // Where the road has its points, and often enough between; more so near junctions.
+        var made = Layout(from: from, to: to, first: first, second: second)
+        var places = section.far.filter { $0 > from + 0.2 && $0 < to - 0.2 }.toArray()
+        places.append(to)
+        var last = from
+        for place in places {
+            let isNear = last - from < first || to - place < second
+            made.marks.append((at: place, many: Int(((place - last) / (isNear ? settings.spacing.minimum(settings.blend * 0.125) : settings.spacing)).rounded(.Up).minimum(1e6)).max(1)))
+            last = place
+        }
+
+        return made
+    }
+
+    // Lays a road from the one junction to the other.
+    private mutating fn lay(_ road: Int, _ layout: Layout) {
+        let section = sections[road]
+        let (from, to, first, second) = (layout.from, layout.to, layout.first, layout.second)
+        let (start, end) = (planes[network.roads[road].from], planes[network.roads[road].to])
         var stops = [from]
-        var marks = section.far.filter { $0 > from + 0.2 && $0 < to - 0.2 }.toArray()
-        marks.append(to)
-        for mark in marks {
+        for (mark, many) in layout.marks {
             let last = stops[stops.count - 1]
-            let near = last - from < first || to - mark < second
-            let many = Int(((mark - last) / (near ? settings.spacing.minimum(settings.blend * 0.125) : settings.spacing)).rounded(.Up).minimum(1e6)).max(1)
             for part in 1..<many + 1 {
                 stops.append(part == many ? mark : last + (mark - last) * (F32(part) / F32(many)))
             }
