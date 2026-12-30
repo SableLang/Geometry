@@ -313,7 +313,7 @@ float Speed(int block, int3 corner, constant GranularBodyPushConstants& granular
         }
         if (and_)
         {
-            return fast::max(most, 1.0);
+            return fast::max(most, (4.5 * granularBodyPushConstants.h) * granularBodyPushConstants.h);
         }
         mover = int(uint(mover) + uint(1));
     }
@@ -330,8 +330,8 @@ void Rest(int block, constant GranularBodyPushConstants& granularBodyPushConstan
     int each_limit = 26;
     for (int each = 0; each <= each_limit; each = int(uint(each) + uint(1)))
     {
-        int _1409 = each / 3;
-        int3 there = int3(uint3(corner) + uint3(int3(int(uint(each - ((each / 3) * 3)) - uint(1)), int(uint(_1409 - ((_1409 / 3) * 3)) - uint(1)), int(uint(each / 9) - uint(1)))));
+        int _1416 = each / 3;
+        int3 there = int3(uint3(corner) + uint3(int3(int(uint(each - ((each / 3) * 3)) - uint(1)), int(uint(_1416 - ((_1416 / 3) * 3)) - uint(1)), int(uint(each / 9) - uint(1)))));
         if (Inside(there, granularBodyPushConstants))
         {
             int at = int(uint(int(uint(int(uint(int(uint(there.z) * uint(granularBodyPushConstants.blocksY))) + uint(there.y))) * uint(granularBodyPushConstants.blocksX))) + uint(there.x));
@@ -472,10 +472,10 @@ void Scatter(int grain, constant GranularBodyPushConstants& granularBodyPushCons
                 float share = ((wx[i] * wy[j]) * wz[k]) * Unit();
                 float3 moved = (v + float3(dot(q1, off), dot(q2, off), dot(q3, off))) * float3(over * share);
                 int to = int(uint(Node(int(uint(x) + uint(i)), int(uint(y) + uint(j)), int(uint(z) + uint(k)), granularBodyPushConstants)) * uint(4));
-                int _2122 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[to], int(rint(moved.x)), memory_order_relaxed);
-                int _2133 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[int(uint(to) + uint(1))], int(rint(moved.y)), memory_order_relaxed);
-                int _2144 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[int(uint(to) + uint(2))], int(rint(moved.z)), memory_order_relaxed);
-                int _2154 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[int(uint(to) + uint(3))], int(rint(share)), memory_order_relaxed);
+                int _2129 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[to], int(rint(moved.x)), memory_order_relaxed);
+                int _2140 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[int(uint(to) + uint(1))], int(rint(moved.y)), memory_order_relaxed);
+                int _2151 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[int(uint(to) + uint(2))], int(rint(moved.z)), memory_order_relaxed);
+                int _2161 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[int(uint(to) + uint(3))], int(rint(share)), memory_order_relaxed);
             }
         }
     }
@@ -734,8 +734,8 @@ void Gather(int grain, constant GranularBodyPushConstants& granularBodyPushConst
         for (int each = 0; each <= each_limit; each = int(uint(each) + uint(1)))
         {
             int a = each - ((each / 2) * 2);
-            int _3548 = each / 2;
-            int b = _3548 - ((_3548 / 2) * 2);
+            int _3555 = each / 2;
+            int b = _3555 - ((_3555 / 2) * 2);
             int c = each / 4;
             float part = (abs(float(int(uint(1) - uint(a))) - share.x) * abs(float(int(uint(1) - uint(b))) - share.y)) * abs(float(int(uint(1) - uint(c))) - share.z);
             int wall = int(uint(Node(int(uint(tx) + uint(a)), int(uint(ty) + uint(b)), int(uint(tz) + uint(c)), granularBodyPushConstants)) * uint(5));
@@ -842,7 +842,7 @@ void Main(uint3 id, uint3 group, uint index, constant GranularBodyPushConstants&
                 if (granularBodyPushConstants.stage == 7)
                 {
                     float3 v = Load(int(uint(grain) + uint(3)), grains);
-                    uint _4050 = atomic_fetch_max_explicit((device atomic_uint*)&blocks.blocks[key], as_type<uint>(dot(v, v)), memory_order_relaxed);
+                    uint _4057 = atomic_fetch_max_explicit((device atomic_uint*)&blocks.blocks[key], as_type<uint>(dot(v, v)), memory_order_relaxed);
                 }
                 else
                 {
@@ -856,7 +856,7 @@ void Main(uint3 id, uint3 group, uint index, constant GranularBodyPushConstants&
                     }
                     else
                     {
-                        uint _4085 = atomic_fetch_max_explicit((device atomic_uint*)&list.list[1], granularBodyPushConstants._step, memory_order_relaxed);
+                        uint _4092 = atomic_fetch_max_explicit((device atomic_uint*)&list.list[1], granularBodyPushConstants._step, memory_order_relaxed);
                     }
                 }
             }
