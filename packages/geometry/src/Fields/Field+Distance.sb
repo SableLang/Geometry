@@ -17,13 +17,22 @@ extension Field {
     /// mask[1, 1] = 1
     /// assert(mask.distances()[4, 5] == 10 && mask.distances()[1, 1] == -2)
     /// ```
-    public fn distances(edge: F32 = 0.5, threads: Int = 0) -> Field {
+    public fn distances(edge: F32 = 0.5, threads: Int = 0) -> Field => distances(edge, threads, none)
+
+    /// The same, with limits, for a large field: `progress` rises to one, and once `cancel` is
+    /// canceled it throws `Canceled`. It holds 12 bytes for each sample, and throws `TooLarge`
+    /// before it starts where that is more than `limits` allows.
+    public fn distances(edge: F32 = 0.5, limits: GeneratorLimits, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> Field {
+        return try .watched(3 * depth + 2 * width, bytes: grid.count * 12, limits, progress, cancel) { distances(edge, limits.threads, $0) }
+    }
+
+    package fn distances(_ edge: F32, _ threads: Int, _ work: WorkProgress?) -> Field {
         let mask = values
-        let outside = squares(threads) { mask[$0] >= edge }
-        let inside = squares(threads) { !(mask[$0] >= edge) }
+        let outside = squares(threads, work) { mask[$0] >= edge }
+        let inside = squares(threads, work) { !(mask[$0] >= edge) }
         let width = self.width
         let spacing = grid.spacing
-        return .byRows(grid, threads: threads) { z, row in
+        return .byRows(grid, threads: threads, work: work) { z, row in
             for x in 0..<width {
                 let at = z * width + x
                 row[x] = mask[at] >= edge ? -inside[at].squareRoot() * spacing : outside[at].squareRoot() * spacing
@@ -43,6 +52,17 @@ extension Field {
     /// assert(field[4, 4] == -2 && field[4, 0] == 2 && field[8, 4] == 2)
     /// ```
     public init(distanceTo line: Vector2[], isClosed: Bool = false, on grid: FieldGrid, threads: Int = 0) {
+        self.init(line, isClosed, grid, threads, none)
+    }
+
+    /// The same, with limits, for a large field: `progress` rises to one, and once `cancel` is
+    /// canceled it throws `Canceled`. It holds 4 bytes for each sample, and throws `TooLarge`
+    /// before it starts where that is more than `limits` allows.
+    public init(distanceTo line: Vector2[], isClosed: Bool = false, on grid: FieldGrid, limits: GeneratorLimits, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) {
+        self = try .watched(grid.depth, bytes: grid.count * 4, limits, progress, cancel) { Field(line, isClosed, grid, limits.threads, $0) }
+    }
+
+    private init(_ line: Vector2[], _ isClosed: Bool, _ grid: FieldGrid, _ threads: Int, _ work: WorkProgress?) {
         let points = line.filter { $0.isFinite }.toArray()
         // One point is a piece of no length.
         var pieces: (Vector2, Vector2)[] = []
@@ -63,6 +83,14 @@ extension Field {
 
         let half = F32(side) * grid.spacing * 0.70710677
         values.parallelModifyChunks(of: side * width, degree: threads) { chunk in
+            if work?.isCanceled == true {
+                return
+            }
+
+            defer {
+                work?.finish(chunk.count / width)
+            }
+
             let top = chunk.startIndex / width
             let rows = chunk.count / width
             var far = F32[](repeating: 0, count: lines.count)
@@ -153,9 +181,9 @@ extension Field {
     // The square of the distance to the nearest sample that is one of those, in samples:
     // along each row first, and then down each column the lowest of the parabolas that
     // stand on what the rows found (Felzenszwalb and Huttenlocher).
-    private fn squares(_ threads: Int, _ isOne: @Sendable (Int) -> Bool) -> F32[] {
+    private fn squares(_ threads: Int, _ work: WorkProgress?, _ isOne: @Sendable (Int) -> Bool) -> F32[] {
         let (width, depth) = (self.width, self.depth)
-        let rows = Field.byRows(grid, threads: threads) { z, row in
+        let rows = Field.byRows(grid, threads: threads, work: work) { z, row in
             var last = -1
             for x in 0..<width {
                 last = isOne(z * width + x) ? x : last
@@ -176,6 +204,14 @@ extension Field {
         }
 
         values.parallelModifyChunks(columnsOf: width, degree: threads) { column in
+            if work?.isCanceled == true {
+                return
+            }
+
+            defer {
+                work?.finish()
+            }
+
             // Where each parabola stands, and from where on it is the lowest.
             var feet = Int[](repeating: 0, count: depth)
             var heights = F64[](repeating: 0, count: depth)
