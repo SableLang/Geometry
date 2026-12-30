@@ -3,6 +3,7 @@ module Geometry.Gpu
 import Geometry
 import Geometry.Baking
 import Platform.Graphics
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -80,8 +81,9 @@ final class BakeRayWork {
         return try held[3].read(0, count * 5)
     }
 
-    // The distances of a field of so many samples each way.
-    fn distances(_ size: Int3, _ low: Vector3, _ cell: Vector3, across: F32, needed: F32) throws(GpuError) -> F32[] {
+    // The distances of a field of so many samples each way; none if it was canceled, which is looked
+    // for after each frame, when `progress` is told what share is done.
+    fn distances(_ size: Int3, _ low: Vector3, _ cell: Vector3, across: F32, needed: F32, _ progress: (F32) -> Void, _ cancel: CancellationToken) throws(GpuError) -> F32[]? {
         let count = Int(size.x) * Int(size.y) * Int(size.z)
         try room(1, count)
         constants = I32[](repeating: 0, count: 20)
@@ -94,8 +96,17 @@ final class BakeRayWork {
             constants[13 + at] = RecipeWork.bits(numbers[at])
         }
 
-        try go(1, count, cost: ways + 4)
-        return try held[3].read(0, count)
+        var isStopped = false
+        try go(1, count, cost: ways + 4) { done in
+            isStopped = cancel.isCancellationRequested
+            if !isStopped && done < count {
+                progress(F32(done) / F32(count))
+            }
+
+            return !isStopped
+        }
+
+        return isStopped ? none : try held[3].read(0, count)
     }
 
     private static fn side(_ facing: RayFacing) -> I32 {
@@ -123,8 +134,8 @@ final class BakeRayWork {
         }
     }
 
-    // In frames of so much work.
-    private fn go(_ which: I32, _ count: Int, cost: Int) throws(GpuError) {
+    // In frames of so much work, as long as `goesOn` says so, which is told how many are done.
+    private fn go(_ which: I32, _ count: Int, cost: Int, _ goesOn: (Int) -> Bool = { _ in true }) throws(GpuError) {
         let rows = (GpuKernels.workASlice / (cost * BakeRayWork.costOfRay * 2048)).max(1)
         var begin = 0
         while begin < count {
@@ -133,6 +144,10 @@ final class BakeRayWork {
             all.append(contentsOf: constants)
             try kernels.alone("rays of a bake") { list in
                 stage!.record(list, reads: [0, 1, 2], writes: [3], all, width: 2048, depth: (end - begin + 2047) / 2048)
+            }
+
+            if !goesOn(end) {
+                return
             }
 
             begin = end
