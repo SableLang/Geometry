@@ -2,6 +2,7 @@ module Geometry.Points
 
 import Geometry
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -94,6 +95,7 @@ extension Scatter {
     /// Points in a box of space wherever `isInside` says, no two nearer than the distance,
     /// with no room for one more where it says so everywhere: no place is farther than two
     /// distances from one. As over ground, a part of the box has the points the whole has.
+    /// `isInside` is asked on many threads, and of a place maybe more than once.
     ///
     /// Throws `InvalidSetting`, for the box too if it is no place or has more than a billion
     /// cells of half the distance.
@@ -102,7 +104,7 @@ extension Scatter {
     /// let ball = try! Scatter.within(BoundingBox(Vector3(-5, -5, -5), Vector3(5, 5, 5)), distance: 1, seed: Seed(1)) { $0.length < 5 }
     /// assert(ball.count > 200 && ball.positions.allSatisfy { $0.length < 5 })
     /// ```
-    public static fn within(_ box: BoundingBox, distance: F32, seed: Seed, _ isInside: @escaping (Vector3) -> Bool = { _ in true }) throws(PointError) -> PointSet {
+    public static fn within(_ box: BoundingBox, distance: F32, seed: Seed, _ isInside: @escaping @Sendable (Vector3) -> Bool = { _ in true }) throws(PointError) -> PointSet {
         try ScatterSettings(distance: distance).validate()
         let side = distance * 0.5
         let size = (box.maximum - box.minimum) / side
@@ -110,66 +112,37 @@ extension Scatter {
             throw .InvalidSetting(name: "box", reason: "must be places, with fewer than a billion cells of half the distance")
         }
 
-        // What is known of each cell so far: its candidate, and whether it stays.
-        var known: [Int3: SpaceCandidate] = [:]
-        fn candidate(_ cell: Int3) -> SpaceCandidate {
-            if let found = known[cell] {
-                return found
-            }
-
-            // Three axes in two numbers, neither of which another cell has.
-            let bits = seed.bits(Int(cell.x), Int(cell.y), Int(cell.z))
-            let more = Seed.mixed(bits)
-            let at = Vector3(F32(cell.x) + F32(more >> 43) * 4.7683716e-7, F32(cell.y) + F32((more >> 22) & 0x1FFFFF) * 4.7683716e-7, F32(cell.z) + F32(more & 0x1FFFFF) * 4.7683716e-7) * side
-            let made = SpaceCandidate(at: at, id: bits, state: isInside(at) ? 0 : 2)
-            known[cell] = made
-            return made
+        let cells = SpaceCells(distance, seed, isInside)
+        let (first, last) = (Scatter.cell(box.minimum, side), Scatter.cell(box.maximum, side))
+        let wide = (Int(last.x - first.x) + 1, Int(last.y - first.y) + 1, Int(last.z - first.z) + 1)
+        let block = SpaceCells.block
+        let many = ((wide.0 + block - 1) / block, (wide.1 + block - 1) / block, (wide.2 + block - 1) / block)
+        if wide.0 < 1 || wide.1 < 1 || wide.2 < 1 {
+            return PointSet(made: [], ids: [])
         }
 
-        var kept: SpaceCandidate[] = []
-        var waiting: Int3[] = []
-        let around = neighbors(2)
-        let (first, last) = (Scatter.cell(box.minimum, side), Scatter.cell(box.maximum, side))
-        for z in first.z..<last.z + 1 {
-            for y in first.y..<last.y + 1 {
-                for x in first.x..<last.x + 1 {
-                    waiting.append(Int3(x, y, z))
-                    while let cell = waiting.last {
-                        let own = candidate(cell)
-                        if own.state != 0 {
-                            waiting.removeLast()
-                            continue
-                        }
-
-                        var (isTaken, open) = (false, none as Int3?)
-                        for near in around where !isTaken {
-                            let other = candidate(cell + near)
-                            if other.state != 2 && other.id > own.id && (other.at - own.at).lengthSquared < distance * distance {
-                                if other.state == 1 {
-                                    isTaken = true
-                                } else {
-                                    open = cell + near
-                                }
-                            }
-                        }
-
-                        if !isTaken, let open {
-                            waiting.append(open)
-                            continue
-                        }
-
-                        known[cell] = SpaceCandidate(at: own.at, id: own.id, state: isTaken ? 2 : 1)
-                        waiting.removeLast()
-                    }
-
-                    let own = candidate(Int3(x, y, z))
-                    if own.state == 1 && own.at.x >= box.minimum.x && own.at.y >= box.minimum.y && own.at.z >= box.minimum.z && own.at.x < box.maximum.x && own.at.y < box.maximum.y && own.at.z < box.maximum.z {
-                        kept.append(own)
-                    }
+        let found = (0..<many.0 * many.1 * many.2).parallel.map { number in
+            let (x, y, z) = (number % many.0 * block, number / many.0 % many.1 * block, number / many.0 / many.1 * block)
+            var own: SpacePoint[] = []
+            cells.points((x: Int(first.x) + x, y: Int(first.y) + y, z: Int(first.z) + z), (x: block.min(wide.0 - x), y: block.min(wide.1 - y), z: block.min(wide.2 - z))) { point in
+                let at = point.at
+                if at.x >= box.minimum.x && at.y >= box.minimum.y && at.z >= box.minimum.z && at.x < box.maximum.x && at.y < box.maximum.y && at.z < box.maximum.z {
+                    own.append(point)
                 }
             }
+
+            return own
         }
 
+        // In the order of the cells, whatever the blocks are.
+        let layers = (0..<many.2).parallel.map { layer in
+            found[layer * many.0 * many.1..<(layer + 1) * many.0 * many.1].flatMap { $0 }.toArray().sorted { one, two in
+                let (a, b) = (one.cell, two.cell)
+                return a.z != b.z ? a.z < b.z : (a.y != b.y ? a.y < b.y : a.x < b.x)
+            }
+        }
+
+        let kept = layers.flatMap { $0 }.toArray()
         return PointSet(made: kept.map { $0.at }.toArray(), ids: kept.map { $0.id }.toArray())
     }
 
@@ -334,11 +307,4 @@ extension Scatter {
 
         return all
     }
-}
-
-// A cell's candidate: 0 while nothing is known, 1 if it stays and 2 if it does not.
-private struct SpaceCandidate {
-    let at: Vector3
-    let id: U64
-    let state: Int
 }
