@@ -65,6 +65,9 @@ public struct LooseGround: Sendable {
     private let stride: Int
     private var isAwake: Bool[]
 
+    // Which rows of `next` are not those of `depths`, though nothing has moved there since.
+    private var isStale: Bool[] = []
+
     // Whether the material goes on at the opposite edge, rather than up to a wall.
     private let wraps: Bool
 
@@ -342,7 +345,7 @@ public struct LooseGround: Sendable {
     // Whether anything moved.
     private mutating fn step(_ threads: Int) -> Bool {
         let (stride, width, rows) = (self.stride, grid.width, grid.depth)
-        if width == 0 || rows == 0 {
+        if width == 0 || rows == 0 || !isAwake.contains(true) {
             return false
         }
 
@@ -360,11 +363,7 @@ public struct LooseGround: Sendable {
         }
 
         let (firm, old) = (self.firm.values[0...], depths[0...])
-        LooseGround.fill(&surfaces, stride, rows + 4, threads) { line, row in
-            if !isNear(line, 4) {
-                return false
-            }
-
+        LooseGround.fill(&surfaces, stride, rows + 4, threads, { isNear($0, 4) }) { line, row in
             let z = line - 2
             for x in 0..<stride {
                 // A wall all round.
@@ -381,8 +380,6 @@ public struct LooseGround: Sendable {
                     LooseGround.wrap(&row, width)
                 }
             }
-
-            return true
         }
 
         let level = surfaces[0...]
@@ -390,11 +387,7 @@ public struct LooseGround: Sendable {
         // What may be too much without sliding.
         let slack = (angle * 0.01).maximum(grid.spacing * 1e-4)
         let piece = self.piece
-        LooseGround.fill(&shares, stride, rows + 4, threads) { line, row in
-            if !isNear(line, 2) {
-                return false
-            }
-
+        LooseGround.fill(&shares, stride, rows + 4, threads, { isNear($0, 2) }) { line, row in
             // Past an edge that wraps, the row that is there.
             let place = LooseGround.line(line - 2, rows, wraps)
             let isInside = place != none
@@ -423,21 +416,21 @@ public struct LooseGround: Sendable {
             if isInside && wraps {
                 LooseGround.wrap(&row, width)
             }
-
-            return true
         }
 
         let share = shares[0...]
         var isMoving = Bool[](repeating: false, count: rows + 4)
         // Which rows moved is told by what they hold: a wall's sample is never read.
-        LooseGround.fill(&next, stride, rows + 4, threads) { line, row in
-            let isInside = line >= 2 && line < rows + 2
-            if !isInside || !isNear(line, 2) {
+        // A row where nothing may move is copied once after it has, and then left alone.
+        let isMade = (0..<rows + 4).map { $0 >= 2 && $0 < rows + 2 && isNear($0, 2) }.toArray()
+        let isCopied = next.count == depths.count ? isStale : Bool[](repeating: true, count: rows + 4)
+        LooseGround.fill(&next, stride, rows + 4, threads, { isMade[$0] || isCopied[$0] }) { line, row in
+            if !isMade[line] {
                 for x in 0..<stride {
                     row[x] = old[line * stride + x]
                 }
 
-                return true
+                return
             }
 
             for x in 0..<stride {
@@ -462,11 +455,10 @@ public struct LooseGround: Sendable {
             for x in width + 8..<stride {
                 row[x] = 0
             }
-
-            return true
         }
 
-        for line in 2..<rows + 2 where isNear(line, 2) {
+        isStale = isMade
+        for line in 2..<rows + 2 where isMade[line] {
             var column = 8
             while column < width + 8 && !isMoving[line] {
                 isMoving[line] = lanes(next[0...], line * stride + column) != lanes(old, line * stride + column)
@@ -511,19 +503,22 @@ public struct LooseGround: Sendable {
         }
     }
 
-    // Rows made in parallel, each kept as it is where the body says it has not made it.
-    private static fn fill(_ all: inout F32[], _ stride: Int, _ rows: Int, _ threads: Int, _ body: @Sendable (Int, inout F32[]) -> Bool) {
+    // The rows that are wanted, made in parallel; the others are left as they are.
+    private static fn fill(_ all: inout F32[], _ stride: Int, _ rows: Int, _ threads: Int, _ isWanted: @Sendable (Int) -> Bool, _ body: @Sendable (Int, inout F32[]) -> Void) {
         if all.count != rows * stride {
             all = F32[](repeating: 0, count: rows * stride)
         }
 
         all.parallelModifyChunks(of: stride * (8192 / stride).max(1), degree: threads) { chunk in
-            var row = F32[](repeating: 0, count: stride)
-            for each in 0..<chunk.count / stride {
-                if body(chunk.startIndex / stride + each, &row) {
-                    for at in 0..<stride {
-                        chunk[each * stride + at] = row[at]
-                    }
+            var row: F32[] = []
+            for each in 0..<chunk.count / stride where isWanted(chunk.startIndex / stride + each) {
+                if row.isEmpty {
+                    row = F32[](repeating: 0, count: stride)
+                }
+
+                body(chunk.startIndex / stride + each, &row)
+                for at in 0..<stride {
+                    chunk[each * stride + at] = row[at]
                 }
             }
         }
