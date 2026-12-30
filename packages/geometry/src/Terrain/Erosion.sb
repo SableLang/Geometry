@@ -37,14 +37,20 @@ public enum Erosion {
     /// second time with `border(_:)` samples about it. All passes but the last are over the
     /// whole map at once: a quarter of its samples or fewer are held.
     ///
-    /// Throws as `wear`.
+    /// Throws as `wear`, and `GridsDiffer` too if `source` gives ground of another grid than
+    /// it was asked for.
     public static fn wear(_ tiling: FieldTiling, _ settings: ErosionSettings = ErosionSettings(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never, _ source: @escaping @Sendable (FieldGrid) -> ErosionGround, use: @escaping @Sendable (Int, ErodedLand) -> Void) throws(FieldError) {
         try settings.validate()
         let grid = tiling.grid
         let grids = passes(grid, settings)
         if grids.count == 1 || tiling.count <= 1 {
             // Nothing to begin a tile from but the whole.
-            let land = try wear(source(grid), settings, limits: limits, progress: progress, cancel: cancel)
+            let ground = source(grid)
+            if !ground.fits(grid) {
+                throw .GridsDiffer
+            }
+
+            let land = try wear(ground, settings, limits: limits, progress: progress, cancel: cancel)
             for tile in 0..<tiling.count {
                 let inner = tiling.inner(tile)
                 use(tile, land.map { $0.cropped(to: inner, threads: 1) })
@@ -70,32 +76,47 @@ public enum Erosion {
             let part = coarseTiling.inner(tile)
             // Two samples more all round are all that a coarser one is made of.
             let window = grid.window(x: part.x * 2 - 2, z: part.z * 2 - 2, width: part.width * 2 + 4, depth: part.depth * 2 + 4).intersection(grid)
-            return source(window).map { $0.resampled(to: part, threads: 1) }
+            let ground = source(window)
+            return ground.fits(window) ? ground.map { $0.resampled(to: part, threads: 1) } : none
+        }.toArray()
+
+        if parts.contains(where: { $0 == none }) {
+            throw .GridsDiffer
         }
 
-        let coarse = try ErosionGround.joined(parts, coarseTiling)
+        let coarse = try ErosionGround.joined(parts.map { $0! }.toArray(), coarseTiling)
         // Half the time or so: as many samples again are in the borders.
         let last = try passed(coarse, settings, grids, 1, limits.threads, cancel, { progress($0 * 0.4) }).fields()
         let work = WorkProgress({ progress(0.4 + $0 * 0.6) }, total: tiling.count, cancel: cancel)
-        (0..<tiling.count).parallel.withDegree(limits.threads).forEach { tile in
+        let isOdd = (0..<tiling.count).parallel.withDegree(limits.threads).map { tile in
             if work.isCanceled {
-                return
+                return false
             }
 
             let inner = tiling.inner(tile)
             let window = grid.window(x: inner.x - grid.x - border, z: inner.z - grid.z - border, width: inner.width + 2 * border, depth: inner.depth + 2 * border).intersection(grid)
-            var pass = started(source(window), settings, grids, 0, 1)
+            let ground = source(window)
+            if !ground.fits(window) {
+                return true
+            }
+
+            var pass = started(ground, settings, grids, 0, 1)
             pass.start(from: last)
             for step in 0..<settings.steps where !work.isCanceled {
                 pass.step(force: ErosionRun.force(level: 0, step: step, settings))
             }
 
             if work.isCanceled {
-                return
+                return false
             }
 
             use(tile, pass.land(inner))
             work.finish()
+            return false
+        }.toArray()
+
+        if isOdd.contains(true) {
+            throw .GridsDiffer
         }
 
         if work.isCanceled {
