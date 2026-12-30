@@ -1,6 +1,7 @@
 module Geometry.Remeshing
 
 import Geometry
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 import Sable.Time
@@ -25,9 +26,11 @@ import Sable.Time
 /// The last is that with the scraps along the features joined to what is beside them
 /// (`PatchLayout.build(joinsScraps:)`).
 ///
-/// So each way is tried in turn, the best as a rule first, until one leaves nothing
-/// wrong; else the one with the least wrong is kept (`LayoutFaults.isLess`), the
-/// earliest where they are level. Most surfaces need one.
+/// The first way is taken where it leaves nothing wrong and at most one quad in 50 badly
+/// shaped. Else all of them are made, at the same time, each with the counts nearest to those
+/// wanted and with those weighed by depth (`Quantizer.solve(isByDepth:)`); the one with the
+/// least wrong is kept (`LayoutFaults.isLess`), of those the one with the fewest quads badly
+/// shaped, and the earliest where they are level (#481).
 package struct LayoutChoice {
     package let layout: PatchLayout
 
@@ -37,7 +40,7 @@ package struct LayoutChoice {
     /// None where there were no counts either.
     package let extraction: Extraction?
 
-    /// The time each stage took, over the ways tried.
+    /// The time each stage took, summed over the ways tried, though they ran side by side.
     package var layoutTime: Duration
 
     package var quantizeTime: Duration
@@ -50,41 +53,70 @@ package struct LayoutChoice {
     /// The furthest a vertex of the surface is from the quads, and how long a quad is.
     package var uncovered: (most: F32, quad: F32) = (most: 0, quad: 0)
 
-    /// The better of the layouts of a surface, and the quads made of it.
-    package static fn choose(_ mesh: ManifoldMesh, _ field: CrossField, _ features: FeatureGraph, _ density: DensityField, _ singularities: FieldSingularity[:], _ settings: RemeshSettings, _ projector: SurfaceProjector) -> LayoutChoice {
-        var best: LayoutChoice? = none
-        var (layoutTime, quantizeTime, extractTime) = (Duration.zero, Duration.zero, Duration.zero)
-        for (squarest, shortens, isExact, joinsScraps) in [(true, true, false, false), (false, true, false, false), (true, false, false, false), (false, false, false, false), (true, true, true, false), (true, true, true, true)] {
-            let made = LayoutChoice.make(mesh, field, features, density, singularities, settings, projector, squarest: squarest, shortens: shortens, isExact: isExact, joinsScraps: joinsScraps)
-            layoutTime += made.layoutTime
-            quantizeTime += made.quantizeTime
-            extractTime += made.extractTime
-            if best == none || made.faults.isLess(than: best!.faults) {
-                best = made
-            }
+    /// How badly shaped the quads are (`RemeshMetrics.misshapen`).
+    package var misshapen: Int = 0
 
-            // A corner all but flat is worse than none, but not worth another layout.
-            if made.faults == LayoutFaults(flat: made.faults.flat) {
-                break
-            }
+    // The first way as good as this is taken, without a look at the others: so many quads to
+    // one badly shaped.
+    private static let fine: Int = 50
+
+    /// The best of the layouts of a surface, and the quads made of it, on up to `degree`
+    /// threads (`none`: as many as there are workers).
+    package static fn choose(_ mesh: ManifoldMesh, _ field: CrossField, _ features: FeatureGraph, _ density: DensityField, _ singularities: FieldSingularity[:], _ settings: RemeshSettings, _ projector: SurfaceProjector, degree: Int? = none) -> LayoutChoice {
+        // Laid out on their own, so that no layout is made twice.
+        fn laid(_ way: LayoutWay) -> (layout: PatchLayout, time: Duration) {
+            let clock = Stopwatch()
+            let layout = PatchLayout.build(mesh, field, features, density, singularities, squarest: way.squarest, shortens: way.shortens, isExact: way.isExact, joinsScraps: way.joinsScraps)
+            return (layout: layout, time: clock.elapsed)
         }
 
-        var choice = best!
-        choice.layoutTime = layoutTime
-        choice.quantizeTime = quantizeTime
-        choice.extractTime = extractTime
+        let plain = laid(LayoutWay.all[0])
+        let first = LayoutChoice.fill(plain.layout, plain.time, mesh, features, density, settings, projector, isByDepth: false)
+        if first.faults == LayoutFaults() && first.misshapen * LayoutChoice.fine <= (first.extraction?.mesh.faceCount ?? 0) {
+            return first
+        }
+
+        // The layouts that differ, and each with both ways to count its quads.
+        let others = (1..<LayoutWay.all.count).parallel.withDegree(degree ?? 0).map { laid(LayoutWay.all[$0]) }.toArray()
+        var different = [plain]
+        for other in others where !different.contains(where: { $0.layout.patches == other.layout.patches && $0.layout.arcs == other.layout.arcs }) {
+            different.append(other)
+        }
+
+        let bases = different
+        let tries = (0..<bases.count * 2 - 1).parallel.withDegree(degree ?? 0).map { at in
+            let base = bases[(at + 1) / 2]
+            return LayoutTry(.fill(base.layout, base.time, mesh, features, density, settings, projector, isByDepth: at % 2 == 0))
+        }.toArray()
+
+        let made = tries.map { $0.made }.toArray()
+        var choice = first
+        for one in made where one.faults.isLess(than: choice.faults) || (one.faults == choice.faults && one.misshapen < choice.misshapen) {
+            choice = one
+        }
+
+        choice.layoutTime = first.layoutTime
+        for other in others {
+            choice.layoutTime += other.time
+        }
+
+        (choice.quantizeTime, choice.extractTime) = (first.quantizeTime, first.extractTime)
+        for one in made {
+            choice.quantizeTime += one.quantizeTime
+            choice.extractTime += one.extractTime
+        }
+
         return choice
     }
 
-    private static fn make(_ mesh: ManifoldMesh, _ field: CrossField, _ features: FeatureGraph, _ density: DensityField, _ singularities: FieldSingularity[:], _ settings: RemeshSettings, _ projector: SurfaceProjector, squarest: Bool, shortens: Bool, isExact: Bool, joinsScraps: Bool) -> LayoutChoice {
-        var clock = Stopwatch()
-        let layout = PatchLayout.build(mesh, field, features, density, singularities, squarest: squarest, shortens: shortens, isExact: isExact, joinsScraps: joinsScraps)
-        let layoutTime = clock.restart()
+    // The counts and the quads of a layout.
+    private static fn fill(_ layout: PatchLayout, _ layoutTime: Duration, _ mesh: ManifoldMesh, _ features: FeatureGraph, _ density: DensityField, _ settings: RemeshSettings, _ projector: SurfaceProjector, isByDepth: Bool) -> LayoutChoice {
         if !layout.isUsable {
             return LayoutChoice(layout: layout, quantization: none, extraction: none, layoutTime: layoutTime, quantizeTime: .zero, extractTime: .zero, faults: LayoutFaults(refused: 3))
         }
 
-        let quantization = Remesher.budgeted(layout, settings)
+        var clock = Stopwatch()
+        let quantization = Remesher.budgeted(layout, settings, isByDepth: isByDepth)
         let quantizeTime = clock.restart()
         if !quantization.isFeasible {
             return LayoutChoice(layout: layout, quantization: quantization, extraction: none, layoutTime: layoutTime, quantizeTime: quantizeTime, extractTime: .zero, faults: LayoutFaults(refused: 2))
@@ -94,8 +126,8 @@ package struct LayoutChoice {
         let output = extraction.mesh
         let extractTime = clock.restart()
         let uncovered = RemeshMetrics.uncovered(mesh, output)
-        let faults = output.faceCount == 0 ? LayoutFaults(refused: 1) : LayoutFaults(holes: LayoutChoice.holes(mesh, layout, extraction), lost: uncovered.lost, folded: RemeshMetrics.folded(output, QuadSides(mesh, layout.patches, extraction, projector)), flat: RemeshMetrics.scaledJacobian(output) < LayoutFaults.leastSine ? 1 : 0, over: Remesher.over(output.faceCount, settings))
-        return LayoutChoice(layout: layout, quantization: quantization, extraction: extraction, layoutTime: layoutTime, quantizeTime: quantizeTime, extractTime: extractTime, faults: faults, uncovered: (most: uncovered.most, quad: uncovered.quad))
+        let faults = output.faceCount == 0 ? LayoutFaults(refused: 1) : LayoutFaults(holes: LayoutChoice.holes(mesh, layout, extraction), lost: uncovered.lost, folded: RemeshMetrics.folded(output, QuadSides(mesh, layout.patches, extraction, projector)), over: Remesher.over(output.faceCount, settings))
+        return LayoutChoice(layout: layout, quantization: quantization, extraction: extraction, layoutTime: layoutTime, quantizeTime: quantizeTime, extractTime: extractTime, faults: faults, uncovered: (most: uncovered.most, quad: uncovered.quad), misshapen: RemeshMetrics.misshapen(output))
     }
 
     // The edges of a closed surface's result that are open; where the surface has a rim

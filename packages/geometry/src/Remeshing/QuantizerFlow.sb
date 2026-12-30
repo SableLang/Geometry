@@ -4,7 +4,7 @@ import Sable.Collections
 
 /// The quantizer's min-cost flow: integer values for the variables of a
 /// `QuantizerGraph` that make every node's residual zero and stay as close
-/// to the targets as they can, `Σ (count − target)²`.
+/// to the targets as they can, `Σ weight · (count − target)²`.
 ///
 /// **Successive shortest paths over a convex cost.** Every variable starts
 /// at its target rounded (a half away from zero), raised to its lower
@@ -61,13 +61,15 @@ import Sable.Collections
 package enum QuantizerFlow {
     /// The counts that balance the graph's nodes at least deviation from
     /// the targets, each at least its lower bound, and whether every node
-    /// came to balance. `targets` and `lower` have one entry a variable.
+    /// came to balance. `targets` and `lower` have one entry a variable, and so have
+    /// `weights`, by which the squares are multiplied; empty is 1 for each.
     /// `known` is counts to start from in place of the targets, one a variable: near the
     /// answer they save most of the search, and any others do no harm.
-    package static fn route(_ graph: QuantizerGraph, targets: F64[:], lower: Int[:], mode: QuantizeMode, from known: Int[:] = []) -> QuantizerRoute {
-        var whole = QuantizerRoute(counts: QuantizerFlow.start(targets, lower), isFeasible: true, isCut: true, steps: 0)
+    package static fn route(_ graph: QuantizerGraph, targets: F64[:], weights: F64[:] = [], lower: Int[:], mode: QuantizeMode, from known: Int[:] = []) -> QuantizerRoute {
+        let aims = (0..<targets.count).map { QuantizerAim(target: targets[$0], weight: $0 < weights.count ? weights[$0] : 1) }.toArray()
+        var whole = QuantizerRoute(counts: QuantizerFlow.start(aims, lower), isFeasible: true, isCut: true, steps: 0)
         for (part, variables) in graph.parts() {
-            let made = QuantizerFlow.routed(part, variables.map { targets[$0] }.toArray(), variables.map { lower[$0] }.toArray(), mode, known.isEmpty ? [] : variables.map { known[$0] }.toArray())
+            let made = QuantizerFlow.routed(part, variables.map { aims[$0] }.toArray(), variables.map { lower[$0] }.toArray(), mode, known.isEmpty ? [] : variables.map { known[$0] }.toArray())
             for at in 0..<variables.count {
                 whole.counts[variables[at]] = made.counts[at]
             }
@@ -83,15 +85,15 @@ package enum QuantizerFlow {
     }
 
     // One part of the graph, by this package's own search.
-    private static fn routed(_ graph: QuantizerGraph, _ targets: F64[:], _ lower: Int[:], _ mode: QuantizeMode, _ known: Int[:]) -> QuantizerRoute {
+    private static fn routed(_ graph: QuantizerGraph, _ aims: QuantizerAim[:], _ lower: Int[:], _ mode: QuantizeMode, _ known: Int[:]) -> QuantizerRoute {
         if mode == .Approximate {
-            return QuantizerFlow.run(graph, targets, lower, .Shortest)
+            return QuantizerFlow.run(graph, aims, lower, .Shortest)
         }
 
         let search = Search(states: graph.nodes * 2)
-        var own = QuantizerFlow.run(graph, targets, lower, .Least, from: known)
+        var own = QuantizerFlow.run(graph, aims, lower, .Least, from: known)
         if own.isFeasible {
-            search.improve(graph, &own.counts, targets, lower)
+            search.improve(graph, &own.counts, aims, lower)
             if !search.hasLeftOut {
                 return own
             }
@@ -100,24 +102,33 @@ package enum QuantizerFlow {
         // Where the walks end with a variable left out is not always the least cost, so
         // they are taken from what the clamped search gives too, and the better of the
         // two ends is given.
-        var theirs = QuantizerFlow.run(graph, targets, lower, .Clamped)
+        var theirs = QuantizerFlow.run(graph, aims, lower, .Clamped)
         theirs.steps += own.steps
         own.steps = theirs.steps
         if !theirs.isFeasible {
             return own
         }
 
-        search.improve(graph, &theirs.counts, targets, lower)
-        return own.isFeasible && Quantizer.energy(own.counts, targets) <= Quantizer.energy(theirs.counts, targets) ? own : theirs
+        search.improve(graph, &theirs.counts, aims, lower)
+        return own.isFeasible && QuantizerFlow.cost(own.counts, aims) <= QuantizerFlow.cost(theirs.counts, aims) ? own : theirs
+    }
+
+    private static fn cost(_ counts: Int[:], _ aims: QuantizerAim[:]) -> F64 {
+        var total: F64 = 0
+        for at in 0..<counts.count {
+            total += aims[at].cost(counts[at])
+        }
+
+        return total
     }
 
     // Every variable at its target, or its lower bound.
-    private static fn start(_ targets: F64[:], _ lower: Int[:]) -> Int[] => (0..<targets.count).map { lower[$0].max(QuantizerFlow.rounded(targets[$0])) }.toArray()
+    private static fn start(_ aims: QuantizerAim[:], _ lower: Int[:]) -> Int[] => (0..<aims.count).map { lower[$0].max(QuantizerFlow.rounded(aims[$0].target)) }.toArray()
 
     // The augmentations, their paths looked for by the search given.
-    private static fn run(_ graph: QuantizerGraph, _ targets: F64[:], _ lower: Int[:], _ by: SearchKind, from known: Int[:] = []) -> QuantizerRoute {
+    private static fn run(_ graph: QuantizerGraph, _ aims: QuantizerAim[:], _ lower: Int[:], _ by: SearchKind, from known: Int[:] = []) -> QuantizerRoute {
         // What is in no equation is never looked at again: it stays at its target.
-        var counts = QuantizerFlow.start(targets, lower)
+        var counts = QuantizerFlow.start(aims, lower)
         for variable in 0..<known.count where !graph.states(beside: variable).isEmpty {
             counts[variable] = lower[variable].max(known[variable])
         }
@@ -133,7 +144,7 @@ package enum QuantizerFlow {
 
         // One augmentation takes one or two off the imbalance.
         let extra = imbalance.min(Quantizer.mostExtra)
-        let budget = Quantizer.augmentBudget * (targets.count + 1) + extra
+        let budget = Quantizer.augmentBudget * (aims.count + 1) + extra
         while round < budget && imbalance > 0 {
             round += 1
             let source = QuantizerFlow.source(residual, graph.ground)
@@ -142,7 +153,7 @@ package enum QuantizerFlow {
             }
 
             // The cheapest path may move a variable twice and then not fit over its
-            // lower bound. Once the part is at its lower bounds, far from its targets,
+            // lower bound. Once the part is at its lower bounds, far from its aims,
             // there is no least cost to keep: the two others take a turn each from
             // there, and the walks at the end bring it back.
             let searches: SearchKind[] = if collapses > 0 {
@@ -156,8 +167,8 @@ package enum QuantizerFlow {
             for kind in searches {
                 counts = before
                 sink = match kind {
-                    case .Least    => search.least(graph, &counts, targets, lower, residual, source)
-                    case .Clamped  => search.cheapest(graph, counts, targets, lower, residual, source, isMended: false)
+                    case .Least    => search.least(graph, &counts, aims, lower, residual, source)
+                    case .Clamped  => search.cheapest(graph, counts, aims, lower, residual, source, isMended: false)
                     case .Shortest => search.shortest(graph, counts, lower, residual, source)
                 }
 
@@ -322,7 +333,7 @@ private final class Search {
     // the potentials then raised by what it found; the sink, or -1. With potentials
     // that `mend` has left right, the sink is the cheapest one by its real cost, which
     // the first one reached need not be, and the potentials stay as they are.
-    fn cheapest(_ graph: QuantizerGraph, _ counts: Int[:], _ targets: F64[:], _ lower: Int[:], _ residual: Int[:], _ source: Int, isMended: Bool) -> Int {
+    fn cheapest(_ graph: QuantizerGraph, _ counts: Int[:], _ aims: QuantizerAim[:], _ lower: Int[:], _ residual: Int[:], _ source: Int, isMended: Bool) -> Int {
         // The buffers are taken out of the search for the loop, so the
         // inner loop reads locals, and put back after.
         var distance = self.distance
@@ -396,7 +407,7 @@ private final class Search {
                     continue
                 }
 
-                let edgeCost = Search.marginal(count, targets[variable], step)
+                let edgeCost = Search.marginal(count, aims[variable], step)
                 let next = (edge.node as Int) * 2 + (step * (edge.nodeSign as Int) > 0 ? 0 : 1)
                 let reduced = (edgeCost + raised - potential[next]).maximum(0)
                 if here + reduced >= distance[next] {
@@ -465,21 +476,21 @@ private final class Search {
 
     // The cheapest path out of the source to a sink, by what each move really
     // costs now; the sink, or -1.
-    fn least(_ graph: QuantizerGraph, _ counts: inout Int[], _ targets: F64[:], _ lower: Int[:], _ residual: Int[:], _ source: Int) -> Int {
-        mend(graph, &counts, targets, lower)
-        return cheapest(graph, counts, targets, lower, residual, source, isMended: true)
+    fn least(_ graph: QuantizerGraph, _ counts: inout Int[], _ aims: QuantizerAim[:], _ lower: Int[:], _ residual: Int[:], _ source: Int) -> Int {
+        mend(graph, &counts, aims, lower)
+        return cheapest(graph, counts, aims, lower, residual, source, isMended: true)
     }
 
     // Takes closed walks of moves of one for as long as one lowers the cost of
     // counts that balance.
-    fn improve(_ graph: QuantizerGraph, _ counts: inout Int[], _ targets: F64[:], _ lower: Int[:]) {
+    fn improve(_ graph: QuantizerGraph, _ counts: inout Int[], _ aims: QuantizerAim[:], _ lower: Int[:]) {
         hasLeftOut = false
         for _ in 0..<states {
             for variable in 0..<isOut.count {
                 isOut[variable] = false
             }
 
-            if !mend(graph, &counts, targets, lower) {
+            if !mend(graph, &counts, aims, lower) {
                 return
             }
         }
@@ -491,19 +502,19 @@ private final class Search {
     // none are right: the walk is taken, or, where it does not hold up, the
     // variable it moves twice is left out from then on. Whether a walk was taken.
     @discardable
-    private fn mend(_ graph: QuantizerGraph, _ counts: inout Int[], _ targets: F64[:], _ lower: Int[:]) -> Bool {
+    private fn mend(_ graph: QuantizerGraph, _ counts: inout Int[], _ aims: QuantizerAim[:], _ lower: Int[:]) -> Bool {
         if isOut.count != counts.count {
             isOut = Bool[](repeating: false, count: counts.count)
         }
 
         var isTaken = false
         for _ in 0..<Quantizer.augmentBudget * (counts.count + 1) {
-            let turn = settle(graph, counts, targets, lower)
+            let turn = settle(graph, counts, aims, lower)
             if turn < 0 {
                 break
             }
 
-            let twice = take(graph, &counts, targets, lower, turn)
+            let twice = take(graph, &counts, aims, lower, turn)
             if twice < 0 {
                 isTaken = true
             } else {
@@ -520,7 +531,7 @@ private final class Search {
     // ground being one more node to pass through: a state on a closed walk that
     // costs less than nothing, or -1 when done. A state is read again whenever its
     // potential falls, first come first served.
-    private fn settle(_ graph: QuantizerGraph, _ counts: Int[:], _ targets: F64[:], _ lower: Int[:]) -> Int {
+    private fn settle(_ graph: QuantizerGraph, _ counts: Int[:], _ aims: QuantizerAim[:], _ lower: Int[:]) -> Int {
         // Taken out of the search for the loop, as in `cheapest`.
         var potential = self.potential
         var fromVariable = self.fromVariable
@@ -587,7 +598,7 @@ private final class Search {
                     }
 
                     for step in [-1, 1] {
-                        if counts[variable] + step >= lower[variable] && reach(end * 2 + (sign * step > 0 ? 0 : 1), state, variable, Search.marginal(counts[variable], targets[variable], step)) {
+                        if counts[variable] + step >= lower[variable] && reach(end * 2 + (sign * step > 0 ? 0 : 1), state, variable, Search.marginal(counts[variable], aims[variable], step)) {
                             lowered += 1
                         }
                     }
@@ -604,7 +615,7 @@ private final class Search {
 
                     let other = edge.node as Int
                     let next = other == graph.ground ? other * 2 : other * 2 + ((edge.nodeSign as Int) * step > 0 ? 0 : 1)
-                    if reach(next, state, variable, Search.marginal(counts[variable], targets[variable], step)) {
+                    if reach(next, state, variable, Search.marginal(counts[variable], aims[variable], step)) {
                         lowered += 1
                     }
                 }
@@ -649,7 +660,7 @@ private final class Search {
     // gives -1 if that lowered the cost. A walk that moves one variable twice
     // costs more than its steps say, or goes under a lower bound; one that so
     // fails is not taken, and such a variable of it is given.
-    private fn take(_ graph: QuantizerGraph, _ counts: inout Int[], _ targets: F64[:], _ lower: Int[:], _ on: Int) -> Int {
+    private fn take(_ graph: QuantizerGraph, _ counts: inout Int[], _ aims: QuantizerAim[:], _ lower: Int[:], _ on: Int) -> Int {
         var state = on
         var moved: (variable: Int, step: Int)[] = []
         repeat {
@@ -670,7 +681,7 @@ private final class Search {
         var twice = moved[0].variable
         for at in 0..<moved.count {
             let one = moved[at]
-            change += Search.marginal(counts[one.variable], targets[one.variable], one.step)
+            change += Search.marginal(counts[one.variable], aims[one.variable], one.step)
             counts[one.variable] += one.step
             if moved[0..<at].contains(where: { $0.variable == one.variable }) {
                 twice = one.variable
@@ -768,12 +779,8 @@ private final class Search {
         return node != source / 2 || residual[node].abs() >= 2
     }
 
-    // What moving a count by the step does to its squared deviation.
-    static fn marginal(_ count: Int, _ target: F64, _ step: Int) -> F64 {
-        let here = F64(count) - target
-        let there = F64(count + step) - target
-        return there * there - here * here
-    }
+    // What moving a count by the step does to its cost.
+    static fn marginal(_ count: Int, _ aim: QuantizerAim, _ step: Int) -> F64 => aim.cost(count + step) - aim.cost(count)
 }
 
 // The cheapest-path search's heap of (cost, state): a binary heap in two arrays, least
