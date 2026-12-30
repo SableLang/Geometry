@@ -195,7 +195,7 @@ extension SmokeBody {
     // Goes over to other blocks: what is in those that stay is kept, and new ones have only the wind.
     mutating fn change(to isIn: Bool[]) throws(SmokeError) {
         let next = SmokeBlocks(blocks.size, isIn)
-        let needs = SmokeBody.bytes(next.count, isIn.count, kinds) + coverBytes
+        let needs = SmokeBody.bytes(next.count, isIn.count, kinds) + coverBytes + stoodBytes(next.count)
         if memory > 0 && needs > memory {
             throw .TooLarge(bytes: needs, limit: memory)
         }
@@ -218,7 +218,6 @@ extension SmokeBody {
     // The obstacles are where they will be in so many seconds.
     package mutating fn moveWalls(_ length: F32) {
         wall(length, none)
-        solver = none
     }
 
     // What the pressure is worked out by here, once it is asked for.
@@ -247,132 +246,234 @@ extension SmokeBody {
     // MARK: Walls
 
     // How open the faces are, and how fast what closes them goes, `length` seconds from one place of
-    // it to the next. `before` has the blocks there were: what stands still is as it was in those.
+    // it to the next. `before` has the blocks there were: what stands still is as it was in those, and
+    // in all of them where there is none. Of a solid that moves only the blocks that its box touches
+    // are asked for.
     private mutating fn wall(_ length: F32, _ before: SmokeBlocks?) {
-        let (blocks, corner, spacing, now) = (self.blocks, settings.bounds.minimum, settings.spacing, time + length)
-        let solids = obstacles.map { one in
-            guard let motion = one.motion else {
-                return (solid: one.solid, box: one.solid.bounds, from: (offset: Vector3.zero, turn: Quaternion.identity), to: (offset: Vector3.zero, turn: Quaternion.identity))
-            }
-
-            // How fast it is, over a step of its own when nothing has gone on yet.
-            let (to, from) = (motion.at(now), motion.at(now - length.maximum(1e-3)))
-            let moved = one.solid.moved(by: to.offset, turned: to.turn)
-            return (solid: moved, box: moved.bounds, from: from, to: to)
-        }.toArray()
-
-        let isMoving = obstacles.map { $0.motion != none }.toArray()
-        let hasMoving = self.hasMoving
-        let over = 1 / length.maximum(1e-3)
-        var list: Int[] = []
-        var walled = I32[](repeating: -1, count: blocks.count)
-        for block in 0..<blocks.count {
-            let first = blocks.corner(block)
-            let low = corner + Vector3(F32(first.x - 1), F32(first.y - 1), F32(first.z - 1)) * spacing
-            let high = low + Vector3(repeating: 18 * spacing)
-            for one in solids where one.box.minimum.x <= high.x && one.box.minimum.y <= high.y && one.box.minimum.z <= high.z && one.box.maximum.x >= low.x && one.box.maximum.y >= low.y && one.box.maximum.z >= low.z {
-                if walled[block] < 0 {
-                    walled[block] = I32(list.count)
-                    list.append(block)
-                }
-            }
+        if let before = before {
+            stand(before)
         }
 
-        let which = list
-        var shares = Row[](repeating: .zero, count: which.count * 768)
-        var speeds = shares
-        var insides = Row[](repeating: .zero, count: which.count * 256)
-        let fastest = settings.fastest
-        // Where each of them was, less than 0 for one that is new.
-        let (old, olds) = (self.shares, self.walled)
-        let was = which.map { block in
-            guard let before = before, !hasMoving, before.count > 0 else {
-                return -1
-            }
+        if !hasMoving {
+            return
+        }
 
-            let number = Int(before.table[Int(blocks.places[block])])
-            return number < 0 ? -1 : Int(olds[number])
+        let (blocks, corner, spacing, now) = (self.blocks, settings.bounds.minimum, settings.spacing, time + length)
+        let movers = obstacles.compactMap { one in
+            one.motion.map { motion in
+                // How fast it is, over a step of its own when nothing has gone on yet.
+                let (to, from) = (motion.at(now), motion.at(now - length.maximum(1e-3)))
+                let moved = one.solid.moved(by: to.offset, turned: to.turn)
+                return (solid: moved, box: moved.bounds, from: from, to: to)
+            }
         }.toArray()
 
+        // Which of them are at each block, and the blocks that have a wall.
+        let near = (0..<blocks.count).map { block in
+            (0..<movers.count).filter { isBeside(movers[$0].box, block) }.toArray()
+        }.toArray()
+
+        let touches = near.contains { !$0.isEmpty }
+        if before == none && !touches && !isTouched {
+            // None is where there is smoke, and none was.
+            return
+        }
+
+        isTouched = touches
+        let (stoodAt, stood, stoodInside) = (self.stoodAt, self.stood, self.stoodInside)
+        let which = (0..<blocks.count).filter { stoodAt[$0] >= 0 || !near[$0].isEmpty }.toArray()
+        var walled = I32[](repeating: -1, count: blocks.count)
+        for number in 0..<which.count {
+            walled[which[number]] = I32(number)
+        }
+
+        let over = 1 / length.maximum(1e-3)
+        var shares = Row[](repeating: .zero, count: which.count * 768)
+        var speeds = shares
+        var insides = Row[](repeating: Row(repeating: 1), count: which.count * 256)
+        let fastest = settings.fastest
         parallelModifyChunks(of: 768, in: &shares, &speeds, degree: threads) { open, going in
-            let (own, first) = (open.startIndex / 768, blocks.corner(which[open.startIndex / 768]))
-            if was[own] >= 0 {
-                // What stands still has no speed.
+            let block = which[open.startIndex / 768]
+            let (first, own) = (blocks.corner(block), Int(stoodAt[block]) * 768)
+            var best = own < 0 ? Row[](repeating: Row(repeating: .infinity), count: 768) : stood[own..<own + 768].toArray()
+            if near[block].isEmpty {
                 for line in 0..<768 {
-                    open[line] = old[was[own] * 768 + line]
+                    open[line] = SmokeBody.share(best[line], spacing)
                 }
 
                 return
             }
 
-            fn place(_ at: Int) -> Vector3 {
-                let (line, axis) = (at / 16, at / 4096)
-                let half = Vector3(axis == 0 ? 0 : 0.5, axis == 1 ? 0 : 0.5, axis == 2 ? 0 : 0.5)
-                return corner + (Vector3(F32(first.x + at % 16), F32(first.y + line % 16), F32(first.z + line / 16 % 16)) + half) * spacing
-            }
-
             // One solid after the other, as taking one out counts a reference that all threads share.
-            var (best, nearest) = (F32[](repeating: .infinity, count: 12288), I32[](repeating: -1, count: 12288))
-            for number in 0..<solids.count {
-                let solid = solids[number].solid
+            var nearest = I32[](repeating: -1, count: 12288)
+            for number in near[block] {
+                let solid = movers[number].solid
                 for at in 0..<12288 {
-                    let far = solid.distance(place(at))
-                    if far < best[at] {
-                        (best[at], nearest[at]) = (far, I32(number))
+                    let far = solid.distance(SmokeBody.face(first, at, corner, spacing))
+                    if far < best[at / 16][at % 16] {
+                        best[at / 16][at % 16] = far
+                        nearest[at] = I32(number)
                     }
                 }
             }
 
             for line in 0..<768 {
-                var (row, speed) = (Row(repeating: 1), Row.zero)
+                let row = SmokeBody.share(best[line], spacing)
+                open[line] = row
+                var speed = Row.zero
                 for x in 0..<16 {
                     let at = line * 16 + x
-                    let share = (best[at] / spacing + 0.5).maximum(0).minimum(1)
-                    row[x] = share < 0.05 ? 0 : share
-                    if nearest[at] >= 0 && share < 1 && isMoving[Int(nearest[at])] {
-                        let (from, to) = (solids[Int(nearest[at])].from, solids[Int(nearest[at])].to)
+                    if nearest[at] >= 0 && row[x] < 1 {
+                        let (from, to) = (movers[Int(nearest[at])].from, movers[Int(nearest[at])].to)
                         let back = Quaternion(-to.turn.x, -to.turn.y, -to.turn.z, to.turn.w)
-                        let there = place(at)
+                        let there = SmokeBody.face(first, at, corner, spacing)
                         let found = (there - (from.turn.transform(back.transform(there - to.offset)) + from.offset))[line / 256] * over
                         speed[x] = found == found ? found.maximum(-fastest).minimum(fastest) : 0
                     }
                 }
 
-                open[line] = row
                 going[line] = speed
             }
         }
 
-        let (lost, found) = (openness, was)
         insides.parallelModifyChunks(of: 256, degree: threads) { chunk in
-            let (own, first) = (chunk.startIndex / 256, blocks.corner(which[chunk.startIndex / 256]))
-            if found[own] >= 0 {
+            let block = which[chunk.startIndex / 256]
+            let from = Int(stoodAt[block]) * 256
+            if from >= 0 {
                 for line in 0..<256 {
-                    chunk[line] = lost[found[own] * 256 + line]
+                    chunk[line] = stoodInside[from + line]
+                }
+            }
+
+            SmokeBody.fill(chunk, near[block].map { movers[$0].solid }.toArray(), blocks.corner(block), corner, spacing)
+        }
+
+        // What the pressure is worked out by hangs on nothing else.
+        if walled != self.walled || shares != self.shares {
+            solver = none
+        }
+
+        (self.walled, self.shares, wallFlow, openness) = (walled, shares, speeds, insides)
+    }
+
+    // What stands, in the blocks there are now. Where something moves as well it is kept apart, as how
+    // far the nearest of it is, for what moves to be joined with.
+    private mutating fn stand(_ before: SmokeBlocks) {
+        let (blocks, corner, spacing, isAlone) = (self.blocks, settings.bounds.minimum, settings.spacing, !hasMoving)
+        let solids = obstacles.filter { $0.motion == none }.map { $0.solid }.toArray()
+        let boxes = solids.map { $0.bounds }.toArray()
+        let which = (0..<blocks.count).filter { block in
+            boxes.contains { isBeside($0, block) }
+        }.toArray()
+
+        var walled = I32[](repeating: -1, count: blocks.count)
+        for number in 0..<which.count {
+            walled[which[number]] = I32(number)
+        }
+
+        // Where each of them was, less than 0 for one that is new.
+        let (olds, old, lost) = isAlone ? (self.walled, self.shares, self.openness) : (stoodAt, stood, stoodInside)
+        let was = which.map { block in
+            let number = before.count > 0 ? Int(before.table[Int(blocks.places[block])]) : -1
+            return number < 0 ? -1 : Int(olds[number])
+        }.toArray()
+
+        var shares = Row[](repeating: .zero, count: which.count * 768)
+        shares.parallelModifyChunks(of: 768, degree: threads) { chunk in
+            let own = chunk.startIndex / 768
+            if was[own] >= 0 {
+                for line in 0..<768 {
+                    chunk[line] = old[was[own] * 768 + line]
                 }
 
                 return
             }
 
-            for line in 0..<256 {
-                chunk[line] = Row(repeating: 1)
+            let first = blocks.corner(which[own])
+            for line in 0..<768 {
+                chunk[line] = Row(repeating: .infinity)
             }
 
-            for one in solids {
-                let solid = one.solid
-                for line in 0..<256 {
+            for solid in solids {
+                for line in 0..<768 {
                     var row = chunk[line]
                     for x in 0..<16 {
-                        let place = corner + (Vector3(F32(first.x + x), F32(first.y + line % 16), F32(first.z + line / 16)) + Vector3(repeating: 0.5)) * spacing
-                        row[x] = row[x].minimum((solid.distance(place) / spacing + 0.5).maximum(0))
+                        let far = solid.distance(SmokeBody.face(first, line * 16 + x, corner, spacing))
+                        row[x] = far < row[x] ? far : row[x]
                     }
 
                     chunk[line] = row
                 }
             }
+
+            if isAlone {
+                for line in 0..<768 {
+                    chunk[line] = SmokeBody.share(chunk[line], spacing)
+                }
+            }
         }
 
-        (self.walled, self.shares, wallFlow, openness) = (walled, shares, speeds, insides)
+        var insides = Row[](repeating: Row(repeating: 1), count: which.count * 256)
+        insides.parallelModifyChunks(of: 256, degree: threads) { chunk in
+            let own = chunk.startIndex / 256
+            if was[own] >= 0 {
+                for line in 0..<256 {
+                    chunk[line] = lost[was[own] * 256 + line]
+                }
+
+                return
+            }
+
+            SmokeBody.fill(chunk, solids, blocks.corner(which[own]), corner, spacing)
+        }
+
+        if isAlone {
+            // What stands still has no speed.
+            (self.walled, self.shares, wallFlow, openness) = (walled, shares, Row[](repeating: .zero, count: which.count * 768), insides)
+        } else {
+            (stoodAt, stood, stoodInside) = (walled, shares, insides)
+        }
+    }
+
+    // Whether a box touches a block, or the cells round it.
+    private fn isBeside(_ box: BoundingBox, _ block: Int) -> Bool {
+        let first = blocks.corner(block)
+        let low = settings.bounds.minimum + Vector3(F32(first.x - 1), F32(first.y - 1), F32(first.z - 1)) * settings.spacing
+        let high = low + Vector3(repeating: 18 * settings.spacing)
+        return box.minimum.x <= high.x && box.minimum.y <= high.y && box.minimum.z <= high.z && box.maximum.x >= low.x && box.maximum.y >= low.y && box.maximum.z >= low.z
+    }
+
+    // The middle of a lower face, of the three times 4096 of a block.
+    private static fn face(_ first: (x: Int, y: Int, z: Int), _ at: Int, _ corner: Vector3, _ spacing: F32) -> Vector3 {
+        let (line, axis) = (at / 16, at / 4096)
+        let half = Vector3(axis == 0 ? 0 : 0.5, axis == 1 ? 0 : 0.5, axis == 2 ? 0 : 0.5)
+        return corner + (Vector3(F32(first.x + at % 16), F32(first.y + line % 16), F32(first.z + line / 16 % 16)) + half) * spacing
+    }
+
+    // How open faces are, by how far a solid is from the middle of each.
+    private static fn share(_ far: Row, _ spacing: F32) -> Row {
+        var row = Row.zero
+        for x in 0..<16 {
+            let share = (far[x] / spacing + 0.5).maximum(0).minimum(1)
+            row[x] = share < 0.05 ? 0 : share
+        }
+
+        return row
+    }
+
+    // Takes what solids have of a block's cells.
+    private static fn fill(_ chunk: ArrayChunk<Row>, _ solids: Solid[], _ first: (x: Int, y: Int, z: Int), _ corner: Vector3, _ spacing: F32) {
+        for solid in solids {
+            for line in 0..<256 {
+                var row = chunk[line]
+                for x in 0..<16 {
+                    let place = corner + (Vector3(F32(first.x + x), F32(first.y + line % 16), F32(first.z + line / 16)) + Vector3(repeating: 0.5)) * spacing
+                    row[x] = row[x].minimum((solid.distance(place) / spacing + 0.5).maximum(0))
+                }
+
+                chunk[line] = row
+            }
+        }
     }
 
     // MARK: Carrying
