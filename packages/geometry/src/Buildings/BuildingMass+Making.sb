@@ -113,6 +113,9 @@ extension BuildingMass {
     /// top. A mesh with holes is taken where its cut closes. Throws `InvalidSetting`, also for
     /// more than 200 floors.
     ///
+    /// Solids that overlap cover what any of them covers. One wound inside out against the largest
+    /// is a hollow in what it lies in.
+    ///
     /// ```sable
     /// import Geometry
     /// import Sable.Math.Geometry
@@ -129,21 +132,44 @@ extension BuildingMass {
         var floors: (shape: PlanarShape, height: F32)[] = []
         var bottom = low
         let indices = mesh.triangulate()
+        let solids = BuildingMass.solids(mesh, indices)
         while high > low && bottom + (floors.isEmpty ? ground : floor) * 0.5 < high {
             if floors.count == 200 {
                 throw BuildingError.InvalidSetting(name: "floor", reason: "must leave no more than 200 floors")
             }
 
             let height = floors.isEmpty ? ground : floor
-            floors.append((shape: BuildingMass.cut(mesh, indices, bottom + height * 0.5), height: height))
+            floors.append((shape: try BuildingMass.cut(mesh, indices, solids, bottom + height * 0.5), height: height))
             bottom += height
         }
 
         self = try BuildingMass(floors, front: front, base: high > low ? low : 0)
     }
 
-    // What a closed mesh covers at a height.
-    private static fn cut(_ mesh: EditMesh, _ indices: Int[], _ y: F32) -> PlanarShape {
+    // For each position a number that all those have that triangles join it to.
+    private static fn solids(_ mesh: EditMesh, _ indices: Int[]) -> Int[] {
+        var parents = (0..<mesh.positionCount).toArray()
+        fn root(_ of: Int) -> Int {
+            var at = of
+            while parents[at] != at {
+                parents[at] = parents[parents[at]]
+                at = parents[at]
+            }
+
+            return at
+        }
+
+        for corner in 0..<indices.count where corner % 3 != 0 {
+            let (one, other) = (root(indices[corner]), root(indices[corner - 1]))
+            parents[one.max(other)] = one.min(other)
+        }
+
+        return (0..<parents.count).map { root($0) }.toArray()
+    }
+
+    // What the solids of a closed mesh cover at a height, each by itself and then all of them
+    // together.
+    private static fn cut(_ mesh: EditMesh, _ indices: Int[], _ solids: Int[], _ y: F32) throws -> PlanarShape {
         // From edge to edge of its triangles, by the edges' ends.
         var (places, starts): (Vector2[], OrderedDictionary<I64, Int[]>) = ([], OrderedDictionary<I64, Int[]>())
         var steps: (from: I64, to: I64, at: Vector2)[] = []
@@ -179,7 +205,7 @@ extension BuildingMass {
             }
         }
 
-        var (isUsed, rings): (Bool[], Vector2[][]) = (Bool[](repeating: false, count: steps.count), [])
+        var (isUsed, rings): (Bool[], OrderedDictionary<Int, Vector2[][]>) = (Bool[](repeating: false, count: steps.count), OrderedDictionary<Int, Vector2[][]>())
         for first in 0..<steps.count where !isUsed[first] {
             places = []
             var at = first
@@ -194,10 +220,25 @@ extension BuildingMass {
             }
 
             if steps[at].to == steps[first].from {
-                rings.append(places)
+                let solid = solids[Int(steps[first].from >> 32)]
+                rings[solid] = [rings[solid] ?? [], [places]].flatMap { $0 }.toArray()
             }
         }
 
-        return PlanarShape(rings)
+        var shapes = rings.values.map { (shape: PlanarShape($0), area: $0.reduce(0 as F64) { $0 + PlanarShape.area($1) }) }.toArray()
+        if shapes.count < 2 {
+            return shapes.first?.shape ?? PlanarShape()
+        }
+
+        // The largest is a solid; one wound against it is the inside of what it lies in.
+        shapes.sort { $0.area.abs() > $1.area.abs() }
+        var all = try shapes[0].shape.repaired()
+        for (shape, area) in shapes[1...] {
+            let own = try shape.repaired()
+            let isInside = (area > 0) != (shapes[0].area > 0) && (try own.difference(all)).area < own.area * 1e-3
+            all = isInside ? try all.difference(own) : try all.union(own)
+        }
+
+        return all
     }
 }
