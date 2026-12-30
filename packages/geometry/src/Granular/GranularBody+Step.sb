@@ -25,14 +25,31 @@ extension GranularBody {
 
     // Finds which blocks rest: where nothing in one, nor beside it, has moved for a while. One
     // wakes as soon as something near it moves well faster than that.
-    private mutating fn rest() {
+    //
+    // Only blocks with something in them, or where an obstacle moves, and those beside them are asked.
+    // All others have been still since they last were: `caughtUp` tells what they are by now.
+    private mutating fn rest(_ keys: I32[]) {
         let (bx, by, bz) = (Int(blocks.x), Int(blocks.y), Int(blocks.z))
-        let (low, over) = (settings.bounds.minimum, 1 / settings.spacing)
-        var speeds = F32[](repeating: 0, count: naps.count)
-        let keys = GranularBody.keys(grains, low, over, blocks, threads)
+        let low = settings.bounds.minimum
+        rests += 1
+        var speeds: [Int: F32] = [:]
+        // The speed of the run of points in one block, which are beside each other mostly.
+        var (known, own) = (-1, 0 as F32)
         for at in 0..<grains.count {
             let key = Int(keys[at])
-            speeds[key] = speeds[key].maximum(grains[at].velocity.lengthSquared)
+            if key != known {
+                if known >= 0 {
+                    speeds[known] = (speeds[known] ?? 0).maximum(own)
+                }
+
+                (known, own) = (key, 0)
+            }
+
+            own = own.maximum(grains[at].velocity.lengthSquared)
+        }
+
+        if known >= 0 {
+            speeds[known] = (speeds[known] ?? 0).maximum(own)
         }
 
         let still = GranularBody.napSpeed * settings.spacing
@@ -42,26 +59,44 @@ extension GranularBody {
             let reach = one.solid.bounds.center.length + one.solid.bounds.size.length * 0.5 + settings.spacing * 4
             let at = one.motion!.at(time).offset
             let next = one.motion!.at(time + 0.01)
-            let isMoving = next.offset != at || next.turn != one.motion!.at(time).turn
-            for block in 0..<naps.count where isMoving {
-                if (low + (GranularBody.node(block, 0, blocks) + Vector3(repeating: 2)) * settings.spacing - at).length < reach {
-                    speeds[block] = speeds[block].maximum(fast * 2)
+            if next.offset == at && next.turn == one.motion!.at(time).turn || !at.isFinite || !reach.isFinite {
+                continue
+            }
+
+            // The blocks that it may reach.
+            let side = settings.spacing * 4
+            let room = Vector3(repeating: reach + side)
+            let last = Vector3(F32(bx), F32(by), F32(bz))
+            let (from, to) = (((at - room - low) / side).max(.zero).min(last), ((at + room - low) / side).max(.zero).min(last))
+            for z in Int(from.z)..<(Int(to.z) + 1).min(bz) {
+                for y in Int(from.y)..<(Int(to.y) + 1).min(by) {
+                    for x in Int(from.x)..<(Int(to.x) + 1).min(bx) {
+                        let block = (z * by + y) * bx + x
+                        if (low + (GranularBody.node(block, 0, blocks) + Vector3(repeating: 2)) * settings.spacing - at).length < reach {
+                            speeds[block] = (speeds[block] ?? 0).maximum(fast * 2)
+                        }
+                    }
                 }
             }
         }
 
-        let enough = (GranularBody.napAfter / (step * F32(GranularBody.napEvery))).rounded(.Up)
-        for block in 0..<naps.count {
-            let (x, y, z) = (block % bx, block / bx % by, block / (bx * by))
-            var most: F32 = 0
-            for c in (z - 1).max(0)...(z + 1).min(bz - 1) {
-                for b in (y - 1).max(0)...(y + 1).min(by - 1) {
-                    for a in (x - 1).max(0)...(x + 1).min(bx - 1) {
-                        most = most.maximum(speeds[(c * by + b) * bx + a])
-                    }
+        let enough = restAfter
+        let busy = speeds.keys.toArray().sorted()
+        var beside: Int[] = []
+        for block in busy {
+            GranularBody.around(block, blocks) { near in
+                if asked[near] != rests {
+                    let before = caughtUp(near, rests - 1, enough)
+                    (quiet[near], naps[near]) = before
+                    asked[near] = rests
+                    beside.append(near)
                 }
             }
+        }
 
+        for block in beside {
+            var most: F32 = 0
+            GranularBody.around(block, blocks) { most = most.maximum(speeds[$0] ?? 0) }
             if most > fast || (most > slow && naps[block] == 0) {
                 (quiet[block], naps[block]) = (0, 0)
             } else if naps[block] == 0 {
@@ -71,16 +106,10 @@ extension GranularBody {
         }
 
         // 2 for one with none awake beside it, which nobody asks for anything.
-        let asleep = naps
-        for block in 0..<naps.count where asleep[block] > 0 {
-            let (x, y, z) = (block % bx, block / bx % by, block / (bx * by))
+        for block in beside where naps[block] > 0 {
             var isInside = true
-            for c in (z - 1).max(0)...(z + 1).min(bz - 1) {
-                for b in (y - 1).max(0)...(y + 1).min(by - 1) {
-                    for a in (x - 1).max(0)...(x + 1).min(bx - 1) {
-                        isInside = isInside && asleep[(c * by + b) * bx + a] > 0
-                    }
-                }
+            GranularBody.around(block, blocks) { near in
+                isInside = isInside && (asked[near] == rests ? naps[near] : caughtUp(near, rests, enough).naps) > 0
             }
 
             naps[block] = isInside ? 2 : 1
@@ -97,14 +126,41 @@ extension GranularBody {
         }
     }
 
+    // How often a block was found still, and whether it sleeps, once it was asked so many times in
+    // all: each time since the last it was still.
+    fn caughtUp(_ block: Int, _ rests: I32, _ enough: F32) -> (quiet: F32, naps: U8) {
+        if naps[block] > 0 || asked[block] >= rests {
+            return (quiet: quiet[block], naps: naps[block])
+        }
+
+        // No more than it takes to sleep.
+        let more = (quiet[block] + F32(rests - asked[block])).minimum(enough.maximum(quiet[block] + 1))
+        return (quiet: more, naps: more >= enough ? 1 : 0)
+    }
+
+    // A block and those beside it that are in the box, in one order.
+    @inline(always)
+    static fn around(_ block: Int, _ blocks: Int3, _ body: (Int) -> Void) {
+        let (bx, by, bz) = (Int(blocks.x), Int(blocks.y), Int(blocks.z))
+        let (x, y, z) = (block % bx, block / bx % by, block / (bx * by))
+        for c in (z - 1).max(0)...(z + 1).min(bz - 1) {
+            for b in (y - 1).max(0)...(y + 1).min(by - 1) {
+                for a in (x - 1).max(0)...(x + 1).min(bx - 1) {
+                    body((c * by + b) * bx + a)
+                }
+            }
+        }
+    }
+
     // One step of so many seconds.
     mutating fn advance(_ dt: F32) {
         let (low, over, h) = (settings.bounds.minimum, 1 / settings.spacing, settings.spacing)
         let (bx, by) = (Int(blocks.x), Int(blocks.y))
         let blockCount = Int(blocks.volume)
         let threads = self.threads
+        var keys = GranularBody.keys(grains, low, over, blocks, threads)
         if steps % GranularBody.napEvery == 0 {
-            rest()
+            rest(keys)
         }
 
         if isAsleep {
@@ -113,55 +169,67 @@ extension GranularBody {
             return
         }
 
-        // 1. By blocks: which points are in each, in the order they are in.
-        let all = grains
-        let keys = GranularBody.keys(all, low, over, blocks, threads)
-        var starts = I32[](repeating: 0, count: blockCount + 1)
+        // 1. By blocks: which points are in each, in the order they are in. What is counted for each
+        // block of the box is put back at the end, so that empty ones cost nothing.
+        var filled: I32[] = []
         for key in keys {
-            starts[Int(key) + 1] += 1
+            if tally[Int(key)] == 0 {
+                filled.append(key)
+            }
+
+            tally[Int(key)] += 1
         }
 
+        filled = filled.sorted { $0 < $1 }
         // Those that sleep are left out, but for those beside one that does not: what is awake
         // leans on them.
         var active: I32[] = []
-        var slot = I32[](repeating: -1, count: blockCount)
-        for block in 0..<blockCount {
-            if starts[block + 1] > 0 && naps[block] < 2 {
-                slot[block] = I32(active.count)
-                active.append(I32(block))
+        var ranges: (from: Int, to: Int)[] = []
+        var begun: I32 = 0
+        for block in filled {
+            let count = tally[Int(block)]
+            if naps[Int(block)] < 2 {
+                active.append(block)
+                ranges.append((from: Int(begun), to: Int(begun + count)))
             }
 
-            starts[block + 1] += starts[block]
+            tally[Int(block)] = begun
+            begun += count
         }
 
-        var next = starts
-        var order = I32[](repeating: 0, count: all.count)
-        for at in 0..<all.count {
+        var order = I32[](repeating: 0, count: grains.count)
+        for at in 0..<grains.count {
             let key = Int(keys[at])
-            order[Int(next[key])] = I32(at)
-            next[key] += 1
+            order[Int(tally[key])] = I32(at)
+            tally[key] += 1
+        }
+
+        for block in filled {
+            tally[Int(block)] = 0
         }
 
         // Every so often they are put in that order, so that neighbors are near in memory.
         if steps % 32 == 0 {
-            let sorted = order
-            grains = (0..<all.count).map { all[Int(sorted[$0])] }.toArray()
+            let (was, places, sorted) = (grains, keys, order)
+            grains = sorted.map { was[Int($0)] }.toArray()
+            keys = sorted.map { places[Int($0)] }.toArray()
+            order = (0..<grains.count).map { I32($0) }.toArray()
             steps += 1
-            advance(dt)
-            return
         }
 
+        let all = grains
         // 2. What they carry, to a grid for each block, two nodes wider.
         let (e, n) = (material.stiffness, material.widening)
         let (mu, lambda) = (e / (2 * (1 + n)), e * n / ((1 + n) * (1 - 2 * n)))
         let (mass, volume) = (pointMass, pointMass / material.density)
         var locals = SIMD<F32, 4>[](repeating: SIMD(repeating: 0), count: active.count * GranularBody.local)
-        let (activeNow, startsNow, orderNow) = (active, starts, order)
+        let (activeNow, rangesNow, orderNow) = (active, ranges, order)
         locals.parallelModifyChunks(of: GranularBody.local, degree: threads) { nodes in
-            let block = Int(activeNow[nodes.startIndex / GranularBody.local])
+            let slot = nodes.startIndex / GranularBody.local
+            let block = Int(activeNow[slot])
             let corner = Vector3(F32(block % bx * 4), F32(block / bx % by * 4), F32(block / (bx * by) * 4))
             let full = -dt * volume * 4 * over * over
-            for at in Int(startsNow[block])..<Int(startsNow[block + 1]) {
+            for at in rangesNow[slot].from..<rangesNow[slot].to {
                 let grain = all[Int(orderNow[at])]
                 let stress = grain.stress
                 let c = grain.change
@@ -200,13 +268,14 @@ extension GranularBody {
         }
 
         // 3. The nodes of all blocks that got something, added up in one order, and moved.
+        // `slots` has the number of a block among the active, `touches` that among the touched, and one
+        // more than it, as 0 is for none.
         var touched: I32[] = []
-        var place = I32[](repeating: -1, count: blockCount)
         for block in active {
             for each in 0..<8 {
                 let to = Int(block) + each % 2 + (each / 2 % 2) * bx + (each / 4) * bx * by
-                if to < blockCount && place[to] < 0 {
-                    place[to] = 0
+                if to < blockCount && touches[to] == 0 {
+                    touches[to] = 1
                     touched.append(I32(to))
                 }
             }
@@ -214,10 +283,44 @@ extension GranularBody {
 
         touched = touched.sorted { $0 < $1 }
         for at in 0..<touched.count {
-            place[Int(touched[at])] = I32(at)
+            touches[Int(touched[at])] = I32(at + 1)
         }
 
-        let (touchedNow, slotNow, localsNow, placeNow) = (touched, slot, locals, place)
+        for at in 0..<active.count {
+            slots[Int(active[at])] = I32(at + 1)
+        }
+
+        // For each touched block the eight active ones that add to it, and for each active one the
+        // eight it adds to; -1 for none.
+        var givers = I32[](repeating: -1, count: touched.count * 8)
+        for at in 0..<touched.count {
+            let block = Int(touched[at])
+            for each in 0..<8 {
+                let (sx, sy, sz) = (each % 2, each / 2 % 2, each / 4)
+                let from = block - sx - sy * bx - sz * bx * by
+                if from >= 0 && block % bx >= sx && block / bx % by >= sy {
+                    givers[at * 8 + each] = slots[from] - 1
+                }
+            }
+        }
+
+        var takers = I32[](repeating: 0, count: active.count * 8)
+        for at in 0..<active.count {
+            for each in 0..<8 {
+                takers[at * 8 + each] = touches[(Int(active[at]) + each % 2 + (each / 2 % 2) * bx + (each / 4) * bx * by).min(blockCount - 1)] - 1
+            }
+        }
+
+        let slotOfPoint = keys.map { slots[Int($0)] - 1 }.toArray()
+        for block in touched {
+            touches[Int(block)] = 0
+        }
+
+        for block in active {
+            slots[Int(block)] = 0
+        }
+
+        let (touchedNow, giversNow, localsNow, takersNow) = (touched, givers, locals, takers)
         let (wallsNow, frictionsNow, all3) = (walls, frictions, blocks)
         let now = F32(clock + F64(dt))
         let later = now + GranularBody.ahead(now, dt)
@@ -230,15 +333,16 @@ extension GranularBody {
 
         var grid = SIMD<F32, 4>[](repeating: SIMD(repeating: 0), count: touched.count * 64)
         grid.parallelModifyChunks(of: 64, degree: threads) { nodes in
-            let block = Int(touchedNow[nodes.startIndex / 64])
+            let own = nodes.startIndex / 64
+            let block = Int(touchedNow[own])
             for each in 0..<8 {
                 let (sx, sy, sz) = (each % 2, each / 2 % 2, each / 4)
-                let from = block - sx - sy * bx - sz * bx * by
-                if from < 0 || slotNow[from] < 0 || block % bx < sx || block / bx % by < sy {
+                let from = Int(giversNow[own * 8 + each])
+                if from < 0 {
                     continue
                 }
 
-                let start = Int(slotNow[from]) * GranularBody.local
+                let start = from * GranularBody.local
                 for z in 0..<(sz == 0 ? 4 : 2) {
                     for y in 0..<(sy == 0 ? 4 : 2) {
                         for x in 0..<(sx == 0 ? 4 : 2) {
@@ -283,7 +387,8 @@ extension GranularBody {
 
         // 4. Back to the points, which move and give way.
         let gridNow = grid
-        let napsNow = naps
+        let keysNow = keys
+        let sleeps = active.map { naps[Int($0)] > 0 }.toArray()
         let (here, atWall) = (GranularWalls(walls, frictions, blocks), isAtWall)
         let fastest = 0.9 * h / dt
         let law = Yield(material, mu, lambda)
@@ -293,8 +398,9 @@ extension GranularBody {
             var near = SIMD<F32, 4>[](repeating: SIMD(repeating: 0), count: GranularBody.local)
             for at in 0..<chunk.count {
                 var grain = chunk[at]
-                let block = Int(keys[chunk.startIndex + at])
-                if napsNow[block] > 0 {
+                let block = Int(keysNow[chunk.startIndex + at])
+                let slot = Int(slotOfPoint[chunk.startIndex + at])
+                if slot < 0 || sleeps[slot] {
                     // Asleep.
                     continue
                 }
@@ -303,7 +409,7 @@ extension GranularBody {
                     known = block
                     for each in 0..<8 {
                         let (sx, sy, sz) = (each % 2, each / 2 % 2, each / 4)
-                        let from = Int(placeNow[(block + sx + sy * bx + sz * bx * by).min(blockCount - 1)]) * 64
+                        let from = Int(takersNow[slot * 8 + each]) * 64
                         for z in 0..<(sz == 0 ? 4 : 2) {
                             for y in 0..<(sy == 0 ? 4 : 2) {
                                 for x in 0..<(sx == 0 ? 4 : 2) {
