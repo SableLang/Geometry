@@ -36,38 +36,31 @@ package enum Watershed {
     /// `field.distances` must have been built. There can be 65,535 regions;
     /// at the last one the partition stops, and what is left has none.
     package static fn partition(_ field: CompactHeightfield) -> (regions: U16[], regionCount: Int) {
-        var state = WatershedState(regions: U16[](repeating: 0, count: field.spans.count), reach: U16[](repeating: 0, count: field.spans.count), pending: [], claims: [], stack: [])
-        // Read once: through the field each would be counted for every span.
-        let cells = field.cells
-        let distances = field.distances
-        let areas = field.areas
+        var state = WatershedState(regions: U16[](repeating: 0, count: field.spans.count), reach: U16[](repeating: 0, count: field.spans.count), waiting: [], pending: [], claims: [], stack: [])
         var identifier = 1
         var level = (((field.maximumDistance as Int) + 1) & ~1).max(2)
-        while level > 0 {
-            level = (level - 2).max(0)
+        let emerging = WatershedState.emerging(field, levels: level / 2)
+        for step in 0..<level / 2 {
+            level -= 2
+            state.emerge(emerging.spans[emerging.starts[step]..<emerging.starts[step + 1]])
             state.expand(field, level: level)
-            for column in 0..<cells.count {
-                for index in (cells[column].index as Int)..<((cells[column].index + cells[column].count) as Int) {
-                    if (distances[index] as Int) < level || state.regions[index] != 0 || areas[index] == NavArea.null {
-                        continue
+            for span in state.waiting where state.regions[span.index as Int] == 0 {
+                if state.flood(field, column: span.column as Int, index: span.index as Int, level: level, identifier: identifier as U16) {
+                    // So many regions in one tile means the settings
+                    // are wrong. Going on would wrap the id round and
+                    // join two unrelated parts of the level.
+                    if identifier == 0xffff {
+                        return (regions: state.regions, regionCount: identifier + 1)
                     }
 
-                    if state.flood(field, column: column, index: index, level: level, identifier: identifier as U16) {
-                        // So many regions in one tile means the settings
-                        // are wrong. Going on would wrap the id round and
-                        // join two unrelated parts of the level.
-                        if identifier == 0xffff {
-                            return (regions: state.regions, regionCount: identifier + 1)
-                        }
-
-                        identifier += 1
-                    }
+                    identifier += 1
                 }
             }
         }
 
         // With the water fully drained, so that what every flood refused,
         // anything within a voxel of a wall, ends in the region beside it.
+        state.emerge([])
         state.expand(field, level: 0)
         return (regions: state.regions, regionCount: identifier)
     }
@@ -86,11 +79,64 @@ private struct WatershedState {
     // from a wall: an expansion prefers the closest claim.
     var reach: U16[]
 
+    // What has emerged and is in no region, in the order of the spans.
+    var waiting: (column: I32, index: I32)[]
+
     var pending: (column: I32, index: I32)[]
 
     var claims: (index: I32, regionId: U16, reach: U16)[]
 
     var stack: (column: I32, index: I32)[]
+
+    // The walkable spans by the level they emerge at, from the highest down, and those of one
+    // level in their order; and where each level's start.
+    static fn emerging(_ field: CompactHeightfield, levels: Int) -> (spans: (column: I32, index: I32)[], starts: Int[]) {
+        let cells = field.cells
+        let distances = field.distances
+        let areas = field.areas
+        // At the highest even level that is not above its distance.
+        fn step(_ index: Int) -> Int => (levels - 1 - (distances[index] as Int) / 2).max(0)
+        var starts = Int[](repeating: 0, count: levels + 1)
+        for index in 0..<areas.count where areas[index] != NavArea.null {
+            starts[step(index) + 1] += 1
+        }
+
+        for at in 0..<levels {
+            starts[at + 1] += starts[at]
+        }
+
+        var next = starts
+        var spans = (column: I32, index: I32)[](repeating: (column: 0, index: 0), count: starts[levels])
+        for column in 0..<cells.count {
+            for index in (cells[column].index as Int)..<((cells[column].index + cells[column].count) as Int) where areas[index] != NavArea.null {
+                let at = step(index)
+                spans[next[at]] = (column: column as I32, index: index as I32)
+                next[at] += 1
+            }
+        }
+
+        return (spans: spans, starts: starts)
+    }
+
+    // Adds a level's spans to those that wait, less those that have a region by now.
+    mutating fn emerge(_ spans: (column: I32, index: I32)[:]) {
+        var merged: (column: I32, index: I32)[] = []
+        merged.reserveCapacity(waiting.count + spans.count)
+        var next = 0
+        for span in waiting where regions[span.index as Int] == 0 {
+            while next < spans.count && spans[next].index < span.index {
+                merged.append(spans[next])
+                next += 1
+            }
+
+            merged.append(span)
+        }
+
+        merged.append(contentsOf: spans[next..<spans.count])
+        // A flood of a level before may have run ahead of the water.
+        merged.removeAll { regions[$0.index as Int] != 0 }
+        waiting = merged
+    }
 
     // Grows every region into the ground that has emerged at this level: what is
     // unclaimed is collected once, and each pass is over what is left. The claims are
@@ -100,16 +146,8 @@ private struct WatershedState {
         let cells = field.cells
         let spans = field.spans
         let areas = field.areas
-        let distances = field.distances
         let steps: Int[4] = [-1, field.width, 1, -field.width]
-        pending.removeAll(keepingCapacity: true)
-        for column in 0..<cells.count {
-            for index in (cells[column].index as Int)..<((cells[column].index + cells[column].count) as Int) {
-                if (distances[index] as Int) >= level && regions[index] == 0 && areas[index] != NavArea.null {
-                    pending.append((column: column as I32, index: index as I32))
-                }
-            }
-        }
+        pending = waiting
 
         var pass = 0
         while !pending.isEmpty {
