@@ -180,25 +180,31 @@ public struct Fracture {
         self.bonds = bonds
     }
 
-    // The bonds: each face of a cut with the piece beyond it whose face it lies on.
+    // The bonds: how much of the faces of two pieces lies on each other.
     private static fn touching(_ pieces: FracturePiece[]) -> FractureBond[] {
-        var inner: (piece: Int, face: Int, middle: Vector3, normal: Vector3, area: F32)[] = []
+        // All faces of cuts in one tree of triangles, with the face each is of. They go round a
+        // corner of the face, so where that has a bay one may lie beyond it, turned over: it
+        // counts as less than nothing, and what they add up to is the face.
+        var inner: (piece: Int, normal: Vector3)[] = []
+        var (positions, indices, owners, isOver): (Vector3[], Int[], Int[], Bool[]) = ([], [], [], [])
+        var areas = F32[](repeating: 0, count: pieces.count)
         for piece in 0..<pieces.count {
             let one = pieces[piece]
             for face in 0..<one.mesh.faceCount where one.cuts[face] >= 0 {
-                let loop = one.mesh.corners(of: face)
-                // The middle of its largest triangle, which is on it whatever its shape.
-                var (most, middle) = (-1 as F32, Vector3.zero)
                 let normal = one.mesh.normal(face)
-                for corner in 1..<loop.count - 1 {
-                    let (a, b, c) = (one.mesh.positions[loop[0]], one.mesh.positions[loop[corner]], one.mesh.positions[loop[corner + 1]])
-                    let size = (b - a).cross(c - a).dot(normal)
-                    if size > most {
-                        (most, middle) = (size, (a + b + c) / 3)
-                    }
+                let first = positions.count
+                for corner in one.mesh.corners(of: face) {
+                    positions.append(one.mesh.positions[corner])
                 }
 
-                inner.append((piece: piece, face: face, middle: middle, normal: normal, area: one.mesh.area(face)))
+                for corner in first + 1..<positions.count - 1 {
+                    indices.append(contentsOf: [first, corner, corner + 1])
+                    owners.append(inner.count)
+                    isOver.append((positions[corner] - positions[first]).cross(positions[corner + 1] - positions[first]).dot(normal) < 0)
+                }
+
+                areas[piece] += one.mesh.area(face)
+                inner.append((piece: piece, normal: normal))
             }
         }
 
@@ -206,69 +212,93 @@ public struct Fracture {
             return []
         }
 
-        // All faces of cuts in one tree of triangles, with what each is of.
-        var (positions, indices, owners): (Vector3[], Int[], Int[]) = ([], [], [])
-        for number in 0..<inner.count {
-            let (piece, face, _, _, _) = inner[number]
-            let mesh = pieces[piece].mesh
-            let loop = mesh.corners(of: face)
-            let first = positions.count
-            for corner in loop {
-                positions.append(mesh.positions[corner])
-            }
-
-            for corner in 1..<loop.count - 1 {
-                indices.append(contentsOf: [first, first + corner, first + corner + 1])
-                owners.append(number)
-            }
-        }
-
         let tree = TriangleTree(vertices: positions, indices: indices)
-        var (sums, middles, ways): ([Int2: F32], [Int2: Vector3], [Int2: Vector3]) = ([:], [:], [:])
-        var order: Int2[] = []
-        for number in 0..<inner.count {
-            let (piece, _, middle, normal, area) = inner[number]
-            // The nearest face to its middle that looks at it.
-            let reach = (area.squareRoot() * 0.05).maximum(1e-5 * (1 + middle.length))
-            var (best, far) = (-1, F32.infinity)
-            _ = tree.visit(overlapping: BoundingBox(middle - Vector3(repeating: reach), middle + Vector3(repeating: reach))) { triangle in
+        var (sums, middles, ways): ([Int2: F64], [Int2: Vector3], [Int2: Vector3]) = ([:], [:], [:])
+        for number in 0..<owners.count {
+            let own = inner[owners[number]]
+            let (a, b, c) = tree.triangle(number)
+            // As far off as the corners of two cuts in one plane are by rounding.
+            let near = 2e-5 * (1 + a.length.maximum(b.length).maximum(c.length))
+            let room = Vector3(repeating: near)
+            _ = tree.visit(overlapping: BoundingBox(a.min(b).min(c) - room, a.max(b).max(c) + room)) { triangle in
                 let other = inner[owners[triangle]]
-                if other.piece != piece && other.normal.dot(normal) < -0.9 {
-                    let (a, b, c) = tree.triangle(triangle)
-                    let away = Fracture.distance(middle, a, b, c)
-                    if away < far || away == far && other.piece < best {
-                        (best, far) = (other.piece, away)
-                    }
+                // From the side of the first of the two, so that it is counted once.
+                if other.piece <= own.piece || other.normal.dot(own.normal) > -0.9 {
+                    return true
                 }
 
+                let (d, e, f) = tree.triangle(triangle)
+                let (area, middle) = Fracture.overlap([a, b, c], [d, e, f], own.normal)
+                if !(area > 0) || !((middle - d).dot(other.normal).abs() <= near) {
+                    return true
+                }
+
+                let key = Int2(I32(own.piece), I32(other.piece))
+                let signed = isOver[number] == isOver[triangle] ? area : -area
+                sums[key, default: 0] += F64(signed)
+                middles[key, default: .zero] = (middles[key] ?? .zero) + middle * signed
+                ways[key, default: .zero] = (ways[key] ?? .zero) + own.normal * signed
                 return true
             }
-
-            // Asked from the side of the first of the two, so that it is counted once.
-            if best <= piece || far > reach {
-                continue
-            }
-
-            let key = Int2(I32(piece), I32(best))
-            if sums[key] == none {
-                order.append(key)
-            }
-
-            sums[key, default: 0] += area
-            middles[key, default: .zero] = (middles[key] ?? .zero) + middle * area
-            ways[key, default: .zero] = (ways[key] ?? .zero) + normal * area
         }
 
+        // Two that meet along an edge lie on each other over the rounding of it.
+        let order = sums.keys.filter { sums[$0]! > 1e-5 * F64(areas[Int($0.x)].minimum(areas[Int($0.y)])) }.toArray()
         return order.sorted { $0.x != $1.x ? $0.x < $1.x : $0.y < $1.y }.map { key in
-            let area = sums[key]!
-            return FractureBond(one: Int(key.x), other: Int(key.y), area: area, center: area > 0 ? middles[key]! / area : middles[key]!, normal: ScaleSafe.unit(ways[key]!))
+            let area = F32(sums[key]!)
+            return FractureBond(one: Int(key.x), other: Int(key.y), area: area, center: middles[key]! / area, normal: ScaleSafe.unit(ways[key]!))
         }.toArray()
     }
 
-    // How far a place is from a triangle.
-    private static fn distance(_ at: Vector3, _ a: Vector3, _ b: Vector3, _ c: Vector3) -> F32 {
-        let tree = TriangleTree(vertices: [a, b, c], indices: [0, 1, 2])
-        return tree.closestPoint(to: at).map { $0.distanceSquared.squareRoot() } ?? .infinity
+    // How much of a triangle another one covers, seen along a normal, and the middle of that in
+    // the first one's plane.
+    private static fn overlap(_ one: Vector3[], _ other: Vector3[], _ normal: Vector3) -> (area: F32, middle: Vector3) {
+        // Along the first one's longest edge.
+        let sides = (0..<3).map { one[($0 + 1) % 3] - one[$0] }.toArray()
+        let longest = sides[1].lengthSquared > sides[0].lengthSquared ? 1 : 0
+        let right = ScaleSafe.unit(sides[sides[2].lengthSquared > sides[longest].lengthSquared ? 2 : longest])
+        let up = normal.cross(right)
+        fn flat(_ corners: Vector3[]) -> Vector2[] {
+            let made = corners.map { Vector2(($0 - one[0]).dot(right), ($0 - one[0]).dot(up)) }.toArray()
+            return (made[1] - made[0]).cross(made[2] - made[0]) < 0 ? [made[0], made[2], made[1]] : made
+        }
+
+        let frame = flat(one)
+        var left = flat(other)
+        for side in 0..<3 {
+            let from = frame[side]
+            let edge = frame[(side + 1) % 3] - from
+            var kept: Vector2[] = []
+            for at in 0..<left.count {
+                let (a, b) = (left[at], left[(at + 1) % left.count])
+                let (far, next) = (edge.cross(a - from), edge.cross(b - from))
+                if far >= 0 {
+                    kept.append(a)
+                }
+
+                if far > 0 && next < 0 || far < 0 && next > 0 {
+                    kept.append(a + (b - a) * (far / (far - next)))
+                }
+            }
+
+            left = kept
+            if left.count < 3 {
+                return (area: 0, middle: .zero)
+            }
+        }
+
+        var (area, middle) = (0 as F32, Vector2.zero)
+        for at in 1..<left.count - 1 {
+            let part = (left[at] - left[0]).cross(left[at + 1] - left[0]) * 0.5
+            area += part
+            middle += (left[0] + left[at] + left[at + 1]) * (part / 3)
+        }
+
+        if !(area > 0) {
+            return (area: 0, middle: .zero)
+        }
+
+        return (area: area, middle: one[0] + right * (middle.x / area) + up * (middle.y / area))
     }
 
     // MARK: What to cut by
