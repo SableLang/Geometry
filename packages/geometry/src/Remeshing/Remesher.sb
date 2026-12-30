@@ -2,6 +2,7 @@ module Geometry.Remeshing
 
 import Geometry
 import Geometry.Baking
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 import Sable.Time
@@ -20,6 +21,10 @@ import Sable.Time
 ///
 /// The same source and settings give the same bits, on any number of threads. The
 /// report's `elapsed` times are the one exception.
+///
+/// `progress` is told how far it is, from 0 up to 1, and `cancel` stops it between two
+/// steps of its work: the result is then empty too, with `Remesher.canceled` for its last
+/// warning and the times of the stages that were done.
 ///
 /// With `RemeshSettings.symmetry` a plane, the half behind it is remeshed and
 /// reflected, and the output is the same on both sides.
@@ -49,12 +54,20 @@ public enum Remesher {
     package static let budgetAttempts = 6
     package static let closeEnough: F64 = 1.05
 
+    /// The last warning of a remesh that was canceled.
+    public static let canceled: String = "The remesh was canceled."
+
+    // Where on the way from 0 to 1 the stages end.
+    package static let conditionShare: F32 = 0.15
+    package static let fieldShare: F32 = 0.35
+    package static let choiceShare: F32 = 0.9
+
     /// Remeshes a mesh that has no colors or weights to bring along, on at most
     /// `degree` threads (`none`: as many as there are workers, and for the transfer
     /// and the atlas what `TransferSettings.threads` says).
-    public static fn remesh(_ source: EditMesh, _ settings: RemeshSettings = RemeshSettings(), degree: Int? = none) -> (mesh: EditMesh, report: RemeshReport) {
+    public static fn remesh(_ source: EditMesh, _ settings: RemeshSettings = RemeshSettings(), degree: Int? = none, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) -> (mesh: EditMesh, report: RemeshReport) {
         // Only colors or weights of another length than the mesh are refused.
-        let made = try! Remesher.remesh(source, attributes: .empty, settings, degree: degree)
+        let made = try! Remesher.remesh(source, attributes: .empty, settings, degree: degree, progress: progress, cancel: cancel)
         return (mesh: made.mesh, report: made.report)
     }
 
@@ -73,22 +86,34 @@ public enum Remesher {
     /// assert(made.transferred.colors.count == made.mesh.cornerCount)
     /// assert(made.transferred.colors[0] == Vector4(1, 0, 0, 1))
     /// ```
-    public static fn remesh(_ source: EditMesh, attributes: SourceAttributes, _ settings: RemeshSettings = RemeshSettings(), degree: Int? = none) throws(TransferError) -> (mesh: EditMesh, report: RemeshReport, transferred: TransferResult) {
+    public static fn remesh(_ source: EditMesh, attributes: SourceAttributes, _ settings: RemeshSettings = RemeshSettings(), degree: Int? = none, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(TransferError) -> (mesh: EditMesh, report: RemeshReport, transferred: TransferResult) {
         if settings.transfersAttributes {
             // Onto nothing: for what it refuses, which should not wait for the end.
             _ = try AttributeTransfer.transfer(source, attributes, onto: EditMesh(), settings.transfer)
         }
 
-        if let plane = settings.symmetry {
-            return try SymmetryPass.remesh(source, attributes, settings, plane, degree: degree)
+        let work = WorkProgress(progress, cancel: cancel)
+        let made = try Remesher.remesh(source, attributes, settings, degree: degree, work: work)
+        if !work.isCanceled {
+            work.done()
         }
 
-        let solved = Remesher.solve(source, settings, painted: source, degree: degree)
+        return made
+    }
+
+    /// `remesh`, telling `work`, but not that it is done.
+    package static fn remesh(_ source: EditMesh, _ attributes: SourceAttributes, _ settings: RemeshSettings, degree: Int?, work: WorkProgress) throws(TransferError) -> (mesh: EditMesh, report: RemeshReport, transferred: TransferResult) {
+        if let plane = settings.symmetry {
+            return try SymmetryPass.remesh(source, attributes, settings, plane, degree: degree, work: work)
+        }
+
+        let solved = Remesher.solve(source, settings, painted: source, degree: degree, work: work)
         var report = solved.report
         if solved.mesh.isEmpty {
             return (mesh: solved.mesh, report: report, transferred: TransferResult())
         }
 
+        work.span(from: Remesher.choiceShare, to: 1, total: 2)
         let clock = Stopwatch()
         var transferred = TransferResult()
         if settings.transfersAttributes {
@@ -97,6 +122,12 @@ public enum Remesher {
         }
 
         report.stages.append(RemeshStageTiming(.Transfer, elapsed: clock.elapsed, elements: settings.transfersAttributes ? solved.mesh.cornerCount : 0))
+        work.finish()
+        if work.isCanceled {
+            report.warnings.append(Remesher.canceled)
+            return (mesh: EditMesh(), report: report, transferred: TransferResult())
+        }
+
         Remesher.unfold(solved.mesh, solved.grids, settings, degree: degree, &report)
         Remesher.overspent(solved.mesh.faceCount, settings, &report.warnings)
         Remesher.attribute(report.conditioning.mesh, report.mesh, rims: (before: RemeshMetrics.rim(solved.view.toEditMesh()), after: RemeshMetrics.rim(solved.mesh)), &report.warnings)
@@ -121,34 +152,56 @@ public enum Remesher {
     /// for the attributes and what is said of the whole. `painted` is the mesh the
     /// density mask is on, and `ends` are the output's positions on a rim that one feature
     /// comes to from inside (`RemeshMetrics.ends`).
-    package static fn solve(_ source: EditMesh, _ settings: RemeshSettings, painted: EditMesh, degree: Int?) -> (mesh: EditMesh, view: ManifoldMesh, grids: PatchGrid[], report: RemeshReport, ends: Int[]) {
+    package static fn solve(_ source: EditMesh, _ settings: RemeshSettings, painted: EditMesh, degree: Int?, work: WorkProgress = WorkProgress({ _ in })) -> (mesh: EditMesh, view: ManifoldMesh, grids: PatchGrid[], report: RemeshReport, ends: Int[]) {
         var stages: RemeshStageTiming[] = []
         var warnings: String[] = []
         var clock = Stopwatch()
         let soup = TriangleSoup.from(source)
-        let (mesh, conditioning) = MeshConditioner.condition(source, settings.conditioning, targetEdgeLength: Remesher.baseLength(soup, settings), degree: degree ?? 0)
+        let (mesh, conditioning) = MeshConditioner.condition(source, settings.conditioning, targetEdgeLength: Remesher.baseLength(soup, settings), degree: degree ?? 0, work: work)
         stages.append(RemeshStageTiming(.Condition, elapsed: clock.restart(), elements: mesh.triangleCount))
         fn refused(_ why: String) -> (mesh: EditMesh, view: ManifoldMesh, grids: PatchGrid[], report: RemeshReport, ends: Int[]) {
             warnings.append(why)
             return (mesh: EditMesh(), view: mesh, grids: [], report: RemeshReport(conditioning: conditioning, mesh: EditMesh().validate(), stages: stages, warnings: warnings), ends: [])
         }
 
+        if work.isCanceled {
+            return refused(Remesher.canceled)
+        }
+
         if mesh.triangleCount == 0 {
             return refused("Conditioning left no triangles at all.")
         }
 
+        work.span(from: Remesher.conditionShare, to: Remesher.fieldShare, total: 4)
         let features = FeatureDetector.detect(mesh, settings, curves: FeatureCurves.all(source, settings))
         stages.append(RemeshStageTiming(.Features, elapsed: clock.restart(), elements: features.polylines.count))
+        work.finish()
+        if work.isCanceled {
+            return refused(Remesher.canceled)
+        }
 
         let curvature = CurvatureField.build(mesh)
         let solved = CrossFieldSolver.solve(mesh, settings, features, curvature, degree: degree ?? 0)
+        work.finish()
+        if work.isCanceled {
+            return refused(Remesher.canceled)
+        }
+
         let (field, _) = SingularityPass.place(mesh, settings, features, curvature, solved)
         let singularities = SingularityPass.extract(mesh, field, features: features)
         let density = Remesher.density(painted, mesh, settings, features, curvature)
         stages.append(RemeshStageTiming(.Field, elapsed: clock.restart(), elements: singularities.count))
+        work.finish(2)
+        if work.isCanceled {
+            return refused(Remesher.canceled)
+        }
 
         let projector = SurfaceProjector.build(positions: mesh.positions, triangles: mesh.triangles)
-        let choice = LayoutChoice.choose(mesh, field, features, density, singularities, settings, projector, degree: degree)
+        let choice = LayoutChoice.choose(mesh, field, features, density, singularities, settings, projector, degree: degree, work: work)
+        if work.isCanceled {
+            return refused(Remesher.canceled)
+        }
+
         let layout = choice.layout
         stages.append(RemeshStageTiming(.Layout, elapsed: choice.layoutTime, elements: layout.patches.count))
         warnings.append(contentsOf: layout.warnings)
@@ -250,7 +303,7 @@ public enum Remesher {
     /// patches share theirs, so the budget is met as near as they allow, and the
     /// nearest plan is taken. An edge length that was asked for is a budget of as many
     /// squares of it as cover `area` (#502).
-    package static fn budgeted(_ layout: PatchLayout, _ settings: RemeshSettings, area: F32, isByDepth: Bool = false) -> Quantization {
+    package static fn budgeted(_ layout: PatchLayout, _ settings: RemeshSettings, area: F32, isByDepth: Bool = false, work: WorkProgress = WorkProgress({ _ in })) -> Quantization {
         let first = Quantizer.solve(layout, isByDepth: isByDepth)
         let length = F64(settings.targetEdgeLength)
         let budget = (length > 0 ? F64(area) / (length * length) : F64(settings.targetQuads)).maximum(length > 0 ? 1 : 0)
@@ -262,7 +315,7 @@ public enum Remesher {
         var planned = Quantizer.planned(layout.patches, first)
         var least = Remesher.miss(planned, budget)
         var scale: F64 = 1
-        for _ in 0..<Remesher.budgetAttempts where planned > 0 && Remesher.miss(planned, budget) > Remesher.closeEnough {
+        for _ in 0..<Remesher.budgetAttempts where planned > 0 && Remesher.miss(planned, budget) > Remesher.closeEnough && !work.isCanceled {
             // Quads go as the square of the sides.
             scale *= (budget / planned).squareRoot()
             let next = Quantizer.solve(layout, mode: .Exact, scale: F32(scale), isByDepth: isByDepth)
