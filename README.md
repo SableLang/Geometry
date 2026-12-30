@@ -52,7 +52,7 @@ for warning in report.warnings {
 }
 
 // One coordinate for each face corner.
-let (uvs, _) = try! UvUnwrap.all(quads, packing: PackSettings(resolution: 1024))
+let (uvs, _, _) = try! UvUnwrap.all(quads, packing: PackSettings(resolution: 1024))
 try! quads.setTexCoords(uvs)
 ```
 
