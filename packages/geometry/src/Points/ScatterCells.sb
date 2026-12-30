@@ -18,7 +18,6 @@ struct ScatterCells: Sendable {
     private let isAllowed: @Sendable (Vector2) -> Bool
     private let isEverywhere: Bool
     private let seed: Seed
-    private let reach: Int
 
     init(_ settings: ScatterSettings, _ distances: Field?, _ isEverywhere: Bool, _ seed: Seed, _ isAllowed: @escaping @Sendable (Vector2) -> Bool) {
         self.settings = settings
@@ -27,8 +26,6 @@ struct ScatterCells: Sendable {
         self.isAllowed = isAllowed
         self.seed = seed
         side = settings.distance * 0.5
-        // Two cells with this many between them are the farthest distance apart.
-        reach = Int((settings.farthest / side).rounded(.Up))
     }
 
     @inline(always)
@@ -38,14 +35,74 @@ struct ScatterCells: Sendable {
     @inline(always)
     fn chance(_ point: ScatterPoint, _ use: Int) -> F32 => seed.unit(point.x, point.z, use)
 
+    // Two cells with this many between them are so far apart.
+    private fn cells(_ far: F32) -> Int => Int((far / side).rounded(.Up))
+
+    private var isVaried: Bool => distances != none && settings.farthest > settings.distance
+
+    // The most the distance may be anywhere in a window of cells: a field is between its samples
+    // nowhere more than they are. Where looking at them would take longer than it can save it is
+    // the farthest.
+    private fn largest(_ x: Int, _ z: Int, _ width: Int, _ depth: Int) -> F32 {
+        guard let distances, isVaried else {
+            return settings.distance
+        }
+
+        let grid = distances.grid
+        if grid.isEmpty {
+            return distances.sample(.zero).maximum(settings.distance).minimum(settings.farthest)
+        }
+
+        // By a cell more to each side, for what is rounded.
+        let (low, high) = (grid.cell(Vector2(F32(x - 1), F32(z - 1)) * side), grid.cell(Vector2(F32(x + width + 1), F32(z + depth + 1)) * side))
+        fn held(_ at: Int, _ count: Int) -> Int => at.max(0).min(count - 1)
+        let (left, right) = (held(low.x, grid.width), held(high.x + 1, grid.width))
+        let (top, bottom) = (held(low.z, grid.depth), held(high.z + 1, grid.depth))
+        if (right - left + 1) * (bottom - top + 1) > width * depth {
+            return settings.farthest
+        }
+
+        var most = settings.distance
+        for row in top..<bottom + 1 {
+            for column in left..<right + 1 {
+                let far = distances[column, row]
+                if !far.isFinite {
+                    return settings.farthest
+                }
+
+                most = most.maximum(far)
+            }
+        }
+
+        return most.minimum(settings.farthest)
+    }
+
     // Gives the points of a window of cells.
     fn points(_ window: (x: Int, z: Int, width: Int, depth: Int), _ take: (ScatterPoint) -> Void) {
-        var apron = reach * 4
+        var steps = 4
         while true {
+            // How far a cell has to look here, which may be less than what the settings allow.
+            var reach = cells(settings.distance)
+            while true {
+                let beyond = reach * steps + cells(settings.farthest)
+                let wanted = cells(largest(window.x - beyond, window.z - beyond, window.width + 2 * beyond, window.depth + 2 * beyond))
+                if wanted <= reach {
+                    break
+                }
+
+                reach = wanted
+            }
+
+            let apron = reach * steps
             var part = ScatterPart(x: window.x - apron, z: window.z - apron, width: window.width + 2 * apron, depth: window.depth + 2 * apron)
             part.far = F32[](repeating: settings.distance, count: part.width * part.depth)
-            fill(&part)
-            if decide(&part, apron) {
+            // Those far beside the window are asked only where something hangs on them.
+            let isLazy = reach > 8
+            if !isLazy {
+                fill(&part, 0, 0, part.width, part.depth)
+            }
+
+            if decide(&part, apron, reach, isLazy) {
                 for z in apron..<apron + window.depth {
                     for x in apron..<apron + window.width {
                         let at = z * part.width + x
@@ -58,14 +115,25 @@ struct ScatterCells: Sendable {
                 return
             }
 
-            apron *= 2
+            steps *= 2
         }
     }
 
-    private fn fill(_ part: inout ScatterPart) {
-        let isVaried = distances != none && settings.farthest > settings.distance
-        for z in 0..<part.depth {
-            for x in 0..<part.width {
+    // Fills the squares of cells about one that are not yet.
+    private fn open(_ part: inout ScatterPart, _ column: Int, _ row: Int, _ reach: Int) {
+        let size = ScatterPart.square
+        for z in (row - reach).max(0) / size..<(row + reach).min(part.depth - 1) / size + 1 {
+            for x in (column - reach).max(0) / size..<(column + reach).min(part.width - 1) / size + 1 where !part.isFilled[z * part.across + x] {
+                part.isFilled[z * part.across + x] = true
+                fill(&part, x * size, z * size, ((x + 1) * size).min(part.width), ((z + 1) * size).min(part.depth))
+            }
+        }
+    }
+
+    private fn fill(_ part: inout ScatterPart, _ left: Int, _ top: Int, _ right: Int, _ bottom: Int) {
+        let isVaried = isVaried
+        for z in top..<bottom {
+            for x in left..<right {
                 let at = z * part.width + x
                 let (cellX, cellZ) = (part.x + x, part.z + z)
                 let bits = seed.bits(cellX, cellZ, 0)
@@ -88,10 +156,14 @@ struct ScatterCells: Sendable {
     }
 
     // Decides every cell of the window; false if that hangs on a cell outside the part.
-    private fn decide(_ part: inout ScatterPart, _ apron: Int) -> Bool {
+    private fn decide(_ part: inout ScatterPart, _ apron: Int, _ reach: Int, _ isLazy: Bool) -> Bool {
         var waiting: Int[] = []
         for z in apron..<part.depth - apron {
             for x in apron..<part.width - apron {
+                if isLazy {
+                    open(&part, x, z, 0)
+                }
+
                 if part.state[z * part.width + x] != ScatterPart.isOpen {
                     continue
                 }
@@ -106,6 +178,10 @@ struct ScatterCells: Sendable {
                     let (column, row) = (at % part.width, at / part.width)
                     if column < reach || row < reach || column >= part.width - reach || row >= part.depth - reach {
                         return false
+                    }
+
+                    if isLazy {
+                        open(&part, column, row, reach)
                     }
 
                     // Whether a stronger point is too near, or one that is not decided yet.
@@ -169,6 +245,9 @@ private struct ScatterPart {
     static let isPoint: U8 = 1
     static let isNone: U8 = 2
 
+    // How many cells a square that is filled at once is wide.
+    static let square: Int = 16
+
     let x: Int
     let z: Int
     let width: Int
@@ -178,12 +257,16 @@ private struct ScatterPart {
     var far: F32[]
     var strength: U64[]
     var state: U8[]
+    let across: Int
+    var isFilled: Bool[]
 
     init(x: Int, z: Int, width: Int, depth: Int) {
         self.x = x
         self.z = z
         self.width = width
         self.depth = depth
+        across = (width + ScatterPart.square - 1) / ScatterPart.square
+        isFilled = Bool[](repeating: false, count: across * ((depth + ScatterPart.square - 1) / ScatterPart.square))
         let count = width * depth
         placesX = F32[](repeating: 0, count: count)
         placesZ = F32[](repeating: 0, count: count)
