@@ -35,6 +35,9 @@ struct GranularBodyPushConstants
     float gravityX;
     float gravityY;
     float gravityZ;
+    float lastX;
+    float lastY;
+    float lastZ;
 };
 
 struct wallsBlock
@@ -240,15 +243,15 @@ void Move(int block, int at, constant GranularBodyPushConstants& granularBodyPus
     {
         v.z = fast::max(v.z, 0.0);
     }
-    if (x > int(uint(int(uint(granularBodyPushConstants.blocksX) * uint(4))) - uint(6)))
+    if (float(x) > granularBodyPushConstants.lastX)
     {
         v.x = fast::min(v.x, 0.0);
     }
-    if (y > int(uint(int(uint(granularBodyPushConstants.blocksY) * uint(4))) - uint(6)))
+    if (float(y) > granularBodyPushConstants.lastY)
     {
         v.y = fast::min(v.y, 0.0);
     }
-    if (z > int(uint(int(uint(granularBodyPushConstants.blocksZ) * uint(4))) - uint(6)))
+    if (float(z) > granularBodyPushConstants.lastZ)
     {
         v.z = fast::min(v.z, 0.0);
     }
@@ -272,8 +275,8 @@ void List(int block, constant GranularBodyPushConstants& granularBodyPushConstan
     int each_limit = 7;
     for (int each = 0; each <= each_limit; each = int(uint(each) + uint(1)))
     {
-        int _1157 = each / 2;
-        int3 there = int3(uint3(corner) - uint3(int3(each - ((each / 2) * 2), _1157 - ((_1157 / 2) * 2), each / 4)));
+        int _1139 = each / 2;
+        int3 there = int3(uint3(corner) - uint3(int3(each - ((each / 2) * 2), _1139 - ((_1139 / 2) * 2), each / 4)));
         if (Inside(there, granularBodyPushConstants))
         {
             int at = int(uint(int(uint(int(uint(int(uint(int(uint(there.z) * uint(granularBodyPushConstants.blocksY))) + uint(there.y))) * uint(granularBodyPushConstants.blocksX))) + uint(there.x))) * uint(5));
@@ -284,10 +287,10 @@ void List(int block, constant GranularBodyPushConstants& granularBodyPushConstan
             }
             if (and_)
             {
-                uint _1232 = atomic_fetch_add_explicit((device atomic_uint*)&list.list[0], 1u, memory_order_relaxed);
-                int slot = int(_1232);
+                uint _1214 = atomic_fetch_add_explicit((device atomic_uint*)&list.list[0], 1u, memory_order_relaxed);
+                int slot = int(_1214);
                 list.list[int(uint(slot) + uint(2))] = uint(block_1);
-                uint _1251 = atomic_fetch_max_explicit((device atomic_uint*)&groups.groups[1], uint(int(uint(slot / 1024) + uint(1))), memory_order_relaxed);
+                uint _1233 = atomic_fetch_max_explicit((device atomic_uint*)&groups.groups[1], uint(int(uint(slot / 1024) + uint(1))), memory_order_relaxed);
                 return;
             }
         }
@@ -330,8 +333,8 @@ void Rest(int block, constant GranularBodyPushConstants& granularBodyPushConstan
     int each_limit = 26;
     for (int each = 0; each <= each_limit; each = int(uint(each) + uint(1)))
     {
-        int _1416 = each / 3;
-        int3 there = int3(uint3(corner) + uint3(int3(int(uint(each - ((each / 3) * 3)) - uint(1)), int(uint(_1416 - ((_1416 / 3) * 3)) - uint(1)), int(uint(each / 9) - uint(1)))));
+        int _1397 = each / 3;
+        int3 there = int3(uint3(corner) + uint3(int3(int(uint(each - ((each / 3) * 3)) - uint(1)), int(uint(_1397 - ((_1397 / 3) * 3)) - uint(1)), int(uint(each / 9) - uint(1)))));
         if (Inside(there, granularBodyPushConstants))
         {
             int at = int(uint(int(uint(int(uint(int(uint(there.z) * uint(granularBodyPushConstants.blocksY))) + uint(there.y))) * uint(granularBodyPushConstants.blocksX))) + uint(there.x));
@@ -472,10 +475,10 @@ void Scatter(int grain, constant GranularBodyPushConstants& granularBodyPushCons
                 float share = ((wx[i] * wy[j]) * wz[k]) * Unit();
                 float3 moved = (v + float3(dot(q1, off), dot(q2, off), dot(q3, off))) * float3(over * share);
                 int to = int(uint(Node(int(uint(x) + uint(i)), int(uint(y) + uint(j)), int(uint(z) + uint(k)), granularBodyPushConstants)) * uint(4));
-                int _2129 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[to], int(rint(moved.x)), memory_order_relaxed);
-                int _2140 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[int(uint(to) + uint(1))], int(rint(moved.y)), memory_order_relaxed);
-                int _2151 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[int(uint(to) + uint(2))], int(rint(moved.z)), memory_order_relaxed);
-                int _2161 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[int(uint(to) + uint(3))], int(rint(share)), memory_order_relaxed);
+                int _2110 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[to], int(rint(moved.x)), memory_order_relaxed);
+                int _2121 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[int(uint(to) + uint(1))], int(rint(moved.y)), memory_order_relaxed);
+                int _2132 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[int(uint(to) + uint(2))], int(rint(moved.z)), memory_order_relaxed);
+                int _2142 = atomic_fetch_add_explicit((device atomic_int*)&nodes.nodes[int(uint(to) + uint(3))], int(rint(share)), memory_order_relaxed);
             }
         }
     }
@@ -734,8 +737,8 @@ void Gather(int grain, constant GranularBodyPushConstants& granularBodyPushConst
         for (int each = 0; each <= each_limit; each = int(uint(each) + uint(1)))
         {
             int a = each - ((each / 2) * 2);
-            int _3555 = each / 2;
-            int b = _3555 - ((_3555 / 2) * 2);
+            int _3535 = each / 2;
+            int b = _3535 - ((_3535 / 2) * 2);
             int c = each / 4;
             float part = (abs(float(int(uint(1) - uint(a))) - share.x) * abs(float(int(uint(1) - uint(b))) - share.y)) * abs(float(int(uint(1) - uint(c))) - share.z);
             int wall = int(uint(Node(int(uint(tx) + uint(a)), int(uint(ty) + uint(b)), int(uint(tz) + uint(c)), granularBodyPushConstants)) * uint(5));
@@ -750,7 +753,7 @@ void Gather(int grain, constant GranularBodyPushConstants& granularBodyPushConst
             way = (v * float3(granularBodyPushConstants.dt)) + (outer * float3(fast::min(-near, 0.0199999995529651641845703125 * granularBodyPushConstants.h)));
         }
     }
-    float3 highest = Low(granularBodyPushConstants) + (float3(float(int(uint(int(uint(granularBodyPushConstants.blocksX) * uint(4))) - uint(5))), float(int(uint(int(uint(granularBodyPushConstants.blocksY) * uint(4))) - uint(5))), float(int(uint(int(uint(granularBodyPushConstants.blocksZ) * uint(4))) - uint(5)))) * float3(granularBodyPushConstants.h));
+    float3 highest = Low(granularBodyPushConstants) + ((float3(granularBodyPushConstants.lastX, granularBodyPushConstants.lastY, granularBodyPushConstants.lastZ) + float3(0.499000012874603271484375)) * float3(granularBodyPushConstants.h));
     float3 next = fast::min(fast::max(place + way, Low(granularBodyPushConstants) + (float3(2.5) * float3(granularBodyPushConstants.h))), highest);
     Store(grain_1, next, grains);
     Store(int(uint(grain_1) + uint(3)), v, grains);
@@ -842,7 +845,7 @@ void Main(uint3 id, uint3 group, uint index, constant GranularBodyPushConstants&
                 if (granularBodyPushConstants.stage == 7)
                 {
                     float3 v = Load(int(uint(grain) + uint(3)), grains);
-                    uint _4057 = atomic_fetch_max_explicit((device atomic_uint*)&blocks.blocks[key], as_type<uint>(dot(v, v)), memory_order_relaxed);
+                    uint _4013 = atomic_fetch_max_explicit((device atomic_uint*)&blocks.blocks[key], as_type<uint>(dot(v, v)), memory_order_relaxed);
                 }
                 else
                 {
@@ -856,7 +859,7 @@ void Main(uint3 id, uint3 group, uint index, constant GranularBodyPushConstants&
                     }
                     else
                     {
-                        uint _4092 = atomic_fetch_max_explicit((device atomic_uint*)&list.list[1], granularBodyPushConstants._step, memory_order_relaxed);
+                        uint _4048 = atomic_fetch_max_explicit((device atomic_uint*)&list.list[1], granularBodyPushConstants._step, memory_order_relaxed);
                     }
                 }
             }
