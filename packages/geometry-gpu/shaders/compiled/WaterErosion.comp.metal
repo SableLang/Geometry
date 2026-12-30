@@ -465,16 +465,18 @@ void Harden(int x, int z, int at, int count, constant WaterErosionPushConstants&
     int z_1 = z;
     int at_1 = at;
     int count_1 = count;
-    float reach = spvFMul(spvFAdd(abs(spvFSub(RockHeight(int(uint(x_1) + uint(1)), z_1, waterErosionPushConstants, kept, state), RockHeight(int(uint(x_1) - uint(1)), z_1, waterErosionPushConstants, kept, state))), abs(spvFSub(RockHeight(x_1, int(uint(z_1) + uint(1)), waterErosionPushConstants, kept, state), RockHeight(x_1, int(uint(z_1) - uint(1)), waterErosionPushConstants, kept, state)))), 0.25);
+    float side = ((x_1 == 0) || (x_1 == int(uint(waterErosionPushConstants.width) - uint(1)))) ? 0.5 : 0.25;
+    float end = ((z_1 == 0) || (z_1 == int(uint(waterErosionPushConstants.depth) - uint(1)))) ? 0.5 : 0.25;
+    float reach = spvFAdd(spvFMul(abs(spvFSub(RockHeight(int(uint(x_1) + uint(1)), z_1, waterErosionPushConstants, kept, state), RockHeight(int(uint(x_1) - uint(1)), z_1, waterErosionPushConstants, kept, state))), side), spvFMul(abs(spvFSub(RockHeight(x_1, int(uint(z_1) + uint(1)), waterErosionPushConstants, kept, state), RockHeight(x_1, int(uint(z_1) - uint(1)), waterErosionPushConstants, kept, state))), end));
     float low = spvFSub(spvFSub(spvFSub(kept.kept[at_1], state.state[at_1]), lifts.lifts[at_1]), reach);
     float whole = beds.beds[waterErosionPushConstants.bedCount];
     float from = spvFSub(low, spvFMul(floor(low / whole), whole));
     int bed = int(uint(waterErosionPushConstants.bedCount) - uint(1));
-    int _1687 = int(uint(waterErosionPushConstants.bedCount) - uint(1));
-    bool _1690 = 1 <= _1687;
+    int _1716 = int(uint(waterErosionPushConstants.bedCount) - uint(1));
+    bool _1719 = 1 <= _1716;
     int each = 1;
-    int each_limit = _1687;
-    bool each_more = _1690;
+    int each_limit = _1716;
+    bool each_more = _1719;
     for (; each_more; each_more = each < each_limit, each = int(uint(each) + uint(1)))
     {
         if (from < beds.beds[each])
@@ -492,10 +494,10 @@ void Harden(int x, int z, int at, int count, constant WaterErosionPushConstants&
         return;
     }
     float sum = 0.0;
-    bool _1771 = 0 <= waterErosionPushConstants.bedCount;
+    bool _1800 = 0 <= waterErosionPushConstants.bedCount;
     int each_1 = 0;
     int each_1_limit = waterErosionPushConstants.bedCount;
-    bool each_1_more = _1771;
+    bool each_1_more = _1800;
     for (; each_1_more; each_1_more = each_1 < each_1_limit, each_1 = int(uint(each_1) + uint(1)))
     {
         sum = spvFAdd(sum, spvFMul(fast::max(part, 0.0), log(beds.beds[int(uint(int(uint(waterErosionPushConstants.bedCount) + uint(1))) + uint(bed))])));
