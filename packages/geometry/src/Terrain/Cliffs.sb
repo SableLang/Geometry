@@ -43,8 +43,9 @@ public struct Cliffs {
     /// rest is there to tell where a cliff goes on. `GridsDiffer` is thrown if it is none.
     ///
     /// Heights that are no number are not steep. Throws `InvalidSetting`, for the detail too
-    /// where a cell would have more than a million triangles.
-    public init(_ ground: Field, _ settings: CliffSettings = CliffSettings(), layers: RockLayers? = none, cracks: RockCracks? = none, part: FieldGrid? = none, seed: Seed = Seed(), threads: Int = 0) throws(FieldError) {
+    /// where a cell would have more than a million triangles; `TooLarge` if the triangles take
+    /// more memory than `limits` allows, which is told before any is made; and `Canceled`.
+    public init(_ ground: Field, _ settings: CliffSettings = CliffSettings(), layers: RockLayers? = none, cracks: RockCracks? = none, part: FieldGrid? = none, seed: Seed = Seed(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) {
         try settings.validate()
         let grid = ground.grid
         let inner = part ?? grid
@@ -52,6 +53,16 @@ public struct Cliffs {
         let (firstX, firstZ) = (inner.x - grid.x, inner.z - grid.z)
         if part != none && (firstX < 0 || firstZ < 0 || grid.window(x: firstX, z: firstZ, width: inner.width, depth: inner.depth) != inner || firstX + inner.width > grid.width || firstZ + inner.depth > grid.depth) {
             throw .GridsDiffer
+        }
+
+        let threads = limits.threads
+        let map = grid.count * bytesASample
+        if !limits.allows(bytes: map) {
+            throw .TooLarge(bytes: map, limit: limits.memory)
+        }
+
+        if cancel.isCancellationRequested {
+            throw .Canceled
         }
 
         fn isInner(_ cell: Int, _ across: Int) -> Bool {
@@ -117,6 +128,7 @@ public struct Cliffs {
 
         if parts.isEmpty {
             panels = []
+            progress(1)
             return
         }
 
@@ -129,6 +141,19 @@ public struct Cliffs {
 
         if !((grid.spacing * (1 + highest * highest).squareRoot() / settings.detail) < 700) {
             throw .InvalidSetting(name: "detail", reason: "must be more than a 700th of a cell's side")
+        }
+
+        // A triangle for each half of its two most cut sides by the other's.
+        var triangles = 0.0
+        for number in 0..<parts.count {
+            for cell in parts[number].cells {
+                triangles += Cliffs.triangles(ground, cell % across, cell / across, settings.detail)
+            }
+        }
+
+        let bytes = Int((F64(map) + triangles * bytesATriangle).minimum(1e18))
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
         }
 
         // How far each corner of the ground is from the nearest that is not all in cliffs, in
@@ -144,16 +169,58 @@ public struct Cliffs {
         let inward = Cliffs.inward(grid, rim).map(threads: threads) { $0.minimum(reach) }
         let shape = CliffShape(ground, settings, layers, cracks.map { $0.distances(grid) }, inward, seed)
         let all = parts
-        let made = (0..<all.count).parallel.withDegree(threads).map { shape.faces(all[$0].cells) }.toArray()
-        panels = (0..<all.count).map { number in
+        let work = WorkProgress(progress, total: all.count * 2, cancel: cancel)
+        let made = (0..<all.count).parallel.withDegree(threads).map { number in
+            defer {
+                work.finish()
+            }
+
+            return work.isCanceled ? CliffFaces() : shape.faces(all[number].cells)
+        }.toArray()
+
+        var done: CliffPanel[] = []
+        for number in 0..<all.count {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
             let cells = all[number].cells
             var length: F32 = 0
             for cell in cells {
                 length += shape.length(cell % across, cell / across)
             }
 
-            return CliffPanel(cliff: all[number].cliff, cells: cells.map { Int2(I32($0 % across - firstX), I32($0 / across - firstZ)) }.toArray(), mesh: made[number].mesh(), length: length)
-        }.toArray()
+            done.append(CliffPanel(cliff: all[number].cliff, cells: cells.map { Int2(I32($0 % across - firstX), I32($0 / across - firstZ)) }.toArray(), mesh: made[number].mesh(), length: length))
+            work.finish()
+        }
+
+        panels = done
+        work.done()
+    }
+
+    // What is told of each corner and cell of the map.
+    private static let bytesASample: Int = 64
+
+    // Of a mesh, and of the arrays it is made of.
+    private static let bytesATriangle: F64 = 170
+
+    // About how many triangles a cell is cut into, its sides cut in halves until they are short.
+    private static fn triangles(_ ground: Field, _ x: Int, _ z: Int, _ detail: F32) -> F64 {
+        let (a, b, c, d) = (ground[x, z], ground[x + 1, z], ground[x, z + 1], ground[x + 1, z + 1])
+        let spacing = ground.grid.spacing
+        fn halves(_ rise: F32, _ run: F32) -> F64 {
+            var (long, parts) = ((rise * rise + run * run).squareRoot(), 1.0)
+            while long > detail && parts < 2048 {
+                long *= 0.5
+                parts *= 2
+            }
+
+            return parts
+        }
+
+        let slant = halves(d - a, spacing * 1.4142135)
+        fn all(_ one: F64, _ two: F64) -> F64 => one * two * slant / one.minimum(two).minimum(slant)
+        return all(halves(b - a, spacing), halves(d - b, spacing)) + all(halves(c - a, spacing), halves(d - c, spacing))
     }
 
     // The square a column or a row of the lattice is in, rounded down before the first too.
