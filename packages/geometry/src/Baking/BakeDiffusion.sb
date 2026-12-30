@@ -1,5 +1,6 @@
 module Geometry.Baking
 
+import Sable.Concurrency
 import Sable.Math.Geometry
 
 /// Fills every texel the charts and their gutter left empty from the
@@ -25,7 +26,8 @@ import Sable.Math.Geometry
 /// unit again (a sum that canceled is left as it is). **The ids, the
 /// islands, the borders, the bounds and the density are left alone**: an
 /// id or an island is a label, and a blend of two is a third that is
-/// nowhere on the model. On one thread, so in one order.
+/// nowhere on the model. The same bits at any number of threads: a texel is made
+/// from the up to four under it, in their order, by one of them.
 ///
 /// ```sable
 /// // One known texel of three: the other two take its value.
@@ -43,8 +45,10 @@ import Sable.Math.Geometry
 package enum BakeDiffusion {
     /// Fills the empty texels of every continuous channel the buffers hold,
     /// `known` saying which texels the charts and the gutter wrote, and
-    /// gives how many it filled: none when nothing or everything was known.
-    package static fn fill(_ buffers: BakeBuffers, _ known: Bool[:], _ columns: Int, _ rows: Int) -> Int {
+    /// gives how many it filled: none when nothing or everything was known. It
+    /// stops between two sizes of a channel once `cancel` is canceled, and what
+    /// is in the buffers is then of no use.
+    package static fn fill(_ buffers: BakeBuffers, _ known: Bool[:], _ columns: Int, _ rows: Int, threads: Int = 0, cancel: CancellationToken = .never) -> Int {
         var empty = 0
         for texel in known {
             empty += texel ? 0 : 1
@@ -54,7 +58,7 @@ package enum BakeDiffusion {
             return 0
         }
 
-        let pyramid = DiffusionPyramid(known, columns, rows)
+        let pyramid = DiffusionPyramid(known, columns, rows, threads, cancel)
         BakeDiffusion.directions(pyramid, &buffers.normals)
         BakeDiffusion.values(pyramid, &buffers.displacement)
         BakeDiffusion.optional(pyramid, &buffers.occlusion)
@@ -92,10 +96,14 @@ package enum BakeDiffusion {
     }
 
     private static fn values<T: Diffusable>(_ pyramid: DiffusionPyramid, _ values: inout T[]) {
-        let filled = pyramid.diffuse(values)
-        for index in 0..<values.count {
-            if !pyramid.known[index] {
-                values[index] = filled[index]
+        guard let filled = pyramid.diffuse(values) else {
+            return
+        }
+
+        let known = pyramid.known
+        values.parallelModifyChunks(of: DiffusionPyramid.piece, degree: pyramid.threads) { chunk in
+            for at in 0..<chunk.count where !known[chunk.startIndex + at] {
+                chunk[at] = filled[chunk.startIndex + at]
             }
         }
     }
@@ -103,40 +111,42 @@ package enum BakeDiffusion {
     // A channel of directions: each filled value made unit again, or left
     // as it is where it canceled to nothing.
     private static fn directions(_ pyramid: DiffusionPyramid, _ values: inout Vector3[]) {
-        let filled = pyramid.diffuse(values)
-        for index in 0..<values.count {
-            if pyramid.known[index] {
-                continue
-            }
+        guard let filled = pyramid.diffuse(values) else {
+            return
+        }
 
-            let value = filled[index]
-            let length = value.lengthSquared
-            values[index] = length > 0 ? value * (1 / length.squareRoot()) : value
+        let known = pyramid.known
+        values.parallelModifyChunks(of: DiffusionPyramid.piece, degree: pyramid.threads) { chunk in
+            for at in 0..<chunk.count where !known[chunk.startIndex + at] {
+                let value = filled[chunk.startIndex + at]
+                let length = value.lengthSquared
+                chunk[at] = length > 0 ? value * (1 / length.squareRoot()) : value
+            }
         }
     }
 }
 
 // The halvings' sizes and how many known texels each of their texels holds, which every
 // channel shares.
-private struct DiffusionPyramid {
+private struct DiffusionPyramid: Sendable {
+    // How many texels a thread takes at a time.
+    static let piece: Int = 16384
+
     let known: Bool[]
     let widths: Int[]
     let heights: Int[]
     let weights: F32[][]
+    let threads: Int
+    let cancel: CancellationToken
 
-    init(_ known: Bool[:], _ columns: Int, _ rows: Int) {
+    init(_ known: Bool[:], _ columns: Int, _ rows: Int, _ threads: Int, _ cancel: CancellationToken) {
         var widths = [columns]
         var heights = [rows]
-        var first = F32[](repeating: 0, count: known.count)
-        for index in 0..<known.count {
-            first[index] = known[index] ? 1 : 0
-        }
-
-        var weights = [first]
+        var weights = [known.map { $0 ? 1 as F32 : 0 }.toArray()]
         while widths[widths.count - 1] > 1 || heights[heights.count - 1] > 1 {
             let width = (widths[widths.count - 1] + 1) / 2
             let height = (heights[heights.count - 1] + 1) / 2
-            weights.append(DiffusionPyramid.halved(weights[weights.count - 1], widths[widths.count - 1], heights[heights.count - 1], width, height))
+            weights.append(DiffusionPyramid.halved(weights[weights.count - 1], widths[widths.count - 1], heights[heights.count - 1], width, height, threads))
             widths.append(width)
             heights.append(height)
         }
@@ -145,16 +155,26 @@ private struct DiffusionPyramid {
         self.widths = widths
         self.heights = heights
         self.weights = weights
+        self.threads = threads
+        self.cancel = cancel
     }
+
+    // Whole rows, of about a piece.
+    static fn rows(_ width: Int) -> Int => width * (piece / width).max(1)
 
     // A level summed into one half its size: each texel the sum of the up
     // to four below it, in row order.
-    static fn halved<T: Diffusable>(_ below: T[:], _ fromWidth: Int, _ fromHeight: Int, _ width: Int, _ height: Int) -> T[] {
+    static fn halved<T: Diffusable>(_ below: T[], _ fromWidth: Int, _ fromHeight: Int, _ width: Int, _ height: Int, _ threads: Int) -> T[] {
         var sum = T[](repeating: T.zero, count: width * height)
-        for y in 0..<fromHeight {
-            for x in 0..<fromWidth {
-                let to = y / 2 * width + x / 2
-                sum[to] = sum[to] + below[y * fromWidth + x]
+        sum.parallelModifyChunks(of: DiffusionPyramid.rows(width), degree: threads) { chunk in
+            for line in 0..<chunk.count / width {
+                let from = (chunk.startIndex / width + line) * 2
+                for y in from..<(from + 2).min(fromHeight) {
+                    for x in 0..<fromWidth {
+                        let to = line * width + x / 2
+                        chunk[to] = chunk[to] + below[y * fromWidth + x]
+                    }
+                }
             }
         }
 
@@ -162,26 +182,36 @@ private struct DiffusionPyramid {
     }
 
     // A channel's values everywhere: the known ones as they are, every other
-    // one pushed down from above.
-    fn diffuse<T: Diffusable>(_ values: T[:]) -> T[] {
-        var sums: T[][] = []
+    // one pushed down from above. None once canceled.
+    fn diffuse<T: Diffusable>(_ values: T[]) -> T[]? {
+        let known = self.known
         var first = T[](repeating: T.zero, count: values.count)
-        for index in 0..<known.count {
-            if known[index] {
-                first[index] = values[index]
+        first.parallelModifyChunks(of: DiffusionPyramid.piece, degree: threads) { chunk in
+            for at in 0..<chunk.count where known[chunk.startIndex + at] {
+                chunk[at] = values[chunk.startIndex + at]
             }
         }
 
-        sums.append(first)
+        var sums = [first]
+        first = []
         for level in 1..<weights.count {
-            sums.append(DiffusionPyramid.halved(sums[level - 1], widths[level - 1], heights[level - 1], widths[level], heights[level]))
+            if cancel.isCancellationRequested {
+                return none
+            }
+
+            sums.append(DiffusionPyramid.halved(sums[level - 1], widths[level - 1], heights[level - 1], widths[level], heights[level], threads))
         }
 
-        var above = mean(weights.count - 1, sums[weights.count - 1], none)
-        var level = weights.count - 2
-        while level >= 0 {
-            above = mean(level, sums[level], above)
-            level -= 1
+        // Each level is taken out, so that its means are made in its place.
+        var above: T[] = []
+        for back in 1...weights.count {
+            if cancel.isCancellationRequested {
+                return none
+            }
+
+            var level = sums.removeLast()
+            mean(weights.count - back, &level, above)
+            above = level
         }
 
         return above
@@ -189,19 +219,19 @@ private struct DiffusionPyramid {
 
     // A level's means: a texel with known ones under it their mean, an empty
     // one its parent's, interpolated.
-    fn mean<T: Diffusable>(_ level: Int, _ sum: T[], _ parent: T[]?) -> T[] {
-        var made = sum
+    fn mean<T: Diffusable>(_ level: Int, _ sum: inout T[], _ parent: T[]) {
         let weight = weights[level]
         let width = widths[level]
-        for index in 0..<weight.count {
-            if weight[index] > 0 {
-                made[index] = made[index] / weight[index]
-            } else if let parent = parent {
-                made[index] = upsample(parent, level + 1, index % width, index / width)
+        sum.parallelModifyChunks(of: DiffusionPyramid.rows(width), degree: threads) { chunk in
+            for at in 0..<chunk.count {
+                let index = chunk.startIndex + at
+                if weight[index] > 0 {
+                    chunk[at] = chunk[at] / weight[index]
+                } else if !parent.isEmpty {
+                    chunk[at] = upsample(parent, level + 1, index % width, index / width)
+                }
             }
         }
-
-        return made
     }
 
     // The value of the level above under a texel of the one below,
