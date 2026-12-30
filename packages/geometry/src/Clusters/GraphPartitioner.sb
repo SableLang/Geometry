@@ -1,5 +1,8 @@
 module Geometry.Clusters
 
+import Geometry
+import Sable.Concurrency
+
 /// Cuts a graph into balanced parts with as few edges between them as
 /// possible.
 ///
@@ -17,8 +20,9 @@ module Geometry.Clusters
 /// sizes a build hands this, most under ten thousand, it is not needed.
 ///
 /// **Every tie goes to the node that was offered first**, so a front grows evenly, and
-/// a mesh gives the same partition on every machine and in every run. Not thread-safe
-/// across one call; separate calls share nothing.
+/// a mesh gives the same partition on every machine and in every run. The two sides of a
+/// large bisection are cut further side by side, each a graph of its own, which gives what
+/// one after the other does.
 ///
 /// ```sable
 /// // Two squares that share nothing, cut in two: a square a side.
@@ -43,15 +47,114 @@ package enum GraphPartitioner {
     /// in proportion, rounded half to even. A part may be empty when there are
     /// fewer nodes than parts. A `partCount` of 1 or less, or a graph of no
     /// nodes, gives all zeros.
-    package static fn partition(_ graph: Graph, partCount: Int) -> Int[] {
+    ///
+    /// It takes at most `degree` threads, 0 for every worker. `work` is told of the nodes of
+    /// each large bisection, `steps(_:partCount:)` in all; once it is canceled the rest are not
+    /// made, and what is given is of no use.
+    package static fn partition(_ graph: Graph, partCount: Int, degree: Int = 0, work: WorkProgress? = none) -> Int[] {
         var parts = Int[](repeating: 0, count: graph.nodeCount)
         if partCount <= 1 || graph.nodeCount == 0 {
             return parts
         }
 
-        var bisector = Bisector(graph.nodeCount)
-        bisector.recurse(graph, 0, graph.nodeCount, firstPart: 0, partCount: partCount, parts: &parts)
+        if graph.nodeCount <= GraphPartitioner.alone {
+            var bisector = Bisector(graph.nodeCount)
+            bisector.recurse(graph, 0, graph.nodeCount, firstPart: 0, partCount: partCount, parts: &parts)
+            work?.finish(GraphPartitioner.steps(graph.nodeCount, partCount: partCount))
+            return parts
+        }
+
+        var pieces = [Piece(graph: graph, nodes: I32[](0..<(graph.nodeCount as I32)), firstPart: 0, partCount: partCount)]
+        while !pieces.isEmpty {
+            let current = pieces
+            let made = (0..<current.count).parallel.withDegree(degree).map { index -> (parts: Int[], halves: Piece[]) in
+                if work?.isCanceled ?? false {
+                    return (parts: [], halves: [])
+                }
+
+                return current[index].cut(work)
+            }.toArray()
+
+            pieces = []
+            for (index, one) in made.enumerated() {
+                for at in 0..<one.parts.count {
+                    parts[current[index].nodes[at] as Int] = one.parts[at]
+                }
+
+                pieces.append(contentsOf: one.halves)
+            }
+        }
+
         return parts
+    }
+
+    /// The nodes that are cut on one thread at the most.
+    package static let alone = 2048
+
+    /// How much `partition` tells of: the nodes, once for each time they are halved.
+    package static fn steps(_ nodes: Int, partCount: Int) -> Int {
+        var (steps, left) = (0, partCount)
+        while left > 1 {
+            steps += nodes
+            left -= left / 2
+        }
+
+        return steps
+    }
+}
+
+// A subset of the nodes as a graph of its own, its nodes ascending, and the parts it is to
+// be cut into.
+private struct Piece: Sendable {
+    let graph: Graph
+    let nodes: I32[]
+    let firstPart: Int
+    let partCount: Int
+
+    // Its nodes' parts, where it is small enough, and else its two halves.
+    fn cut(_ work: WorkProgress?) -> (parts: Int[], halves: Piece[]) {
+        let count = nodes.count
+        var bisector = Bisector(count)
+        if count <= GraphPartitioner.alone || partCount <= 1 {
+            var parts = Int[](repeating: firstPart, count: count)
+            bisector.recurse(graph, 0, count, firstPart: firstPart, partCount: partCount, parts: &parts)
+            work?.finish(GraphPartitioner.steps(count, partCount: partCount))
+            return (parts: parts, halves: [])
+        }
+
+        let middle = bisector.bisect(graph, 0, count, leftTarget: Bisector.leftTarget(count, partCount))
+        work?.finish(count)
+        let left = partCount / 2
+        return (parts: [], halves: [
+            half(bisector.nodes[0..<middle], firstPart, left),
+            half(bisector.nodes[middle..<count], firstPart + left, partCount - left),
+        ])
+    }
+
+    // Edges to nodes outside it are left out, which a bisection does not look at.
+    private fn half(_ kept: I32[:], _ firstPart: Int, _ partCount: Int) -> Piece {
+        var numbers = I32[](repeating: -1, count: nodes.count)
+        for (number, node) in kept.enumerated() {
+            numbers[node as Int] = number as I32
+        }
+
+        var offsets = [0]
+        var neighbors: Int[] = []
+        var weights: Int[] = []
+        offsets.reserveCapacity(kept.count + 1)
+        for node in kept {
+            for edge in graph.offsets[node as Int]..<graph.offsets[node as Int + 1] {
+                let number = numbers[graph.neighbors[edge]]
+                if number >= 0 {
+                    neighbors.append(number as Int)
+                    weights.append(graph.weights[edge])
+                }
+            }
+
+            offsets.append(neighbors.count)
+        }
+
+        return Piece(graph: Graph(offsets: offsets, neighbors: neighbors, weights: weights), nodes: kept.map { nodes[$0 as Int] }.toArray(), firstPart: firstPart, partCount: partCount)
     }
 }
 
@@ -126,14 +229,17 @@ private struct Bisector {
             return
         }
 
-        // The parts split as evenly as the count allows, the nodes in proportion.
-        // Rounded half to even: five nodes into two parts is a left side of two.
         let leftParts = partCount / 2
-        let share = (F64(count) * F64(leftParts) / F64(partCount)).roundedToNearestOrEven()
-        let leftTarget = Int(share).clamped(to: 1...(count - 1))
-        let middle = first + bisect(graph, first, end, leftTarget: leftTarget)
+        let middle = first + bisect(graph, first, end, leftTarget: Bisector.leftTarget(count, partCount))
         recurse(graph, first, middle, firstPart: firstPart, partCount: leftParts, parts: &parts)
         recurse(graph, middle, end, firstPart: firstPart + leftParts, partCount: partCount - leftParts, parts: &parts)
+    }
+
+    // The parts split as evenly as the count allows, the nodes in proportion.
+    // Rounded half to even: five nodes into two parts is a left side of two.
+    static fn leftTarget(_ count: Int, _ partCount: Int) -> Int {
+        let share = (F64(count) * F64(partCount / 2) / F64(partCount)).roundedToNearestOrEven()
+        return Int(share).clamped(to: 1...(count - 1))
     }
 
     // Cuts one subset in two, the left side's nodes before the right's, and gives how

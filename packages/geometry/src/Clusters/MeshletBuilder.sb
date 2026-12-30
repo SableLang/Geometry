@@ -64,8 +64,8 @@ public enum MeshletBuilder {
     /// a time, rising and ending at one: a level's share is a guess from the
     /// ratio it aims at, for how many there will be is not known before they
     /// are made. Once `cancel` is canceled it is told nothing more and the
-    /// build throws `Canceled`, looked for before each group and between a
-    /// level's stages.
+    /// build throws `Canceled`, looked for before each large bisection of the
+    /// mesh and each group and between a level's stages.
     public static fn build(_ mesh: MeshletBuildInput, settings: MeshletBuildSettings = MeshletBuildSettings(), progress: @escaping @Sendable (F32) -> Void = { (_: F32) -> Void in }, cancel: CancellationToken = .never) throws(MeshletBuildError) -> MeshletMesh {
         try settings.validate()
         try mesh.validate()
@@ -92,6 +92,9 @@ private struct BuildCluster: Sendable {
 // it is emitted, so they are kept beside it and written into the records when the build
 // is done.
 private class BuildSession {
+    // The cut of the whole mesh into clusters, as a share of the progress.
+    static let cutShare: F32 = 0.4
+
     let mesh: MeshletBuildInput
     let settings: MeshletBuildSettings
     let work: WorkProgress
@@ -121,15 +124,18 @@ private class BuildSession {
     // Builds to a root and cuts the fallback from it.
     fn run() throws(MeshletBuildError) -> MeshletMesh {
         try proceed()
-        var current = emit(BuildSession.cut(mesh.indices, welded, settings), mesh.indices, level: 0, source: -1, error: 0)
+        let packed = BuildSession.cut(mesh.indices, welded, settings, degree: settings.threads, work)
+        try proceed()
+        var current = emit(packed, mesh.indices, level: 0, source: -1, error: 0)
         let first = current.count
+        let cutShare = BuildSession.cutShare
         var levels = 1
         var level = 1
         while level < settings.maxLevels && current.count > 1 {
             // The clusters left are the work left, and a level is expected to
             // leave the ratio of them.
             let before = 1 - F32(current.count) / F32(first)
-            let next = try simplify(current, level: level, from: before, to: before + (1 - before) * (1 - settings.simplifyRatio))
+            let next = try simplify(current, level: level, from: cutShare + (1 - cutShare) * before, to: cutShare + (1 - cutShare) * (before + (1 - before) * (1 - settings.simplifyRatio)))
             if next.isEmpty {
                 // No group reduced: the clusters left are a wide root, which
                 // is a valid DAG that does not go as coarse as it might.
@@ -343,7 +349,7 @@ private class BuildSession {
         }
 
         let partCount = BuildSession.parts(of: current.count, atMost: settings.groupSize)
-        let parts = GraphPartitioner.partition(Topology.fromPairs(nodeCount: current.count, pairs), partCount: partCount)
+        let parts = GraphPartitioner.partition(Topology.fromPairs(nodeCount: current.count, pairs), partCount: partCount, degree: settings.threads)
         var byPart: Int[][] = []
         for _ in 0..<partCount {
             byPart.append([])
@@ -448,12 +454,18 @@ private class BuildSession {
         return numbers
     }
 
-    // Cuts a triangle list into clusters, each the numbers of its triangles.
-    static fn cut(_ corners: Int[:], _ welded: Int[:], _ settings: MeshletBuildSettings) -> Int[][] {
+    // Cuts a triangle list into clusters, each the numbers of its triangles. `work` is told
+    // of it, and given what is of no use once it is canceled.
+    static fn cut(_ corners: Int[:], _ welded: Int[:], _ settings: MeshletBuildSettings, degree: Int = 1, _ work: WorkProgress? = none) -> Int[][] {
         let count = corners.count / 3
         let graph = Topology.buildTriangleGraph(corners, welded: welded)
         let partCount = BuildSession.parts(of: count, atMost: BuildSession.trianglesAPart(corners, settings))
-        let parts = GraphPartitioner.partition(graph, partCount: partCount)
+        work?.span(from: 0, to: BuildSession.cutShare, total: GraphPartitioner.steps(count, partCount: partCount))
+        let parts = GraphPartitioner.partition(graph, partCount: partCount, degree: degree, work: work)
+        if work?.isCanceled ?? false {
+            return []
+        }
+
         var byPart: Int[][] = []
         for _ in 0..<partCount {
             byPart.append([])
