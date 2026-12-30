@@ -93,7 +93,7 @@ public struct FieldTiling: Sendable {
     /// What a function makes of a field, worked out tile by tile: it is given each tile
     /// with its border, and may give a tile of the same grid or of what is inside the
     /// border. The result is the same as the whole's if the function reads no farther
-    /// than the border.
+    /// than the border. Throws `TilesMissing` if it gives a tile that does not have those.
     public fn map(_ field: Field, threads: Int = 0, _ change: @Sendable (Field) -> Field) throws(FieldError) -> Field {
         let tiling = self
         if field.grid != grid {
@@ -102,9 +102,13 @@ public struct FieldTiling: Sendable {
 
         return try tiling.join((0..<count).parallel.withDegree(threads).map { tile in
             let made = change(field.cropped(to: tiling.outer(tile), threads: 1))
-            return made.cropped(to: tiling.inner(tile), threads: 1)
+            // `join` finds one that is of another grid.
+            return tiling.isWhole(made, tile) ? made.cropped(to: tiling.inner(tile), threads: 1) : made
         })
     }
+
+    // Whether a field has all samples that are a tile's alone.
+    private fn isWhole(_ field: Field, _ tile: Int) -> Bool => field.grid.intersection(inner(tile)) == inner(tile)
 
     /// Works through a map larger than memory: `source` makes or reads a tile with its
     /// border, `change` works on it, and `sink` takes what is inside the border, all
@@ -114,7 +118,9 @@ public struct FieldTiling: Sendable {
     /// `progress` rises to one, and once `cancel` is canceled no tile more is begun and
     /// it throws `Canceled`. Throws `TooLarge` before it starts if the tiles held at once
     /// are more bytes than `limits` allows: a tile on each thread as given, and one more
-    /// as changed.
+    /// as changed. Throws `GridsDiffer` if `source` gives another grid than it was asked for, and
+    /// `TilesMissing` if `change` gives a tile without all that is inside the border: no more
+    /// tiles are begun then, and the sink does not get that one.
     ///
     /// ```sable
     /// let tiling = FieldTiling(FieldGrid(width: 64, depth: 64), size: 16, border: 2)
@@ -134,13 +140,28 @@ public struct FieldTiling: Sendable {
         }
 
         let work = WorkProgress(progress, total: count, cancel: cancel)
+        let wrong = Mutex<FieldError?>(none)
         parallelFor(0..<count, degree: limits.threads) { tile in
-            if work.isCanceled {
+            if work.isCanceled || (wrong.withLock { (found: inout FieldError?) in found != none }) {
                 return
             }
 
-            sink(tile, change(source(outer(tile))).cropped(to: inner(tile), threads: 1))
+            let given = source(outer(tile))
+            let made = given.grid == outer(tile) ? change(given) : given
+            if given.grid != outer(tile) || !isWhole(made, tile) {
+                wrong.withLock { (found: inout FieldError?) in
+                    found = given.grid != outer(tile) ? .GridsDiffer : .TilesMissing(samples: inner(tile).count)
+                }
+
+                return
+            }
+
+            sink(tile, made.cropped(to: inner(tile), threads: 1))
             work.finish()
+        }
+
+        if let error = wrong.withLock({ (found: inout FieldError?) in found }) {
+            throw error
         }
 
         if work.isCanceled {
