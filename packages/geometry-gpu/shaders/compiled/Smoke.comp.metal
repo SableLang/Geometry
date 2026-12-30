@@ -667,7 +667,8 @@ void Pour(int entry, int cell, constant SmokePushConstants& smokePushConstants, 
     if (smokePushConstants.p4 > 0.0)
     {
         int3 at = Cell(cell_1);
-        float3 place = ((Corner(block, smokePushConstants, tables) + float3(0.0, float(at.y), float(at.z))) * float3(0.20999999344348907470703125)) + float3(float(at.x) * 0.20999999344348907470703125, smokePushConstants.time * 5.0, smokePushConstants.time * 7.0);
+        float scale = as_type<float>(smokePushConstants.d);
+        float3 place = ((Corner(block, smokePushConstants, tables) + float3(0.5, float(at.y) + 0.5, float(at.z) + 0.5)) * float3(scale)) + float3(float(at.x) * scale, smokePushConstants.time * 5.0, smokePushConstants.time * 7.0);
         float lump = (Stirred(place, 0, given) * 2.0) + 0.5;
         share *= (1.0 - ((1.0 - fast::clamp(lump, 0.0, 1.0)) * smokePushConstants.p4));
     }
