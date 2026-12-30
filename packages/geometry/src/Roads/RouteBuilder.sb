@@ -23,15 +23,6 @@ struct RouteBuilder {
         var stretches: RouteStretch[]
     }
 
-    // How a state was come to.
-    private union Step {
-        Start
-        Turn
-        Move(Int)
-        Span(Int)
-        Built(Int)
-    }
-
     private let land: RouteLand
     private let settings: RouteSettings
     private let cancel: CancellationToken
@@ -54,6 +45,7 @@ struct RouteBuilder {
     private var near: [Int: Int[]] = [:]
     private var isNear: Bool[]
     private var moves: (kind: RouteKind, moves: RouteMoves)? = none
+    private var search: RouteSearch = RouteSearch()
 
     private var nodeOf: [Int: Int] = [:]
     private(set) var nodes: Vector3[] = []
@@ -158,10 +150,15 @@ struct RouteBuilder {
         // One way to each state is kept, and one that was given up as another touched itself may
         // have been the only one. A road goes both ways, and from its other end others are kept.
         var isTouched = false
-        var found = try find(start, end, rules, moves!.moves, &isTouched, told)
+        // Taken out of here while it is used, so that it is never there twice.
+        var search = self.search
+        self.search = RouteSearch()
+        var found = try find(start, end, rules, moves!.moves, &search, &isTouched, told)
         if found == none && isTouched {
-            found = try find(end, start, rules, moves!.moves, &isTouched, told)
+            found = try find(end, start, rules, moves!.moves, &search, &isTouched, told)
         }
+
+        self.search = search
 
         guard let way = found else {
             return .NoWay
@@ -171,28 +168,17 @@ struct RouteBuilder {
         return none
     }
 
-    private fn find(_ start: Int, _ end: Int, _ rules: RouteRules, _ moves: RouteMoves, _ isTouched: inout Bool, _ report: (F32) -> Void) throws(RoadError) -> (state: Int, step: Step)[]? {
-        let count = width * depth * 16
-        var costs = F32[](repeating: .infinity, count: count)
-        var before = I32[](repeating: -1, count: count)
-        var steps = Step[](repeating: .Start, count: count)
-        var isDone = Bool[](repeating: false, count: count)
-        // Which way it goes by now, and went at the least and at the most, in sixteenths of a turn
-        // from its start: one that never turned about does not come to itself.
-        var turned = (now: Int, least: Int, most: Int)[](repeating: (now: 0, least: 0, most: 0), count: count)
-        // How high the road may be at a state, and how high it must be for the water behind it: as
-        // it climbs from the last cell whose height is known. A little less than allowed, for
-        // what arcs are longer than their pieces.
+    private fn find(_ start: Int, _ end: Int, _ rules: RouteRules, _ moves: RouteMoves, _ search: inout RouteSearch, _ isTouched: inout Bool, _ report: (F32) -> Void) throws(RoadError) -> (state: Int, step: RouteStep)[]? {
+        search.begin(width * depth * 16)
+        // A little less than allowed, for what arcs are longer than their pieces.
         let grade = rules.grade * 0.99
-        var highest = F32[](repeating: levels[start], count: count)
-        var lowest = F32[](repeating: -F32.infinity, count: count)
         // No way is cheaper than this for each meter.
         let least = pieces.isEmpty ? 1.0.minimum(F64(rules.bridge)).minimum(F64(rules.tunnel)) : F64(settings.sharing).minimum(F64(rules.bridge)).minimum(F64(rules.tunnel))
         let goal = place(end)
         fn left(_ cell: Int) -> F32 => (place(cell) - goal).length * F32(least) * 0.999
         var waiting = PriorityQueue<RouteState>()
         for heading in 0..<16 {
-            costs[start * 16 + heading] = 0
+            search.come(start * 16 + heading, 0, -1, .Start, (now: 0, least: 0, most: 0), levels[start], -F32.infinity)
             waiting.push(RouteState(cost: left(start), at: start * 16 + heading))
         }
 
@@ -209,30 +195,30 @@ struct RouteBuilder {
                 report(come)
             }
 
-            if isDone[state] {
+            if search.isDone[state] {
                 continue
             }
 
-            isDone[state] = true
+            search.isDone[state] = true
             let (cell, heading) = (state / 16, state % 16)
             if cell == end {
-                var way: (state: Int, step: Step)[] = []
+                var way: (state: Int, step: RouteStep)[] = []
                 var at = state
                 while at >= 0 {
-                    way.append((state: at, step: steps[at]))
-                    at = Int(before[at])
+                    way.append((state: at, step: search.steps[at]))
+                    at = Int(search.before[at])
                 }
 
                 way.reverse()
                 return way
             }
 
-            let own = costs[state]
+            let own = search.costs[state]
             // `least` is how high it must be there for the water that a span is over.
-            fn visit(_ to: Int, _ price: F32, _ step: Step, _ long: F32, _ least: F32) {
+            fn visit(_ to: Int, _ price: F32, _ step: RouteStep, _ long: F32, _ least: F32) {
                 let cost = own + price
-                if !isDone[to] && cost < costs[to] {
-                    let must = least.maximum(lowest[state] - grade * long)
+                if !search.isDone[to] && cost < search.costs[to] {
+                    let must = least.maximum(search.lowest[state] - grade * long)
                     let isKnown = to / 16 == end || isPlace[to / 16] || around[to / 16] != none
                     if isKnown && must > levels[to / 16] {
                         return
@@ -240,20 +226,15 @@ struct RouteBuilder {
 
                     // What turns about on a slope may come to itself again, and is no way then. One
                     // that was found before and stays apart is kept.
-                    let from = turned[state]
+                    let from = search.turned[state]
                     let turn = from.now + (to % 16 - heading + 24) % 16 - 8
                     let (low, high) = (from.least.min(turn), from.most.max(turn))
-                    if high - low >= 7 && !isApart(state, to, step, before, steps, moves) {
+                    if high - low >= 7 && !isApart(state, to, step, search, moves) {
                         isTouched = true
                         return
                     }
 
-                    turned[to] = (now: turn, least: low, most: high)
-                    highest[to] = isKnown ? levels[to / 16] : highest[state] + grade * long
-                    lowest[to] = isKnown ? -F32.infinity : must
-                    costs[to] = cost
-                    before[to] = I32(state)
-                    steps[to] = step
+                    search.come(to, cost, state, step, (now: turn, least: low, most: high), isKnown ? levels[to / 16] : search.highest[state] + grade * long, isKnown ? -F32.infinity : must)
                     waiting.push(RouteState(cost: cost + left(to / 16), at: to))
                 }
             }
@@ -281,7 +262,7 @@ struct RouteBuilder {
                 let leg = own16[number]
                 let to = beside(cell, leg.x, leg.z)
                 // It costs its length at the least.
-                if to >= 0 && (isDone[to * 16 + leg.heading] || own + leg.long * leg.factor >= costs[to * 16 + leg.heading]) {
+                if to >= 0 && (search.isDone[to * 16 + leg.heading] || own + leg.long * leg.factor >= search.costs[to * 16 + leg.heading]) {
                     continue
                 }
 
@@ -289,7 +270,7 @@ struct RouteBuilder {
                 if cost < .infinity {
                     visit(to * 16 + leg.heading, cost, .Move(number), leg.long, -F32.infinity)
                 } else if number == 0 && rules.longest > 0 {
-                    span(cell, heading, rules, moves, highest[state], visit)
+                    span(cell, heading, rules, moves, search.highest[state], visit)
                 }
             }
         }
@@ -303,7 +284,7 @@ struct RouteBuilder {
     }
 
     // The line of a step, if it is newly built.
-    private fn line(_ from: Int, _ state: Int, _ step: Step, _ moves: RouteMoves) -> Vector2[] {
+    private fn line(_ from: Int, _ state: Int, _ step: RouteStep, _ moves: RouteMoves) -> Vector2[] {
         let start = place(from / 16)
         return match step {
             case .Move(let number) => moves.moves[from % 16][number].line(start)
@@ -313,7 +294,7 @@ struct RouteBuilder {
     }
 
     // Where a step strays, if it is newly built.
-    private fn box(_ from: Int, _ state: Int, _ step: Step, _ moves: RouteMoves) -> (low: Vector2, high: Vector2)? {
+    private fn box(_ from: Int, _ state: Int, _ step: RouteStep, _ moves: RouteMoves) -> (low: Vector2, high: Vector2)? {
         match step {
             case .Move(let number) => {
                 let start = place(from / 16)
@@ -328,7 +309,7 @@ struct RouteBuilder {
     }
 
     // Whether a step from a state to another stays off all before it.
-    private fn isApart(_ from: Int, _ state: Int, _ step: Step, _ before: I32[], _ steps: Step[], _ moves: RouteMoves) -> Bool {
+    private fn isApart(_ from: Int, _ state: Int, _ step: RouteStep, _ search: RouteSearch, _ moves: RouteMoves) -> Bool {
         guard let last = box(from, state, step, moves) else {
             return true
         }
@@ -345,13 +326,13 @@ struct RouteBuilder {
                 return false
             }
 
-            let back = Int(before[at])
-            if !isNext && back >= 0, let other = box(back, at, steps[at], moves), other.low.x <= high.x && other.high.x >= low.x && other.low.y <= high.y && other.high.y >= low.y {
+            let back = Int(search.before[at])
+            if !isNext && back >= 0, let other = box(back, at, search.steps[at], moves), other.low.x <= high.x && other.high.x >= low.x && other.low.y <= high.y && other.high.y >= low.y {
                 if own.isEmpty {
                     own = line(from, state, step, moves)
                 }
 
-                if RouteBuilder.touches(own, line(back, at, steps[at], moves), room) {
+                if RouteBuilder.touches(own, line(back, at, search.steps[at], moves), room) {
                     return false
                 }
             }
@@ -433,7 +414,7 @@ struct RouteBuilder {
     }
 
     // Bridges and tunnels straight on, for where a road over the ground cannot go.
-    private fn span(_ from: Int, _ heading: Int, _ rules: RouteRules, _ moves: RouteMoves, _ highest: F32, _ visit: (Int, F32, Step, F32, F32) -> Void) {
+    private fn span(_ from: Int, _ heading: Int, _ rules: RouteRules, _ moves: RouteMoves, _ highest: F32, _ visit: (Int, F32, RouteStep, F32, F32) -> Void) {
         let way = RouteMoves.ways[heading]
         let one = moves.longs[heading]
         let most = Int((rules.longest / one).minimum(1e4))
@@ -570,7 +551,7 @@ struct RouteBuilder {
     }
 
     // Builds what is new on a way, from one place where its height is known to the next.
-    private mutating fn lay(_ way: (state: Int, step: Step)[], _ kind: RouteKind, _ rules: RouteRules, _ moves: RouteMoves) {
+    private mutating fn lay(_ way: (state: Int, step: RouteStep)[], _ kind: RouteKind, _ rules: RouteRules, _ moves: RouteMoves) {
         var part: (from: Int, to: Int, heading: Int, last: Int, long: F32, points: Vector2[], isSpan: Bool)[] = []
         for at in 1..<way.count {
             let (from, to) = (way[at - 1].state, way[at].state)
