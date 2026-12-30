@@ -12,7 +12,8 @@ import Sable.Math.Geometry
 /// obstacles move.
 ///
 /// A triangle that names a vertex that is not there, or one with a coordinate
-/// that is not finite, is skipped.
+/// that is not finite, is skipped. `NavMeshBakeResult` counts those and what else had to be
+/// left out.
 ///
 /// What differs from Recast's tiles is in the tables of `RegionMerge`, `Watershed` and
 /// `PolyMeshDetail`: painted areas keep their own polygons, a narrow path alone in a
@@ -42,19 +43,28 @@ public enum NavMeshBaker {
     /// assert(try! NavMeshBaker.bake(vertices: [], indices: [], settings: NavMeshBuildSettings()) == none)
     /// ```
     public static fn bake(vertices: Vector3[:], indices: Int[:], bounds: BoundingBox? = none, settings: NavMeshBuildSettings, volumes: NavAreaVolume[] = [], connections: NavOffMeshConnectionData[] = []) throws(NavMeshBuildError) -> NavMeshTileData? {
-        try validate(settings, volumes, connections)
-        guard let box = bounds ?? volume(vertices, settings: settings) else {
-            return none
-        }
+        return (try bakeWhole(vertices: vertices, indices: indices, bounds: bounds, settings: settings, volumes: volumes, connections: connections)).tiles.first
+    }
 
-        if vertices.isEmpty || indices.count < 3 {
-            return none
+    /// The same tile, or none, with what had to be left out of it counted.
+    ///
+    /// ```sable
+    /// let vertices = [Vector3(0, 0, 0), Vector3(0, 0, 10), Vector3(10, 0, 10), Vector3(10, 0, 0)]
+    /// let result = try! NavMeshBaker.bakeWhole(vertices: vertices, indices: [0, 1, 2, 0, 2, 9], settings: NavMeshBuildSettings())
+    /// assert(result.params == .single && result.tiles.count == 1 && result.skippedTriangles == 1)
+    /// ```
+    public static fn bakeWhole(vertices: Vector3[:], indices: Int[:], bounds: BoundingBox? = none, settings: NavMeshBuildSettings, volumes: NavAreaVolume[] = [], connections: NavOffMeshConnectionData[] = []) throws(NavMeshBuildError) -> NavMeshBakeResult {
+        try validate(settings, volumes, connections)
+        let skipped = Heightfield.skippedTriangles(vertices, indices)
+        guard let box = bounds ?? volume(vertices, settings: settings), !vertices.isEmpty && indices.count >= 3 else {
+            return NavMeshBakeResult(params: .single, tiles: [], droppedConnections: connections.count, skippedTriangles: skipped)
         }
 
         let placement = TilePlacement(whole: box, settings: settings)
         let areas = Heightfield.markWalkableTriangles(maxSlopeDegrees: settings.agentMaxSlope, vertices: vertices, indices: indices, walkableArea: settings.walkableArea)
         let surface = try buildSurface(vertices, indices, areas, placement, settings)
-        return buildTile(surface, placement, settings, volumes, connections)
+        let (tile, losses) = buildTile(surface, placement, settings, volumes, connections)
+        return TileLosses.result(.single, tile.map { [$0] } ?? [], [losses], droppedConnections: tile == none ? connections.count : 0, skippedTriangles: skipped)
     }
 
     /// Bakes a grid of tiles of `tileSize` cells, 8 at the least, over
@@ -87,7 +97,7 @@ public enum NavMeshBaker {
         let (placements, columns, rows) = try TilePlacement.grid(box, settings: settings, tileSize: tileSize)
         let params = params(box, settings, tileSize: tileSize)
         if vertices.isEmpty || indices.count < 3 {
-            return NavMeshBakeResult(params: params, tiles: [], droppedConnections: connections.count)
+            return NavMeshBakeResult(params: params, tiles: [], droppedConnections: connections.count, skippedTriangles: Heightfield.skippedTriangles(vertices, indices))
         }
 
         let owned = owners(of: connections, params, columns: columns, rows: rows)
@@ -98,28 +108,31 @@ public enum NavMeshBaker {
             let at = chunk.startIndex
             do {
                 let surface = try buildSurface(vertices, indices, areas, placements[at], settings, sorted[at])
-                if let tile = buildTile(surface, placements[at], settings, volumes, owned[at] ?? []) {
-                    chunk[0] = .Tile(tile)
-                }
+                let (tile, losses) = buildTile(surface, placements[at], settings, volumes, owned[at] ?? [])
+                chunk[0] = .Tile(tile, losses)
             } catch let error {
                 chunk[0] = .Refused(error)
             }
         }
 
         var tiles: NavMeshTileData[] = []
+        var all: TileLosses[] = []
         var kept = 0
         for entry in baked {
             match entry {
                 case .Empty              => continue
                 case .Refused(let error) => throw error
-                case .Tile(let tile) => {
-                    kept += tile.offMeshConnections.count
-                    tiles.append(tile)
+                case .Tile(let made, let losses) => {
+                    all.append(losses)
+                    if let tile = made {
+                        kept += tile.offMeshConnections.count
+                        tiles.append(tile)
+                    }
                 }
             }
         }
 
-        return NavMeshBakeResult(params: params, tiles: tiles, droppedConnections: connections.count - kept)
+        return TileLosses.result(params, tiles, all, droppedConnections: connections.count - kept, skippedTriangles: Heightfield.skippedTriangles(vertices, indices))
     }
 
     /// The volume geometry occupies, with a cell of slack so that nothing sits
@@ -191,14 +204,14 @@ public enum NavMeshBaker {
     }
 
     /// Erodes, partitions, traces and makes polygons of a surface; none if
-    /// there are none. The surface's areas are rewritten: whoever plays this
+    /// there are none, and what was left out. The surface's areas are rewritten: whoever plays this
     /// again puts them back first.
     ///
     /// What makes ground unwalkable is applied before erosion, which promises
     /// that a body fits at every point of the mesh; what only stamps a cost is
     /// applied after, so that it does not bring back ground the bake found out
     /// of reach.
-    package static fn buildTile(_ surface: CompactHeightfield, _ placement: TilePlacement, _ settings: NavMeshBuildSettings, _ volumes: NavAreaVolume[], _ connections: NavOffMeshConnectionData[]) -> NavMeshTileData? {
+    package static fn buildTile(_ surface: CompactHeightfield, _ placement: TilePlacement, _ settings: NavMeshBuildSettings, _ volumes: NavAreaVolume[], _ connections: NavOffMeshConnectionData[]) -> (tile: NavMeshTileData?, losses: TileLosses) {
         for volume in volumes {
             if volume.area == NavArea.null {
                 surface.markArea(volume)
@@ -221,12 +234,16 @@ public enum NavMeshBaker {
 
         let outlines = ContourSet.build(surface, maxError: settings.maxSimplificationError, maxEdgeLength: settings.maxEdgeLength / settings.cellSize, tile: placement.border == 0 ? none : (columns: placement.columns, rows: placement.rows))
         let mesh = PolyMesh.build(outlines.contours, maxVerticesPerPoly: settings.maxVerticesPerPoly)
+        var losses = TileLosses()
+        losses.isFull = surface.isFull
+        losses.outlines = mesh.dropped
         if mesh.polyCount == 0 {
-            return none
+            return (tile: none, losses: losses)
         }
 
         let detail = PolyMeshDetail.build(mesh, field: surface, sampleDistance: settings.detailSampleDistance / settings.cellSize, maxError: settings.detailSampleMaxError / settings.cellHeight * F32(HeightfieldSpan.dropScale), walkableHeight: settings.walkableHeightInCells)
-        return tile(mesh, detail, placement, settings, connections)
+        losses.polygons = detail.rough
+        return (tile: tile(mesh, detail, placement, settings, connections), losses: losses)
     }
 
     // Makes the margin unwalkable.
@@ -286,7 +303,7 @@ public enum NavMeshBaker {
 private union BakedTile {
     Empty
 
-    Tile(NavMeshTileData)
+    Tile(NavMeshTileData?, TileLosses)
 
     Refused(NavMeshBuildError)
 }
