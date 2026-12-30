@@ -91,12 +91,18 @@ package enum Charter {
         }
 
         let chartOfFace = Charter.number(mesh, &accepted)
+        let flattened = accepted.allSatisfy { $0.laid != none } ? Flattener.outcome(accepted.enumerated().map { (chart, one) in
+            var laid = one.laid!
+            laid.id = chart
+            return laid
+        }.toArray(), settings, .zero) : none
+
         // One that the merge put into a chart that passed has as many faces as
         // it had no longer.
         var refused: ChartRefused[] = []
         for refusal in refusals {
             let chart = chartOfFace[refusal.face]
-            if accepted[chart].count == refusal.count {
+            if accepted[chart].faces.count == refusal.count {
                 refused.append(ChartRefused(chart: chart, reason: refusal.reason, flipped: refusal.flipped))
             }
         }
@@ -105,7 +111,9 @@ package enum Charter {
         let seam = Charter.seamLength(graph, chartOfFace)
         let normalized = graph.surfaceArea > 0 ? seam / graph.surfaceArea.squareRoot() : 0
         let report = UvReport(chartCount: accepted.count, seamLength: F32(seam), seamLengthNormalized: F32(normalized), stages: [UvStageTiming(stage: .Chart, elapsed: watch.elapsed, elements: accepted.count)], refused: refused, warnings: warnings)
-        return ChartOutcome(chartOfFace: chartOfFace, chartCount: accepted.count, beforeMerge: before, seamLength: seam, report: report)
+        var outcome = ChartOutcome(chartOfFace: chartOfFace, chartCount: accepted.count, beforeMerge: before, seamLength: seam, report: report)
+        outcome.flattened = flattened
+        return outcome
     }
 
     /// Whether the mesh's group boundaries are material boundaries the
@@ -116,7 +124,7 @@ package enum Charter {
     }
 
     // Steps one to three: seed, flatten, and accept or split.
-    private static fn recurse(_ graph: SeamGraph, _ cutter: ChartCutter, _ settings: UvSettings, _ grain: Int, _ work: UnwrapWork, _ refusals: inout Refusal[], _ warnings: inout String[]) throws(UvError) -> Int[][] {
+    private static fn recurse(_ graph: SeamGraph, _ cutter: ChartCutter, _ settings: UvSettings, _ grain: Int, _ work: UnwrapWork, _ refusals: inout Refusal[], _ warnings: inout String[]) throws(UvError) -> Region[] {
         let mesh = cutter.mesh
         // Of the pending faces alone, and written anew each level.
         var chartOfFace = Int[](repeating: -1, count: mesh.faceCount)
@@ -125,7 +133,7 @@ package enum Charter {
         let depthLimit = settings.maxDepth.clamped(to: 0...mesh.faceCount)
         // One for the whole recursion (Bisection.split).
         var slot = Int[](repeating: -1, count: mesh.faceCount)
-        var accepted: Int[][] = []
+        var accepted: Region[] = []
         var pending: (faces: Int[], depth: Int)[] = []
         for seed in Charter.seeds(graph, mesh, settings) {
             pending.append((faces: seed, depth: 0))
@@ -142,7 +150,7 @@ package enum Charter {
             if rounds > roundLimit {
                 warnings.append("Charting stopped after \(roundLimit) levels with \(pending.count) regions still unresolved, and accepted them as they are. A split always produces strictly smaller parts, so reaching this bound is a defect rather than a hard input.")
                 for at in pending {
-                    accepted.append(at.faces)
+                    accepted.append(Region(faces: at.faces, laid: none))
                 }
 
                 break
@@ -157,7 +165,9 @@ package enum Charter {
             }
 
             awaited.sort()
-            let outcome = try Flattener.run(cutter, awaited, chartOfFace, settings, grain: grain, work.silent)
+            // A region for each number, so that they are in the order of these.
+            let laid = try Flattener.laid(cutter, awaited, chartOfFace, settings, grain: grain, work.silent)
+            let outcome = Flattener.outcome(laid, settings, .zero)
             var flattened = Bool[](repeating: false, count: pending.count)
             var passed = Bool[](repeating: false, count: pending.count)
             for island in 0..<outcome.chartOfIsland.count {
@@ -181,7 +191,7 @@ package enum Charter {
                 let faces = pending[at].faces
                 // A region without area stays without it however it is split.
                 if refused[at].reason == .Empty {
-                    accepted.append(faces)
+                    accepted.append(Region(faces: faces, laid: laid[at]))
                     refusals.append(refused[at])
                     warnings.append("A region of \(faces.count) faces has no area, so it produces no island and was not split.")
                     continue
@@ -189,7 +199,7 @@ package enum Charter {
 
                 let depth = pending[at].depth
                 if passed[at] {
-                    accepted.append(faces)
+                    accepted.append(Region(faces: faces, laid: laid[at]))
                     continue
                 }
 
@@ -197,13 +207,13 @@ package enum Charter {
                 // region that made no island is an annulus, a closed
                 // surface or a pinch, not a quality problem.
                 if flattened[at] && depth >= depthLimit {
-                    accepted.append(faces)
+                    accepted.append(Region(faces: faces, laid: laid[at]))
                     continue
                 }
 
                 let parts = Charter.divide(graph, mesh, settings, faces, &slot)
                 if parts.count < 2 {
-                    accepted.append(faces)
+                    accepted.append(Region(faces: faces, laid: laid[at]))
                     if !flattened[at] {
                         refusals.append(refused[at])
                     }
@@ -227,7 +237,7 @@ package enum Charter {
 
     // Step four: adjacent charts whose union still passes are merged,
     // greedily, largest first, a round's disjoint pairs flattened at once.
-    private static fn merge(_ cutter: ChartCutter, _ graph: SeamGraph, _ settings: UvSettings, _ grain: Int, _ work: UnwrapWork, _ start: Int[][], _ warnings: inout String[]) throws(UvError) -> Int[][] {
+    private static fn merge(_ cutter: ChartCutter, _ graph: SeamGraph, _ settings: UvSettings, _ grain: Int, _ work: UnwrapWork, _ start: Region[], _ warnings: inout String[]) throws(UvError) -> Region[] {
         let mesh = cutter.mesh
         var pairOfFace = Int[](repeating: -1, count: mesh.faceCount)
         var charts = start
@@ -248,16 +258,17 @@ package enum Charter {
             var awaited: Int[] = []
             for pair in 0..<pairs.count {
                 for chart in [pairs[pair].0, pairs[pair].1] {
-                    for face in charts[chart] {
+                    for face in charts[chart].faces {
                         pairOfFace[face] = pair
                     }
 
-                    awaited.append(contentsOf: charts[chart])
+                    awaited.append(contentsOf: charts[chart].faces)
                 }
             }
 
             awaited.sort()
-            let outcome = try Flattener.run(cutter, awaited, pairOfFace, settings, grain: grain, work.silent)
+            let laid = try Flattener.laid(cutter, awaited, pairOfFace, settings, grain: grain, work.silent)
+            let outcome = Flattener.outcome(laid, settings, .zero)
             var passed = Bool[](repeating: false, count: pairs.count)
             for island in 0..<outcome.chartOfIsland.count {
                 if Flattener.passes(outcome.distortion[island], settings) {
@@ -266,7 +277,7 @@ package enum Charter {
             }
 
             var taken = Bool[](repeating: false, count: charts.count)
-            var next: (faces: Int[], name: Int)[] = []
+            var next: (region: Region, name: Int)[] = []
             for pair in 0..<pairs.count {
                 let (left, right) = pairs[pair]
                 if !passed[pair] {
@@ -274,25 +285,25 @@ package enum Charter {
                     continue
                 }
 
-                var joined = charts[left]
-                joined.append(contentsOf: charts[right])
+                var joined = charts[left].faces
+                joined.append(contentsOf: charts[right].faces)
                 joined.sort()
                 taken[left] = true
                 taken[right] = true
-                next.append((faces: joined, name: made))
+                next.append((region: Region(faces: joined, laid: laid[pair]), name: made))
                 made += 1
                 merged += 1
             }
 
             for chart in 0..<charts.count {
                 if !taken[chart] {
-                    next.append((faces: charts[chart], name: names[chart]))
+                    next.append((region: charts[chart], name: names[chart]))
                 }
             }
 
-            next.sort(by: { $0.faces[0] < $1.faces[0] })
+            next.sort(by: { $0.region.faces[0] < $1.region.faces[0] })
             work.progress?.finish(charts.count - next.count)
-            charts = next.map { $0.faces }.toArray()
+            charts = next.map { $0.region }.toArray()
             names = next.map { $0.name }.toArray()
         }
 
@@ -308,10 +319,10 @@ package enum Charter {
 
     // The disjoint adjacent pairs a round proposes, largest union first, but
     // for those that failed: found in edge order, the sets only probed.
-    private static fn pairs(_ graph: SeamGraph, _ mesh: EditMesh, _ settings: UvSettings, _ charts: Int[][:], _ names: Int[:], _ failed: Set<Int>) -> (Int, Int)[] {
+    private static fn pairs(_ graph: SeamGraph, _ mesh: EditMesh, _ settings: UvSettings, _ charts: Region[:], _ names: Int[:], _ failed: Set<Int>) -> (Int, Int)[] {
         var chartOfFace = Int[](repeating: -1, count: mesh.faceCount)
         for chart in 0..<charts.count {
-            for face in charts[chart] {
+            for face in charts[chart].faces {
                 chartOfFace[face] = chart
             }
         }
@@ -340,11 +351,11 @@ package enum Charter {
 
             // A material boundary partitions first and unconditionally, so
             // the merge may not undo it either.
-            if grouped && faces[charts[low][0]].group != faces[charts[high][0]].group {
+            if grouped && faces[charts[low].faces[0]].group != faces[charts[high].faces[0]].group {
                 continue
             }
 
-            candidates.append((left: low, right: high, size: charts[low].count + charts[high].count))
+            candidates.append((left: low, right: high, size: charts[low].faces.count + charts[high].faces.count))
         }
 
         candidates.sort(by: { $0.size > $1.size || ($0.size == $1.size && ($0.left < $1.left || ($0.left == $1.left && $0.right < $1.right))) })
@@ -439,11 +450,11 @@ package enum Charter {
     }
 
     // The chart of each face, the charts ordered by their lowest face.
-    private static fn number(_ mesh: EditMesh, _ charts: inout Int[][]) -> Int[] {
-        charts.sort(by: { $0[0] < $1[0] })
+    private static fn number(_ mesh: EditMesh, _ charts: inout Region[]) -> Int[] {
+        charts.sort(by: { $0.faces[0] < $1.faces[0] })
         var chartOfFace = Int[](repeating: -1, count: mesh.faceCount)
         for chart in 0..<charts.count {
-            for face in charts[chart] {
+            for face in charts[chart].faces {
                 chartOfFace[face] = chart
             }
         }
@@ -481,4 +492,10 @@ struct Refusal: Sendable {
         self.reason = reason
         self.flipped = flipped
     }
+}
+
+// The faces of a chart, ascending, and what the flattener made of them. The charter's alone.
+private struct Region: Sendable {
+    let faces: Int[]
+    let laid: LaidChart?
 }
