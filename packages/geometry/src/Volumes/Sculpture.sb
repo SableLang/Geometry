@@ -246,58 +246,75 @@ public struct Sculpture: Sendable {
             try brush.validate(spacing: spacing)
         }
 
-        var reached: [Int: Int[]] = [:]
-        for number in 0..<brushes.count {
-            let brush = brushes[number]
-            // Turned, it is nowhere farther out than this.
+        // The blocks each brush may reach. Turned, it is nowhere farther out than this.
+        let reach = brushes.map { brush in
             let room = (brush.half.length + brush.round) / spacing + Sculpture.band + brush.soft / spacing + 1
             let center = brush.place / spacing
             fn from(_ at: F32, _ first: I32) -> I32 => I32(((at - room) / 16).rounded(.Down).maximum(-1e6)) - first
             fn to(_ at: F32, _ first: I32) -> I32 => I32(((at + room) / 16).rounded(.Down).minimum(1e6)) - first
-            let low = Int3(from(center.x, first.x).max(0), from(center.y, first.y).max(0), from(center.z, first.z).max(0))
-            let high = Int3(to(center.x, first.x).min(size.x - 1), to(center.y, first.y).min(size.y - 1), to(center.z, first.z).min(size.z - 1))
-            if low.x > high.x || low.y > high.y || low.z > high.z {
-                continue
-            }
+            return (low: Int3(from(center.x, first.x).max(0), from(center.y, first.y).max(0), from(center.z, first.z).max(0)), high: Int3(to(center.x, first.x).min(size.x - 1), to(center.y, first.y).min(size.y - 1), to(center.z, first.z).min(size.z - 1)))
+        }.toArray()
 
-            for z in low.z...high.z {
-                for y in low.y...high.y {
-                    for x in low.x...high.x {
-                        let block = index(Int3(x, y, z))
-                        if start(brush.distance(middle(block)), brush.soft) != -1 {
-                            reached[block, default: []].append(number)
-                        }
-                    }
-                }
-            }
-        }
-
+        // Block after block in order, each settled at once, so that only those that change are held.
         var plan = SculptPlan()
         var work: (block: Int, start: Int, brushes: Int[])[] = []
         var gone: (block: Int, state: Int)[] = []
-        for block in reached.keys.sorted() {
-            var now = Int(states[block]).min(0)
-            var left: Int[] = []
-            for number in reached[block]! {
-                let brush = brushes[number]
-                if start(brush.distance(middle(block)), brush.soft) == -2 {
-                    now = brush.isAdded ? -2 : -1
-                    left = []
-                } else if now != (brush.isAdded ? -2 : -1) || !left.isEmpty {
-                    left.append(number)
+        var (left, more) = (Int[](), 0)
+        let within = (0..<brushes.count).filter { reach[$0].low.x <= reach[$0].high.x && reach[$0].low.y <= reach[$0].high.y }.toArray()
+        for z in (0 as I32)..<size.z {
+            let layer = within.filter { reach[$0].low.z <= z && z <= reach[$0].high.z }.toArray()
+            if layer.isEmpty {
+                continue
+            }
+
+            for y in (0 as I32)..<size.y {
+                let row = layer.filter { reach[$0].low.y <= y && y <= reach[$0].high.y }.toArray()
+                if row.isEmpty {
+                    continue
+                }
+
+                let low = row.reduce(size.x) { $0.min(reach[$1].low.x) }
+                let high = row.reduce(-1 as I32) { $0.max(reach[$1].high.x) }
+                for x in low...high {
+                    let block = index(Int3(x, y, z))
+                    let place = middle(block)
+                    var now = Int(states[block]).min(0)
+                    var isReached = false
+                    left.removeAll()
+                    for number in row where reach[number].low.x <= x && x <= reach[number].high.x {
+                        let brush = brushes[number]
+                        let start = start(brush.distance(place), brush.soft)
+                        if start == -1 {
+                            continue
+                        }
+
+                        isReached = true
+                        if start == -2 {
+                            now = brush.isAdded ? -2 : -1
+                            left.removeAll()
+                        } else if now != (brush.isAdded ? -2 : -1) || !left.isEmpty {
+                            left.append(number)
+                        }
+                    }
+
+                    if !isReached {
+                        continue
+                    }
+
+                    if left.isEmpty && (now == -1 || now == -2 && !isAtBorder(block)) {
+                        if Int(states[block]) != now {
+                            gone.append((block: block, state: now))
+                        }
+                    } else if !left.isEmpty || now < 0 {
+                        work.append((block: block, start: now, brushes: left))
+                        more += states[block] < 0 ? 1 : 0
+                    }
                 }
             }
 
-            if left.isEmpty && (now == -1 || now == -2 && !isAtBorder(block)) {
-                if Int(states[block]) != now {
-                    gone.append((block: block, state: now))
-                }
-            } else if !left.isEmpty || now < 0 {
-                work.append((block: block, start: now, brushes: left))
-            }
+            try allow(more, beside: gone.count * 16 + work.count * 64)
         }
 
-        try allow(work.filter { states[$0.block] < 0 }.count)
         for (block, state) in gone {
             drop(block, state)
         }
@@ -311,18 +328,35 @@ public struct Sculpture: Sendable {
         }
 
         // A piece looks at the samples of the blocks about it.
-        var seen: [Int: Bool] = [:]
-        for block in [gone.map { $0.block }.toArray(), work.map { $0.block }.toArray()].flatMap({ $0 }) {
+        var seen = Set<Int>()
+        // Of many there is a mark for each block of the room, which is less.
+        let isMany = (gone.count + work.count) * 256 > states.count
+        var marks = Bool[](repeating: false, count: isMany ? states.count : 0)
+        fn mark(_ block: Int) {
             let at = corner(block)
             for number in (0 as I32)..<27 {
                 let there = at + Int3(number % 3 - 1, number / 3 % 3 - 1, number / 9 - 1)
-                if state(there) != -3 {
-                    seen[index(there)] = true
+                if state(there) == -3 {
+                    continue
+                }
+
+                if isMany {
+                    marks[index(there)] = true
+                } else {
+                    seen.insert(index(there))
                 }
             }
         }
 
-        plan.touched = seen.keys.sorted()
+        for (block, _) in gone {
+            mark(block)
+        }
+
+        for (block, _, _) in work {
+            mark(block)
+        }
+
+        plan.touched = isMany ? (0..<marks.count).filter { marks[$0] }.toArray() : seen.sorted()
         return plan
     }
 
@@ -397,8 +431,8 @@ public struct Sculpture: Sendable {
         return isFirst ? value.maximum(spacing * 1e-3) : value
     }
 
-    private fn allow(_ more: Int) throws(VolumeError) {
-        let bytes = states.count * 4 + (blockCount + more) * Sculpture.bytesABlock
+    private fn allow(_ more: Int, beside: Int = 0) throws(VolumeError) {
+        let bytes = states.count * 4 + (blockCount + more) * Sculpture.bytesABlock + beside
         if !limit.allows(bytes: bytes) {
             throw .TooLarge(bytes: bytes, limit: limit.memory)
         }
