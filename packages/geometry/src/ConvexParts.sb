@@ -18,6 +18,7 @@ import Sable.Math.Geometry
 /// let mesh = MeshBoolean.apply(MeshShapes.create(ShapeParameters(kind: .Box, size: Vector3(4, 1, 1))), MeshShapes.create(ShapeParameters(kind: .Box, size: Vector3(1, 3, 1))), .Union, transform: Matrix4x4(translation: Vector3(1.5, 0, 0)))!
 /// assert(try! ConvexParts(mesh).hulls.count == 2)
 /// ```
+@derive(Equatable, Debug, Serializable)
 public struct ConvexParts: Sendable {
     /// The parts. They cover the solid, and may overlap. One that would have more corners than
     /// the settings allow has the corners that stand out the most, moved outward until it
@@ -35,12 +36,21 @@ public struct ConvexParts: Sendable {
     /// inside another that faces inward is its hollow.
     ///
     /// Throws `ConvexError`: for a setting out of its range, a mesh with a position that is
-    /// not finite, though no face uses it, and one that is not closed. A mesh without volume
-    /// has no part.
-    public init(_ mesh: EditMesh, _ settings: ConvexSettings = ConvexSettings()) throws(ConvexError) {
+    /// not finite, though no face uses it, and one that is not closed; and `Canceled`, which is
+    /// looked for before each cut and each two parts that are joined. A mesh without volume
+    /// has no part. It takes at most `threads` threads, 0 for all there are, and is the same with
+    /// any number of them. How many cuts there will be nobody knows: `progress` goes by those that
+    /// may be, so it may jump at the end.
+    public init(_ mesh: EditMesh, _ settings: ConvexSettings = ConvexSettings(), threads: Int = 0, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(ConvexError) {
         try settings.validate()
+        if threads < 0 {
+            throw .InvalidSetting(name: "threads", reason: "must not be negative")
+        }
+
+        let work = WorkProgress(progress, total: settings.parts, cancel: cancel)
         if mesh.isEmpty {
             (hulls, excess) = ([], 0)
+            work.done()
             return
         }
 
@@ -69,13 +79,17 @@ public struct ConvexParts: Sendable {
         take(mesh)
         var held = pieces.count
         while let step = waiting.pop() {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
             let piece = pieces[step.at]
             if piece.excess <= settings.error || held >= settings.parts {
                 done.append(piece)
                 continue
             }
 
-            guard let (front, back) = ConvexParts.cut(piece) else {
+            guard let (front, back) = ConvexParts.cut(piece, threads) else {
                 done.append(piece)
                 continue
             }
@@ -84,17 +98,23 @@ public struct ConvexParts: Sendable {
             take(front)
             take(back)
             held += pieces.count - before - 1
+            work.finish()
         }
 
-        var few = ConvexParts.joined(done, settings)
+        var few = try ConvexParts.joined(done, settings, work, threads)
         // More solids than there may be parts, apart or left by a cut.
         if few.count > settings.parts {
-            few = ConvexParts.joined(few, settings, isForced: true)
+            few = try ConvexParts.joined(few, settings, work, threads, isForced: true)
         }
 
         let joined = few.map { $0.limited(settings) }.toArray()
         hulls = joined.map { $0.hull }.toArray()
         excess = joined.reduce(0 as F32) { $0.maximum($1.excess) }
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
     }
 
     // The solids of a mesh that hang together; as one where one of them is a hollow, as that
@@ -145,7 +165,7 @@ public struct ConvexParts: Sendable {
     }
 
     // The two halves of a piece by the plane that leaves the least air under their hulls.
-    private static fn cut(_ piece: ConvexPiece) -> (EditMesh, EditMesh)? {
+    private static fn cut(_ piece: ConvexPiece, _ threads: Int) -> (EditMesh, EditMesh)? {
         let planes = candidates(piece.mesh)
         // Air by volume, and of planes that leave as much the one nearer the middle, so that
         // a ring is halved and not sliced.
@@ -154,7 +174,7 @@ public struct ConvexParts: Sendable {
         let size = piece.mesh.bounds.size.length
         // A mesh is one thread's: each task builds its own of the same arrays.
         let (positions, loops) = (piece.mesh.positions.toArray(), (0..<piece.mesh.faceCount).map { piece.mesh.corners(of: $0).toArray() }.toArray())
-        let found = (0..<planes.count).parallel.map { at in
+        let found = (0..<planes.count).parallel.withDegree(threads).map { at in
             let plane = planes[at]
             let own = EditMesh()
             for position in positions {
@@ -260,16 +280,20 @@ public struct ConvexParts: Sendable {
 
     // Parts joined two by two, those that add the least air first: while their hull stands out
     // no farther than is allowed, or with `isForced` until there are no more than may be.
-    private static fn joined(_ pieces: ConvexPiece[], _ settings: ConvexSettings, isForced: Bool = false) -> ConvexPiece[] {
+    private static fn joined(_ pieces: ConvexPiece[], _ settings: ConvexSettings, _ work: WorkProgress, _ threads: Int, isForced: Bool = false) throws(ConvexError) -> ConvexPiece[] {
         var parts = pieces
         // Each part has a name of its own, and a pair is worked out once.
         var names = (0..<pieces.count).toArray()
         var nextName = pieces.count
         var pairs = airs((0..<parts.count).flatMap { one in
             (one + 1..<parts.count.max(one + 1)).map { (one, $0) }
-        }.toArray(), parts, names, settings, isForced)
+        }.toArray(), parts, names, settings, threads, isForced)
 
         while !isForced || parts.count > settings.parts {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
             var places = Int[](repeating: -1, count: nextName)
             for at in 0..<names.count {
                 places[names[at]] = at
@@ -298,7 +322,7 @@ public struct ConvexParts: Sendable {
                 parts[one] = made
                 names[one] = nextName
                 nextName += 1
-                pairs.append(contentsOf: airs((0..<parts.count).filter { $0 != one }.map { ($0.min(one), $0.max(one)) }.toArray(), parts, names, settings, isForced))
+                pairs.append(contentsOf: airs((0..<parts.count).filter { $0 != one }.map { ($0.min(one), $0.max(one)) }.toArray(), parts, names, settings, threads, isForced))
                 isJoined = true
                 break
             }
@@ -313,7 +337,7 @@ public struct ConvexParts: Sendable {
 
     // The air that each two parts would have under one hull more than under their own: of those
     // near enough to be one, or of all with `isAny`.
-    private static fn airs(_ wanted: (Int, Int)[], _ parts: ConvexPiece[], _ names: Int[], _ settings: ConvexSettings, _ isAny: Bool) -> ConvexPair[] {
+    private static fn airs(_ wanted: (Int, Int)[], _ parts: ConvexPiece[], _ names: Int[], _ settings: ConvexSettings, _ threads: Int, _ isAny: Bool) -> ConvexPair[] {
         let near = wanted.filter { (one, two) in
             let slack = Vector3(repeating: settings.error)
             let (a, b) = (parts[one].bounds, parts[two].bounds)
@@ -321,7 +345,7 @@ public struct ConvexParts: Sendable {
         }.toArray()
 
         let (corners, volumes) = (parts.map { $0.hull.positions }.toArray(), parts.map { $0.hull.volume }.toArray())
-        let found = (0..<near.count).parallel.map { at in
+        let found = (0..<near.count).parallel.withDegree(threads).map { at in
             let (one, two) = near[at]
             return ConvexHull.of([corners[one], corners[two]].flatMap { $0 }.toArray()).map { $0.volume - volumes[one] - volumes[two] }
         }.toArray()
