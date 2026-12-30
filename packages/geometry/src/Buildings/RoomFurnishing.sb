@@ -29,6 +29,13 @@ struct RoomFurnishing {
     private var spots: Int[] = []
     private var isFull: Bool = false
 
+    // The cells that what is being put takes, and what each was; and what the flood of free cells
+    // keeps from one time to the next: when each was last seen, and which are to be looked at.
+    private var changes: (cell: Int, was: U8)[] = []
+    private var seen: I32[] = []
+    private var turn: I32 = 0
+    private var next: Int[] = []
+
     private static let cell: F32 = 0.1
 
     // 0.3 m, and no way between two cells is nearer to anything.
@@ -78,6 +85,7 @@ struct RoomFurnishing {
     // Which cells are far enough from the walls: line by line, as walls cross it.
     private mutating fn clear() {
         floor = U8[](repeating: 0, count: columns * rows)
+        seen = I32[](repeating: 0, count: columns * rows)
         for row in 0..<rows {
             let y = low.y + F32(row) * RoomFurnishing.cell
             var crossings: F32[] = []
@@ -105,13 +113,13 @@ struct RoomFurnishing {
                 let (a, b) = (ring[at], ring[(at + 1) % ring.count])
                 let along = (b - a) / (b - a).length.maximum(1e-9)
                 let across = Vector2(-along.y, along.x)
-                block([a - across * 1e-3, b - across * 1e-3, b + across * 1e-3, a + across * 1e-3], &floor)
+                block([a - across * 1e-3, b - across * 1e-3, b + across * 1e-3, a + across * 1e-3])
             }
         }
     }
 
-    // Takes the cells too near to a box.
-    private fn block(_ loop: Vector2[], _ cells: inout U8[]) {
+    // Takes the cells too near to a box, and notes what they were.
+    private mutating fn block(_ loop: Vector2[]) {
         let near = RoomFurnishing.near
         let middle = (loop[0] + loop[2]) * 0.5
         let (wide, deep) = ((loop[1] - loop[0]).length, (loop[3] - loop[0]).length)
@@ -126,7 +134,11 @@ struct RoomFurnishing {
                 let far = u * u + v * v
                 if far < near * near {
                     let cell = row * columns + column
-                    cells[cell] = far < RoomFurnishing.body * RoomFurnishing.body ? 0 : cells[cell].min(1)
+                    let (was, now) = (floor[cell], far < RoomFurnishing.body * RoomFurnishing.body ? 0 as U8 : floor[cell].min(1))
+                    if now != was {
+                        floor[cell] = now
+                        changes.append((cell: cell, was: was))
+                    }
                 }
             }
         }
@@ -150,22 +162,22 @@ struct RoomFurnishing {
 
     // Two boxes that are turned, with nothing in both.
     private static fn isApart(_ a: Vector2[], _ b: Vector2[]) -> Bool {
-        for loop in [a, b] {
-            for side in 0..<2 {
-                let axis = loop[side + 1] - loop[side]
-                let (one, other) = (a.map { $0.dot(axis) }.toArray(), b.map { $0.dot(axis) }.toArray())
-                if one.max()! <= other.min()! || other.max()! <= one.min()! {
-                    return true
-                }
-            }
-        }
-
-        return false
+        return isApart(a, b, along: a[1] - a[0]) || isApart(a, b, along: a[2] - a[1]) || isApart(a, b, along: b[1] - b[0]) || isApart(a, b, along: b[2] - b[1])
     }
 
-    // Puts one of a rule, with what goes with it, at the first place that is free of those a seed
-    // orders.
-    mutating fn put(_ rule: FurnitureRule, _ seed: Seed) -> Bool {
+    private static fn isApart(_ a: Vector2[], _ b: Vector2[], along axis: Vector2) -> Bool {
+        var (low, high, from, to) = (F32.infinity, -F32.infinity, F32.infinity, -F32.infinity)
+        for at in 0..<4 {
+            let (one, other) = (a[at].dot(axis), b[at].dot(axis))
+            (low, high) = (low.minimum(one), high.maximum(one))
+            (from, to) = (from.minimum(other), to.maximum(other))
+        }
+
+        return high <= from || to <= low
+    }
+
+    // Where a rule's may be, for `put`.
+    fn places(of rule: FurnitureRule) -> (middle: Vector2, front: Vector2)[] {
         var places: (middle: Vector2, front: Vector2)[] = []
         for ring in shape.rings {
             for at in 0..<ring.count {
@@ -199,6 +211,12 @@ struct RoomFurnishing {
             }
         }
 
+        return places
+    }
+
+    // Puts one of a rule, with what goes with it, at the first place that is free of those a seed
+    // orders.
+    mutating fn put(_ rule: FurnitureRule, _ places: (middle: Vector2, front: Vector2)[], _ seed: Seed) -> Bool {
         // From a random place on with a step that reaches all of them once.
         let count = places.count
         if count == 0 || isFull {
@@ -256,14 +274,12 @@ struct RoomFurnishing {
             ahead.append(before)
         }
 
-        var cells = floor
+        changes.removeAll(keepingCapacity: true)
         for own in loops {
-            block(own, &cells)
+            block(own)
         }
 
         // Next to each piece there is somewhere that one can come to, from every door.
-        let before = floor
-        floor = cells
         var own: Int[] = []
         for piece in pieces {
             let side = Vector2(piece.front.y, -piece.front.x)
@@ -274,7 +290,10 @@ struct RoomFurnishing {
         }
 
         if own.count < pieces.count || !isJoined([spots, own].flatMap { $0 }.toArray()) {
-            floor = before
+            for change in changes.reversed() {
+                floor[change.cell] = change.was
+            }
+
             return false
         }
 
@@ -293,26 +312,38 @@ struct RoomFurnishing {
     // Whether all of some cells are in one part of the free ones, with nine tenths of those; and
     // whether nine tenths of where someone fits are next to it, so that no aisle is cut off that
     // is too narrow to have free ones.
-    private fn isJoined(_ spots: Int[]) -> Bool {
+    private mutating fn isJoined(_ spots: Int[]) -> Bool {
         if floor[spots[0]] < 2 {
             return false
         }
 
-        var isSeen = Bool[](repeating: false, count: floor.count)
-        var next = [spots[0]]
-        isSeen[spots[0]] = true
+        turn += 1
+        next.removeAll(keepingCapacity: true)
+        next.append(spots[0])
+        seen[spots[0]] = turn
         var at = 0
         while at < next.count {
             let cell = next[at]
             at += 1
             let column = cell % columns
-            for (isThere, other) in [(column > 0, cell - 1), (column + 1 < columns, cell + 1), (cell >= columns, cell - columns), (cell + columns < floor.count, cell + columns)] where isThere && floor[other] == 2 && !isSeen[other] {
-                isSeen[other] = true
-                next.append(other)
+            if column > 0 {
+                look(cell - 1)
+            }
+
+            if column + 1 < columns {
+                look(cell + 1)
+            }
+
+            if cell >= columns {
+                look(cell - columns)
+            }
+
+            if cell + columns < floor.count {
+                look(cell + columns)
             }
         }
 
-        if !spots.allSatisfy({ isSeen[$0] }) {
+        if !spots.allSatisfy({ seen[$0] == turn }) {
             return false
         }
 
@@ -320,14 +351,27 @@ struct RoomFurnishing {
         for cell in 0..<floor.count where floor[cell] > 0 {
             free += floor[cell] == 2 ? 1 : 0
             open += 1
-            let (row, column) = (cell / columns, cell % columns)
-            let isNear = isSeen[cell] || ((row - 1).max(0)...(row + 1).min(rows - 1)).contains(where: { z in
-                ((column - 1).max(0)...(column + 1).min(columns - 1)).contains(where: { isSeen[z * columns + $0] })
-            })
-
-            reached += isNear ? 1 : 0
+            reached += seen[cell] == turn || isBesideSeen(cell) ? 1 : 0
         }
 
         return next.count * 10 >= free * 9 && reached * 10 >= open * 9
+    }
+
+    private mutating fn look(_ cell: Int) {
+        if floor[cell] == 2 && seen[cell] != turn {
+            seen[cell] = turn
+            next.append(cell)
+        }
+    }
+
+    private fn isBesideSeen(_ cell: Int) -> Bool {
+        let (row, column) = (cell / columns, cell % columns)
+        for z in (row - 1).max(0)..<(row + 2).min(rows) {
+            for x in (column - 1).max(0)..<(column + 2).min(columns) where seen[z * columns + x] == turn {
+                return true
+            }
+        }
+
+        return false
     }
 }
