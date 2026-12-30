@@ -44,6 +44,11 @@ public final class GpuSculpture {
     // A failure left pieces out.
     private var isStale: Bool = false
 
+    // Some of the blocks are changed and others are not yet; and the failure that left it so,
+    // after which nothing here can be told.
+    private var isHalfDone: Bool = false
+    private var broken: GpuError? = none
+
     // How many blocks, and pieces, are done at a time; and how many brushes.
     private static let batch: Int = 512
     private static let brushesAtOnce: Int = 1024
@@ -121,9 +126,17 @@ public final class GpuSculpture {
     /// Does what `Sculpture.apply` does, in frames of its own that are waited for, and says which
     /// blocks' pieces may be others now. No frame that draws the pieces may be on its way.
     ///
-    /// Throws `Unsuitable` for a brush the CPU's throws for, and then it is as it was; and
-    /// `OutOfMemory`, and then a later call makes the pieces that are left out.
+    /// Throws `Unsuitable` for a brush the CPU's throws for, and then it is as it was. Throws
+    /// `OutOfMemory`: where there was no room for the blocks, the strokes are not done, and it is as
+    /// it was, but for those before them where there are more than 1,024, which are done in so many
+    /// at a time; and where there was none for the pieces, they are done, and a later call makes
+    /// the pieces that are left out. A device that fails while the blocks are changed leaves it of
+    /// no use: every call throws what that was.
     public fn apply(_ strokes: SculptBrush[]) throws(GpuError) -> Int3[] {
+        if let broken {
+            throw broken
+        }
+
         var changed: [Int: Bool] = [:]
         // All that is wrong is found before anything is done.
         var trial = shape
@@ -149,10 +162,15 @@ public final class GpuSculpture {
                 throw .Unsuitable(error.description())
             }
 
-            let old = shape
-            shape = next
-            isStale = true
-            try change(plan, part, from: old)
+            do {
+                try change(plan, part, to: next)
+            } catch {
+                if isHalfDone {
+                    broken = error
+                }
+
+                throw error
+            }
 
             isStale = false
             for block in plan.touched {
@@ -173,6 +191,10 @@ public final class GpuSculpture {
 
     /// The whole surface as one mesh, fetched in frames of its own.
     public fn mesh() throws(GpuError) -> EditMesh {
+        if let broken {
+            throw broken
+        }
+
         let corners = try held[GpuSculpture.corners].read()
         let indices = try held[GpuSculpture.indices].readWords()
         return VolumePiece.joined(pieces.map { GpuSculpture.piece($0.block, corners[$0.firstCorner * 8..<($0.firstCorner + $0.corners) * 8], indices[$0.firstIndex..<$0.firstIndex + $0.indices]) }.toArray())
@@ -180,6 +202,10 @@ public final class GpuSculpture {
 
     /// The solid as it is now, on the CPU, fetched in frames of its own.
     public fn sculpture() throws(GpuError) -> Sculpture {
+        if let broken {
+            throw broken
+        }
+
         let all = try held[GpuSculpture.samples].read(0, shape.samples.count * 4096)
         var made = shape
         for slot in shape.states where slot >= 0 {
@@ -268,8 +294,9 @@ public final class GpuSculpture {
         }
     }
 
-    private fn change(_ plan: SculptPlan, _ strokes: SculptBrush[], from old: Sculpture) throws(GpuError) {
-        try grow(GpuSculpture.samples, shape.samples.count * 4096, isKept: true)
+    // All there has to be room for is made before anything is changed.
+    private fn change(_ plan: SculptPlan, _ strokes: SculptBrush[], to next: Sculpture) throws(GpuError) {
+        try grow(GpuSculpture.samples, next.samples.count * 4096, isKept: true)
         var numbers: F32[] = []
         for brush in strokes {
             let back = brush.turn.conjugate
@@ -279,15 +306,11 @@ public final class GpuSculpture {
 
         try grow(GpuSculpture.brushes, numbers.count, isKept: false)
         try held[GpuSculpture.brushes].upload(numbers)
-        let blocks = plan.touched.filter { shape.states[$0] >= 0 }.toArray()
-        for block in plan.touched {
-            forget(block)
-        }
-
+        let blocks = plan.touched.filter { next.states[$0] >= 0 }.toArray()
         var words: I32[] = []
         // Which blocks have other places now.
-        for block in plan.touched where shape.states[block] != old.states[block] {
-            words.append(contentsOf: [I32(block), shape.states[block]])
+        for block in plan.touched where next.states[block] != shape.states[block] {
+            words.append(contentsOf: [I32(block), next.states[block]])
         }
 
         let table = words.count / 2
@@ -323,6 +346,13 @@ public final class GpuSculpture {
         }
 
         try send(words)
+        shape = next
+        isStale = true
+        isHalfDone = true
+        for block in plan.touched {
+            forget(block)
+        }
+
         var begin = 0
         for end in ends {
             try kernels.alone("brushes on a solid") { list in
@@ -333,6 +363,8 @@ public final class GpuSculpture {
                 }
             }
 
+            // What is left is to look which blocks can go, and the pieces.
+            isHalfDone = end < plan.edits.count
             let results = try held[GpuSculpture.results].readWords()
             for number in begin..<end {
                 let block = plan.edits[number].block
@@ -388,7 +420,13 @@ public final class GpuSculpture {
                 var (corner, index) = (0, 0)
                 if indices > 0 {
                     corner = try room(GpuSculpture.corners, points)
-                    index = try room(GpuSculpture.indices, indices)
+                    do {
+                        index = try room(GpuSculpture.indices, indices)
+                    } catch {
+                        cornerRoom.give(corner, points)
+                        throw error
+                    }
+
                     made[now[number]] = SculptPiece(block: shape.place(now[number]), firstCorner: corner, corners: points, firstIndex: index, indices: indices)
                     total += indices
                 }
