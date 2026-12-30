@@ -3,10 +3,19 @@ module Geometry.Points
 import Geometry
 import Sable.Collections
 import Sable.Concurrency
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 
 extension Scatter {
+    // Throws before what is asked for is taken.
+    private static fn check(_ limits: GeneratorLimits, _ count: Int, _ each: Int) throws(PointError) {
+        let bytes = count > Int.max / 2 / each ? .max : count * each + 1000
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+    }
+
     /// Points on a mesh's triangles, no two nearer than the distance as the crow flies, each
     /// turned so that its y stands on the surface. Attribute `triangle` has which of them it
     /// is on, by its place in `indices` over 3.
@@ -18,22 +27,37 @@ extension Scatter {
     /// A triangle that has no area or a corner that is no place has none. Throws
     /// `InvalidSetting`, for the indices too if there are not three for each triangle, all of
     /// them places in `positions`, and for the distance if there would be more than a
-    /// billion candidates.
+    /// billion candidates; `TooLarge` and `Canceled`.
     ///
     /// ```sable
     /// let box = MeshShapes.create(.Box)
     /// let points = try! Scatter.on(box.positions, box.triangulate()[0...], distance: 0.2, seed: Seed(1))
     /// assert(points.count > 100 && points.attribute("triangle")!.values.count == points.count)
     /// ```
-    public static fn on(_ positions: Vector3[:], _ indices: Int[:], distance: F32, seed: Seed) throws(PointError) -> PointSet {
+    public static fn on(_ positions: Vector3[:], _ indices: Int[:], distance: F32, seed: Seed, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(PointError) -> PointSet {
         try ScatterSettings(distance: distance).validate()
         if indices.count % 3 != 0 || indices.contains(where: { $0 < 0 || $0 >= positions.count }) {
             throw .InvalidSetting(name: "indices", reason: "must be three places in the positions for each triangle")
         }
 
+        var candidates: F64 = 0
+        for triangle in 0..<indices.count / 3 {
+            let (a, b, c) = (positions[indices[triangle * 3]], positions[indices[triangle * 3 + 1]], positions[indices[triangle * 3 + 2]])
+            let area = (b - a).cross(c - a).length * 0.5
+            candidates += area.isFinite ? F64(area) / (F64(distance) * F64(distance)) * 8 : 0
+        }
+
+        // Four columns and an order, some of them while they grow, and those that stay again.
+        let expected = Int(candidates.minimum(1e15)) + indices.count / 3
+        try check(limits, expected, 100)
+        let work = WorkProgress(progress, total: expected * 2, cancel: cancel)
         var (places, normals, ids, owners): (Vector3[], Vector3[], U64[], Int[]) = ([], [], [], [])
         for triangle in 0..<indices.count / 3 {
             let (a, b, c) = Scatter.ordered(positions[indices[triangle * 3]], positions[indices[triangle * 3 + 1]], positions[indices[triangle * 3 + 2]])
+            if triangle % 256 == 0 && work.isCanceled {
+                throw .Canceled
+            }
+
             let across = (b - a).cross(c - a)
             let normal = ScaleSafe.normal(a, b, c)
             if !across.isFinite || normal == .zero {
@@ -65,6 +89,8 @@ extension Scatter {
                 ids.append(own.bits(number, 2))
                 owners.append(triangle)
             }
+
+            work.finish(count)
         }
 
         // The strongest first; each stays if none that stayed is too near.
@@ -72,7 +98,16 @@ extension Scatter {
         var taken: [Int3: Int[]] = [:]
         var kept: Int[] = []
         let around = neighbors(1)
-        for at in order {
+        for number in 0..<order.count {
+            if number % 4096 == 4095 {
+                if work.isCanceled {
+                    throw .Canceled
+                }
+
+                work.finish(4096)
+            }
+
+            let at = order[number]
             let cell = Scatter.cell(places[at], distance)
             var isFree = true
             for near in around where isFree {
@@ -88,7 +123,12 @@ extension Scatter {
             }
         }
 
+        if work.isCanceled {
+            throw .Canceled
+        }
+
         kept.sort()
+        work.done()
         return try PointSet(kept.map { places[$0] }.toArray(), rotations: kept.map { Quaternion(from: .unitY, to: normals[$0]) }.toArray(), ids: kept.map { ids[$0] }.toArray(), attributes: [PointAttribute("triangle", kept.map { F32(owners[$0]) }.toArray())])
     }
 
@@ -98,13 +138,13 @@ extension Scatter {
     /// `isInside` is asked on many threads, and of a place maybe more than once.
     ///
     /// Throws `InvalidSetting`, for the box too if it is no place or has more than a billion
-    /// cells of half the distance.
+    /// cells of half the distance; `TooLarge` and `Canceled`.
     ///
     /// ```sable
     /// let ball = try! Scatter.within(BoundingBox(Vector3(-5, -5, -5), Vector3(5, 5, 5)), distance: 1, seed: Seed(1)) { $0.length < 5 }
     /// assert(ball.count > 200 && ball.positions.allSatisfy { $0.length < 5 })
     /// ```
-    public static fn within(_ box: BoundingBox, distance: F32, seed: Seed, _ isInside: @escaping @Sendable (Vector3) -> Bool = { _ in true }) throws(PointError) -> PointSet {
+    public static fn within(_ box: BoundingBox, distance: F32, seed: Seed, limits: GeneratorLimits = GeneratorLimits(), _ isInside: @escaping @Sendable (Vector3) -> Bool = { _ in true }, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(PointError) -> PointSet {
         try ScatterSettings(distance: distance).validate()
         let side = distance * 0.5
         let size = (box.maximum - box.minimum) / side
@@ -121,7 +161,14 @@ extension Scatter {
             return PointSet(made: [], ids: [])
         }
 
-        let found = (0..<many.0 * many.1 * many.2).parallel.map { number in
+        // One in fifteen is a point, twice over with its cell and once without.
+        try check(limits, wide.0 * wide.1 * wide.2 / 8 + 1, 100)
+        let work = WorkProgress(progress, total: many.0 * many.1 * many.2, cancel: cancel)
+        let found = (0..<many.0 * many.1 * many.2).parallel.withDegree(limits.threads).map { number in
+            if work.isCanceled {
+                return SpacePoint[]()
+            }
+
             let (x, y, z) = (number % many.0 * block, number / many.0 % many.1 * block, number / many.0 / many.1 * block)
             var own: SpacePoint[] = []
             cells.points((x: Int(first.x) + x, y: Int(first.y) + y, z: Int(first.z) + z), (x: block.min(wide.0 - x), y: block.min(wide.1 - y), z: block.min(wide.2 - z))) { point in
@@ -131,11 +178,16 @@ extension Scatter {
                 }
             }
 
+            work.finish()
             return own
         }
 
+        if work.isCanceled {
+            throw .Canceled
+        }
+
         // In the order of the cells, whatever the blocks are.
-        let layers = (0..<many.2).parallel.map { layer in
+        let layers = (0..<many.2).parallel.withDegree(limits.threads).map { layer in
             found[layer * many.0 * many.1..<(layer + 1) * many.0 * many.1].flatMap { $0 }.toArray().sorted { one, two in
                 let (a, b) = (one.cell, two.cell)
                 return a.z != b.z ? a.z < b.z : (a.y != b.y ? a.y < b.y : a.x < b.x)
@@ -143,6 +195,7 @@ extension Scatter {
         }
 
         let kept = layers.flatMap { $0 }.toArray()
+        work.done()
         return PointSet(made: kept.map { $0.at }.toArray(), ids: kept.map { $0.id }.toArray())
     }
 
@@ -152,13 +205,13 @@ extension Scatter {
     /// meters each is from the line's start. What chance gives one hangs on its number along the
     /// line, and so on how long the line is before it.
     ///
-    /// Throws `InvalidSetting`, for the line too if a place of it is none.
+    /// Throws `InvalidSetting`, for the line too if a place of it is none; `TooLarge` and `Canceled`.
     ///
     /// ```sable
     /// let posts = try! Scatter.along([Vector3(0, 0, 0), Vector3(10, 0, 0), Vector3(10, 0, 10)], spacing: 2, seed: Seed(1))
     /// assert(posts.count == 10 && posts.positions[0] == Vector3(1, 0, 0) && posts.positions[9].z == 9)
     /// ```
-    public static fn along(_ line: Vector3[], isClosed: Bool = false, spacing: F32, unevenness: F32 = 0, seed: Seed) throws(PointError) -> PointSet {
+    public static fn along(_ line: Vector3[], isClosed: Bool = false, spacing: F32, unevenness: F32 = 0, seed: Seed, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(PointError) -> PointSet {
         try ScatterSettings(distance: spacing).validate()
         if !line.allSatisfy({ $0.isFinite }) || !(unevenness >= 0) || unevenness > 1 {
             throw .InvalidSetting(name: "line", reason: "must be places, and unevenness 0 to 1")
@@ -182,8 +235,18 @@ extension Scatter {
         // Rounding that takes a hair off the last is not to lose it.
         let whole = Int(count + 1e-5)
         var (positions, rotations, ids, places): (Vector3[], Quaternion[], U64[], F32[]) = ([], [], [], [])
+        try check(limits, whole, 90)
+        let work = WorkProgress(progress, total: whole.max(1), cancel: cancel)
         var piece = 1
         for number in 0..<whole {
+            if number % 4096 == 0 {
+                if work.isCanceled {
+                    throw .Canceled
+                }
+
+                work.finish(number > 0 ? 4096 : 0)
+            }
+
             let place = ((F64(number) + 0.5 + F64((seed.unit(number, 0) - 0.5) * unevenness)) * F64(spacing)).minimum(far[far.count - 1])
             while piece < ends.count - 1 && far[piece] < place {
                 piece += 1
@@ -197,6 +260,11 @@ extension Scatter {
             places.append(F32(place))
         }
 
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
         return try PointSet(positions, rotations: rotations, ids: ids, attributes: [PointAttribute("along", places)])
     }
 
@@ -206,13 +274,13 @@ extension Scatter {
     ///
     /// Throws `InvalidSetting`, for the region too if it is no place, has more than a
     /// hundred million squares or goes farther from the origin than 2²⁰ of them, where a place is
-    /// rounded by a sixteenth of one.
+    /// rounded by a sixteenth of one; `TooLarge` and `Canceled`.
     ///
     /// ```sable
     /// let orchard = try! Scatter.grid(Vector2(0, 0), Vector2(50, 30), spacing: 5, seed: Seed(1))
     /// assert(orchard.count == 60 && orchard.positions[0] == Vector3(2.5, 0, 2.5))
     /// ```
-    public static fn grid(_ low: Vector2, _ high: Vector2, spacing: F32, unevenness: F32 = 0, seed: Seed) throws(PointError) -> PointSet {
+    public static fn grid(_ low: Vector2, _ high: Vector2, spacing: F32, unevenness: F32 = 0, seed: Seed, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(PointError) -> PointSet {
         try ScatterSettings(distance: spacing).validate()
         let (first, last) = (low / spacing, high / spacing)
         if !low.isFinite || !high.isFinite || !((last.x - first.x + 2).maximum(1) * (last.y - first.y + 2).maximum(1) < 1e8) || !(first.length < Scatter.farthest) || !(last.length < Scatter.farthest) || !(unevenness >= 0) || unevenness > 1 {
@@ -224,7 +292,15 @@ extension Scatter {
             return PointSet(made: [], ids: [])
         }
 
+        let rows = Int(last.y.rounded(.Down)) - Int(first.y.rounded(.Down)) + 1
+        try check(limits, rows * (Int(last.x.rounded(.Down)) - Int(first.x.rounded(.Down)) + 1), 45)
+        let work = WorkProgress(progress, total: rows, cancel: cancel)
         for z in Int(first.y.rounded(.Down))..<Int(last.y.rounded(.Down)) + 1 {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
+            work.finish()
             for x in Int(first.x.rounded(.Down))..<Int(last.x.rounded(.Down)) + 1 {
                 let at = Vector2(F32(x) + 0.5 + (seed.unit(x, z, 0) - 0.5) * unevenness, F32(z) + 0.5 + (seed.unit(x, z, 1) - 0.5) * unevenness) * spacing
                 if at.x >= low.x && at.x < high.x && at.y >= low.y && at.y < high.y {
@@ -234,6 +310,11 @@ extension Scatter {
             }
         }
 
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
         return PointSet(made: positions, ids: ids)
     }
 
@@ -242,20 +323,28 @@ extension Scatter {
     /// of them. They are as high as their parent. What comes of a parent hangs on its id and
     /// the seed, or on its place in the set if it has none. Attribute `parent` has that place.
     ///
-    /// Throws `InvalidSetting`.
+    /// Throws `InvalidSetting`, `TooLarge`, for as many as there may be, and `Canceled`.
     ///
     /// ```sable
     /// let parents = try! PointSet([Vector3(0, 5, 0), Vector3(100, 0, 0)])
     /// let ferns = try! Scatter.clusters(round: parents, count: 3...6, radius: 4, seed: Seed(1))
     /// assert(ferns.count >= 6 && ferns.count <= 12 && ferns.positions[0].y == 5)
     /// ```
-    public static fn clusters(round parents: PointSet, count: ClosedRange<Int>, radius: F32, seed: Seed) throws(PointError) -> PointSet {
+    public static fn clusters(round parents: PointSet, count: ClosedRange<Int>, radius: F32, seed: Seed, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(PointError) -> PointSet {
         if count.lowerBound < 0 || count.upperBound > 1_000_000 || !(radius >= 0) || !radius.isFinite {
             throw .InvalidSetting(name: "count", reason: "must be 0 to a million, and radius 0 or more")
         }
 
+        // As many as there may be of each.
+        try check(limits, parents.count * count.upperBound, 50)
+        let work = WorkProgress(progress, total: parents.count.max(1), cancel: cancel)
         var (positions, ids, owners): (Vector3[], U64[], F32[]) = ([], [], [])
         for parent in 0..<parents.count {
+            if work.isCanceled {
+                throw .Canceled
+            }
+
+            work.finish()
             let own = Seed(Seed.mixed(seed.value ^ (parents.ids.isEmpty ? seed.bits(parent) : parents.ids[parent])))
             let many = count.lowerBound + own.index(below: count.upperBound - count.lowerBound + 1, 0)
             for number in 0..<many {
@@ -267,6 +356,11 @@ extension Scatter {
             }
         }
 
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
         return try PointSet(positions, ids: ids, attributes: [PointAttribute("parent", owners)])
     }
 

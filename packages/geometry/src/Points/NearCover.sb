@@ -92,20 +92,20 @@ public struct NearCover: Sendable {
     /// the grid, nor where the ground or the density is no number.
     ///
     /// Throws `InvalidSetting`, for a viewer that is nowhere or 2²⁰ cells or more from the origin
-    /// too: there things are rounded by a sixteenth of a cell.
-    public fn points(near viewer: Vector2, on ground: Field, densities: Field? = none, seed: Seed, threads: Int = 0) throws(PointError) -> PointSet {
+    /// too: there things are rounded by a sixteenth of a cell. `TooLarge` and `Canceled`.
+    public fn points(near viewer: Vector2, on ground: Field, densities: Field? = none, seed: Seed, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(PointError) -> PointSet {
         try validate()
-        return try made(viewer - Vector2(reach, reach), viewer + Vector2(reach, reach), ground, densities, seed, threads, viewer: viewer)
+        return try made(viewer - Vector2(reach, reach), viewer + Vector2(reach, reach), ground, densities, seed, limits, progress, cancel, viewer: viewer)
     }
 
     /// The same things between two corners, x and z, as they are near a viewer. Throws as
     /// `points(near:)`, and for more than 4096 cells along a side.
-    public fn points(from low: Vector2, to high: Vector2, on ground: Field, densities: Field? = none, seed: Seed, threads: Int = 0) throws(PointError) -> PointSet {
+    public fn points(from low: Vector2, to high: Vector2, on ground: Field, densities: Field? = none, seed: Seed, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(PointError) -> PointSet {
         try validate()
-        return try made(low, high, ground, densities, seed, threads, viewer: none)
+        return try made(low, high, ground, densities, seed, limits, progress, cancel, viewer: none)
     }
 
-    private fn made(_ low: Vector2, _ high: Vector2, _ ground: Field, _ densities: Field?, _ seed: Seed, _ threads: Int, viewer: Vector2?) throws(PointError) -> PointSet {
+    private fn made(_ low: Vector2, _ high: Vector2, _ ground: Field, _ densities: Field?, _ seed: Seed, _ limits: GeneratorLimits, _ progress: @escaping @Sendable (F32) -> Void, _ cancel: CancellationToken, viewer: Vector2?) throws(PointError) -> PointSet {
         if let densities, densities.grid != ground.grid {
             throw .InvalidSetting(name: "densities", reason: "must have the ground's grid")
         }
@@ -129,14 +129,26 @@ public struct NearCover: Sendable {
         let margin = NearCover.rounds
         let (width, depth) = (columns + 2 * margin, rows + 2 * margin)
         let (firstX, firstZ) = (left - margin, top - margin)
+        // What each cell would have, whether it stays, and about half of them again as points.
+        let bytes = width * depth * 110 + 1000
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        let work = WorkProgress(progress, total: depth * (NearCover.rounds + 1), cancel: cancel)
         let choices = shares
         let key = NearCover.key(seed)
-        let limits = kinds.map { NearCover.steepness($0.steepest) }.toArray()
+        let steepest = kinds.map { NearCover.steepness($0.steepest) }.toArray()
         var candidates = CoverCandidate[](repeating: CoverCandidate(), count: width * depth)
-        candidates.parallelModifyChunks(of: width, degree: threads) { row in
+        candidates.parallelModifyChunks(of: width, degree: limits.threads) { row in
+            if work.isCanceled {
+                return
+            }
+
+            work.finish()
             let z = row.startIndex / width
             for x in 0..<width {
-                row[x] = candidate(firstX + x, firstZ + z, key, ground, densities, choices, limits)
+                row[x] = candidate(firstX + x, firstZ + z, key, ground, densities, choices, steepest)
             }
         }
 
@@ -144,7 +156,12 @@ public struct NearCover: Sendable {
         for _ in 0..<NearCover.rounds {
             let (before, all) = (states[0...], candidates[0...])
             var next = states
-            next.parallelModifyChunks(of: width, degree: threads) { row in
+            next.parallelModifyChunks(of: width, degree: limits.threads) { row in
+                if work.isCanceled {
+                    return
+                }
+
+                work.finish()
                 let z = row.startIndex / width
                 for x in 0..<width where row[x] == 1 {
                     row[x] = NearCover.settled(before, all, x, z, width, depth, side)
@@ -154,6 +171,11 @@ public struct NearCover: Sendable {
             states = next
         }
 
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
         var (positions, rotations, scales): (Vector3[], Quaternion[], Vector3[]) = ([], [], [])
         var (ids, numbers): (U64[], F32[]) = ([], [])
         let from = reach * thinning
