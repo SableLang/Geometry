@@ -147,7 +147,23 @@ struct RouteBuilder {
             moves = (kind: link.kind, moves: RouteMoves(rules, settings.step, width))
         }
 
-        guard let way = try find(start, end, rules, moves!.moves, report) else {
+        var most: F32 = 0
+        fn told(_ share: F32) {
+            if share > most {
+                most = share
+                report(share)
+            }
+        }
+
+        // One way to each state is kept, and one that was given up as another touched itself may
+        // have been the only one. A road goes both ways, and from its other end others are kept.
+        var isTouched = false
+        var found = try find(start, end, rules, moves!.moves, &isTouched, told)
+        if found == none && isTouched {
+            found = try find(end, start, rules, moves!.moves, &isTouched, told)
+        }
+
+        guard let way = found else {
             return .NoWay
         }
 
@@ -155,7 +171,7 @@ struct RouteBuilder {
         return none
     }
 
-    private fn find(_ start: Int, _ end: Int, _ rules: RouteRules, _ moves: RouteMoves, _ report: (F32) -> Void) throws(RoadError) -> (state: Int, step: Step)[]? {
+    private fn find(_ start: Int, _ end: Int, _ rules: RouteRules, _ moves: RouteMoves, _ isTouched: inout Bool, _ report: (F32) -> Void) throws(RoadError) -> (state: Int, step: Step)[]? {
         let count = width * depth * 16
         var costs = F32[](repeating: .infinity, count: count)
         var before = I32[](repeating: -1, count: count)
@@ -197,18 +213,6 @@ struct RouteBuilder {
                 continue
             }
 
-            // What turns about on a slope may come to itself again, and is no way then.
-            if before[state] >= 0 {
-                let from = Int(before[state])
-                let turn = turned[from].now + (state % 16 - from % 16 + 24) % 16 - 8
-                turned[state] = (now: turn, least: turned[from].least.min(turn), most: turned[from].most.max(turn))
-            }
-
-            if turned[state].most - turned[state].least >= 7 && !isApart(state, before, steps, moves) {
-                costs[state] = .infinity
-                continue
-            }
-
             isDone[state] = true
             let (cell, heading) = (state / 16, state % 16)
             if cell == end {
@@ -234,6 +238,17 @@ struct RouteBuilder {
                         return
                     }
 
+                    // What turns about on a slope may come to itself again, and is no way then. One
+                    // that was found before and stays apart is kept.
+                    let from = turned[state]
+                    let turn = from.now + (to % 16 - heading + 24) % 16 - 8
+                    let (low, high) = (from.least.min(turn), from.most.max(turn))
+                    if high - low >= 7 && !isApart(state, to, step, before, steps, moves) {
+                        isTouched = true
+                        return
+                    }
+
+                    turned[to] = (now: turn, least: low, most: high)
                     highest[to] = isKnown ? levels[to / 16] : highest[state] + grade * long
                     lowest[to] = isKnown ? -F32.infinity : must
                     costs[to] = cost
@@ -287,29 +302,19 @@ struct RouteBuilder {
         return toX >= 0 && toZ >= 0 && toX < width && toZ < depth ? toZ * width + toX : -1
     }
 
-    // The line of the last step to a state, if it is newly built.
-    private fn line(_ state: Int, _ before: I32[], _ steps: Step[], _ moves: RouteMoves) -> Vector2[] {
-        let from = Int(before[state])
-        if from < 0 {
-            return []
-        }
-
+    // The line of a step, if it is newly built.
+    private fn line(_ from: Int, _ state: Int, _ step: Step, _ moves: RouteMoves) -> Vector2[] {
         let start = place(from / 16)
-        return match steps[state] {
+        return match step {
             case .Move(let number) => moves.moves[from % 16][number].line(start)
             case .Span(_)          => [start, place(state / 16)]
             case _                 => []
         }
     }
 
-    // Where the last step to a state strays, if it is newly built.
-    private fn box(_ state: Int, _ before: I32[], _ steps: Step[], _ moves: RouteMoves) -> (low: Vector2, high: Vector2)? {
-        let from = Int(before[state])
-        if from < 0 {
-            return none
-        }
-
-        match steps[state] {
+    // Where a step strays, if it is newly built.
+    private fn box(_ from: Int, _ state: Int, _ step: Step, _ moves: RouteMoves) -> (low: Vector2, high: Vector2)? {
+        match step {
             case .Move(let number) => {
                 let start = place(from / 16)
                 return (low: start + moves.moves[from % 16][number].low, high: start + moves.moves[from % 16][number].high)
@@ -322,9 +327,9 @@ struct RouteBuilder {
         }
     }
 
-    // Whether the last step to a state stays off all before it.
-    private fn isApart(_ state: Int, _ before: I32[], _ steps: Step[], _ moves: RouteMoves) -> Bool {
-        guard let last = box(state, before, steps, moves) else {
+    // Whether a step from a state to another stays off all before it.
+    private fn isApart(_ from: Int, _ state: Int, _ step: Step, _ before: I32[], _ steps: Step[], _ moves: RouteMoves) -> Bool {
+        guard let last = box(from, state, step, moves) else {
             return true
         }
 
@@ -332,7 +337,7 @@ struct RouteBuilder {
         let (low, high) = (last.low - Vector2(room, room), last.high + Vector2(room, room))
         var own: Vector2[] = []
         // The step just before it goes over into it.
-        var at = Int(before[state])
+        var at = from
         let cell = state / 16
         var isNext = true
         while at >= 0 {
@@ -340,18 +345,19 @@ struct RouteBuilder {
                 return false
             }
 
-            if !isNext, let other = box(at, before, steps, moves), other.low.x <= high.x && other.high.x >= low.x && other.low.y <= high.y && other.high.y >= low.y {
+            let back = Int(before[at])
+            if !isNext && back >= 0, let other = box(back, at, steps[at], moves), other.low.x <= high.x && other.high.x >= low.x && other.low.y <= high.y && other.high.y >= low.y {
                 if own.isEmpty {
-                    own = line(state, before, steps, moves)
+                    own = line(from, state, step, moves)
                 }
 
-                if RouteBuilder.touches(own, line(at, before, steps, moves), room) {
+                if RouteBuilder.touches(own, line(back, at, steps[at], moves), room) {
                     return false
                 }
             }
 
             isNext = false
-            at = Int(before[at])
+            at = back
         }
 
         return true
