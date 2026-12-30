@@ -124,7 +124,8 @@ public struct Fracture {
     /// the count of them for the last.
     ///
     /// Throws `NotAPlace` for the solid or a cutter with a corner that is none, `NotClosed` for one
-    /// that is not closed, and `NoInside` for one that is inside out or flat.
+    /// that is not closed, and `NoInside` for one that is inside out or flat;
+    /// and `Canceled`.
     ///
     /// ```sable
     /// let rough = try! Noise(NoiseSettings(feature: 0.4), seed: Seed(1))
@@ -132,25 +133,34 @@ public struct Fracture {
     /// let halves = try! Fracture(MeshShapes.create(.Box), cutters: [wall])
     /// assert(halves.pieces.count == 2 && halves.bonds.count == 1)
     /// ```
-    public init(_ mesh: EditMesh, cutters: EditMesh[]) throws(FractureError) {
+    public init(_ mesh: EditMesh, cutters: EditMesh[], progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FractureError) {
         let solid = try SolidFaces.checked(mesh)
         for cutter in cutters {
             _ = try SolidFaces.checked(cutter)
         }
 
-        let cells = solid.apart().map { Fracture.cells($0, cutters) }.toArray()
+        let solids = solid.apart()
+        let work = WorkProgress(progress, total: solids.count * cutters.count, cancel: cancel)
+        let cells = solids.map { Fracture.cells($0, cutters, work) }.toArray()
+        if work.isCanceled {
+            throw .Canceled
+        }
+
         self = Fracture((0..<cutters.count + 1).map { cell in
             cells.map { $0[cell] }.toArray()
         }.toArray())
+
+        work.done()
     }
 
     // What of a solid is in each cutter, and what is left.
-    private static fn cells(_ solid: SolidFaces, _ cutters: EditMesh[]) -> SolidFaces[] {
+    private static fn cells(_ solid: SolidFaces, _ cutters: EditMesh[], _ work: WorkProgress) -> SolidFaces[] {
         var rest = solid
         var cells: SolidFaces[] = []
         for number in 0..<cutters.count {
-            if rest.loops.isEmpty {
+            if rest.loops.isEmpty || work.isCanceled {
                 cells.append(SolidFaces())
+                work.finish()
                 continue
             }
 
@@ -164,6 +174,7 @@ public struct Fracture {
             let whole = rest.mesh()
             cells.append(SolidFaces(MeshBoolean.apply(whole, knife, .Intersection), like: rest))
             rest = SolidFaces(MeshBoolean.apply(whole, knife, .Difference), like: rest)
+            work.finish()
         }
 
         cells.append(rest)
@@ -352,7 +363,7 @@ public struct Fracture {
     /// There may be fewer than asked where the solid fills less than a thousandth of its box.
     /// Throws `NotAPlace`, `NotClosed`, `NoInside`, and `InvalidSetting` for fewer than 0 points or more
     /// than `mostSites`, a hit that is no place or a radius that is not more than 0.
-    public static fn sites(in mesh: EditMesh, count: Int, hit: Vector3? = none, radius: F32 = 1, seed: Seed) throws(FractureError) -> Vector3[] {
+    public static fn sites(in mesh: EditMesh, count: Int, hit: Vector3? = none, radius: F32 = 1, seed: Seed, threads: Int = 0) throws(FractureError) -> Vector3[] {
         let solid = try SolidFaces.checked(mesh)
         if count < 0 || count > mostSites || !(radius > 0) || !radius.isFinite || hit.map({ !$0.isFinite }) == true {
             throw .InvalidSetting(name: "count", reason: "must be between 0 and \(mostSites), the hit a place and the radius more than 0")
@@ -367,7 +378,7 @@ public struct Fracture {
         var found: Vector3[] = []
         for round in 0..<1000 where found.count < count {
             // Whether a place is inside is asked of every triangle, so all of a round's at once.
-            let tries = (0..<count * 6).parallel.map { number in
+            let tries = (0..<count * 6).parallel.withDegree(threads.max(0)).map { number in
                 let (step, way) = (round * count + number / 6, number % 6)
                 let at = low + size * Vector3(seed.unit(step, way, 0), seed.unit(step, way, 1), seed.unit(step, way, 2))
                 return (at: at, isInside: tree.contains(at))
