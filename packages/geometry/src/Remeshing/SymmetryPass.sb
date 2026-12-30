@@ -38,8 +38,9 @@ package enum SymmetryPass {
     private static let sine: F32 = 0.35
 
     /// The half behind the plane as the remesher is to be given it, and the
-    /// settings for it; none where the plane leaves nothing.
-    package static fn half(_ source: EditMesh, _ settings: RemeshSettings, _ plane: Plane, degree: Int? = none) -> (mesh: EditMesh, settings: RemeshSettings)? {
+    /// settings for it, and what conditioning finds and does on the whole of the source;
+    /// none where the plane leaves nothing.
+    package static fn half(_ source: EditMesh, _ settings: RemeshSettings, _ plane: Plane, degree: Int? = none) -> (mesh: EditMesh, settings: RemeshSettings, conditioning: ConditioningReport)? {
         if !(plane.normal.isFinite && plane.d.isFinite) || plane.normal.isZero {
             return none
         }
@@ -51,20 +52,34 @@ package enum SymmetryPass {
         // The two halves meet along the rim the cut leaves.
         inner.freezeBorder = true
         inner.guides = settings.guides.flatMap { SymmetryPass.behind($0, mirror) }.toArray()
-        var whole = source
+        var counted = settings.conditioning
         if settings.conditioning.shrinkwrap {
             // The opening of a half would be closed with the holes.
             let wrapped = MeshConditioner.condition(source, settings.conditioning, targetEdgeLength: Remesher.baseLength(.from(source), settings), degree: degree ?? 0)
-            whole = wrapped.view.toEditMesh()
             inner.conditioning.shrinkwrap = false
+            guard let cut = SymmetryPass.behind(wrapped.view.toEditMesh(), mirror) else {
+                return none
+            }
+
+            return (mesh: cut, settings: inner, conditioning: wrapped.report)
         }
 
+        guard let cut = SymmetryPass.behind(source, mirror) else {
+            return none
+        }
+
+        // Its counts are of the steps before the pre-remesh.
+        counted.preRemeshIterations = 0
+        return (mesh: cut, settings: inner, conditioning: MeshConditioner.condition(source, counted, degree: degree ?? 0).report)
+    }
+
+    private static fn behind(_ whole: EditMesh, _ mirror: Plane) -> EditMesh? {
         guard let cut = MeshBoolean.planeCut(whole, plane: mirror, keepFront: false, cap: false) else {
             return none
         }
 
         let open = SymmetryPass.withoutWalls(cut, mirror)
-        return open.isEmpty ? none : (mesh: open, settings: inner)
+        return open.isEmpty ? none : open
     }
 
     /// The whole of a remeshed half: its own faces and then their reflections, wound
@@ -275,10 +290,10 @@ package enum SymmetryPass {
 
     /// `Remesher.remesh` with `settings.symmetry` a plane.
     package static fn remesh(_ source: EditMesh, _ attributes: SourceAttributes, _ settings: RemeshSettings, _ plane: Plane, degree: Int?) throws(TransferError) -> (mesh: EditMesh, report: RemeshReport, transferred: TransferResult) {
-        guard let (half, inner) = SymmetryPass.half(source, settings, plane, degree: degree) else {
-            var whole = settings
-            whole.symmetry = none
-            var made = try Remesher.remesh(source, attributes: attributes, whole, degree: degree)
+        guard let (half, inner, whole) = SymmetryPass.half(source, settings, plane, degree: degree) else {
+            var plain = settings
+            plain.symmetry = none
+            var made = try Remesher.remesh(source, attributes: attributes, plain, degree: degree)
             made.report.warnings.append("Symmetry was requested and the plane cut left nothing to solve on, so the whole mesh was remeshed without it.")
             return made
         }
@@ -294,6 +309,7 @@ package enum SymmetryPass {
         var report = solved.report
         if solved.mesh.isEmpty {
             report.warnings.append("Symmetry was requested and the half the plane cut refused to remesh.")
+            report.conditioning = whole
             return (mesh: solved.mesh, report: report, transferred: TransferResult())
         }
 
@@ -319,9 +335,9 @@ package enum SymmetryPass {
 
         // The surface the half was made of, whole again: what the result is held to.
         let (conditioned, _) = SymmetryPass.reflect(solved.view.toEditMesh(), mirror, axis: axis)
+        report.conditioning = whole
         report.conditioning.mesh = conditioned.validate()
         report.conditioning.triangles = conditioned.faceCount
-        report.conditioning.shrinkwrapped = settings.conditioning.shrinkwrap
         let share = solved.view.diagonal / conditioned.bounds.size.length
         if share.isFinite {
             report.maxDeviation *= share
