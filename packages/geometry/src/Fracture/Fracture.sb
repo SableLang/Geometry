@@ -32,7 +32,9 @@ public struct Fracture {
     /// Cuts a closed solid into the cells round points: each place goes to the point it is
     /// nearest to (Voronoi). A cell of a solid with bays and holes may fall apart in several
     /// pieces. Points twice in one place are there once, and one that is no place not at all;
-    /// a cell that has none of the solid has no piece. One point leaves the solid whole.
+    /// a cell that has none of the solid has no piece. One point leaves the solid whole. Closed
+    /// parts of the mesh that only touch, each with corners of its own, as crates on each other,
+    /// are cut each alone and have pieces of their own.
     ///
     /// Throws `NotClosed` for a mesh that is not, `InvalidSetting` if no point is a place, and
     /// `Canceled`. A mesh without faces has no pieces.
@@ -53,12 +55,25 @@ public struct Fracture {
     // stay planes.
     init(_ mesh: EditMesh, sites points: Vector3[], weights: F32[], threads: Int, work: WorkProgress) throws(FractureError) {
         let solid = try SolidFaces.checked(mesh)
-
         if solid.loops.isEmpty {
             (pieces, bonds) = ([], [])
             return
         }
 
+        // How far it is, is told by the first of them.
+        let solids = solid.apart()
+        let cells = (0..<solids.count).map { Fracture.cells(solids[$0], points, weights, threads, work, isTold: $0 == 0) }.toArray()
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        self = Fracture((0..<points.count).map { cell in
+            cells.map { $0[cell] }.toArray()
+        }.toArray())
+    }
+
+    // What of a solid is in the cell of each point.
+    private static fn cells(_ solid: SolidFaces, _ points: Vector3[], _ weights: F32[], _ threads: Int, _ work: WorkProgress, isTold: Bool) -> SolidFaces[] {
         // Cutting costs by the faces there are, so each cell should start with few. How far each
         // reaches is found from a box round the solid; and then the solid is cut in halves
         // of cells, and those in halves, each to a box round all its cells. The box's own
@@ -76,7 +91,9 @@ public struct Fracture {
             var made: (cell: Int, faces: SolidFaces)[] = []
             for cell in last[number].cells where !work.isCanceled {
                 made.append((cell: cell, faces: last[number].solid.cell(points, weights, cell)))
-                work.finish()
+                if isTold {
+                    work.finish()
+                }
             }
 
             return made
@@ -89,11 +106,7 @@ public struct Fracture {
             }
         }
 
-        if work.isCanceled {
-            throw .Canceled
-        }
-
-        self = Fracture(cells)
+        return cells
     }
 
     /// Cuts a closed solid by others: what is in the first cutter, of the rest what is in the
@@ -109,11 +122,20 @@ public struct Fracture {
     /// assert(halves.pieces.count == 2 && halves.bonds.count == 1)
     /// ```
     public init(_ mesh: EditMesh, cutters: EditMesh[]) throws(FractureError) {
-        var rest = try SolidFaces.checked(mesh)
+        let solid = try SolidFaces.checked(mesh)
         for cutter in cutters {
             _ = try SolidFaces.checked(cutter)
         }
 
+        let cells = solid.apart().map { Fracture.cells($0, cutters) }.toArray()
+        self = Fracture((0..<cutters.count + 1).map { cell in
+            cells.map { $0[cell] }.toArray()
+        }.toArray())
+    }
+
+    // What of a solid is in each cutter, and what is left.
+    private static fn cells(_ solid: SolidFaces, _ cutters: EditMesh[]) -> SolidFaces[] {
+        var rest = solid
         var cells: SolidFaces[] = []
         for number in 0..<cutters.count {
             if rest.loops.isEmpty {
@@ -134,13 +156,16 @@ public struct Fracture {
         }
 
         cells.append(rest)
-        self = Fracture(cells)
+        return cells
     }
 
-    private init(_ cells: SolidFaces[]) {
+    // What is in each cell, of each solid that was cut alone.
+    private init(_ cells: SolidFaces[][]) {
         var pieces: FracturePiece[] = []
         for cell in 0..<cells.count {
-            pieces.append(contentsOf: cells[cell].pieces(cell))
+            for part in cells[cell] {
+                pieces.append(contentsOf: part.pieces(cell))
+            }
         }
 
         self.pieces = pieces
@@ -151,14 +176,21 @@ public struct Fracture {
     // of its own. A piece's `cell` is three times its strip's number, and 0 for what is behind
     // the first plane, 2 for what is before the last and 1 for what is between them.
     init(_ solid: SolidFaces, strips: Vector3[], breaks: Plane[][], threads: Int, work: WorkProgress) throws(FractureError) {
+        let solids = solid.apart()
         let cells = (0..<strips.count).parallel.withDegree(threads).map { strip in
             if work.isCanceled {
-                return SolidFaces[]()
+                return SolidFaces[][]()
             }
 
-            let made = solid.cell(strips, [], strip)
+            let made = solids.map { one in
+                let own = one.cell(strips, [], strip)
+                return own.loops.isEmpty ? [own, own, own] : own.broken(strip, breaks)
+            }.toArray()
+
             work.finish()
-            return made.loops.isEmpty ? [made, made, made] : made.broken(strip, breaks)
+            return (0..<3).map { part in
+                made.map { $0[part] }.toArray()
+            }.toArray()
         }.toArray()
 
         if work.isCanceled {
