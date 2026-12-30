@@ -114,7 +114,7 @@ public struct CaveNetwork: Sendable {
         }
 
         // One place after the other is joined to what there is, the nearest first.
-        let turns = F32(ends.count + settings.loops + 1)
+        let turns = F32(ends.count + settings.loops + 4)
         var links = CaveLinks()
         links.add([ends[0]])
         var open = Set(ends)
@@ -144,6 +144,15 @@ public struct CaveNetwork: Sendable {
             progress(F32(ends.count + number + 1) / turns)
         }
 
+        // What is left has as many parts as are counted here.
+        fn next(_ part: Int) throws(FieldError) {
+            if cancel.isCancellationRequested {
+                throw .Canceled
+            }
+
+            progress((turns - 4 + F32(part)) / turns)
+        }
+
         // The passages, bent round where they turn, and their sizes.
         let wider = try! Noise(NoiseSettings(feature: settings.step * 4, octaves: 2), seed: seed.branch(3))
         fn sizes(_ line: Vector3[]) -> F32[] => line.map { 1 + wider.value($0) * settings.variation }.toArray()
@@ -163,9 +172,11 @@ public struct CaveNetwork: Sendable {
 
         let bare = CaveSpace(made, rooms, roughness: settings.roughness, seed: seed.branch(4))
         let walkLines = made.enumerated().map { (number, tunnel) in number < mouths.count ? tunnel.line[1...].toArray() : tunnel.line }.toArray()
-        let formations = CaveNetwork.formations(bare, walkLines, rooms, settings, seed.branch(5))
+        let formations = CaveNetwork.formations(bare, walkLines, rooms, settings, seed.branch(5), cancel)
+        try next(1)
         let whole = CaveSpace(made, rooms, formations: formations, roughness: settings.roughness, seed: seed.branch(4))
-        let walks = walkLines.parallel.withDegree(limits.threads).map { CaveNetwork.walk(whole, $0) }.toArray()
+        let walks = walkLines.parallel.withDegree(limits.threads).map { cancel.isCancellationRequested ? [] : CaveNetwork.walk(whole, $0) }.toArray()
+        try next(2)
         tunnels = (0..<made.count).map { Tunnel(made[$0].line, made[$0].section, scales: made[$0].scales, isPassable: !walks[$0].isEmpty) }.toArray()
         self.entrances = mouths
         self.chambers = rooms
@@ -173,7 +184,12 @@ public struct CaveNetwork: Sendable {
         self.walks = walks
         space = whole.solid
         pools = CaveNetwork.pools(links, routes, rooms, settings)
-        rubble = CaveNetwork.rubble(whole, walkLines, rooms, settings, seed.branch(6))
+        try next(3)
+        rubble = CaveNetwork.rubble(whole, walkLines, rooms, settings, seed.branch(6), cancel)
+        if cancel.isCancellationRequested {
+            throw .Canceled
+        }
+
         progress(1)
     }
 
@@ -287,14 +303,19 @@ public struct CaveNetwork: Sendable {
         return true
     }
 
-    private static fn formations(_ space: CaveSpace, _ walks: Vector3[][], _ rooms: CaveChamber[], _ settings: CaveSettings, _ seed: Seed) -> CaveFormation[] {
+    private static fn formations(_ space: CaveSpace, _ walks: Vector3[][], _ rooms: CaveChamber[], _ settings: CaveSettings, _ seed: Seed, _ cancel: CancellationToken) -> CaveFormation[] {
         var all: CaveFormation[] = []
         if settings.dripstones == 0 || settings.section.shape == .Arch || settings.section.shape == .Timbered {
             return all
         }
 
         // One place on the floor, and what grows there.
-        fn grow(_ at: Vector3, _ own: Seed, _ away: F32) {
+        fn grow(_ at: Vector3, _ own: Seed) {
+            if cancel.isCancellationRequested {
+                return
+            }
+
+            let away = CaveNetwork.away(at, walks)
             // Up to the roof and down to the floor, by how far the wall is.
             fn reach(_ way: F32) -> F32? {
                 var far: F32 = 0
@@ -337,7 +358,7 @@ public struct CaveNetwork: Sendable {
                 let (sin, cos) = PortableMath.sinCos(own.unit(each, 0) * F32.tau)
                 let far = own.unit(each, 1).squareRoot() * room.radius * 0.9
                 let at = room.at + Vector3(cos * far, room.height * 0.2, sin * far)
-                grow(at, own.branch(each + 2), away(at, walks))
+                grow(at, own.branch(each + 2))
             }
         }
 
@@ -347,7 +368,7 @@ public struct CaveNetwork: Sendable {
             for (each, spot) in line.places(every: (1 / (settings.dripstones * settings.section.width)).maximum(0.2)).enumerated() {
                 let side = (own.unit(each, 0) - 0.5) * settings.section.width * 0.8
                 let at = spot.at + Vector3(-spot.way.z * side, settings.section.height * 0.5, spot.way.x * side)
-                grow(at, own.branch(each + 2), away(at, walks))
+                grow(at, own.branch(each + 2))
             }
         }
 
@@ -373,11 +394,11 @@ public struct CaveNetwork: Sendable {
     }
 
     // Rocks that lie on the floor, more of them small than large.
-    private static fn rubble(_ space: CaveSpace, _ walks: Vector3[][], _ rooms: CaveChamber[], _ settings: CaveSettings, _ seed: Seed) -> PointSet {
+    private static fn rubble(_ space: CaveSpace, _ walks: Vector3[][], _ rooms: CaveChamber[], _ settings: CaveSettings, _ seed: Seed, _ cancel: CancellationToken) -> PointSet {
         var (places, turns, scales, ids) = (Vector3[](), Quaternion[](), Vector3[](), U64[]())
         fn put(_ at: Vector3, _ own: Seed) {
             let size = 0.15 + 0.75 * own.unit(3) * own.unit(4)
-            if space.distance(at) > -0.1 || away(at, walks) < size * 0.6 + 0.4 {
+            if cancel.isCancellationRequested || space.distance(at) > -0.1 || away(at, walks) < size * 0.6 + 0.4 {
                 return
             }
 
