@@ -157,6 +157,12 @@ struct RouteBuilder {
         // Which way it goes by now, and went at the least and at the most, in sixteenths of a turn
         // from its start: one that never turned about does not come to itself.
         var turned = (now: Int, least: Int, most: Int)[](repeating: (now: 0, least: 0, most: 0), count: count)
+        // How high the road may be at a state, and how high it must be for the water behind it: as
+        // it climbs from the last cell whose height is known. A little less than allowed, for
+        // what arcs are longer than their pieces.
+        let grade = rules.grade * 0.99
+        var highest = F32[](repeating: levels[start], count: count)
+        var lowest = F32[](repeating: -F32.infinity, count: count)
         // No way is cheaper than this for each meter.
         let least = pieces.isEmpty ? 1.0.minimum(F64(rules.bridge)).minimum(F64(rules.tunnel)) : F64(settings.sharing).minimum(F64(rules.bridge)).minimum(F64(rules.tunnel))
         let goal = place(end)
@@ -200,9 +206,18 @@ struct RouteBuilder {
             }
 
             let own = costs[state]
-            fn visit(_ to: Int, _ price: F32, _ step: Step) {
+            // `least` is how high it must be there for the water that a span is over.
+            fn visit(_ to: Int, _ price: F32, _ step: Step, _ long: F32, _ least: F32) {
                 let cost = own + price
                 if !isDone[to] && cost < costs[to] {
+                    let must = least.maximum(lowest[state] - grade * long)
+                    let isKnown = to / 16 == end || isPlace[to / 16] || around[to / 16] != none
+                    if isKnown && must > levels[to / 16] {
+                        return
+                    }
+
+                    highest[to] = isKnown ? levels[to / 16] : highest[state] + grade * long
+                    lowest[to] = isKnown ? -F32.infinity : must
                     costs[to] = cost
                     before[to] = I32(state)
                     steps[to] = step
@@ -212,18 +227,18 @@ struct RouteBuilder {
 
             if let built = around[cell] {
                 for other in 0..<16 where other != heading {
-                    visit(cell * 16 + other, settings.junction, .Turn)
+                    visit(cell * 16 + other, settings.junction, .Turn, 0, -F32.infinity)
                 }
 
                 for number in built {
                     let piece = pieces[number]
                     let price = piece.long * settings.sharing
                     if piece.from == cell && piece.heading == heading {
-                        visit(piece.to * 16 + piece.last, price, .Built(number))
+                        visit(piece.to * 16 + piece.last, price, .Built(number), 0, -F32.infinity)
                     }
 
                     if piece.to == cell && (piece.last + 8) % 16 == heading {
-                        visit(piece.from * 16 + (piece.heading + 8) % 16, price, .Built(number))
+                        visit(piece.from * 16 + (piece.heading + 8) % 16, price, .Built(number), 0, -F32.infinity)
                     }
                 }
             }
@@ -239,9 +254,9 @@ struct RouteBuilder {
 
                 let cost = price(cell, leg, rules)
                 if cost < .infinity {
-                    visit(to * 16 + leg.heading, cost, .Move(number))
+                    visit(to * 16 + leg.heading, cost, .Move(number), leg.long, -F32.infinity)
                 } else if number == 0 && rules.longest > 0 {
-                    span(cell, heading, rules, moves, visit)
+                    span(cell, heading, rules, moves, highest[state], visit)
                 }
             }
         }
@@ -394,7 +409,7 @@ struct RouteBuilder {
     }
 
     // Bridges and tunnels straight on, for where a road over the ground cannot go.
-    private fn span(_ from: Int, _ heading: Int, _ rules: RouteRules, _ moves: RouteMoves, _ visit: (Int, F32, Step) -> Void) {
+    private fn span(_ from: Int, _ heading: Int, _ rules: RouteRules, _ moves: RouteMoves, _ highest: F32, _ visit: (Int, F32, Step, F32, F32) -> Void) {
         let way = RouteMoves.ways[heading]
         let one = moves.longs[heading]
         let most = Int((rules.longest / one).minimum(1e4))
@@ -430,9 +445,40 @@ struct RouteBuilder {
                 return
             }
 
+            guard let least = clearance(from, to, count, long, rules.grade * 0.99, highest) else {
+                continue
+            }
+
             found += 1
-            visit(to * 16 + heading, long * sum / F32(count - 1), .Span(count))
+            visit(to * 16 + heading, long * sum / F32(count - 1), .Span(count), long, least)
         }
+    }
+
+    // How high a span must be at its end to be as far above the water as it has to, or none if it
+    // cannot climb so high from its start.
+    private fn clearance(_ from: Int, _ to: Int, _ count: Int, _ long: F32, _ grade: F32, _ highest: F32) -> F32? {
+        guard let water = land.water else {
+            return -F32.infinity
+        }
+
+        var least = -F32.infinity
+        let (start, end) = (place(from), place(to))
+        // Where the line of it will have its points.
+        for half in 1..<count * 2 {
+            let share = F32(half) / F32(count * 2)
+            let at = start + (end - start) * share
+            let deep = water.sample(at)
+            if deep > 0.05 {
+                let wanted = land.height.sample(at) + deep + settings.clearance
+                if wanted > highest + grade * long * share {
+                    return none
+                }
+
+                least = least.maximum(wanted - grade * long * (1 - share))
+            }
+        }
+
+        return least
     }
 
     // Whether a move crosses or touches nothing that is built but at its ends.
