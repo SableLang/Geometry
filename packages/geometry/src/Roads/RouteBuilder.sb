@@ -3,6 +3,7 @@ module Geometry.Roads
 import Geometry
 import Geometry.Fields
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -33,6 +34,7 @@ struct RouteBuilder {
 
     private let land: RouteLand
     private let settings: RouteSettings
+    private let cancel: CancellationToken
     private let origin: Vector2
     private let width: Int
     private let depth: Int
@@ -58,9 +60,10 @@ struct RouteBuilder {
     private(set) var routes: Route[] = []
     private(set) var placeNodes: Int[]
 
-    init(_ land: RouteLand, _ places: RoutePlace[], _ settings: RouteSettings, _ memory: Int) throws(RoadError) {
+    init(_ land: RouteLand, _ places: RoutePlace[], _ settings: RouteSettings, _ memory: Int, _ cancel: CancellationToken) throws(RoadError) {
         self.land = land
         self.settings = settings
+        self.cancel = cancel
         let grid = land.height.grid
         origin = grid.isEmpty ? .zero : grid.position(0, 0)
         let step = settings.step
@@ -73,6 +76,10 @@ struct RouteBuilder {
         (width, depth) = grid.isEmpty ? (0, 0) : (Int(wide), Int(deep))
         var (ground, extra, isWater, isBarred): (F32[], F32[], Bool[], Bool[]) = ([], [], [], [])
         for z in 0..<depth {
+            if cancel.isCancellationRequested {
+                throw .Canceled
+            }
+
             for x in 0..<width {
                 let at = origin + Vector2(F32(x), F32(z)) * step
                 let level = land.height.sample(at)
@@ -108,8 +115,8 @@ struct RouteBuilder {
 
     private fn place(_ cell: Int) -> Vector2 => origin + Vector2(F32(cell % width), F32(cell / width)) * settings.step
 
-    // Builds one link, or says why not.
-    mutating fn build(_ link: RouteLink) -> RouteMissing? {
+    // Builds one link, or says why not. Tells `report` which share of its way the search has come.
+    mutating fn build(_ link: RouteLink, _ report: @escaping (F32) -> Void) throws(RoadError) -> RouteMissing? {
         if link.from < 0 || link.to < 0 || link.from >= cells.count || link.to >= cells.count || cells[link.from] < 0 || cells[link.to] < 0 {
             return .NoPlace
         }
@@ -140,7 +147,7 @@ struct RouteBuilder {
             moves = (kind: link.kind, moves: RouteMoves(rules, settings.step, width))
         }
 
-        guard let way = find(start, end, rules, moves!.moves) else {
+        guard let way = try find(start, end, rules, moves!.moves, report) else {
             return .NoWay
         }
 
@@ -148,7 +155,7 @@ struct RouteBuilder {
         return none
     }
 
-    private fn find(_ start: Int, _ end: Int, _ rules: RouteRules, _ moves: RouteMoves) -> (state: Int, step: Step)[]? {
+    private fn find(_ start: Int, _ end: Int, _ rules: RouteRules, _ moves: RouteMoves, _ report: (F32) -> Void) throws(RoadError) -> (state: Int, step: Step)[]? {
         let count = width * depth * 16
         var costs = F32[](repeating: .infinity, count: count)
         var before = I32[](repeating: -1, count: count)
@@ -173,8 +180,19 @@ struct RouteBuilder {
             waiting.push(RouteState(cost: left(start), at: start * 16 + heading))
         }
 
+        var (taken, come) = (0, 0 as F32)
         while let next = waiting.pop() {
             let state = next.at
+            taken += 1
+            if taken % 4096 == 0 {
+                if cancel.isCancellationRequested {
+                    throw .Canceled
+                }
+
+                come = come.maximum(1 - left(state / 16) / left(start))
+                report(come)
+            }
+
             if isDone[state] {
                 continue
             }
