@@ -116,7 +116,9 @@ public enum AttributeTransfer {
         }
 
         let threads = settings.threads.max(0)
-        let faces = TransferTarget(target)
+        // At a size at which lengths can be squared: both meshes at one, the source's.
+        let size = ScaleSafe.scale(of: source.positions)
+        let faces = TransferTarget(target, size)
         let work = WorkProgress(progress, total: faces.queries + target.cornerCount + (binding.isEmpty ? 0 : target.positionCount), cancel: cancel)
         try AttributeTransfer.proceed(work)
         var warnings: String[] = []
@@ -129,7 +131,7 @@ public enum AttributeTransfer {
             return TransferResult(warnings: warnings)
         }
 
-        let surface = SourceSurface.from(source)
+        let surface = SourceSurface.from(size == 1 ? source : AttributeTransfer.scaled(source, size))
         if surface.triangleCount == 0 {
             warnings.append("The source triangulated to nothing, so nothing was transferred.")
             work.done()
@@ -221,6 +223,15 @@ public enum AttributeTransfer {
         return TransferResult(colors: colors, weights: weights, unboundVertices: unbound, smoothingGroups: components, warnings: warnings)
     }
 
+    private static fn scaled(_ mesh: EditMesh, _ size: F32) -> EditMesh {
+        let scaled = EditMesh(copying: mesh)
+        for position in 0..<scaled.positionCount {
+            scaled.movePosition(position, to: scaled.positions[position] * size)
+        }
+
+        return scaled
+    }
+
     // Throws once the transfer is canceled.
     private static fn proceed(_ work: WorkProgress) throws(TransferError) {
         if work.isCanceled {
@@ -272,11 +283,10 @@ public enum AttributeTransfer {
     // face's area ('Areas', :371).
     private static fn areas(_ surface: SourceSurface, _ tree: TriangleTree, _ sided: Lazy<BakeTree>, _ target: TransferTarget, _ threads: Int, _ work: WorkProgress) -> (group: Int, smoothing: Int)[] {
         var found = (group: Int, smoothing: Int)[](repeating: (group: 0, smoothing: 0), count: target.faces.count)
-        let share: F32 = 1 / F32(areaSamples * areaSamples)
         let lattice = AttributeTransfer.lattice
         found.parallelModifyChunks(of: AttributeTransfer.facesAPiece, degree: threads) { chunk in
-            var groupVotes: (Int, F32)[] = []
-            var smoothingVotes: (Int, F32)[] = []
+            var groupVotes: (Int, F64)[] = []
+            var smoothingVotes: (Int, F64)[] = []
             var asked = 0
             for at in 0..<chunk.count {
                 if work.isCanceled {
@@ -292,12 +302,11 @@ public enum AttributeTransfer {
                     let a = target.positions[target.triangles[triangle * 3]]
                     let b = target.positions[target.triangles[triangle * 3 + 1]]
                     let c = target.positions[target.triangles[triangle * 3 + 2]]
-                    let area = (b - a).cross(c - a).length * 0.5
-                    if !(area > 0) {
+                    let vote = AttributeTransfer.doubled(a, b, c)
+                    if !(vote > 0) {
                         continue
                     }
 
-                    let vote = area * share
                     for (u, v) in lattice {
                         guard let hit = side.closest(surface, tree, sided, a + (b - a) * u + (c - a) * v) else {
                             continue
@@ -316,6 +325,14 @@ public enum AttributeTransfer {
         }
 
         return found
+    }
+
+    // Twice a triangle's area, in numbers that hold it where an F32 would be 0 or infinite.
+    private static fn doubled(_ a: Vector3, _ b: Vector3, _ c: Vector3) -> F64 {
+        let (x, y, z) = (F64(b.x) - F64(a.x), F64(b.y) - F64(a.y), F64(b.z) - F64(a.z))
+        let (u, v, w) = (F64(c.x) - F64(a.x), F64(c.y) - F64(a.y), F64(c.z) - F64(a.z))
+        let (p, q, t) = (y * w - z * v, z * u - x * w, x * v - y * u)
+        return (p * p + q * q + t * t).squareRoot()
     }
 
     // Where each target corner reads the source.
@@ -365,7 +382,7 @@ public enum AttributeTransfer {
     }
 
     // Adds one sample's area to a key's tally, in first-seen order.
-    private static fn vote(_ votes: inout (Int, F32)[], _ key: Int, _ area: F32) {
+    private static fn vote(_ votes: inout (Int, F64)[], _ key: Int, _ area: F64) {
         for at in 0..<votes.count {
             if votes[at].0 == key {
                 votes[at].1 += area
@@ -378,9 +395,9 @@ public enum AttributeTransfer {
 
     // The key with the most area, a tie to the lower key; the fallback when
     // there is no vote.
-    private static fn winner(_ votes: (Int, F32)[:], _ fallback: Int) -> Int {
+    private static fn winner(_ votes: (Int, F64)[:], _ fallback: Int) -> Int {
         var best = fallback
-        var most = -F32.infinity
+        var most = -F64.infinity
         for (key, tally) in votes {
             if tally > most || (tally == most && key < best) {
                 best = key
@@ -590,8 +607,8 @@ private struct TransferTarget: Sendable {
     let triangles: Int[]
     let firstTriangle: Int[]
 
-    init(_ mesh: EditMesh) {
-        positions = mesh.positions.toArray()
+    init(_ mesh: EditMesh, _ scale: F32) {
+        positions = mesh.positions.map { $0 * scale }.toArray()
         corners = mesh.corners.toArray()
         faces = mesh.faces.toArray()
         var faceOf = I32[](repeating: 0, count: mesh.cornerCount)
@@ -607,7 +624,7 @@ private struct TransferTarget: Sendable {
             var size: F32 = 0
             for corner in entry.start..<entry.start + entry.count {
                 faceOf[corner] = I32(face)
-                size = size.maximum(mesh.positions[mesh.corners[corner]].distance(to: mesh.positions[mesh.corners[entry.start]]))
+                size = size.maximum(positions[mesh.corners[corner]].distance(to: positions[mesh.corners[entry.start]]))
             }
 
             let normal = mesh.normal(face)
