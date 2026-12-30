@@ -66,6 +66,7 @@ try! quads.setTexCoords(uvs)
 | cut a mesh by a plane | `MeshBoolean.planeCut` | `Geometry` |
 | reduce a triangle mesh | `MeshSimplifier.simplify` | `Geometry` |
 | check that a mesh is closed and manifold | `mesh.validate()` | `Geometry` |
+| project a texture from a side, by each face, or wrapped around | `MeshSurfaces.project` | `Geometry` |
 | unwrap and pack in one go | `UvUnwrap.all` | `Geometry.Uv` |
 | do it a step at a time | `UvUnwrap.charts`, `flatten`, `pack` | `Geometry.Uv` |
 | turn a mesh into quads | `Remesher.remesh` | `Geometry.Remeshing` |
