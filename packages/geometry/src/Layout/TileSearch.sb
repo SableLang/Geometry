@@ -2,6 +2,7 @@ module Geometry.Layout
 
 import Geometry
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Math.Geometry
 
 // Fills a grid with tiles: keeps for each cell the set of kinds that may be there, and narrows
@@ -14,10 +15,14 @@ struct TileSearch {
     // How often it goes back before it starts anew, the first time; then twice as often each time.
     private static let patience: Int = 256
 
+    // How many cells in all are begun with to explain why a grid cannot be filled.
+    private static let mostAsked: Int = 1 << 20
+
     private let set: TileSet
     private let settings: TileSettings
     private let seed: Seed
     private let work: WorkProgress
+    private let cancel: CancellationToken
     private let words: Int
 
     // The kinds left for each cell, and how many.
@@ -50,21 +55,23 @@ struct TileSearch {
     private var reported: Int = 0
     private var tried: Int = 0
 
-    init(_ set: TileSet, _ settings: TileSettings, _ seed: Seed, _ work: WorkProgress) {
+    init(_ set: TileSet, _ settings: TileSettings, _ seed: Seed, _ work: WorkProgress, _ cancel: CancellationToken) {
         self.set = set
         self.settings = settings
         self.seed = seed
         self.work = work
+        self.cancel = cancel
         self.words = set.words
     }
 
     // The kind of each cell.
     mutating fn run() throws(LayoutError) -> Int[] {
         if let at = start() {
-            throw .Impossible(conflict(at) { search in search.start() != none })
+            forget()
+            throw .Impossible(try conflict(at) { search in search.start() != none })
         }
 
-        let (first, firstCounts) = (left, counts)
+        var (first, firstCounts) = (left, counts)
         var patience = TileSearch.patience
         var round = 0
         while true {
@@ -73,7 +80,9 @@ struct TileSearch {
                     return (0..<settings.count).map { kind($0) }.toArray()
                 case .Impossible(let at):
                     // Asked again without each of them, for a while: what takes longer stays.
-                    throw .Impossible(conflict(at) { search in
+                    (first, firstCounts) = ([], [])
+                    forget()
+                    throw .Impossible(try conflict(at) { search in
                         if search.start() != none {
                             return true
                         }
@@ -91,6 +100,12 @@ struct TileSearch {
                     reset()
             }
         }
+    }
+
+    // Gives back what a search holds, as those that explain why it failed hold as much.
+    private mutating fn forget() {
+        (left, counts, trail, had, waiting, isWaiting) = ([], [], [], [], [], [])
+        (queue, paths, cameBy, cameIn) = (PriorityQueue(), [], [], [])
     }
 
     // Sets every cell to what it may be by the settings alone. Gives the cell for which nothing is
@@ -625,29 +640,45 @@ struct TileSearch {
 
     // The fewest conditions that cannot be met together: each is left out, and stays out if it is
     // still impossible. Many fixed cells are left out by halves first.
-    private fn conflict(_ at: Int, _ isImpossible: @escaping (inout TileSearch) -> Bool) -> TileConflict {
+    //
+    // It takes no more than some times what filling the grid does: there are only so many steps for
+    // all of the tries, and only so many cells are begun with. What is not asked then stays in.
+    private fn conflict(_ at: Int, _ isImpossible: @escaping (inout TileSearch) -> Bool) throws(LayoutError) -> TileConflict {
         var kept = settings
-        fn without(_ change: (inout TileSettings) -> Void) {
-            var tried = kept
-            change(&tried)
-            tried.steps = TileSearch.patience * 64
-            var search = TileSearch(set, tried, seed, WorkProgress({ _ in }))
-            if isImpossible(&search) {
-                kept = tried
+        var steps = TileSearch.patience * 64 + settings.count * 2
+        var tries = (TileSearch.mostAsked / settings.count).max(16)
+        fn without(_ change: (inout TileSettings) -> Void) throws(LayoutError) {
+            if tries == 0 {
+                return
             }
+
+            tries -= 1
+            var less = kept
+            change(&less)
+            less.steps = steps.min(TileSearch.patience * 64)
+            var search = TileSearch(set, less, seed, WorkProgress({ _ in }, cancel: cancel), cancel)
+            if isImpossible(&search) {
+                kept = less
+            }
+
+            if cancel.isCancellationRequested {
+                throw .Canceled
+            }
+
+            steps -= search.tried
         }
 
-        without { $0.ways = [] }
-        without { $0.outside = none }
-        without { $0.above = none }
-        without { $0.below = none }
+        try without { $0.ways = [] }
+        try without { $0.outside = none }
+        try without { $0.above = none }
+        try without { $0.below = none }
         var share = kept.fixed.count
         while share > 0 {
             var from = 0
-            while from < kept.fixed.count {
+            while from < kept.fixed.count && tries > 0 {
                 let count = kept.fixed.count
                 let to = (from + share).min(count)
-                without { less in
+                try without { less in
                     let all = less.fixed
                     less.fixed = all[0..<from].toArray()
                     less.fixed.append(contentsOf: all[to..<all.count])
@@ -658,7 +689,7 @@ struct TileSearch {
                 }
             }
 
-            share /= 2
+            share = tries > 0 ? share / 2 : 0
         }
 
         var edges: String[] = []
