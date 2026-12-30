@@ -2,6 +2,7 @@ module Geometry.Terrain
 
 import Geometry
 import Geometry.Fields
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -62,8 +63,9 @@ public struct RockCracks: Sendable {
     }
 
     /// Cracks round blocks: the borders between places that are each nearest to one of the
-    /// points of a jittered grid. Throws `InvalidSetting`.
-    public static fn net(_ settings: CrackSettings = CrackSettings(), over grid: FieldGrid, seed: Seed = Seed()) throws(FieldError) -> RockCracks {
+    /// points of a jittered grid. Throws `InvalidSetting`, `TooLarge` if the cracks take more
+    /// memory than `limits` allows, and `Canceled`.
+    public static fn net(_ settings: CrackSettings = CrackSettings(), over grid: FieldGrid, seed: Seed = Seed(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> RockCracks {
         try settings.validate()
         let ends = RockCracks.corners(grid, settings)
         let low = ends.reduce(ends[0]) { Vector2($0.x.minimum($1.x), $0.y.minimum($1.y)) } / settings.spacing
@@ -77,9 +79,27 @@ public struct RockCracks: Sendable {
             return Vector2(F32(x) + 0.5 + (seed.unit(x, z, 0) - 0.5) * settings.unevenness, F32(z) + 0.5 + (seed.unit(x, z, 1) - 0.5) * settings.unevenness) * settings.spacing
         }
 
-        var lines: (from: Vector2, to: Vector2)[] = []
-        var planes: Plane[] = []
-        for z in Int(low.y.rounded(.Down)) - 1...Int(high.y.rounded(.Down)) + 1 {
+        let (first, last) = (Int(low.y.rounded(.Down)) - 1, Int(high.y.rounded(.Down)) + 1)
+        // Three cracks to a block or so.
+        let blocks = (last - first + 1) * (Int(high.x.rounded(.Down)) - Int(low.x.rounded(.Down)) + 3)
+        if !limits.allows(bytes: blocks * 240) {
+            throw .TooLarge(bytes: blocks * 240, limit: limits.memory)
+        }
+
+        // Each row by itself, and in their order.
+        let work = WorkProgress(progress, total: last - first + 1, cancel: cancel)
+        let rows = (0..<last - first + 1).parallel.withDegree(limits.threads).map { number in
+            var lines: (from: Vector2, to: Vector2)[] = []
+            var planes: Plane[] = []
+            if work.isCanceled {
+                return (lines: lines, planes: planes)
+            }
+
+            defer {
+                work.finish()
+            }
+
+            let z = first + number
             for x in Int(low.x.rounded(.Down)) - 1...Int(high.x.rounded(.Down)) + 1 {
                 let own = point(x, z)
                 for (dx, dz) in [(1, 0), (0, 1), (1, 1), (-1, 1), (2, 1), (1, 2), (-1, 2), (-2, 1), (2, 0), (0, 2)] {
@@ -126,9 +146,16 @@ public struct RockCracks: Sendable {
                     }
                 }
             }
+
+            return (lines: lines, planes: planes)
+        }.toArray()
+
+        if work.isCanceled {
+            throw .Canceled
         }
 
-        return RockCracks(lines: lines, planes: planes, settings: settings)
+        work.done()
+        return RockCracks(lines: rows.flatMap { $0.lines }.toArray(), planes: rows.flatMap { $0.planes }.toArray(), settings: settings)
     }
 
     /// How far each sample is from the nearest crack, in meters; infinite where none is

@@ -3,6 +3,7 @@ module Geometry.Terrain
 import Geometry
 import Geometry.Fields
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -66,8 +67,9 @@ public struct RiverGrowth: Sendable {
     /// crossing another: none crosses another. A mouth off the land begins at the nearest of it within two
     /// spacings; one farther off has no river.
     ///
-    /// Throws `InvalidSetting`, for the mouths too if one is no place.
-    public fn grow(on land: Field, from mouths: Vector3[], seed: Seed = Seed()) throws(FieldError) -> RiverNetwork {
+    /// Throws `InvalidSetting`, for the mouths too if one is no place; `TooLarge` if the places
+    /// take more memory than `limits` allows; and `Canceled`.
+    public fn grow(on land: Field, from mouths: Vector3[], seed: Seed = Seed(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> RiverNetwork {
         try validate()
         if !mouths.allSatisfy({ $0.isFinite }) {
             throw .InvalidSetting(name: "mouths", reason: "must be places")
@@ -86,6 +88,16 @@ public struct RiverGrowth: Sendable {
         }
 
         let (width, depth) = (Int(columns), Int(rows))
+        let bytes = width * depth * RiverGrowth.bytesAPlace
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        if cancel.isCancellationRequested {
+            throw .Canceled
+        }
+
+        let work = WorkProgress(progress, total: width * depth * 5 / 4, cancel: cancel)
         let places = (0..<width * depth).map { at in
             let (x, z) = (at % width, at / width)
             return low + Vector2(F32(x) + 0.5 + (seed.unit(x, z, 0) - 0.5) * 0.7, F32(z) + 0.5 + (seed.unit(x, z, 1) - 0.5) * 0.7) * spacing
@@ -100,9 +112,17 @@ public struct RiverGrowth: Sendable {
         var isDone = Bool[](repeating: false, count: places.count)
         var waiting = PriorityQueue<GrowthStep>()
         for (number, mouth) in mouths.enumerated() {
+            // Of those in the cells about it: what is within two spacings is in one of them.
             var nearest = -1
-            for at in 0..<places.count where isIn[at] && (nearest < 0 || (places[at] - plan(mouth)).lengthSquared < (places[nearest] - plan(mouth)).lengthSquared) {
-                nearest = at
+            let cell = (plan(mouth) - low) / spacing
+            fn held(_ at: F32, _ count: Int) -> Int => Int(at.rounded(.Down).maximum(-9).minimum(F32(count) + 9))
+            for row in (held(cell.y, depth) - 3).max(0)..<(held(cell.y, depth) + 4).max(0).min(depth) {
+                for column in (held(cell.x, width) - 3).max(0)..<(held(cell.x, width) + 4).max(0).min(width) {
+                    let at = row * width + column
+                    if isIn[at] && (nearest < 0 || (places[at] - plan(mouth)).lengthSquared < (places[nearest] - plan(mouth)).lengthSquared) {
+                        nearest = at
+                    }
+                }
             }
 
             if nearest >= 0 && (places[nearest] - plan(mouth)).length <= spacing * 2 && next[nearest] < 0 {
@@ -144,6 +164,14 @@ public struct RiverGrowth: Sendable {
             next[at] = step.from
             isDone[at] = true
             order.append(at)
+            if order.count % 1024 == 0 {
+                if work.isCanceled {
+                    throw .Canceled
+                }
+
+                work.finish(1024)
+            }
+
             for (dx, dz) in Drainage.directions {
                 let (column, row) = (at % width + dx, at / width + dz)
                 let other = row * width + column
@@ -163,8 +191,20 @@ public struct RiverGrowth: Sendable {
             }
         }
 
-        return made(places, next, order, mouths)
+        let network = made(places, next, order, mouths)
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
+        return network
     }
+
+    // What is told of a place, the steps that wait and the rivers.
+    private static let bytesAPlace: Int = 200
+
+    // Of a sample: the fields made here, and the drainage at the end.
+    private static let bytesASample: Int = 64
 
     // The pieces between where rivers meet.
     private fn made(_ places: Vector2[], _ next: Int[], _ order: Int[], _ mouths: Vector3[]) -> RiverNetwork {
@@ -253,13 +293,19 @@ public struct RiverGrowth: Sendable {
     /// samples drain as the rivers do.
     ///
     /// Throws as `grow`, and `InvalidSetting` if there is no river.
-    public fn land(on land: Field, round network: RiverNetwork, threads: Int = 0) throws(FieldError) -> Field {
+    public fn land(on land: Field, round network: RiverNetwork, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) -> Field {
         try validate()
         if network.rivers.isEmpty {
             throw .InvalidSetting(name: "network", reason: "must have a river")
         }
 
-        let grid = land.grid
+        let (grid, threads) = (land.grid, limits.threads)
+        let bytes = grid.count * RiverGrowth.bytesASample
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        let work = WorkProgress({ progress($0 * 0.6) }, total: grid.depth, cancel: cancel)
         var pieces: (from: Vector3, to: Vector3)[] = []
         var lowest = F32.infinity
         for river in network.rivers {
@@ -276,6 +322,14 @@ public struct RiverGrowth: Sendable {
         let all = pieces
         let bottom = lowest
         let made = Field.byRows(grid, threads: threads) { z, row in
+            if work.isCanceled {
+                return
+            }
+
+            defer {
+                work.finish()
+            }
+
             for x in 0..<row.count {
                 row[x] = .infinity
             }
@@ -304,7 +358,11 @@ public struct RiverGrowth: Sendable {
             }
         }
 
-        return try Drainage(made, lakes: land.map(threads: threads) { $0 >= 0.5 ? 0 : 1 }, threads: threads).carved
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        return try Drainage(made, lakes: land.map(threads: threads) { $0 >= 0.5 ? 0 : 1 }, threads: threads, progress: { progress(0.6 + $0 * 0.4) }, cancel: cancel).carved
     }
 
     // Lowers a row to a piece's cone where that is lower.
