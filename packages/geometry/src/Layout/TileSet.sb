@@ -29,23 +29,69 @@ public struct TileSet: Sendable {
     // For a side: the set of kinds that are open there.
     let opening: U64[]
 
-    /// Tiles whose labels say what fits. Throws `InvalidSetting` where there are none, two have one
-    /// name, or one has a weight or a number of turns it cannot.
+    /// The most tiles there may be, each counted as often as it may be turned: what fits is noted
+    /// for every two of them.
+    public static let most: Int = 4096
+
+    /// Tiles whose labels say what fits. Throws `InvalidSetting` where there are none or more than
+    /// `most`, two have one name, or one has a weight or a number of turns it cannot.
     public init(_ tiles: Tile[]) throws(LayoutError) {
         try TileSet.check(tiles)
-        self = TileSet(tiles) { side, one, other in
-            let (own, their) = (tiles[one.tile], tiles[other.tile])
-            let (label, next) = (own.label(side, turn: one.turn), their.label(LayoutSide.all[side.index ^ 1], turn: other.turn))
-            return side.index < 4 ? Tile.fits(label, next) : Tile.fits(top: label, one.turn, own.turns, bottom: next, other.turn, their.turns)
+        // Each label as a number, by side and kind.
+        let kinds = TileSet.kinds(tiles)
+        var numbers: [String: Int] = [:]
+        var texts: String[] = []
+        var labels: Int[] = []
+        for side in LayoutSide.all {
+            for kind in kinds {
+                let label = tiles[kind.tile].label(side, turn: kind.turn)
+                if let known = numbers[label] {
+                    labels.append(known)
+                } else {
+                    labels.append(texts.count)
+                    numbers[label] = texts.count
+                    texts.append(label)
+                }
+            }
         }
+
+        // The one that fits each beside it, if there is one.
+        let partners = texts.map { text in
+            let own = String(text.dropLast(1))
+            return numbers[text.hasSuffix(">") ? "\(own)<" : text.hasSuffix("<") ? "\(own)>" : text] ?? -1
+        }.toArray()
+
+        let isTurned = texts.map { $0.hasSuffix("^") }.toArray()
+        let words = (kinds.count + 63) / 64
+        var fitting = U64[](repeating: 0, count: 6 * kinds.count * words)
+        for side in 0..<6 {
+            for one in 0..<kinds.count {
+                let label = labels[side * kinds.count + one]
+                let (partner, opposite) = (partners[label], (side ^ 1) * kinds.count)
+                for other in 0..<kinds.count {
+                    let next = labels[opposite + other]
+                    var isFit = next == partner
+                    if side >= 4 && next == label {
+                        // On top of each other the same fits, some only turned as far.
+                        isFit = !isTurned[label] || (kinds[one].turn - kinds[other].turn) % tiles[kinds[one].tile].turns.min(tiles[kinds[other].tile].turns) == 0
+                    }
+
+                    if isFit {
+                        fitting[(side * kinds.count + one) * words + other / 64] |= 1 << U64(other % 64)
+                    }
+                }
+            }
+        }
+
+        self = TileSet(tiles, kinds, fitting)
     }
 
     /// What stands beside what in an example, a name for each cell: along x first, then z, then y.
     /// A tile is wanted as often as it is there.
     ///
     /// With `anyWay`, what was seen side by side may be so in all four ways round. One can go from
-    /// one tile named in `open` to the next. Throws `InvalidSetting` where the example is empty or
-    /// not of that size, and for a name in `open` that is not in it.
+    /// one tile named in `open` to the next. Throws `InvalidSetting` where the example is empty,
+    /// not of that size or has more than `most` names, and for a name in `open` that is not in it.
     public init(learnedFrom example: String[], size: Int3, anyWay: Bool = false, open: String[] = []) throws(LayoutError) {
         let settings = TileSettings(size: size)
         try settings.validate()
@@ -69,6 +115,10 @@ public struct TileSet: Sendable {
             return tiles.count - 1
         }.toArray()
 
+        if tiles.count > TileSet.most {
+            throw .InvalidSetting(name: "example", reason: "must have no more than \(TileSet.most) names, and has \(tiles.count)")
+        }
+
         for number in 0..<tiles.count {
             tiles[number].weight = F32(counts[number])
         }
@@ -77,7 +127,8 @@ public struct TileSet: Sendable {
             throw .InvalidSetting(name: "open", reason: "names `\(name)`, which is not in the example")
         }
 
-        var seen = Set<Int>()
+        let (count, words) = (tiles.count, (tiles.count + 63) / 64)
+        var fitting = U64[](repeating: 0, count: 6 * count * words)
         for index in 0..<cells.count {
             let at = settings.cell(index)
             for (side, next) in [(0, at + Int3(0, 0, 1)), (2, at + Int3(1, 0, 0)), (4, at + Int3(0, 1, 0))] as (Int, Int3)[] {
@@ -87,37 +138,29 @@ public struct TileSet: Sendable {
 
                 let (one, other) = (cells[index], cells[settings.index(next)])
                 for way in side == 4 ? [4] : anyWay ? [0, 1, 2, 3] : [side] {
-                    seen.insert((one * tiles.count + other) * 6 + way)
-                    seen.insert((other * tiles.count + one) * 6 + (way ^ 1))
+                    fitting[(way * count + one) * words + other / 64] |= 1 << U64(other % 64)
+                    fitting[((way ^ 1) * count + other) * words + one / 64] |= 1 << U64(one % 64)
                 }
             }
         }
 
-        let count = tiles.count
-        self = TileSet(tiles) { side, one, other in seen.contains((one.tile * count + other.tile) * 6 + side.index) }
+        self = TileSet(tiles, TileSet.kinds(tiles), fitting)
     }
 
-    private init(_ tiles: Tile[], _ fits: (LayoutSide, (tile: Int, turn: Int), (tile: Int, turn: Int)) -> Bool) {
-        self.tiles = tiles
-        // As often as its weight says, however many ways it can be turned.
-        let kinds = (0..<tiles.count).flatMap { tile in
-            (0..<tiles[tile].turns).map { (tile: tile, turn: $0, weight: tiles[tile].weight / F32(tiles[tile].turns)) }
-        }.toArray()
+    // As often as its weight says, however many ways it can be turned.
+    private static fn kinds(_ tiles: Tile[]) -> (tile: Int, turn: Int, weight: F32)[] => (0..<tiles.count).flatMap { tile in
+        (0..<tiles[tile].turns).map { (tile: tile, turn: $0, weight: tiles[tile].weight / F32(tiles[tile].turns)) }
+    }.toArray()
 
+    private init(_ tiles: Tile[], _ kinds: (tile: Int, turn: Int, weight: F32)[], _ fitting: U64[]) {
+        self.tiles = tiles
         let words = (kinds.count + 63) / 64
-        var fitting = U64[](repeating: 0, count: 6 * kinds.count * words)
         var opening = U64[](repeating: 0, count: 6 * words)
         for side in LayoutSide.all {
             for one in 0..<kinds.count {
                 let kind = kinds[one]
                 if tiles[kind.tile].isOpen(side, turn: kind.turn) {
                     opening[side.index * words + one / 64] |= 1 << U64(one % 64)
-                }
-
-                for other in 0..<kinds.count {
-                    if fits(side, (tile: kind.tile, turn: kind.turn), (tile: kinds[other].tile, turn: kinds[other].turn)) {
-                        fitting[(side.index * kinds.count + one) * words + other / 64] |= 1 << U64(other % 64)
-                    }
                 }
             }
         }
@@ -189,6 +232,11 @@ public struct TileSet: Sendable {
             if ![1, 2, 4].contains(tile.turns) {
                 throw .InvalidSetting(name: "turns of tile `\(tile.name)`", reason: "must be 1, 2 or 4")
             }
+        }
+
+        let count = tiles.reduce(0) { $0 + $1.turns }
+        if count > most {
+            throw .InvalidSetting(name: "tiles", reason: "must be no more than \(most), each counted as often as it may be turned, and are \(count)")
         }
     }
 }
