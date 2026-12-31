@@ -146,32 +146,20 @@ public final class NavTileCache {
     }
 
     /// Builds every tile with the obstacles there are, after which none is
-    /// waiting.
-    ///
-    /// In place of `CreateNavMesh`.
-    public fn bakeAll() -> NavMeshBakeResult {
-        var built: NavMeshTileData[] = []
-        var all: TileLosses[] = []
-        var kept = 0
+    /// waiting. On at most `degree` threads, 0 for as many as there are; the tiles are
+    /// in the order of the grid, and the same, on any number.
+    public fn bakeAll(degree: Int = 1) -> NavMeshBakeResult {
+        let all = rebuilt((0..<tiles.count).toArray(), degree: degree)
+        let built = all.compactMap { $0.tile }.toArray()
         for at in 0..<tiles.count {
-            let (made, losses) = rebuild(at)
-            all.append(losses)
-            if let tile = made {
-                built.append(tile)
-                kept += tile.offMeshConnections.count
-            }
-
             tiles[at].isWaiting = false
         }
 
         waiting = []
         nextWaiting = 0
-        var connections = droppedConnections - kept
-        for tile in tiles {
-            connections += tile.connections.count
-        }
-
-        return TileLosses.result(params, built, all, droppedConnections: connections, skippedTriangles: skippedTriangles)
+        let asked = tiles.reduce(0) { $0 + $1.connections.count }
+        let kept = built.reduce(0) { $0 + $1.offMeshConnections.count }
+        return TileLosses.result(params, built, all.map { $0.losses }.toArray(), droppedConnections: droppedConnections + asked - kept, skippedTriangles: skippedTriangles)
     }
 
     /// Adds an obstacle, and queues the tiles it touches. None, and nothing
@@ -217,16 +205,17 @@ public final class NavTileCache {
     }
 
     /// Rebuilds up to `maxTiles` of the tiles waiting, longest first, for the
-    /// engine to swap into its mesh.
-    public fn update(maxTiles: Int = 1) -> NavTileUpdate[] {
-        var updates: NavTileUpdate[] = []
-        while updates.count < maxTiles && nextWaiting < waiting.count {
-            let at = waiting[nextWaiting]
-            nextWaiting += 1
+    /// engine to swap into its mesh. On at most `degree` threads, 0 for as many as there
+    /// are, which changes neither the tiles nor their order.
+    public fn update(maxTiles: Int = 1, degree: Int = 1) -> NavTileUpdate[] {
+        let taken = waiting[nextWaiting..<nextWaiting + maxTiles.clamped(to: 0...pendingTiles)].toArray()
+        nextWaiting += taken.count
+        for at in taken {
             tiles[at].isWaiting = false
-            updates.append(NavTileUpdate(x: at % columns, z: at / columns, tile: rebuild(at).tile))
         }
 
+        let made = rebuilt(taken, degree: degree)
+        let updates = (0..<taken.count).map { NavTileUpdate(x: taken[$0] % self.columns, z: taken[$0] / self.columns, tile: made[$0].tile) }.toArray()
         // Those taken go once they are more than half, so that a queue that never runs empty
         // does not grow.
         if nextWaiting * 2 > waiting.count {
@@ -266,12 +255,9 @@ public final class NavTileCache {
         return first <= last ? (first as Int)..<((last as Int) + 1) : 0..<0
     }
 
-    // The second half of the bake, over the surface as voxelizing left it.
-    private fn rebuild(_ at: Int) -> (tile: NavMeshTileData?, losses: TileLosses) {
-        guard let surface = tiles[at].surface else {
-            return (tile: none, losses: TileLosses())
-        }
-
+    // The second half of the bake, over the surfaces as voxelizing left them: the tiles at
+    // these places, in this order.
+    private fn rebuilt(_ places: Int[], degree: Int) -> Rebuilt[] {
         var applied = volumes
         for obstacle in obstacles {
             if let shape = obstacle.shape {
@@ -279,8 +265,24 @@ public final class NavTileCache {
             }
         }
 
-        return NavMeshBaker.buildTile(surface.field(), tiles[at].placement, settings, applied, tiles[at].connections)
+        let (tiles, settings, stamped) = (self.tiles, self.settings, applied)
+        var made = Rebuilt[](repeating: Rebuilt(), count: places.count)
+        made.parallelModifyChunks(of: 1, degree: degree) { chunk in
+            let tile = tiles[places[chunk.startIndex]]
+            if let surface = tile.surface {
+                let (data, losses) = NavMeshBaker.buildTile(surface.field(), tile.placement, settings, stamped, tile.connections)
+                chunk[0] = Rebuilt(tile: data, losses: losses)
+            }
+        }
+
+        return made
     }
+}
+
+// A tile built again, none where nothing is left of it, and what it left out.
+private struct Rebuilt: Sendable {
+    var tile: NavMeshTileData? = none
+    var losses: TileLosses = TileLosses()
 }
 
 // A tile's kept voxels, and what it is always rebuilt with.
