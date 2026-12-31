@@ -1,6 +1,7 @@
 module Geometry.Planar
 
 import Geometry
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -10,26 +11,39 @@ extension PlanarShape {
     /// when it shrinks, and holes close when it grows.
     ///
     /// Round corners have as many edges as keep them within `tolerance` of the arc, a
-    /// hundredth of the distance if it is 0. Throws `InvalidSetting` too, for a distance or
-    /// a tolerance that is no number.
+    /// hundredth of the distance if it is 0. It needs some 500 bytes for each edge of all of these
+    /// corners, and more where many cross. Throws `InvalidSetting` too, for a distance or
+    /// a tolerance that is no number, `TooLarge` and `Canceled`.
     ///
     /// ```sable
     /// let lot = PlanarShape(box: Vector2(0, 0), Vector2(20, 30))
     /// assert(try! lot.offset(by: -3).area == 14 * 24 && lot.offset(by: 1, join: .Miter).area == 22 * 32)
     /// ```
-    public fn offset(by distance: F32, join: PlanarJoin = .Round, tolerance: F32 = 0) throws(PlanarError) -> PlanarShape {
+    public fn offset(by distance: F32, join: PlanarJoin = .Round, tolerance: F32 = 0, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(PlanarError) -> PlanarShape {
         if !distance.isFinite {
             throw .InvalidSetting(name: "distance", reason: "must be a number, and is \(distance)")
         }
 
         try PlanarShape.check(tolerance)
+        let corners = rings.reduce(0) { $0 + $1.count }
+        let bytes = PlaneNodes.bytes(distance == 0 ? corners : corners * (6 + (join == .Round ? PlanarShape.edges(distance.abs(), tolerance) : 4)))
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        let work = WorkProgress(progress, cancel: cancel)
+        if work.isCanceled {
+            throw .Canceled
+        }
+
         let clean = try repaired()
         if distance == 0 || clean.isEmpty {
+            work.done()
             return clean
         }
 
         let strips = clean.rings.flatMap { PlanarShape.strips($0, distance.abs(), join, tolerance, isClosed: true) }.toArray()
-        return try .resolved(clean.rings, strips) { isInside, isNear in distance > 0 ? isInside || isNear : isInside && !isNear }
+        return try .resolved(clean.rings, strips, work) { isInside, isNear in distance > 0 ? isInside || isNear : isInside && !isNear }
     }
 
     /// The area within half of `width` of a line: a road, a wall, a ditch. Its ends are cut
@@ -58,7 +72,7 @@ extension PlanarShape {
             strips.append(PlanarShape.disk(places[places.count - 1], width * 0.5, tolerance))
         }
 
-        self = try .resolved([], strips) { _, isNear in isNear }
+        self = try .resolved([], strips, none) { _, isNear in isNear }
     }
 
     private static fn check(_ tolerance: F32) throws(PlanarError) {
@@ -68,16 +82,23 @@ extension PlanarShape {
     }
 
     // The faces of rings and of strips, a place being in the strips where any is.
-    private static fn resolved(_ rings: Vector2[][], _ strips: Vector2[][], _ isKept: (Bool, Bool) -> Bool) throws(PlanarError) -> PlanarShape {
+    private static fn resolved(_ rings: Vector2[][], _ strips: Vector2[][], _ work: WorkProgress?, _ isKept: (Bool, Bool) -> Bool) throws(PlanarError) -> PlanarShape {
         // The rings have been looked at: only a strip can have gone too far.
         if !strips.allSatisfy({ $0.allSatisfy { $0.isFinite } }) {
             throw .TooFarApart
         }
 
         let grid = try PlaneGrid(rings, "shape", strips, "strips")
-        let map = PlaneMap(PlaneNodes.noded([pieces(rings, grid, isFirst: true), pieces(strips, grid, isFirst: false)].flatMap { $0 }.toArray()))
+        let noded = PlaneNodes.noded([pieces(rings, grid, isFirst: true), pieces(strips, grid, isFirst: false)].flatMap { $0 }.toArray(), work)
+        if work?.isCanceled ?? false {
+            throw .Canceled
+        }
+
+        let map = PlaneMap(noded)
         let (first, second) = map.windings()
-        return shape(map, grid, (0..<map.rings.count).map { $0 > 0 && isKept(first[$0] % 2 != 0, second[$0] != 0) }.toArray())
+        let made = shape(map, grid, (0..<map.rings.count).map { $0 > 0 && isKept(first[$0] % 2 != 0, second[$0] != 0) }.toArray())
+        work?.done()
+        return made
     }
 
     // The places of a line, those twice in a row once, and whether it is closed: not if it has fewer
@@ -141,9 +162,14 @@ extension PlanarShape {
         return made
     }
 
-    private static fn disk(_ at: Vector2, _ far: F32, _ tolerance: F32) -> Vector2[] {
+    // Of how many edges a disk is.
+    private static fn edges(_ far: F32, _ tolerance: F32) -> Int {
         let slack = (tolerance > 0 ? tolerance / far : 0.01).minimum(0.5).maximum(1e-6)
-        let count = Int((F32.pi / PortableMath.acos(1 - slack)).rounded(.Up)).max(8)
+        return Int((F32.pi / PortableMath.acos(1 - slack)).rounded(.Up)).max(8)
+    }
+
+    private static fn disk(_ at: Vector2, _ far: F32, _ tolerance: F32) -> Vector2[] {
+        let count = edges(far, tolerance)
         return (0..<count).map { number in
             let (sin, cos) = PortableMath.sinCos(F32(number) / F32(count) * F32.tau)
             return at + Vector2(cos, sin) * far

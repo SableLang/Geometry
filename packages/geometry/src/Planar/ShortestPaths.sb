@@ -2,6 +2,7 @@ module Geometry.Planar
 
 import Geometry
 import Sable.Collections
+import Sable.Concurrency
 import Sable.Math
 
 /// The cheapest ways from some places to all others: over links between places, or over a
@@ -75,21 +76,30 @@ public struct ShortestPaths: Sendable {
     /// `price`, if there is one, adds to a step from one cell to another: a slope climbed. It
     /// must be 0 or more.
     ///
+    /// It needs up to 80 bytes for each cell. Throws `InvalidSetting` for a width that makes no
+    /// whole rows and a start that is no cell, `TooLarge` and `Canceled`.
+    ///
     /// ```sable
     /// let wall = F32.infinity
     /// let paths = try! ShortestPaths(over: [1, wall, 1, 1, wall, 1, 1, 1, 1], width: 3, from: [0])
     /// assert(paths.path(to: 2) == [0, 3, 6, 7, 8, 5, 2])
     /// ```
-    public init(over cells: F32[], width: Int, from starts: Int[], price: (Int, Int) -> F32 = { _, _ in 0 }) throws(PlanarError) {
+    public init(over cells: F32[], width: Int, from starts: Int[], price: (Int, Int) -> F32 = { _, _ in 0 }, limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(PlanarError) {
         if width < 1 || cells.count % width != 0 {
             throw .InvalidSetting(name: "width", reason: "must be more than 0, and make whole rows")
         }
 
         try ShortestPaths.check(starts, cells.count)
+        let bytes = cells.count * 80
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
+
+        let work = WorkProgress(progress, total: cells.count, cancel: cancel)
         let depth = cells.count / width
         fn isOpen(_ x: Int, _ z: Int) -> Bool => x >= 0 && z >= 0 && x < width && z < depth && cells[z * width + x] >= 0 && cells[z * width + x] < .infinity
         let steps: (x: Int, z: Int, far: F32)[] = [(x: 1, z: 0, far: 1), (x: 0, z: 1, far: 1), (x: -1, z: 0, far: 1), (x: 0, z: -1, far: 1), (x: 1, z: 1, far: 1.4142135), (x: -1, z: 1, far: 1.4142135), (x: -1, z: -1, far: 1.4142135), (x: 1, z: -1, far: 1.4142135), (x: 2, z: 1, far: 2.236068), (x: 1, z: 2, far: 2.236068), (x: -1, z: 2, far: 2.236068), (x: -2, z: 1, far: 2.236068), (x: -2, z: -1, far: 2.236068), (x: -1, z: -2, far: 2.236068), (x: 1, z: -2, far: 2.236068), (x: 2, z: -1, far: 2.236068)]
-        (costs, before) = ShortestPaths.found(cells.count, starts) { at, visit in
+        (costs, before) = ShortestPaths.found(cells.count, starts, work) { at, visit in
             let (x, z) = (at % width, at / width)
             if !isOpen(x, z) {
                 return
@@ -118,6 +128,12 @@ public struct ShortestPaths: Sendable {
                 visit(toZ * width + toX, middle * step.far + (more > 0 ? more : 0))
             }
         }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
     }
 
     /// The places from a start to one, both among them; none if no way leads there.
@@ -145,9 +161,10 @@ public struct ShortestPaths: Sendable {
         }
     }
 
-    private static fn found(_ count: Int, _ starts: Int[], _ links: (Int, (Int, F32) -> Void) -> Void) -> (F32[], Int[]) {
+    private static fn found(_ count: Int, _ starts: Int[], _ work: WorkProgress? = none, _ links: (Int, (Int, F32) -> Void) -> Void) -> (F32[], Int[]) {
         var (costs, before, isDone) = (F32[](repeating: .infinity, count: count), Int[](repeating: -1, count: count), Bool[](repeating: false, count: count))
         var waiting = PriorityQueue<PathStep>()
+        var done = 0
         for start in starts where costs[start] != 0 {
             costs[start] = 0
             waiting.push(PathStep(cost: 0, at: start))
@@ -160,6 +177,15 @@ public struct ShortestPaths: Sendable {
             }
 
             isDone[at] = true
+            done += 1
+            if done % 1024 == 0 {
+                if work?.isCanceled ?? false {
+                    break
+                }
+
+                work?.finish(1024)
+            }
+
             links(at) { to, price in
                 let cost = costs[at] + price
                 if !isDone[to] && (cost < costs[to] || cost == costs[to] && cost < .infinity && at < before[to]) {
