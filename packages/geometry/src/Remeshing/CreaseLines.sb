@@ -69,7 +69,7 @@ package struct CreaseLines: Sendable {
         let target = asked * scale
         var creases = CreaseLines()
         let bend = PortableMath.cos(CreaseLines.angle * F32.pi / 180)
-        var seen = Int[](repeating: -1, count: mesh.triangleCount)
+        var room = CreaseRoom(mesh.triangleCount)
         var isOn = Bool[](repeating: false, count: mesh.vertexCount)
         var short: Int[] = []
         for half in 0..<mesh.triangleCount * 3 {
@@ -86,7 +86,7 @@ package struct CreaseLines: Sendable {
 
             let (from, to) = (mesh.triangles[half], mesh.triangles[ManifoldMesh.next(half)])
             let length = (mesh.positions[to] - mesh.positions[from]).length
-            if length > target * CreaseLines.long || CreaseLines.bends(mesh, half, twin, target * CreaseLines.reach, bend, &seen) {
+            if length > target * CreaseLines.long || CreaseLines.bends(mesh, half, twin, target * CreaseLines.reach, bend, &room) {
                 creases.edges.insert(CreaseLines.key(from, to))
                 isOn[from] = true
                 isOn[to] = true
@@ -111,7 +111,7 @@ package struct CreaseLines: Sendable {
     // Whether the surface about an edge bends as the edge does: the area
     // normals of what lies in a box of `radius` to each side of its middle,
     // summed on each side of the plane that halves the edge's angle.
-    private static fn bends(_ mesh: ManifoldMesh, _ half: Int, _ twin: Int, _ radius: F32, _ bend: F32, _ seen: inout Int[]) -> Bool {
+    private static fn bends(_ mesh: ManifoldMesh, _ half: Int, _ twin: Int, _ radius: F32, _ bend: F32, _ room: inout CreaseRoom) -> Bool {
         let from = mesh.positions[mesh.triangles[half]]
         let to = mesh.positions[mesh.triangles[ManifoldMesh.next(half)]]
         let middle = (from + to) * 0.5
@@ -125,32 +125,41 @@ package struct CreaseLines: Sendable {
         // The box's axes, the first toward the first triangle's side.
         let opposite = mesh.positions[mesh.triangles[ManifoldMesh.previous(half)]] - middle
         let side = across.dot(opposite) < 0 ? -across.normalized() : across.normalized()
-        let axes = [side, (to - from).normalized(), up.normalized()]
+        let axes: Vector3[3] = [side, (to - from).normalized(), up.normalized()]
         var here = Vector3.zero
         var there = Vector3.zero
-        var patch = [half / 3, twin / 3]
-        seen[half / 3] = half
-        seen[twin / 3] = half
+        room.patch.removeAll(keepingCapacity: true)
+        room.patch.append(half / 3)
+        room.patch.append(twin / 3)
+        room.seen[half / 3] = half
+        room.seen[twin / 3] = half
         var at = 0
-        while at < patch.count {
-            let triangle = patch[at]
+        while at < room.patch.count {
+            let triangle = room.patch[at]
             at += 1
-            var inside = mesh.corners(of: triangle).map { mesh.positions[$0] - middle }.toArray()
-            for axis in axes {
-                inside = CreaseLines.clipped(CreaseLines.clipped(inside, axis, radius), -axis, radius)
+            room.polygon.removeAll(keepingCapacity: true)
+            for corner in 0..<3 {
+                room.polygon.append(mesh.positions[mesh.triangles[triangle * 3 + corner]] - middle)
             }
 
-            if inside.count < 3 {
+            for axis in 0..<3 {
+                CreaseLines.clip(room.polygon, axes[axis], radius, into: &room.spare)
+                CreaseLines.clip(room.spare, -axes[axis], radius, into: &room.polygon)
+            }
+
+            if room.polygon.count < 3 {
                 continue
             }
 
-            here += CreaseLines.cross(CreaseLines.clipped(inside, -side, 0))
-            there += CreaseLines.cross(CreaseLines.clipped(inside, side, 0))
+            CreaseLines.clip(room.polygon, -side, 0, into: &room.spare)
+            here += CreaseLines.cross(room.spare)
+            CreaseLines.clip(room.polygon, side, 0, into: &room.spare)
+            there += CreaseLines.cross(room.spare)
             for corner in 0..<3 {
                 let next = mesh.twin(triangle * 3 + corner)
-                if next >= 0 && seen[next / 3] != half && patch.count < CreaseLines.patch {
-                    seen[next / 3] = half
-                    patch.append(next / 3)
+                if next >= 0 && room.seen[next / 3] != half && room.patch.count < CreaseLines.patch {
+                    room.seen[next / 3] = half
+                    room.patch.append(next / 3)
                 }
             }
         }
@@ -158,9 +167,9 @@ package struct CreaseLines: Sendable {
         return here.lengthSquared > 0 && there.lengthSquared > 0 && here.normalized().dot(there.normalized()) < bend
     }
 
-    // What of a convex polygon is no farther than `reach` along `normal`.
-    private static fn clipped(_ polygon: Vector3[], _ normal: Vector3, _ reach: F32) -> Vector3[] {
-        var kept: Vector3[] = []
+    // What of a convex polygon is no farther than `reach` along `normal`, in place of what `kept` had.
+    private static fn clip(_ polygon: Vector3[:], _ normal: Vector3, _ reach: F32, into kept: inout Vector3[]) {
+        kept.removeAll(keepingCapacity: true)
         for at in 0..<polygon.count {
             let (one, two) = (polygon[at], polygon[(at + 1) % polygon.count])
             let (near, far) = (reach - one.dot(normal), reach - two.dot(normal))
@@ -172,12 +181,10 @@ package struct CreaseLines: Sendable {
                 kept.append(one + (two - one) * (near / (near - far)))
             }
         }
-
-        return kept
     }
 
     // Twice a convex polygon's area, as a vector.
-    private static fn cross(_ polygon: Vector3[]) -> Vector3 {
+    private static fn cross(_ polygon: Vector3[:]) -> Vector3 {
         var sum = Vector3.zero
         for at in 1..<(polygon.count - 1).max(1) {
             sum += (polygon[at] - polygon[0]).cross(polygon[at + 1] - polygon[0])
@@ -246,4 +253,17 @@ package struct CreaseLines: Sendable {
     }
 
     private static fn key(_ a: Int, _ b: Int) -> I64 => I64(a.min(b)) << 32 | I64(a.max(b))
+}
+
+// What looking about one edge needs, kept from one to the next: the edge each triangle was last seen
+// for, the triangles about it, and what is left of one while it is cut.
+private struct CreaseRoom {
+    var seen: Int[]
+    var patch: Int[] = []
+    var polygon: Vector3[] = []
+    var spare: Vector3[] = []
+
+    init(_ triangles: Int) {
+        seen = Int[](repeating: -1, count: triangles)
+    }
 }
