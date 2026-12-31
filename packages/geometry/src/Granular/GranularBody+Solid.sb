@@ -9,12 +9,33 @@ import Sable.Math.Geometry
 
 extension GranularBody {
     /// The stuff as a solid shape: about each place the mean of the points near it, and how far
-    /// that is. `softness` times it is smoothed.
-    /// Points faster than `fastest` m/s are left out: what still falls when it is looked at.
+    /// that is. `softness` times it is smoothed: 0 to 100.
+    /// Points faster than `fastest` m/s, 0 or more, are left out: what still falls when it is looked
+    /// at.
     ///
-    /// It has a number for each half cell of the box about the points. Throws `TooLarge` where those
-    /// are more than the body may hold.
-    public fn solid(softness: Int = 2, fastest: F32 = .infinity) throws(GranularError) -> Solid {
+    /// It has a number for each half cell of the box about the points. Throws `InvalidSetting`,
+    /// `TooLarge` where those are more than the body may hold, and `Canceled`.
+    public fn solid(softness: Int = 2, fastest: F32 = .infinity, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(GranularError) -> Solid {
+        let work = WorkProgress(progress, cancel: cancel)
+        let made = try solid(softness, fastest, work, to: 1)
+        work.done()
+        return made
+    }
+
+    // The same, as the part of some work from 0 to so much of it.
+    private fn solid(_ softness: Int, _ fastest: F32, _ work: WorkProgress, to end: F32) throws(GranularError) -> Solid {
+        if softness < 0 || softness > 100 {
+            throw .InvalidSetting(name: "softness", reason: "must be 0 to 100")
+        }
+
+        if !(fastest >= 0) {
+            throw .InvalidSetting(name: "fastest", reason: "must be 0 or more")
+        }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
         let grains = self.grains.filter { $0.velocity.length <= fastest }.toArray()
         let g = settings.spacing * 0.5
         var (low, high) = (Vector3(repeating: .infinity), Vector3(repeating: -F32.infinity))
@@ -36,6 +57,8 @@ extension GranularBody {
             throw .TooLarge(bytes: bytes, limit: memory)
         }
 
+        // The points weigh about as much as four times smoothing.
+        work.span(from: 0, to: end, total: deep * (4 + softness))
         // By layers, so that each is one thread's.
         var layers = I32[][](repeating: [], count: deep)
         for at in 0..<grains.count {
@@ -46,7 +69,11 @@ extension GranularBody {
         let layer = wide * tall
         var far = F32[](repeating: 0, count: layer * deep)
         let reach = 2.4 as F32
-        far.parallelModifyChunks(of: layer) { chunk in
+        far.parallelModifyChunks(of: layer, degree: threads.max(0)) { chunk in
+            if work.isCanceled {
+                return
+            }
+
             let z = chunk.startIndex / layer
             var sums = Vector4[](repeating: Vector4(0, 0, 0, 0), count: layer)
             for other in (z - 3).max(0)..<(z + 4).min(deep) {
@@ -70,12 +97,14 @@ extension GranularBody {
                 let sum = sums[at]
                 chunk[at] = sum.w < 1e-4 ? 1.4 * g : (Vector3(sum.x, sum.y, sum.z).length / sum.w - 1.05) * g
             }
+
+            work.finish(4)
         }
 
-        for _ in 0..<softness {
+        for _ in 0..<softness where !work.isCanceled {
             for (step, count) in [(1, wide), (wide, tall), (layer, deep)] {
                 let was = far
-                far.parallelModifyChunks(of: layer) { chunk in
+                far.parallelModifyChunks(of: layer, degree: threads.max(0)) { chunk in
                     for at in 0..<chunk.count {
                         let here = chunk.startIndex + at
                         // The two ends of each row stay.
@@ -84,6 +113,12 @@ extension GranularBody {
                     }
                 }
             }
+
+            work.finish(deep)
+        }
+
+        if work.isCanceled {
+            throw .Canceled
         }
 
         let made = far
@@ -105,36 +140,59 @@ extension GranularBody {
     }
 
     /// It as closed meshes, one for each of `levels`: the first with a corner for each point of
-    /// the grid's half, and each next with a fourth of the faces. Throws `InvalidSetting`
-    /// and `TooLarge`.
-    public fn meshes(levels: Int = 1, softness: Int = 2, fastest: F32 = .infinity) throws(GranularError) -> EditMesh[] {
+    /// the grid's half, and each next with a fourth of the faces. Throws as `solid`
+    /// does.
+    public fn meshes(levels: Int = 1, softness: Int = 2, fastest: F32 = .infinity, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(GranularError) -> EditMesh[] {
         if levels < 1 || levels > 8 {
             throw .InvalidSetting(name: "levels", reason: "must be 1 to 8")
         }
 
-        let shape = try solid(softness: softness, fastest: fastest)
+        let work = WorkProgress(progress, cancel: cancel)
+        let shape = try solid(softness, fastest, work, to: 0.3)
         var made: EditMesh[] = []
+        // Each level takes about a fourth of the time of the one before.
+        var start = 0.3 as F32
         for level in 0..<levels {
+            let end = level == levels - 1 ? 1 as F32 : start + (1 - start) * 0.75
+            work.span(from: start, to: end, total: 100)
+            start = end
             do {
-                let volume = try Volume(shape, VolumeSettings(spacing: settings.spacing * 0.5 * F32(1 << level), isSharp: false), limits: GeneratorLimits(threads: threads, memory: memory))
+                let said = Mutex(0)
+                let volume = try Volume(shape, VolumeSettings(spacing: settings.spacing * 0.5 * F32(1 << level), isSharp: false), limits: GeneratorLimits(threads: threads, memory: memory), progress: { share in
+                    said.withLock { (before: inout Int) in
+                        let now = Int(share * 100)
+                        work.finish(now - before)
+                        before = now
+                    }
+                }, cancel: cancel)
+
                 made.append(volume.mesh())
             } catch .TooLarge(let bytes, let limit) {
                 throw .TooLarge(bytes: bytes, limit: limit)
+            } catch .Canceled {
+                throw .Canceled
             } catch {
                 throw .InvalidSetting(name: "levels", reason: error.description())
             }
         }
 
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
         return made
     }
 
     /// How high its top is over each sample of a grid, or what `ground` says where there is none.
-    /// What hangs over is taken as if it reached down. Throws `TooLarge` as `solid` does.
-    public fn surface(over ground: Field, softness: Int = 2) throws(GranularError) -> Field {
-        let shape = try solid(softness: softness)
+    /// What hangs over is taken as if it reached down. `softness` and `fastest` are as `solid` has
+    /// them, and it throws as that does.
+    public fn surface(over ground: Field, softness: Int = 2, fastest: F32 = .infinity, progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(GranularError) -> Field {
+        let work = WorkProgress(progress, cancel: cancel)
+        let shape = try solid(softness, fastest, work, to: 0.5)
         let (top, bottom) = (shape.bounds.maximum.y, shape.bounds.minimum.y)
         let least = settings.spacing * 0.05
-        return Field(ground.grid, threads: threads) { at in
+        fn height(_ at: Vector2) -> F32 {
             var y = top
             while y > bottom {
                 let far = shape.distance(Vector3(at.x, y, at.y))
@@ -147,5 +205,20 @@ extension GranularBody {
 
             return ground.sample(at)
         }
+
+        let grid = ground.grid
+        work.span(from: 0.5, to: 1, total: grid.depth)
+        let made = Field.byRows(grid, threads: threads, work: work) { z, row in
+            for x in 0..<row.count {
+                row[x] = height(grid.position(x, z))
+            }
+        }
+
+        if work.isCanceled {
+            throw .Canceled
+        }
+
+        work.done()
+        return made
     }
 }
