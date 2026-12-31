@@ -29,5 +29,6 @@ tests read each folder.
 | `transfer` | attributes carried from one mesh to another |
 | `uv`, `uv-charts`, `uv-all`, `packs` | flattened charts, charts, whole unwraps, and packed islands |
 | `baking`, `encoding`, `occlusion`, `ids` | bake targets, 8-bit images of bakes, the occlusion's rays, and id colors |
+| `ground` | real ground, as heights (`GroundShapes.smokyMountains`) |
 | `bakes` | this package's own bakes (`BakeRecord`) |
 | `remesh/golden.txt`, `clusters/golden.txt` | hashes of this package's own remeshes and cluster builds |
