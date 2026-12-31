@@ -43,6 +43,13 @@ package struct QuadRepair {
     private let faceEnds: Int[:]
     private var sides: Vector3[]
 
+    // The edges of the faces at the position that is tried, as they come: what each adds to
+    // its face's normal and which way it goes, where the position is at neither of its ends.
+    private var edges: (term: Vector3, way: Vector3, isMoving: Bool)[] = []
+
+    // The directions a position is tried in.
+    private let turns: Vector2[]
+
     /// Over the quads whose corners start where `starts` says, and the faces at each
     /// position, from where `faceStarts` says to where `faceEnds` does.
     package init(corners: Int[:], starts: Int[:], faces: Int[:], faceStarts: Int[:], faceEnds: Int[:]) {
@@ -52,6 +59,26 @@ package struct QuadRepair {
         self.faceStarts = faceStarts
         self.faceEnds = faceEnds
         sides = Vector3[](repeating: .zero, count: starts.count - 1)
+        turns = (0..<QuadRepair.directions).map { turn in
+            let (sin, cos) = PortableMath.sinCos(2 * F32.pi * F32(turn) / F32(QuadRepair.directions))
+            return Vector2(cos, sin)
+        }.toArray()
+    }
+
+    // Works out `edges` for a position. Most of a try is spent on edges, and most of those
+    // stay where they are while forty places are tried.
+    private mutating fn gather(_ positions: Vector3[], _ around: Int[:], _ vertex: Int) {
+        edges.removeAll(keepingCapacity: true)
+        for face in around {
+            let first = starts[face]
+            let count = starts[face + 1] - first
+            for at in 0..<count {
+                let (one, two) = (corners[first + at], corners[first + (at + 1) % count])
+                let isMoving = one == vertex || two == vertex
+                let (here, next) = (positions[one], positions[two])
+                edges.append((term: isMoving ? .zero : PatchExtractor.newell(here, next), way: isMoving ? .zero : ScaleSafe.unit(next - here), isMoving: isMoving))
+            }
+        }
     }
 
     /// Repairs what is bad in `positions`. `place` is given a position, where it is
@@ -140,9 +167,10 @@ package struct QuadRepair {
     // Where a position is best put of the places about it, or none where it is best
     // as it is: five rings of eight round it, from a half to a thirty-second of the
     // way to the furthest corner of its faces off, the first ring with a better place.
-    private fn better(_ positions: Vector3[], _ before: Vector3[], _ vertex: Int, isFree: (Int) -> Bool, _ place: (Int, Vector3, Vector3) -> Vector3?) -> Vector3? {
+    private mutating fn better(_ positions: Vector3[], _ before: Vector3[], _ vertex: Int, isFree: (Int) -> Bool, _ place: (Int, Vector3, Vector3) -> Vector3?) -> Vector3? {
         let here = positions[vertex]
         let around = faces[faceStarts[vertex]..<faceEnds[vertex]]
+        self.gather(positions, around, vertex)
         let now = self.penalty(positions, around, vertex, here)
         if now.penalty <= 0 {
             return none
@@ -166,9 +194,8 @@ package struct QuadRepair {
         for _ in 0..<5 {
             var best: Vector3? = none
             var least = now
-            for turn in 0..<QuadRepair.directions {
-                let angle = 2 * F32.pi * F32(turn) / F32(QuadRepair.directions)
-                let wanted = here + (tangent * PortableMath.cos(angle) + bitangent * PortableMath.sin(angle)) * step
+            for turn in turns {
+                let wanted = here + (tangent * turn.x + bitangent * turn.y) * step
                 // The surface is asked only about a place that would do where it is.
                 if isFree(vertex) {
                     let flat = self.penalty(positions, around, vertex, wanted, limit: least.penalty)
@@ -221,16 +248,39 @@ package struct QuadRepair {
     private fn penalty(_ positions: Vector3[], _ around: Int[:], _ vertex: Int, _ place: Vector3, limit: F32 = .infinity) -> (folded: Int, penalty: F32) {
         var folded = 0
         var penalty: F32 = 0
+        var from = 0
         for face in around {
             let first = starts[face]
             let count = starts[face + 1] - first
-            let normal = PatchExtractor.normal(positions, corners, first, count, vertex, place)
+            var sum = Vector3.zero
+            // The way of the edge before the corner that is looked at.
+            var before = Vector3.zero
+            for at in 0..<count {
+                let edge = edges[from + at]
+                if !edge.isMoving {
+                    sum += edge.term
+                    before = edge.way
+                    continue
+                }
+
+                let (here, next) = self.ends(positions, first, count, at, vertex, place)
+                sum += PatchExtractor.newell(here, next)
+                before = at == count - 1 ? ScaleSafe.unit(next - here) : before
+            }
+
+            let normal = ScaleSafe.unit(sum)
             let isOver = normal.dot(sides[face]) < 0
             var isFolded = isOver || normal.lengthSquared <= 0
             for at in 0..<count {
-                let here = QuadRepair.at(positions, corners[first + at], vertex, place)
-                let ahead = ScaleSafe.unit(QuadRepair.at(positions, corners[first + (at + 1) % count], vertex, place) - here)
-                let behind = ScaleSafe.unit(QuadRepair.at(positions, corners[first + (at + count - 1) % count], vertex, place) - here)
+                let edge = edges[from + at]
+                var ahead = edge.way
+                if edge.isMoving {
+                    let (here, next) = self.ends(positions, first, count, at, vertex, place)
+                    ahead = ScaleSafe.unit(next - here)
+                }
+
+                let behind = -before
+                before = ahead
                 let sine = ahead.cross(behind).dot(normal)
                 let seen = isOver ? -sine.abs() : sine
                 isFolded = isFolded || seen < -QuadRepair.flat || ahead.lengthSquared <= 0 || behind.lengthSquared <= 0
@@ -238,6 +288,7 @@ package struct QuadRepair {
                 penalty += lacking * lacking * (seen < -QuadRepair.flat ? 20 : 1)
             }
 
+            from += count
             folded += isFolded ? 1 : 0
             if penalty >= limit {
                 break
@@ -246,6 +297,11 @@ package struct QuadRepair {
 
         return (folded: folded, penalty: penalty)
     }
+
+    // Where an edge begins and ends, with a position at a place.
+    @inline(always)
+    private fn ends(_ positions: Vector3[], _ first: Int, _ count: Int, _ at: Int, _ vertex: Int, _ place: Vector3) -> (Vector3, Vector3) =>
+        (QuadRepair.at(positions, corners[first + at], vertex, place), QuadRepair.at(positions, corners[first + (at + 1) % count], vertex, place))
 
     private static fn at(_ positions: Vector3[], _ corner: Int, _ vertex: Int, _ place: Vector3) -> Vector3 => corner == vertex ? place : positions[corner]
 
