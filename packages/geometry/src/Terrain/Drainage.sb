@@ -165,14 +165,15 @@ public struct Drainage: Sendable {
     /// the slope to the power of `focus`, of which more is nearer to one way. Smooth where
     /// `areas` is lines, so for moisture and how worn ground is.
     ///
-    /// Of a whole map only: between tiles it would have to be handed on sample by sample.
+    /// Of a whole map only: between tiles it would have to be handed on sample by sample. Throws
+    /// `Canceled` only.
     ///
     /// ```sable
     /// let ground = Field(FieldGrid(width: 33, depth: 33)) { at in (at - Vector2(16, 16)).length }
     /// let shared = try! Drainage(ground).shared()
     /// assert(shared.range.minimum >= 1)
     /// ```
-    public fn shared(focus: F32 = 1.1) -> Field {
+    public fn shared(focus: F32 = 1.1, threads: Int = 0, cancel: CancellationToken = .never) throws(FieldError) -> Field {
         let count = grid.count
         var amounts = F32[](repeating: grid.spacing * grid.spacing, count: count)
         // Highest first, and where level those that run the farthest: each after all that
@@ -181,44 +182,65 @@ public struct Drainage: Sendable {
         // What is no number has no place among the others: last, as water runs off there.
         let heights = level.values.map { $0.isNaN ? -F32.infinity : $0 }.toArray()
         let order = (0..<count).toArray().sorted { heights[$0] > heights[$1] || heights[$0] == heights[$1] && (steps[$0] > steps[$1] || steps[$0] == steps[$1] && $0 < $1) }
-        for at in order {
-            let way = Int(ways[at])
-            if way == 8 {
-                continue
+        // The powers take most of the time and hang on the heights alone: worked out side by side
+        // for a block of samples, and then added up in their order.
+        let grid = self.grid
+        var block = InlineShares[](repeating: InlineShares(), count: Drainage.blockOfShares.min(count))
+        for first in stride(from: 0, to: count, by: Drainage.blockOfShares) {
+            if cancel.isCancellationRequested {
+                throw .Canceled
             }
 
-            let (x, z) = (at % grid.width, at / grid.width)
-            var shares = InlineShares()
-            var total: F32 = 0
-            for next in 0..<8 {
-                let (dx, dz) = Drainage.directions[next]
-                if grid.contains(x + dx, z + dz) {
-                    let fall = heights[at] - heights[grid.index(x + dx, z + dz)]
-                    if fall > 0 && fall.isFinite {
-                        let share = PortableMath.pow(next < 4 ? fall : fall * 0.70710677, focus)
-                        shares[next] = share
-                        total += share
+            block.parallelModifyChunks(of: 1024, degree: threads) { chunk in
+                for slot in 0..<chunk.count where first + chunk.startIndex + slot < count {
+                    let at = order[first + chunk.startIndex + slot]
+                    let (x, z) = (at % grid.width, at / grid.width)
+                    var shares = InlineShares()
+                    for next in 0..<8 {
+                        let (dx, dz) = Drainage.directions[next]
+                        if grid.contains(x + dx, z + dz) {
+                            let fall = heights[at] - heights[grid.index(x + dx, z + dz)]
+                            if fall > 0 && fall.isFinite {
+                                let share = PortableMath.pow(next < 4 ? fall : fall * 0.70710677, focus)
+                                shares[next] = share
+                                shares.total += share
+                            }
+                        }
                     }
+
+                    chunk[slot] = shares
                 }
             }
 
-            if !(total > 0) || !total.isFinite {
-                let to = receiver(x, z)
-                if to >= 0 {
-                    amounts[to] += amounts[at]
+            for slot in 0..<block.count.min(count - first) {
+                let at = order[first + slot]
+                if ways[at] == 8 {
+                    continue
                 }
 
-                continue
-            }
+                let (x, z) = (at % grid.width, at / grid.width)
+                let shares = block[slot]
+                if !(shares.total > 0) || !shares.total.isFinite {
+                    let to = receiver(x, z)
+                    if to >= 0 {
+                        amounts[to] += amounts[at]
+                    }
 
-            for next in 0..<8 where shares[next] > 0 {
-                let (dx, dz) = Drainage.directions[next]
-                amounts[grid.index(x + dx, z + dz)] += amounts[at] * (shares[next] / total)
+                    continue
+                }
+
+                for next in 0..<8 where shares[next] > 0 {
+                    let (dx, dz) = Drainage.directions[next]
+                    amounts[grid.index(x + dx, z + dz)] += amounts[at] * (shares[next] / shares.total)
+                }
             }
         }
 
         return Field(made: amounts, grid)
     }
+
+    // Of how many samples the shares are worked out at once.
+    private static let blockOfShares: Int = 1 << 16
 
     // The samples of a whole map, each after the one it runs to.
     static fn upstream(_ ways: U8[], _ grid: FieldGrid) -> Int[] {
@@ -280,6 +302,7 @@ public struct Drainage: Sendable {
 // Eight shares, without an array for each sample.
 private struct InlineShares {
     private var low: SIMD<F32, 8> = SIMD(repeating: 0)
+    var total: F32 = 0
 
     subscript(at: Int) -> F32 {
         get => low[at]
