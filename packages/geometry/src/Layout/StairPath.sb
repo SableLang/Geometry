@@ -3,6 +3,7 @@ module Geometry.Layout
 import Geometry
 import Geometry.Fields
 import Geometry.Planar
+import Sable.Concurrency
 import Sable.Math
 import Sable.Math.Geometry
 
@@ -36,8 +37,10 @@ public struct StairPath: Sendable {
 
     /// Stairs along a line; a closed one ends where it begins. Throws `InvalidSetting`, also if the
     /// line is so long that it would have more than ten million places to look at, if there would
-    /// be more than a million steps, and if the ground along it is NaN or infinite.
-    public init(along line: Polyline, on ground: Field, _ settings: StairSettings = StairSettings()) throws(LayoutError) {
+    /// be more than a million steps, and if the ground along it is NaN or infinite; `TooLarge`, also where
+    /// ground that goes up and down has more steps than there is memory for, and `Canceled`. It
+    /// works on one thread, whatever the limits say.
+    public init(along line: Polyline, on ground: Field, _ settings: StairSettings = StairSettings(), limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(LayoutError) {
         try settings.validate()
         self.settings = settings
         self.line = line.isClosed ? Polyline([line.points, [line.points[0]]].flatMap { $0 }.toArray()) : line
@@ -60,7 +63,17 @@ public struct StairPath: Sendable {
         let rise = steps > 0 ? (end - start).abs() / steps : settings.rise
         self.rise = rise
 
+        // A tread takes 16 bytes, and a list that grows as much again.
+        fn checkRoom(_ treads: Int) throws(LayoutError) {
+            if !limits.allows(bytes: treads * 32) {
+                throw .TooLarge(bytes: treads * 32, limit: limits.memory)
+            }
+        }
+
+        try checkRoom(Int(steps.minimum(1e6)) + 1)
         let count = Int((long / settings.tread * 8).rounded(.Up)).max(1)
+        let work = WorkProgress(progress, total: count, cancel: cancel)
+        let turn = (count / 200).max(1).min(4096)
         var (made, level, from, last): (StairTread[], Int, F32, F32) = ([], 0, 0, start)
         fn put(_ to: F32, isEnd: Bool) {
             let isShort = to - from < settings.tread && !isEnd && !made.isEmpty
@@ -69,6 +82,15 @@ public struct StairPath: Sendable {
         }
 
         for at in 1..<count + 1 {
+            if at % turn == 0 {
+                work.finish(turn)
+                if work.isCanceled {
+                    throw .Canceled
+                }
+
+                try checkRoom(made.count)
+            }
+
             let place = long * F32(at) / F32(count)
             let next = height(place)
             try StairPath.check(start, next)
@@ -93,7 +115,13 @@ public struct StairPath: Sendable {
         }
 
         put(long, isEnd: true)
+        try checkRoom(made.count)
+        if work.isCanceled {
+            throw .Canceled
+        }
+
         treads = made
+        work.done()
     }
 
     private static fn check(_ heights: F32...) throws(LayoutError) {
