@@ -2,6 +2,7 @@ module Geometry.Climate
 
 import Geometry
 import Geometry.Fields
+import Sable.Concurrency
 import Sable.Math
 
 /// How much of each biome there is at every sample. The shares are 0 or more and sum to 1.
@@ -26,8 +27,10 @@ public struct BiomeMap: Sendable {
     /// for a sharp border. Then each of `painted` goes over what is there.
     ///
     /// Throws `InvalidSetting` for no biomes, for one that `Biome.validate` refuses, for a softness that is none and for paint of no
-    /// biome in the table; and `GridsDiffer` if its mask is of another grid.
-    public init(_ climate: Climate, _ biomes: Biome[] = Biome.all, softness: F32 = 1, softRain: F32 = 80, painted: BiomePaint[] = [], threads: Int = 0) throws(FieldError) {
+    /// biome in the table; `GridsDiffer` if its mask is of another grid, `TooLarge` if the shares, 4
+    /// bytes for each biome and sample, and what else is held meanwhile are more than `limits`
+    /// allow, and `Canceled`.
+    public init(_ climate: Climate, _ biomes: Biome[] = Biome.all, softness: F32 = 1, softRain: F32 = 80, painted: BiomePaint[] = [], limits: GeneratorLimits = GeneratorLimits(), progress: @escaping @Sendable (F32) -> Void = { _ in }, cancel: CancellationToken = .never) throws(FieldError) {
         if biomes.isEmpty {
             throw .InvalidSetting(name: "biomes", reason: "must be one or more")
         }
@@ -53,59 +56,85 @@ public struct BiomeMap: Sendable {
 
         let soft = (temperature: softness.maximum(1e-3), rain: softRain.maximum(1e-2))
         let (temperature, rain) = (climate.temperature, climate.rain)
-        // One field as wide as all of them, so that a row is made at once.
-        let count = biomes.count
-        let wide = Field.byRows(FieldGrid(width: grid.width * count, depth: grid.depth), threads: threads) { z, row in
-            for x in 0..<grid.width {
-                let first = x * count
-                var least = F32.infinity
-                for biome in 0..<count {
-                    let gap = biomes[biome].gap(temperature[x, z], rain[x, z], soft)
-                    row[first + biome] = gap
-                    least = least.minimum(gap)
-                }
+        // Some rows at a time with all biomes beside each other, as each needs the sum of them, and
+        // then each to its own field.
+        let (count, width, threads) = (biomes.count, grid.width, limits.threads)
+        let rows = 64.min(grid.depth)
+        let bytes = grid.count * (count * 4 + 8) + rows * width * count * 4
+        if !limits.allows(bytes: bytes) {
+            throw .TooLarge(bytes: bytes, limit: limits.memory)
+        }
 
-                // The nearest has 1, so there is always one.
-                var sum: F32 = 0
-                for biome in 0..<count {
-                    let gap = row[first + biome] - least
-                    row[first + biome] = gap < 80 ? PortableMath.exp(-gap) : 0
-                    sum += row[first + biome]
-                }
-
-                for biome in 0..<count {
-                    row[first + biome] /= sum
-                }
-
-                for paint in painted {
-                    let mask = paint.mask[x, z]
-                    let much = mask > 0 ? mask.minimum(1) : 0
+        let work = WorkProgress(progress, total: grid.depth, cancel: cancel)
+        var made = (0..<count).map { _ in F32[](repeating: 0, count: grid.count) }.toArray()
+        var most: Int[] = []
+        most.reserveCapacity(grid.count)
+        for start in stride(from: 0, to: grid.depth, by: rows.max(1)) {
+            let band = FieldGrid(width: width * count, depth: rows.min(grid.depth - start))
+            let wide = Field.byRows(band, threads: threads) { line, row in
+                let z = start + line
+                for x in 0..<grid.width {
+                    let first = x * count
+                    var least = F32.infinity
                     for biome in 0..<count {
-                        row[first + biome] = row[first + biome] * (1 - much) + (biome == paint.biome ? much : 0)
+                        let gap = biomes[biome].gap(temperature[x, z], rain[x, z], soft)
+                        row[first + biome] = gap
+                        least = least.minimum(gap)
+                    }
+
+                    // The nearest has 1, so there is always one.
+                    var sum: F32 = 0
+                    for biome in 0..<count {
+                        let gap = row[first + biome] - least
+                        row[first + biome] = gap < 80 ? PortableMath.exp(-gap) : 0
+                        sum += row[first + biome]
+                    }
+
+                    for biome in 0..<count {
+                        row[first + biome] /= sum
+                    }
+
+                    for paint in painted {
+                        let mask = paint.mask[x, z]
+                        let much = mask > 0 ? mask.minimum(1) : 0
+                        for biome in 0..<count {
+                            row[first + biome] = row[first + biome] * (1 - much) + (biome == paint.biome ? much : 0)
+                        }
                     }
                 }
             }
+
+            let first = start * width
+            made.parallelModifyChunks(of: 1, degree: threads.max(0)) { chunk in
+                // Taken out while it is written, or each write would copy it.
+                var own = chunk[0]
+                chunk[0] = []
+                for at in 0..<band.depth * width {
+                    own[first + at] = wide.values[at * count + chunk.startIndex]
+                }
+
+                chunk[0] = own
+            }
+
+            most.append(contentsOf: (0..<band.depth * width).parallel.withDegree(threads.max(0)).map { at in
+                var best = 0
+                for biome in 1..<count.max(1) where wide.values[at * count + biome] > wide.values[at * count + best] {
+                    best = biome
+                }
+
+                return best
+            }.toArray())
+
+            if work.isCanceled {
+                throw .Canceled
+            }
+
+            work.finish(band.depth)
         }
 
         self.biomes = biomes
-        shares = (0..<count).map { biome in
-            Field.byRows(grid, threads: threads) { z, row in
-                for x in 0..<row.count {
-                    row[x] = wide[x * count + biome, z]
-                }
-            }
-        }.toArray()
-
-        var most: Int[] = []
-        for at in 0..<grid.count {
-            var best = 0
-            for biome in 1..<count.max(1) where wide.values[at * count + biome] > wide.values[at * count + best] {
-                best = biome
-            }
-
-            most.append(best)
-        }
-
+        shares = made.map { Field(made: $0, grid) }.toArray()
         strongest = most
+        work.done()
     }
 }
