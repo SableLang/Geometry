@@ -72,7 +72,8 @@ Metal's form needs SPIRV-Cross's C library (`libspirv-cross-c-shared0` on Ubuntu
 depends on the library's version, so it is not compared: compile both.
 
 Every kernel has a test that runs it and the CPU's version on the same input and compares
-them (`KernelCheck`), on each of `Backend.all`. The tests skip a backend your system has
+them, on each of `Backend.all`: with `KernelCheck` where the result is a `Field`, and by
+measures of its own where it is a body, points, maps or a mesh. The tests skip a backend your system has
 not. On Linux without a graphics card, `mesa-vulkan-drivers` has a software device, and
 `vulkan-validationlayers` makes a wrong use of Vulkan fail the test:
 
