@@ -18,6 +18,11 @@ struct Drift {
     let hop: F32
     let slab: F32
 
+    // How many meters a slab is wide, or 0 where each sample has its own: finer samples go
+    // together, and a coarser one gives parts of slabs, so that it is the same land at any
+    // spacing. Else a finer one has more slabs, which even out what dunes grow from.
+    let grain: F32
+
     // The chance of a sample to lose a slab in a step, and of a slab to come down on bare
     // ground, and on the same material.
     let lift: F32
@@ -53,7 +58,7 @@ struct Drift {
     private(set) var ground: LooseGround
     private var count: Int = 0
 
-    init(_ firm: Field, loose: Field, mask: Field?, rest: F32, hop: F32, slab: F32, lift: F32, onBare: F32, onLoose: F32, edges: DriftEdges, inflow: F32, supply: Field, inHeaps: Bool, seed: Seed, threads: Int) {
+    init(_ firm: Field, loose: Field, mask: Field?, rest: F32, hop: F32, slab: F32, grain: F32 = 0, lift: F32, onBare: F32, onLoose: F32, edges: DriftEdges, inflow: F32, supply: Field, inHeaps: Bool, seed: Seed, threads: Int) {
         self.inHeaps = inHeaps
         depths = (0..<4).map { side in
             var (total, count) = (0 as F32, 0)
@@ -71,6 +76,7 @@ struct Drift {
         self.supply = supply
         self.hop = hop
         self.slab = slab
+        self.grain = grain
         self.lift = lift
         self.onBare = onBare
         self.onLoose = onLoose
@@ -101,8 +107,9 @@ struct Drift {
         let wide = around(height, Field.blurReach(radius: hop * 5, spacing: grid.spacing)) { $0.blurred(radius: hop * 5, threads: threads) }
         let stronger = 0.8 / hop
         // And how steep it climbs with the wind: the less comes to lie there.
-        let climbs = around(height, Field.blurReach(radius: grid.spacing * 1.5, spacing: grid.spacing) + 1) { all in
-            let slopes = all.blurred(radius: grid.spacing * 1.5, threads: threads).gradients(threads: threads)
+        let near = grain > 0 ? grain * 1.5 : grid.spacing * 1.5
+        let climbs = around(height, Field.blurReach(radius: near, spacing: grid.spacing) + 1) { all in
+            let slopes = all.blurred(radius: near, threads: threads).gradients(threads: threads)
             return try! slopes.x.combined(with: slopes.z, threads: threads) { $0 * way.x + $1 * way.y }
         }
 
@@ -115,6 +122,15 @@ struct Drift {
         let wander: F32 = 0.3
         let (mask, lift, slab, onBare, onLoose) = (self.mask, self.lift, self.slab, self.onBare, self.onLoose)
         let isOpen = edges == .Open
+        // How many samples a slab is wide, no less than one; and of how many slabs a sample gives a
+        // part.
+        let wideness = grain > 0 ? (grain / grid.spacing).maximum(1) : 1
+        let parts = grain > 0 ? Int((grid.spacing / grain * (grid.spacing / grain)).rounded()).max(1) : 1
+
+        // Which slab a sample is of.
+        @inline(always)
+        fn patch(_ at: Int) -> Int => wideness > 1 ? Int((F32(at) + 0.5) / wideness) : at
+
         // Where a slab comes down that is first over `start`: at a sample, off the map (-1), or
         // nowhere (-2).
         fn landing(_ start: Vector2, _ leap: Vector2, _ chances: Seed, _ i: Int, _ j: Int) -> Int {
@@ -149,17 +165,22 @@ struct Drift {
                 }
 
                 let share = Drift.held(mask, from)
-                if own.unit(x, z) >= lift * share * (1 + (height.values[from] - wide.values[from]) * stronger).maximum(0.1).minimum(4) {
-                    continue
-                }
+                let chance = lift * share * (1 + (height.values[from] - wide.values[from]) * stronger).maximum(0.1).minimum(4)
+                let (i, j) = (patch(x), patch(z))
+                for part in 0..<parts {
+                    let chances = part == 0 ? own : own.branch(4 + part)
+                    if chances.unit(i, j) >= chance {
+                        continue
+                    }
 
-                // From anywhere in the sample.
-                let astray = (own.unit(x, z, 100) - 0.5) * wander
-                let leap = step + Vector2(-step.y, step.x) * astray
-                let start = Vector2(F32(x) + own.unit(x, z, 1), F32(z) + own.unit(x, z, 2))
-                let to = landing(start + leap, leap, own, x, z)
-                if to != -2 {
-                    flights.append((from: from, to: to, amount: there.minimum(slab)))
+                    // From anywhere in the sample.
+                    let astray = (chances.unit(i, j, 100) - 0.5) * wander
+                    let leap = step + Vector2(-step.y, step.x) * astray
+                    let start = Vector2(F32(x) + chances.unit(i, j, 1), F32(z) + chances.unit(i, j, 2))
+                    let to = landing(start + leap, leap, chances, i, j)
+                    if to != -2 {
+                        flights.append((from: from, to: to, amount: there.minimum(slab) / F32(parts)))
+                    }
                 }
             }
 
@@ -223,7 +244,8 @@ struct Drift {
         }
 
         ground.add(change)
-        _ = ground.settle(steps: 3, threads: threads)
+        // It slides from sample to sample, over so many meters.
+        _ = ground.settle(steps: Int((3 * wideness).rounded(.Up)), threads: threads)
     }
 
     // What the fields take that go on past the edges, where those wrap: the widest of them, and
