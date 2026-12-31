@@ -132,8 +132,8 @@ static inline __attribute__((always_inline))
 int3 Block(int block, constant SculpturePushConstants& sculpturePushConstants)
 {
     int block_1 = block;
-    int _92 = block_1 / sculpturePushConstants.sizeX;
-    return int3(block_1 - ((block_1 / sculpturePushConstants.sizeX) * sculpturePushConstants.sizeX), _92 - ((_92 / sculpturePushConstants.sizeY) * sculpturePushConstants.sizeY), block_1 / int(uint(sculpturePushConstants.sizeX) * uint(sculpturePushConstants.sizeY)));
+    int _93 = block_1 / sculpturePushConstants.sizeX;
+    return int3(block_1 - ((block_1 / sculpturePushConstants.sizeX) * sculpturePushConstants.sizeX), _93 - ((_93 / sculpturePushConstants.sizeY) * sculpturePushConstants.sizeY), block_1 / int(uint(sculpturePushConstants.sizeX) * uint(sculpturePushConstants.sizeY)));
 }
 
 static inline __attribute__((always_inline))
@@ -144,8 +144,8 @@ void Brush(int edit, int _sample, constant SculpturePushConstants& sculpturePush
     int entry = int(uint(sculpturePushConstants.at) + uint(int(uint(edit_1) * uint(5))));
     int3 corner = Block(work.work[entry], sculpturePushConstants);
     int to = int(uint(int(uint(work.work[int(uint(entry) + uint(1))]) * uint(4096))) + uint(_sample_1));
-    int _190 = _sample_1 / 16;
-    int3 local = int3(_sample_1 - ((_sample_1 / 16) * 16), _190 - ((_190 / 16) * 16), _sample_1 / 256);
+    int _191 = _sample_1 / 16;
+    int3 local = int3(_sample_1 - ((_sample_1 / 16) * 16), _191 - ((_191 / 16) * 16), _sample_1 / 256);
     bool isFirst = (((corner.x == 0) && (local.x == 0)) || ((corner.y == 0) && (local.y == 0))) || ((corner.z == 0) && (local.z == 0));
     float value = samples.samples[to];
     if (work.work[int(uint(entry) + uint(2))] == int(0u - uint(1)))
@@ -165,11 +165,11 @@ void Brush(int edit, int _sample, constant SculpturePushConstants& sculpturePush
     }
     int3 cell = int3(uint3(int3(uint3(int3(uint3(int3(sculpturePushConstants.firstX, sculpturePushConstants.firstY, sculpturePushConstants.firstZ)) + uint3(corner))) * uint3(int3(16)))) + uint3(local));
     float3 place = float3(float(cell.x), float(cell.y), float(cell.z)) * float3(sculpturePushConstants.h);
-    int _320 = int(uint(work.work[int(uint(entry) + uint(4))]) - uint(1));
-    bool _323 = 0 <= _320;
+    int _321 = int(uint(work.work[int(uint(entry) + uint(4))]) - uint(1));
+    bool _324 = 0 <= _321;
     int number = 0;
-    int number_limit = _320;
-    bool number_more = _323;
+    int number_limit = _321;
+    bool number_more = _324;
     for (; number_more; number_more = number < number_limit, number = int(uint(number) + uint(1)))
     {
         int brush = int(uint(work.work[int(uint(work.work[int(uint(entry) + uint(3))]) + uint(number))]) * uint(12));
@@ -209,17 +209,13 @@ void Brush(int edit, int _sample, constant SculpturePushConstants& sculpturePush
     {
         flags |= 2u;
     }
-    uint _559 = atomic_fetch_or_explicit((device atomic_uint*)&results.results[edit_1], flags, memory_order_relaxed);
+    uint _560 = atomic_fetch_or_explicit((device atomic_uint*)&results.results[edit_1], flags, memory_order_relaxed);
 }
 
 static inline __attribute__((always_inline))
-float Sample(int3 p, constant SculpturePushConstants& sculpturePushConstants, device statesBlock& states, device samplesBlock& samples)
+float Kept(int3 p, constant SculpturePushConstants& sculpturePushConstants, device statesBlock& states, device samplesBlock& samples)
 {
     int3 p_1 = p;
-    if ((((((p_1.x < 0) || (p_1.y < 0)) || (p_1.z < 0)) || (p_1.x >= int(uint(sculpturePushConstants.sizeX) * uint(16)))) || (p_1.y >= int(uint(sculpturePushConstants.sizeY) * uint(16)))) || (p_1.z >= int(uint(sculpturePushConstants.sizeZ) * uint(16))))
-    {
-        return sculpturePushConstants.band;
-    }
     int state = states.states[int(uint(int(uint(int(uint(int(uint(p_1.z / 16) * uint(sculpturePushConstants.sizeY))) + uint(p_1.y / 16))) * uint(sculpturePushConstants.sizeX))) + uint(p_1.x / 16))];
     if (state < 0)
     {
@@ -230,6 +226,23 @@ float Sample(int3 p, constant SculpturePushConstants& sculpturePushConstants, de
         return sculpturePushConstants.band;
     }
     return samples.samples[int(uint(int(uint(int(uint(state) * uint(4096))) + uint(int(uint(int(uint(int(uint(p_1.z - ((p_1.z / 16) * 16)) * uint(16))) + uint(p_1.y - ((p_1.y / 16) * 16)))) * uint(16))))) + uint(p_1.x - ((p_1.x / 16) * 16)))];
+}
+
+static inline __attribute__((always_inline))
+float Sample(int3 p, constant SculpturePushConstants& sculpturePushConstants, device statesBlock& states, device samplesBlock& samples)
+{
+    int3 p_1 = p;
+    if (((p_1.x < 0) || (p_1.y < 0)) || (p_1.z < 0))
+    {
+        return sculpturePushConstants.band;
+    }
+    int3 q = min(p_1, int3(int(uint(int(uint(sculpturePushConstants.sizeX) * uint(16))) - uint(1)), int(uint(int(uint(sculpturePushConstants.sizeY) * uint(16))) - uint(1)), int(uint(int(uint(sculpturePushConstants.sizeZ) * uint(16))) - uint(1))));
+    float kept = Kept(q, sculpturePushConstants, states, samples);
+    if (((q.x != p_1.x) || (q.y != p_1.y)) || (q.z != p_1.z))
+    {
+        return fast::max(kept, sculpturePushConstants.h * 0.001000000047497451305389404296875);
+    }
+    return kept;
 }
 
 static inline __attribute__((always_inline))
@@ -292,8 +305,8 @@ int Owned(int3 local)
     for (int edge = 0; edge <= edge_limit; edge = int(uint(edge) + uint(1)))
     {
         int from = From(edge);
-        int _845 = from / 2;
-        int3 start = int3(uint3(local_1) + uint3(int3(from - ((from / 2) * 2), _845 - ((_845 / 2) * 2), from / 4)));
+        int _881 = from / 2;
+        int3 start = int3(uint3(local_1) + uint3(int3(from - ((from / 2) * 2), _881 - ((_881 / 2) * 2), from / 4)));
         if ((((((start.x >= 0) && (start.y >= 0)) && (start.z >= 0)) && (start.x < 16)) && (start.y < 16)) && (start.z < 16))
         {
             bits |= int(uint(1) << uint(edge));
@@ -419,8 +432,8 @@ int2 Lines(CellValues v, int inside, int face)
     for (int number = 0; number <= number_limit; number = int(uint(number) + uint(1)))
     {
         int one = (inside_1 >> FaceCorner(face_1, number)) & 1;
-        int _1079 = int(uint(number) + uint(1));
-        int two = (inside_1 >> FaceCorner(face_1, _1079 - ((_1079 / 4) * 4))) & 1;
+        int _1115 = int(uint(number) + uint(1));
+        int two = (inside_1 >> FaceCorner(face_1, _1115 - ((_1115 / 4) * 4))) & 1;
         if (one != two)
         {
             cut |= int(uint(1) << uint(FaceEdge(face_1, number)));
@@ -505,8 +518,8 @@ float3 Place(CellValues v, int edge)
     int from = From(edge_1);
     float a = Value(v_1, from);
     float share = a / (a - Value(v_1, To(edge_1)));
-    int _1344 = from / 2;
-    float3 place = float3(float(from - ((from / 2) * 2)), float(_1344 - ((_1344 / 2) * 2)), float(from / 4));
+    int _1380 = from / 2;
+    float3 place = float3(float(from - ((from / 2) * 2)), float(_1380 - ((_1380 / 2) * 2)), float(from / 4));
     if (edge_1 < 4)
     {
         place.x = share;
@@ -772,9 +785,9 @@ int Face(int3 p, int3 local, int axis, bool isInside, int piece, int to, constan
         CellValues v = Values(here, sculpturePushConstants, states, samples);
         if (to_1 >= 0)
         {
-            int _2340 = First(piece_1, int3(uint3(local_1) - uint3(off)), rows, cells);
-            int _2359 = Corners(here, v, int3(uint3(local_1) - uint3(off)), int(uint(1) << uint(edge)), int(0u - uint(1)), int(0u - uint(1)), sculpturePushConstants, states, samples, corners);
-            loop[size] = int(uint(_2340) + uint(_2359));
+            int _2376 = First(piece_1, int3(uint3(local_1) - uint3(off)), rows, cells);
+            int _2395 = Corners(here, v, int3(uint3(local_1) - uint3(off)), int(uint(1) << uint(edge)), int(0u - uint(1)), int(0u - uint(1)), sculpturePushConstants, states, samples, corners);
+            loop[size] = int(uint(_2376) + uint(_2395));
         }
         size = int(uint(size) + uint(1));
         int inside = Inside(v);
@@ -787,15 +800,15 @@ int Face(int3 p, int3 local, int axis, bool isInside, int piece, int to, constan
                 int own = edge;
                 if ((face - ((face / 2) * 2)) == 0)
                 {
-                    int _2402 = int(uint(turn) + uint(1));
-                    int next = Round(int(uint(int(uint(axis_1) * uint(4))) + uint(_2402 - ((_2402 / 4) * 4))));
+                    int _2438 = int(uint(turn) + uint(1));
+                    int next = Round(int(uint(int(uint(axis_1) * uint(4))) + uint(_2438 - ((_2438 / 4) * 4))));
                     lower = int3(next & 1, (next >> 1) & 1, (next >> 2) & 1);
                     own = (next >> 4) & 15;
                 }
-                int _2431 = First(piece_1, int3(uint3(local_1) - uint3(lower)), rows, cells);
-                CellValues _2444 = Values(int3(uint3(p_1) - uint3(lower)), sculpturePushConstants, states, samples);
-                int _2460 = Corners(int3(uint3(p_1) - uint3(lower)), _2444, int3(uint3(local_1) - uint3(lower)), int(uint(1) << uint(own)), face / 2, int(0u - uint(1)), sculpturePushConstants, states, samples, corners);
-                loop[size] = int(uint(_2431) + uint(_2460));
+                int _2467 = First(piece_1, int3(uint3(local_1) - uint3(lower)), rows, cells);
+                CellValues _2480 = Values(int3(uint3(p_1) - uint3(lower)), sculpturePushConstants, states, samples);
+                int _2496 = Corners(int3(uint3(p_1) - uint3(lower)), _2480, int3(uint3(local_1) - uint3(lower)), int(uint(1) << uint(own)), face / 2, int(0u - uint(1)), sculpturePushConstants, states, samples, corners);
+                loop[size] = int(uint(_2467) + uint(_2496));
             }
             size = int(uint(size) + uint(1));
         }
@@ -803,17 +816,17 @@ int Face(int3 p, int3 local, int axis, bool isInside, int piece, int to, constan
     if (to_1 >= 0)
     {
         int start = max(middle, 0);
-        int _2486 = int(uint(size) - uint(2));
-        bool _2489 = 1 <= _2486;
+        int _2522 = int(uint(size) - uint(2));
+        bool _2525 = 1 <= _2522;
         int number = 1;
-        int number_limit = _2486;
-        bool number_more = _2489;
+        int number_limit = _2522;
+        bool number_more = _2525;
         for (; number_more; number_more = number < number_limit, number = int(uint(number) + uint(1)))
         {
-            int _2501 = int(uint(start) + uint(number));
-            int a = loop[_2501 - ((_2501 / size) * size)];
-            int _2517 = int(uint(int(uint(start) + uint(number))) + uint(1));
-            int b = loop[_2517 - ((_2517 / size) * size)];
+            int _2537 = int(uint(start) + uint(number));
+            int a = loop[_2537 - ((_2537 / size) * size)];
+            int _2553 = int(uint(int(uint(start) + uint(number))) + uint(1));
+            int b = loop[_2553 - ((_2553 / size) * size)];
             if (!isInside_1)
             {
                 int kept = a;
@@ -834,8 +847,8 @@ void Row(int number, constant SculpturePushConstants& sculpturePushConstants, de
 {
     int number_1 = number;
     int piece = number_1 / 289;
-    int _2608 = number_1 - ((number_1 / 289) * 289);
-    int y = int(uint(_2608 - ((_2608 / 17) * 17)) - uint(1));
+    int _2644 = number_1 - ((number_1 / 289) * 289);
+    int y = int(uint(_2644 - ((_2644 / 17) * 17)) - uint(1));
     int z = int(uint((number_1 - ((number_1 / 289) * 289)) / 17) - uint(1));
     int3 low = int3(uint3(Block(work.work[int(uint(sculpturePushConstants.at) + uint(int(uint(piece) * uint(3))))], sculpturePushConstants)) * uint3(int3(16)));
     bool isOwn = (y >= 0) && (z >= 0);
@@ -844,10 +857,10 @@ void Row(int number, constant SculpturePushConstants& sculpturePushConstants, de
     int firstCorner = int(uint(work.work[int(uint(int(uint(sculpturePushConstants.at) + uint(int(uint(piece) * uint(3))))) + uint(1))]) + uint(int(rows.rows[int(uint(number_1) * uint(2))])));
     int firstIndex = int(uint(work.work[int(uint(int(uint(sculpturePushConstants.at) + uint(int(uint(piece) * uint(3))))) + uint(2))]) + uint(int(uint(int(rows.rows[int(uint(int(uint(number_1) * uint(2))) + uint(1))])) * uint(3))));
     float4 after = Side(int3(uint3(low) + uint3(int3(int(0u - uint(1)), y, z))), sculpturePushConstants, states, samples);
-    int _2729 = int(0u - uint(1));
+    int _2765 = int(0u - uint(1));
     int x_limit = 15;
     CellValues v;
-    for (int x = _2729; x <= x_limit; x = int(uint(x) + uint(1)))
+    for (int x = _2765; x <= x_limit; x = int(uint(x) + uint(1)))
     {
         int3 local = int3(x, y, z);
         int3 p = int3(uint3(low) + uint3(local));
@@ -858,15 +871,15 @@ void Row(int number, constant SculpturePushConstants& sculpturePushConstants, de
         if (sculpturePushConstants.stage == 2)
         {
             cells.cells[int(uint(int(uint(int(uint(number_1) * uint(17))) + uint(x))) + uint(1))] = uint(points);
-            int _2809 = Corners(p, v, local, 0, int(0u - uint(1)), int(0u - uint(1)), sculpturePushConstants, states, samples, corners);
-            points = int(uint(points) + uint(_2809));
+            int _2845 = Corners(p, v, local, 0, int(0u - uint(1)), int(0u - uint(1)), sculpturePushConstants, states, samples, corners);
+            points = int(uint(points) + uint(_2845));
         }
         else
         {
             if (sculpturePushConstants.stage == 4)
             {
-                int _2832 = Corners(p, v, local, 0, int(0u - uint(1)), int(uint(firstCorner) + uint(points)), sculpturePushConstants, states, samples, corners);
-                points = int(uint(points) + uint(_2832));
+                int _2868 = Corners(p, v, local, 0, int(0u - uint(1)), int(uint(firstCorner) + uint(points)), sculpturePushConstants, states, samples, corners);
+                points = int(uint(points) + uint(_2868));
             }
         }
         if (((sculpturePushConstants.stage != 4) && isOwn) && (x >= 0))
@@ -879,13 +892,13 @@ void Row(int number, constant SculpturePushConstants& sculpturePushConstants, de
                 {
                     if (sculpturePushConstants.stage == 2)
                     {
-                        int _2884 = Face(p, local, axis, isInside, piece, int(0u - uint(1)), sculpturePushConstants, states, samples, rows, cells, corners, indices);
-                        triangles = int(uint(triangles) + uint(_2884));
+                        int _2920 = Face(p, local, axis, isInside, piece, int(0u - uint(1)), sculpturePushConstants, states, samples, rows, cells, corners, indices);
+                        triangles = int(uint(triangles) + uint(_2920));
                     }
                     else
                     {
-                        int _2905 = Face(p, local, axis, isInside, piece, int(uint(firstIndex) + uint(int(uint(triangles) * uint(3)))), sculpturePushConstants, states, samples, rows, cells, corners, indices);
-                        triangles = int(uint(triangles) + uint(_2905));
+                        int _2941 = Face(p, local, axis, isInside, piece, int(uint(firstIndex) + uint(int(uint(triangles) * uint(3)))), sculpturePushConstants, states, samples, rows, cells, corners, indices);
+                        triangles = int(uint(triangles) + uint(_2941));
                     }
                 }
             }
